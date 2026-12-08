@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use iced_x86::{
     Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
 };
@@ -192,7 +193,7 @@ pub(crate) fn infer_all(
     // The whole-function maps of the bounds proof, built once for every
     // guard candidate of this graph (P2-M7).
     let mut bounds_maps = None;
-    graph
+    let mut dispatches: Vec<Dispatch> = graph
         .blocks
         .iter()
         .filter_map(|block| {
@@ -223,7 +224,29 @@ pub(crate) fn infer_all(
                 }
             })
         })
-        .collect()
+        .collect();
+    if pe_profile == PeSwitchProfile::Bounds {
+        // Run unguarded recovery only for indirect jumps that no guarded
+        // switch already claimed, so a guarded table always keeps its proved
+        // row count and default destination.
+        let mut lea_targets = None;
+        for block in &graph.blocks {
+            let Some(last) = block.instructions.last() else {
+                continue;
+            };
+            if last.flow != "indirect_branch"
+                || dispatches
+                    .iter()
+                    .any(|known| known.jump_address == last.address)
+            {
+                continue;
+            }
+            if let Some(dispatch) = unguarded::infer(image, graph, block, &mut lea_targets) {
+                dispatches.push(dispatch);
+            }
+        }
+    }
+    dispatches
 }
 
 #[path = "jump_table_bounds.rs"]
@@ -236,6 +259,8 @@ mod general;
 pub(crate) mod reentry;
 #[path = "jump_table_remap.rs"]
 mod remap;
+#[path = "jump_table_unguarded.rs"]
+mod unguarded;
 pub use reentry::ReentryGuardEvidence;
 
 pub(crate) fn replays_guarded_setup(graph: &FunctionGraph, table: &Dispatch) -> bool {

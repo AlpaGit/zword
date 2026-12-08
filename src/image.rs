@@ -165,9 +165,9 @@ struct ImageTables {
     /// ELF function symbols as `(address, size, well-known noreturn name)`,
     /// read once for both tables above.
     symbols: OnceLock<Vec<(u64, Option<u64>, Option<String>)>>,
-    /// The RVA ranges a PE32+ image's loader metadata writes, read once for
-    /// every static dispatch table check (see [`pe_loader_writes`]).
-    pe_loader_writes: OnceLock<Result<Vec<Range<u64>>, String>>,
+    /// Parsed PE32+ static dispatch-table layout (headers, sections, and
+    /// sorted/merged loader writes), built once per image.
+    pe_dispatch_tables: OnceLock<Result<PeDispatchTableLayout, String>>,
     import_slots: OnceLock<BTreeMap<u64, ImportSlot>>,
     /// Mach-O symbol stubs, read with the import slots.
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
@@ -3958,38 +3958,48 @@ impl Image {
         if !(1..=MAX_STATIC_TABLE_BYTES).contains(&len) {
             bail!("invalid static PE table size");
         }
-        let file = self
-            .file
-            .lock()
-            .map_err(|_| anyhow!("image file lock poisoned"))?;
-        let cache = object::read::ReadCache::new(file.try_clone()?);
-        let bounded = BoundedObjectRead::new(&cache, None);
-        let object::File::Pe64(image) = object::File::parse(&bounded)? else {
-            bail!("static PE table reads require a PE32+ image");
-        };
-        let size = len as u64;
-        // The loader metadata is the same for every table of the image:
-        // read it once, not once per candidate table.
-        let writes = self
+        let layout = self
             .function_evidence
-            .pe_loader_writes
+            .pe_dispatch_tables
             .get_or_init(|| {
-                let writes =
-                    pe_loader_writes(&image, &bounded).map_err(|error| format!("{error:#}"));
+                let (cloned, file_len) = {
+                    let file = match self.file.lock() {
+                        Ok(file) => file,
+                        Err(_) => return Err("image file lock poisoned".to_owned()),
+                    };
+                    let len = match file.len() {
+                        Ok(len) => len,
+                        Err(error) => return Err(format!("{error:#}")),
+                    };
+                    let cloned = match file.try_clone() {
+                        Ok(cloned) => cloned,
+                        Err(error) => return Err(format!("{error:#}")),
+                    };
+                    (cloned, len)
+                };
+                let cache = object::read::ReadCache::new(cloned);
+                let bounded = BoundedObjectRead::new(&cache, None);
+                let parsed = match object::File::parse(&bounded) {
+                    Ok(object::File::Pe64(image)) => image,
+                    Ok(_) => return Err("static PE table reads require a PE32+ image".to_owned()),
+                    Err(error) => return Err(format!("{error:#}")),
+                };
+                let layout = PeDispatchTableLayout::build(&parsed, &bounded, file_len)
+                    .map_err(|error| format!("{error:#}"));
                 // A refused read may have hidden a loader write from the check.
                 if bounded.budget_refused.get() {
                     Err("PE loader metadata exceeds the static table read budget".to_owned())
                 } else {
-                    writes
+                    layout
                 }
             })
             .as_ref()
             .map_err(|error| anyhow!("{error}"))?;
-        let offset = verify_pe_dispatch_table(&image, writes, address, size, file.len()?)?;
-        let bytes = bounded
-            .read_bytes_at(offset, size)
+        let offset = layout.verify(address, len as u64)?;
+        let mut bytes = vec![0; len];
+        self.read_source(0, offset, &mut bytes)
             .map_err(|_| anyhow!("reading PE table bytes"))?;
-        Ok((offset, bytes.to_vec()))
+        Ok((offset, bytes))
     }
 
     pub(crate) fn read_static_jump_table(
@@ -5029,73 +5039,132 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
     Ok(writes)
 }
 
-/// The file offset of a static dispatch table in a PE32+ image whose loader
-/// metadata does not write it. See [`Image::read_static_dispatch_table`].
-fn verify_pe_dispatch_table<'data, R: ReadRef<'data>>(
-    image: &object::read::pe::PeFile64<'data, R>,
-    loader_writes: &[Range<u64>],
-    address: u64,
-    size: u64,
-    file_len: u64,
-) -> Result<u64> {
-    let endian = object::LittleEndian;
-    let optional = &image.nt_headers().optional_header;
-    let coff = &image.nt_headers().file_header;
-    if !matches!(
-        coff.machine.get(endian),
-        pe::IMAGE_FILE_MACHINE_AMD64 | pe::IMAGE_FILE_MACHINE_ARM64
-    ) || !coff
-        .characteristics
-        .get(endian)
-        .contains(pe::IMAGE_FILE_EXECUTABLE_IMAGE)
-    {
-        bail!("static PE tables require a linked x86-64 or ARM64 image");
-    }
-    let image_base = optional.image_base.get(endian);
-    let image_size = u64::from(optional.size_of_image.get(endian));
-    let header_size = u64::from(optional.size_of_headers.get(endian));
-    let start = address
-        .checked_sub(image_base)
-        .context("table precedes PE image base")?;
-    let end = start.checked_add(size).context("PE table RVA overflow")?;
-    if start < header_size || end > image_size {
-        bail!("table is outside PE section data");
-    }
-    if loader_writes
-        .iter()
-        .any(|write| write.start < end && start < write.end)
-    {
-        bail!("the PE loader writes bytes of the table");
-    }
-    let mut mapping = None;
-    for section in image.section_table().iter() {
-        let vm = u64::from(section.virtual_address.get(endian));
-        let vm_size = u64::from(section.virtual_size.get(endian));
-        let raw = u64::from(section.pointer_to_raw_data.get(endian));
-        let raw_size = u64::from(section.size_of_raw_data.get(endian));
-        if !ranges_overlap(start..end, vm, vm_size.max(raw_size)) {
-            continue;
+#[derive(Debug)]
+struct PeDispatchSection {
+    vm: u64,
+    overlap_size: u64,
+    mapped_end: u64,
+    raw: u64,
+    readable_static: bool,
+}
+
+#[derive(Debug)]
+struct PeDispatchTableLayout {
+    image_base: u64,
+    image_size: u64,
+    header_size: u64,
+    /// Disjoint, sorted RVA ranges written by the PE loader.
+    loader_writes: Vec<Range<u64>>,
+    sections: Vec<PeDispatchSection>,
+}
+
+impl PeDispatchTableLayout {
+    fn build<'data, R: ReadRef<'data>>(
+        image: &object::read::pe::PeFile64<'data, R>,
+        data: R,
+        file_len: u64,
+    ) -> Result<Self> {
+        let endian = object::LittleEndian;
+        let optional = &image.nt_headers().optional_header;
+        let coff = &image.nt_headers().file_header;
+        if !matches!(
+            coff.machine.get(endian),
+            pe::IMAGE_FILE_MACHINE_AMD64 | pe::IMAGE_FILE_MACHINE_ARM64
+        ) || !coff
+            .characteristics
+            .get(endian)
+            .contains(pe::IMAGE_FILE_EXECUTABLE_IMAGE)
+        {
+            bail!("static PE tables require a linked x86-64 or ARM64 image");
         }
-        let flags = section.characteristics.get(endian);
+        let mut writes = pe_loader_writes(image, data)?;
+        writes.sort_unstable_by_key(|range| (range.start, range.end));
+        let mut loader_writes: Vec<Range<u64>> = Vec::with_capacity(writes.len());
+        for range in writes {
+            if range.start >= range.end {
+                continue;
+            }
+            if let Some(last) = loader_writes.last_mut()
+                && range.start <= last.end
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                loader_writes.push(range);
+            }
+        }
         let excluded = pe::IMAGE_SCN_MEM_WRITE
             | pe::IMAGE_SCN_MEM_DISCARDABLE
             | pe::IMAGE_SCN_MEM_SHARED
             | pe::IMAGE_SCN_CNT_UNINITIALIZED_DATA;
-        if mapping.is_some()
-            || !flags.contains(pe::IMAGE_SCN_MEM_READ)
-            || (flags & excluded).0 != 0
-            || section.number_of_relocations.get(endian) != 0
-            || start < vm
-            || end > vm + vm_size.min(raw_size)
-            || raw
-                .checked_add(raw_size)
-                .is_none_or(|raw_end| raw_end > file_len)
-        {
-            bail!("table lacks a unique complete read-only PE section mapping");
-        }
-        mapping = Some(raw + (start - vm));
+        let sections = image
+            .section_table()
+            .iter()
+            .map(|section| {
+                let vm = u64::from(section.virtual_address.get(endian));
+                let vm_size = u64::from(section.virtual_size.get(endian));
+                let raw = u64::from(section.pointer_to_raw_data.get(endian));
+                let raw_size = u64::from(section.size_of_raw_data.get(endian));
+                let flags = section.characteristics.get(endian);
+                let readable_static = flags.contains(pe::IMAGE_SCN_MEM_READ)
+                    && (flags & excluded).0 == 0
+                    && section.number_of_relocations.get(endian) == 0
+                    && raw
+                        .checked_add(raw_size)
+                        .is_some_and(|raw_end| raw_end <= file_len);
+                PeDispatchSection {
+                    vm,
+                    overlap_size: vm_size.max(raw_size),
+                    mapped_end: vm.saturating_add(vm_size.min(raw_size)),
+                    raw,
+                    readable_static,
+                }
+            })
+            .collect();
+        Ok(Self {
+            image_base: optional.image_base.get(endian),
+            image_size: u64::from(optional.size_of_image.get(endian)),
+            header_size: u64::from(optional.size_of_headers.get(endian)),
+            loader_writes,
+            sections,
+        })
     }
-    mapping.context("table lacks a PE section mapping")
+
+    /// The file offset of a static dispatch table in a PE32+ image whose loader
+    /// metadata does not write it. See [`Image::read_static_dispatch_table`].
+    fn verify(&self, address: u64, size: u64) -> Result<u64> {
+        let start = address
+            .checked_sub(self.image_base)
+            .context("table precedes PE image base")?;
+        let end = start.checked_add(size).context("PE table RVA overflow")?;
+        if start < self.header_size || end > self.image_size {
+            bail!("table is outside PE section data");
+        }
+        let pos = self
+            .loader_writes
+            .partition_point(|write| write.end <= start);
+        if self
+            .loader_writes
+            .get(pos)
+            .is_some_and(|write| write.start < end)
+        {
+            bail!("the PE loader writes bytes of the table");
+        }
+        let mut mapping = None;
+        for section in &self.sections {
+            if !ranges_overlap(start..end, section.vm, section.overlap_size) {
+                continue;
+            }
+            if mapping.is_some()
+                || !section.readable_static
+                || start < section.vm
+                || end > section.mapped_end
+            {
+                bail!("table lacks a unique complete read-only PE section mapping");
+            }
+            mapping = Some(section.raw + (start - section.vm));
+        }
+        mapping.context("table lacks a PE section mapping")
+    }
 }
 
 fn verify_macho_static_table(

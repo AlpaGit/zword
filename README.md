@@ -34,6 +34,7 @@ It ships as two binaries with no runtime to install: `zword` for the terminal an
 This repository is a fork of [sai2fast/zword](https://github.com/sai2fast/zword), taken at commit `13399e6` and distributed under the same Apache License 2.0. Files changed here say so in their first lines. Every change comes with the test that reproduces what it fixes, and with its numbers in the commit message. What differs from upstream:
 
 - **Large PE images keep their exception directory.** The `.pdata` table, the handler index and the loader write ranges are read whole instead of being dropped once a table passes 65,536 rows or a section passes one 8 MiB metadata read. On a 68 MB Rust PE, the functions found go from 39,025 (all partial) to 177,782 (156,738 complete), in 55 s instead of 19 s on 8 cores.
+- **Unguarded jump tables of PE images.** A `match` on a value whose range the language guarantees (a Rust enum discriminant) compiles to a RIP-relative table with no bounds check before the jump. Its rows are now read while their destinations stay inside the function extent the exception directory declares, and the evidence says that no guard bounds them. Static PE dispatch-table verification is also cached per image with binary search over merged loader writes. On a 68 MB Rust PE (8 cores, cold cache), 1,969 functions gain recovered arms at 53.3 s vs 53.2 s before.
 
 ## Why Zword
 
