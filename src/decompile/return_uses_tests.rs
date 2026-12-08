@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Tests of the return-types layer: the caller index on hand-assembled
 //! x86-64 bytes, and the layer's change to synthetic functions.
 
@@ -381,8 +382,15 @@ fn without_an_answer_the_result_stays() {
     ] {
         let after = decompile(&ir, &source, profile::current());
         let text = after.decompilation.text();
+        let strip_storage = |listing: &str| -> String {
+            listing
+                .lines()
+                .map(|line| line.split(" // ").next().unwrap_or(line).trim_end())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         if !source.documented {
-            assert_eq!(text, before.decompilation.text());
+            assert_eq!(strip_storage(&text), before.decompilation.text());
         }
         assert!(text.contains("return 0x4000;"), "{text}");
     }

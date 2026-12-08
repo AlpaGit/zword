@@ -1295,12 +1295,9 @@ fn sliced_strings_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(sliced_strings_semantic_key(key))
 }
 
-/// New plans print the merged-exits layer over sliced strings
-/// (`PassSet::MERGED_EXITS`, profile bit 40): repeated 4-to-7 line exit
-/// epilogues are merged before forward-jump folding and `clean_loops` applies
-/// to non-SIMD functions as well. The layer asks the callee source nothing
-/// new, so the callee sources keep the callee-arity digest.
-fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+/// Plans created under the merged-exits layer (`PassSet::MERGED_EXITS`,
+/// profile bit 40), before variable-storage comments.
+fn merged_exits_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = sliced_strings_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_merged_exits(semantic);
@@ -1308,9 +1305,28 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+fn merged_exits_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(merged_exits_semantic_key(key))
+}
+
+/// New plans print the variable-storage comment layer over merged exits
+/// (`PassSet::VAR_STORAGE`, profile bit 41): each variable, frame slot, and
+/// global declaration carries a trailing comment naming its observed register
+/// and memory backing. The layer asks the callee source nothing new, so the
+/// callee sources keep the callee-arity digest.
+fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = merged_exits_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_var_storage(semantic);
+    key.semantic_profile = semantic.id;
+    key
+}
+
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let merged_exits = merged_exits_semantic_key(key.clone());
+    let merged_exits_marked = merged_exits_newest_key(key.clone());
     let sliced_strings = sliced_strings_semantic_key(key.clone());
     let sliced_strings_marked = sliced_strings_newest_key(key.clone());
     let callee_arity = callee_arity_semantic_key(key.clone());
@@ -1352,7 +1368,11 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let prior = with_aarch64_signed_add(explicit.clone());
     [
         (newest != latest).then_some(newest),
-        (latest != sliced_strings).then_some(latest),
+        (latest != merged_exits).then_some(latest),
+        // A v125 plan made before the variable-storage layer: the merged-exits
+        // key with the discovery marker.
+        (merged_exits_marked != merged_exits).then_some(merged_exits_marked),
+        (merged_exits != sliced_strings).then_some(merged_exits),
         // A v125 plan made before the merged-exits layer: the sliced-strings
         // key with the discovery marker.
         (sliced_strings_marked != sliced_strings).then_some(sliced_strings_marked),
@@ -3657,6 +3677,8 @@ impl SweepRunner {
                         || *key == callee_arity_newest_key(profile(&key.name))
                         || *key == sliced_strings_semantic_key(profile(&key.name))
                         || *key == sliced_strings_newest_key(profile(&key.name))
+                        || *key == merged_exits_semantic_key(profile(&key.name))
+                        || *key == merged_exits_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -5901,6 +5923,8 @@ mod tests {
                             || detached == super::callee_arity_newest_key(key.clone())
                             || detached == super::sliced_strings_semantic_key(key.clone())
                             || detached == super::sliced_strings_newest_key(key.clone())
+                            || detached == super::merged_exits_semantic_key(key.clone())
+                            || detached == super::merged_exits_newest_key(key.clone())
                     );
                     continue;
                 }
@@ -7804,36 +7828,37 @@ mod tests {
             // keys' v125 plans follow theirs.
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(15), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(16), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(17), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(18), typed_newest_key(profile(name)));
             }
             assert_eq!(keys[0], latest_semantic_key(profile(name)));
-            assert_eq!(keys[9], propagated_semantic_key(profile(name)));
-            assert_eq!(keys[10], structs_semantic_key(profile(name)));
-            assert_eq!(keys[11], casts_semantic_key(profile(name)));
-            assert_eq!(keys[12], named_semantic_key(profile(name)));
-            assert_eq!(keys[13], declarations_semantic_key(profile(name)));
-            assert_eq!(keys[14], structure_semantic_key(profile(name)));
-            assert_eq!(keys[15], inferred_semantic_key(profile(name)));
-            assert_eq!(keys[16], readable_semantic_key(profile(name)));
-            assert_eq!(keys[17], latest);
-            assert_eq!(keys[18], literal);
-            assert_eq!(keys[19], qualified);
+            assert_eq!(keys[10], propagated_semantic_key(profile(name)));
+            assert_eq!(keys[11], structs_semantic_key(profile(name)));
+            assert_eq!(keys[12], casts_semantic_key(profile(name)));
+            assert_eq!(keys[13], named_semantic_key(profile(name)));
+            assert_eq!(keys[14], declarations_semantic_key(profile(name)));
+            assert_eq!(keys[15], structure_semantic_key(profile(name)));
+            assert_eq!(keys[16], inferred_semantic_key(profile(name)));
+            assert_eq!(keys[17], readable_semantic_key(profile(name)));
+            assert_eq!(keys[18], latest);
+            assert_eq!(keys[19], literal);
+            assert_eq!(keys[20], qualified);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &qualified).unwrap()
@@ -7869,26 +7894,27 @@ mod tests {
             // readable-structure, inferred-types and readable-text keys.
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(15), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(16), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(17), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(18), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[16], latest);
-            assert_eq!(keys[17], typed);
+            assert_eq!(keys[17], latest);
+            assert_eq!(keys[18], typed);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &typed).unwrap()
@@ -7921,26 +7947,27 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(15), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(16), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(17), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(18), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[15], latest);
-            assert_eq!(keys[16], readable);
+            assert_eq!(keys[16], latest);
+            assert_eq!(keys[17], readable);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &readable).unwrap()
@@ -7974,26 +8001,27 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(15), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(16), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(17), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(18), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[14], latest);
-            assert_eq!(keys[15], inferred);
+            assert_eq!(keys[15], latest);
+            assert_eq!(keys[16], inferred);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &inferred).unwrap()
@@ -8027,26 +8055,27 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(15), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(16), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(17), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(18), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[13], latest);
-            assert_eq!(keys[14], structure);
+            assert_eq!(keys[14], latest);
+            assert_eq!(keys[15], structure);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &structure).unwrap()
@@ -8080,26 +8109,27 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(15), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(16), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(17), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(18), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[12], latest);
-            assert_eq!(keys[13], declarations);
+            assert_eq!(keys[13], latest);
+            assert_eq!(keys[14], declarations);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &declarations).unwrap()
@@ -8133,26 +8163,27 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(15), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(16), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(17), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(18), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[11], latest);
-            assert_eq!(keys[12], named);
+            assert_eq!(keys[12], latest);
+            assert_eq!(keys[13], named);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &named).unwrap()
@@ -8186,26 +8217,27 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(15), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(16), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(17), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(18), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[10], latest);
-            assert_eq!(keys[11], casts);
+            assert_eq!(keys[11], latest);
+            assert_eq!(keys[12], casts);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &casts).unwrap()
@@ -8239,26 +8271,27 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(15), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(16), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(17), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(18), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[9], latest);
-            assert_eq!(keys[10], structs);
+            assert_eq!(keys[10], latest);
+            assert_eq!(keys[11], structs);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &structs).unwrap()
@@ -8294,18 +8327,19 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), propagated_newest_key(profile(name)));
             }
-            assert_eq!(keys[8], callee);
-            assert_eq!(keys[9], propagated);
+            assert_eq!(keys[9], callee);
+            assert_eq!(keys[10], propagated);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &callee).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &propagated).unwrap()
@@ -8339,17 +8373,18 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), callee_newest_key(profile(name)));
             }
-            assert_eq!(keys[7], latest);
-            assert_eq!(keys[8], callee);
+            assert_eq!(keys[8], latest);
+            assert_eq!(keys[9], callee);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &callee).unwrap()
@@ -8382,16 +8417,17 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), array_newest_key(profile(name)));
             }
-            assert_eq!(keys[6], latest);
-            assert_eq!(keys[7], array);
+            assert_eq!(keys[7], latest);
+            assert_eq!(keys[8], array);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &array).unwrap()
@@ -8423,15 +8459,16 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), cast_types_newest_key(profile(name)));
             }
-            assert_eq!(keys[5], latest);
-            assert_eq!(keys[6], cast_types);
+            assert_eq!(keys[6], latest);
+            assert_eq!(keys[7], cast_types);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &cast_types).unwrap()
@@ -8463,14 +8500,15 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), names_newest_key(profile(name)));
             }
-            assert_eq!(keys[4], returns);
-            assert_eq!(keys[5], names);
+            assert_eq!(keys[5], returns);
+            assert_eq!(keys[6], names);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &returns).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &names).unwrap()
@@ -8503,13 +8541,14 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), return_types_newest_key(profile(name)));
             }
-            assert_eq!(keys[3], fields);
-            assert_eq!(keys[4], returns);
+            assert_eq!(keys[4], fields);
+            assert_eq!(keys[5], returns);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &fields).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &returns).unwrap()
@@ -8542,12 +8581,13 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), field_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), field_types_newest_key(profile(name)));
             }
-            assert_eq!(keys[2], arity);
-            assert_eq!(keys[3], fields);
+            assert_eq!(keys[3], arity);
+            assert_eq!(keys[4], fields);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &arity).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &fields).unwrap()
@@ -8580,11 +8620,12 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), callee_arity_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), callee_arity_newest_key(profile(name)));
             }
-            assert_eq!(keys[1], sliced);
-            assert_eq!(keys[2], arity);
+            assert_eq!(keys[2], sliced);
+            assert_eq!(keys[3], arity);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &sliced).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &arity).unwrap()
@@ -8592,9 +8633,8 @@ mod tests {
         }
     }
 
-    /// New plans print the merged-exits layer over sliced strings; the
-    /// sliced-strings key stays findable, with its own sweep id, and the
-    /// layer asks the callee source nothing new.
+    /// Plans made under the merged-exits layer over sliced strings keep both
+    /// keys findable, with distinct sweep ids.
     #[test]
     fn new_plans_print_merged_exits_and_the_sliced_strings_key_stays_findable() {
         for name in [
@@ -8603,26 +8643,63 @@ mod tests {
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
-            let latest = latest_semantic_key(profile(name));
+            let merged = merged_exits_semantic_key(profile(name));
             let sliced = sliced_strings_semantic_key(profile(name));
-            assert_eq!(latest.name, sliced.name);
-            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            assert_eq!(merged.name, sliced.name);
+            let semantic = semantic_profiles::profile(merged.semantic_profile).unwrap();
             assert!(semantic.has_merged_exits() && semantic.has_sliced_strings());
             assert_eq!(
                 semantic_profiles::without_merged_exits(semantic).id,
                 sliced.semantic_profile
             );
-            assert_eq!(latest.callee_sources, sliced.callee_sources);
+            assert_eq!(merged.callee_sources, sliced.callee_sources);
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), sliced_strings_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), sliced_strings_newest_key(profile(name)));
+            }
+            assert_eq!(keys[0], latest_semantic_key(profile(name)));
+            assert_eq!(keys[1], merged);
+            assert_eq!(keys[2], sliced);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &merged).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &sliced).unwrap()
+            );
+        }
+    }
+
+    /// New plans print the variable-storage layer over merged exits; the
+    /// merged-exits key stays findable, with its own sweep id, and the layer
+    /// asks the callee source nothing new.
+    #[test]
+    fn new_plans_print_var_storage_and_the_merged_exits_key_stays_findable() {
+        for name in [
+            PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE,
+            READABLE_SWEEP_PROFILE,
+            MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        ] {
+            let latest = latest_semantic_key(profile(name));
+            let merged = merged_exits_semantic_key(profile(name));
+            assert_eq!(latest.name, merged.name);
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            assert!(semantic.has_var_storage() && semantic.has_merged_exits());
+            assert_eq!(
+                semantic_profiles::without_var_storage(semantic).id,
+                merged.semantic_profile
+            );
+            assert_eq!(latest.callee_sources, merged.callee_sources);
+            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            if name == READABLE_SWEEP_PROFILE {
+                assert_eq!(keys.remove(0), newest_key(profile(name)));
+                assert_eq!(keys.remove(1), merged_exits_newest_key(profile(name)));
             }
             assert_eq!(keys[0], latest);
-            assert_eq!(keys[1], sliced);
+            assert_eq!(keys[1], merged);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
-                profile_id_for(DiscoveryLimits::default(), &sliced).unwrap()
+                profile_id_for(DiscoveryLimits::default(), &merged).unwrap()
             );
         }
     }
@@ -8648,36 +8725,42 @@ mod tests {
             let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             assert_eq!(keys[0], newest);
             assert_eq!(keys[1], latest);
+            // A v125 plan made before the variable-storage layer: the
+            // merged-exits key with the marker.
+            let merged = merged_exits_newest_key(profile(name));
+            assert_eq!(merged.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
+            assert_eq!(keys[2], merged);
+            assert_eq!(keys[3], merged_exits_semantic_key(profile(name)));
             // A v125 plan made before the merged-exits layer: the
             // sliced-strings key with the marker.
             let sliced = sliced_strings_newest_key(profile(name));
             assert_eq!(sliced.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[2], sliced);
-            assert_eq!(keys[3], sliced_strings_semantic_key(profile(name)));
+            assert_eq!(keys[4], sliced);
+            assert_eq!(keys[5], sliced_strings_semantic_key(profile(name)));
             // A v125 plan made before the sliced-strings layer: the
             // callee-arity key with the marker.
             let arity = callee_arity_newest_key(profile(name));
             assert_eq!(arity.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[4], arity);
-            assert_eq!(keys[5], callee_arity_semantic_key(profile(name)));
+            assert_eq!(keys[6], arity);
+            assert_eq!(keys[7], callee_arity_semantic_key(profile(name)));
             // A v125 plan made before the callee-arity layer: the
             // field-types key with the marker.
             let fields = field_types_newest_key(profile(name));
             assert_eq!(fields.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[6], fields);
-            assert_eq!(keys[7], field_types_semantic_key(profile(name)));
+            assert_eq!(keys[8], fields);
+            assert_eq!(keys[9], field_types_semantic_key(profile(name)));
             // A v125 plan made before the field-types layer: the
             // return-types key with the marker.
             let returns = return_types_newest_key(profile(name));
             assert_eq!(returns.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[8], returns);
-            assert_eq!(keys[9], return_types_semantic_key(profile(name)));
+            assert_eq!(keys[10], returns);
+            assert_eq!(keys[11], return_types_semantic_key(profile(name)));
             // A v125 plan made before the return-types layer: the names
             // key with the marker.
             let names = names_newest_key(profile(name));
             assert_eq!(names.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[10], names);
-            assert_eq!(keys[11], names_semantic_key(profile(name)));
+            assert_eq!(keys[12], names);
+            assert_eq!(keys[13], names_semantic_key(profile(name)));
             // A v125 plan made before the names layer: the cast-types
             // key with the marker.
             let cast_types = cast_types_newest_key(profile(name));
@@ -8685,20 +8768,20 @@ mod tests {
                 cast_types.discovery.as_deref(),
                 Some(STUB_PADDING_DISCOVERY)
             );
-            assert_eq!(keys[12], cast_types);
-            assert_eq!(keys[13], cast_types_semantic_key(profile(name)));
+            assert_eq!(keys[14], cast_types);
+            assert_eq!(keys[15], cast_types_semantic_key(profile(name)));
             // A v125 plan made before the cast-types layer: the array-types
             // key with the marker.
             let array = array_newest_key(profile(name));
             assert_eq!(array.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[14], array);
-            assert_eq!(keys[15], array_semantic_key(profile(name)));
+            assert_eq!(keys[16], array);
+            assert_eq!(keys[17], array_semantic_key(profile(name)));
             // A v125 plan made before the array-types layer: the
             // callee-types key with the marker.
             let callee = callee_newest_key(profile(name));
             assert_eq!(callee.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[16], callee);
-            assert_eq!(keys[17], callee_semantic_key(profile(name)));
+            assert_eq!(keys[18], callee);
+            assert_eq!(keys[19], callee_semantic_key(profile(name)));
             // A v125 plan made before the callee-types layer: the
             // propagated-types key with the marker; then earlier layers
             // with the marker; every other key after them is unmarked.
@@ -8707,51 +8790,51 @@ mod tests {
                 propagated.discovery.as_deref(),
                 Some(STUB_PADDING_DISCOVERY)
             );
-            assert_eq!(keys[18], propagated);
-            assert_eq!(keys[19], propagated_semantic_key(profile(name)));
+            assert_eq!(keys[20], propagated);
+            assert_eq!(keys[21], propagated_semantic_key(profile(name)));
             let structs = structs_newest_key(profile(name));
             assert_eq!(structs.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[20], structs);
-            assert_eq!(keys[21], structs_semantic_key(profile(name)));
+            assert_eq!(keys[22], structs);
+            assert_eq!(keys[23], structs_semantic_key(profile(name)));
             let casts = casts_newest_key(profile(name));
             assert_eq!(casts.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[22], casts);
-            assert_eq!(keys[23], casts_semantic_key(profile(name)));
+            assert_eq!(keys[24], casts);
+            assert_eq!(keys[25], casts_semantic_key(profile(name)));
             let named = named_newest_key(profile(name));
             assert_eq!(named.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[24], named);
-            assert_eq!(keys[25], named_semantic_key(profile(name)));
+            assert_eq!(keys[26], named);
+            assert_eq!(keys[27], named_semantic_key(profile(name)));
             let declarations = declarations_newest_key(profile(name));
             assert_eq!(
                 declarations.discovery.as_deref(),
                 Some(STUB_PADDING_DISCOVERY)
             );
-            assert_eq!(keys[26], declarations);
-            assert_eq!(keys[27], declarations_semantic_key(profile(name)));
+            assert_eq!(keys[28], declarations);
+            assert_eq!(keys[29], declarations_semantic_key(profile(name)));
             let structure = structure_newest_key(profile(name));
             assert_eq!(structure.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[28], structure);
-            assert_eq!(keys[29], structure_semantic_key(profile(name)));
+            assert_eq!(keys[30], structure);
+            assert_eq!(keys[31], structure_semantic_key(profile(name)));
             let inferred = inferred_newest_key(profile(name));
             assert_eq!(inferred.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[30], inferred);
-            assert_eq!(keys[31], inferred_semantic_key(profile(name)));
+            assert_eq!(keys[32], inferred);
+            assert_eq!(keys[33], inferred_semantic_key(profile(name)));
             let readable = readable_newest_key(profile(name));
             assert_eq!(readable.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[32], readable);
-            assert_eq!(keys[33], readable_semantic_key(profile(name)));
+            assert_eq!(keys[34], readable);
+            assert_eq!(keys[35], readable_semantic_key(profile(name)));
             let typed = typed_newest_key(profile(name));
             assert_eq!(typed.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[34], typed);
-            assert_eq!(keys[35], typed_semantic_key(profile(name)));
+            assert_eq!(keys[36], typed);
+            assert_eq!(keys[37], typed_semantic_key(profile(name)));
             assert!(
                 [
                     &keys[1], &keys[3], &keys[5], &keys[7], &keys[9], &keys[11], &keys[13],
                     &keys[15], &keys[17], &keys[19], &keys[21], &keys[23], &keys[25], &keys[27],
-                    &keys[29], &keys[31], &keys[33]
+                    &keys[29], &keys[31], &keys[33], &keys[35]
                 ]
                 .into_iter()
-                .chain(&keys[35..])
+                .chain(&keys[37..])
                 .all(|key| key.discovery.is_none())
             );
             // The key round-trips through a sealed plan's JSON.

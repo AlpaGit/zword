@@ -441,6 +441,11 @@ struct Printer<'a> {
     stack_structs_used: Vec<bool>,
     /// The field-types layer (`PassSet::FIELD_TYPES`).
     field_types: bool,
+    /// The variable-storage comment layer (`PassSet::VAR_STORAGE`).
+    var_storage: bool,
+    /// Observed backing storage (`eax | ram 0x4060`) per `VarIx`, computed
+    /// once when `var_storage` is enabled.
+    var_storage_labels: &'a [String],
     /// The array-types layer: a library field is read only through a
     /// pointer the text holds (a variable or a leaf), never through
     /// address arithmetic printed in place (`(rsp - 0x1d8)->st_dev`).
@@ -690,8 +695,9 @@ impl Printer<'_> {
     }
 
     /// A write of a variable, with its type the first time a variable
-    /// that is not declared at the top is written.
-    fn var_write(&mut self, line: &mut Line, var: VarIx, origin: OriginId, basis: Basis) {
+    /// that is not declared at the top is written. Returns `true` when this
+    /// write emitted the variable's inline declaration.
+    fn var_write(&mut self, line: &mut Line, var: VarIx, origin: OriginId, basis: Basis) -> bool {
         let info = self.tree.vars[var as usize];
         // A variable declared once for the whole function is declared at
         // its first assignment when that is the first time the text names
@@ -701,7 +707,8 @@ impl Printer<'_> {
             self.declare_at_top(var);
         }
         self.named(var);
-        if !std::mem::replace(&mut self.declared[var as usize], true) {
+        let declared_here = !std::mem::replace(&mut self.declared[var as usize], true);
+        if declared_here {
             self.declared_in[var as usize] = self.open_blocks.last().copied().unwrap_or(0);
             let typed = self.types.and_then(|types| types.var_type(var));
             let decl = self.decls.var(var);
@@ -736,6 +743,19 @@ impl Printer<'_> {
             Some(EntityRef::Variable { id: number }),
             None,
         );
+        declared_here
+    }
+
+    fn append_var_storage(&self, line: &mut Line, var: VarIx) {
+        if !self.var_storage {
+            return;
+        }
+        if let Some(label) = self.var_storage_labels.get(var as usize)
+            && !label.is_empty()
+        {
+            line.text.push_str(" // ");
+            line.text.push_str(label);
+        }
     }
 
     fn type_of(&self, bits: u16, class: Class) -> String {
@@ -3348,6 +3368,7 @@ impl Printer<'_> {
             .filter_map(|&bind| self.tree.var(bind).map(|var| (bind, var)))
             .collect();
         let mut after: Vec<(ValueId, VarIx)> = Vec::new();
+        let mut declared_line_var = None;
         match &value.op {
             Op::Store { addr, v, .. } => {
                 let bits = self.bits(*v);
@@ -3479,14 +3500,20 @@ impl Printer<'_> {
                     if !self.declared[var as usize] {
                         let mut declaration = Line::new(indent);
                         let source = function.value(bind);
-                        self.var_write(&mut declaration, var, source.origin, source.basis);
+                        let declared =
+                            self.var_write(&mut declaration, var, source.origin, source.basis);
                         declaration.text.push(';');
+                        if declared {
+                            self.append_var_storage(&mut declaration, var);
+                        }
                         self.push(declaration);
                     }
                 }
                 if let Some(&(result, var)) = results.iter().find(|&&(bind, _)| !further(bind)) {
                     let source = function.value(result);
-                    self.var_write(&mut line, var, source.origin, source.basis);
+                    if self.var_write(&mut line, var, source.origin, source.basis) {
+                        declared_line_var = Some(var);
+                    }
                     line.text.push_str(" = ");
                     // A pointer the inferred-types layer declares, from
                     // the integer the call returns.
@@ -3575,14 +3602,20 @@ impl Printer<'_> {
                         if !self.declared[var as usize] {
                             let mut declaration = Line::new(indent);
                             let source = function.value(bind);
-                            self.var_write(&mut declaration, var, source.origin, source.basis);
+                            let declared =
+                                self.var_write(&mut declaration, var, source.origin, source.basis);
                             declaration.text.push(';');
+                            if declared {
+                                self.append_var_storage(&mut declaration, var);
+                            }
                             self.push(declaration);
                         }
                     }
                 } else if let Some(&(bind, var)) = results.first() {
                     let source = function.value(bind);
-                    self.var_write(&mut line, var, source.origin, source.basis);
+                    if self.var_write(&mut line, var, source.origin, source.basis) {
+                        declared_line_var = Some(var);
+                    }
                     line.text.push_str(" = ");
                 }
                 self.intrinsic_effect(&mut line, id, &results);
@@ -3597,6 +3630,9 @@ impl Printer<'_> {
         }
         line.text.push(';');
         self.notes(&mut line, condense::NoteHost::Effect(id));
+        if let Some(var) = declared_line_var {
+            self.append_var_storage(&mut line, var);
+        }
         self.push(line);
         for (bind, var) in after {
             let source = function.value(bind);
@@ -3608,7 +3644,7 @@ impl Printer<'_> {
                 continue;
             };
             let mut line = Line::new(indent);
-            self.var_write(&mut line, var, source.origin, source.basis);
+            let declared = self.var_write(&mut line, var, source.origin, source.basis);
             line.text.push_str(" = ");
             let text = format!("__result_{}()", function.var_name(register));
             self.token(
@@ -3619,6 +3655,9 @@ impl Printer<'_> {
                 source.basis,
             );
             line.text.push(';');
+            if declared {
+                self.append_var_storage(&mut line, var);
+            }
             self.push(line);
         }
     }
@@ -3733,32 +3772,41 @@ impl Printer<'_> {
             Stmt::Assign { var, value } => {
                 let source = function.value(*value);
                 let mut line = Line::new(indent);
-                self.var_write(&mut line, *var, source.origin, source.basis);
+                let declared = self.var_write(&mut line, *var, source.origin, source.basis);
                 line.text.push_str(" = ");
                 let dest = self.var_dest(*var);
                 self.give(&mut line, *value, dest, TERNARY, true);
                 line.text.push(';');
+                if declared {
+                    self.append_var_storage(&mut line, *var);
+                }
                 self.push(line);
             }
             Stmt::Copy { var, source } => {
                 let value = function.value(*source);
                 let mut line = Line::new(indent);
-                self.var_write(&mut line, *var, value.origin, value.basis);
+                let declared = self.var_write(&mut line, *var, value.origin, value.basis);
                 line.text.push_str(" = ");
                 let dest = self.var_dest(*var);
                 self.give(&mut line, *source, dest, TERNARY, false);
                 line.text.push(';');
+                if declared {
+                    self.append_var_storage(&mut line, *var);
+                }
                 self.push(line);
             }
             Stmt::Move { dst, src } => {
                 let mut line = Line::new(indent);
                 self.declare_at_top(*src);
-                self.var_write(&mut line, *dst, EMPTY_ORIGIN, Basis::Derived);
+                let declared = self.var_write(&mut line, *dst, EMPTY_ORIGIN, Basis::Derived);
                 line.text.push_str(" = ");
                 self.named(*src);
                 let name = self.var_name(*src);
                 line.text.push_str(&name);
                 line.text.push(';');
+                if declared {
+                    self.append_var_storage(&mut line, *dst);
+                }
                 self.push(line);
             }
             Stmt::Effect { value, .. } if self.condensed.is_quiet(*value) => self.hide(statement),
@@ -5540,7 +5588,7 @@ impl Printer<'_> {
                 &[8, 16, 32, 64, 128]
             };
             for &bits in widths {
-                let names: Vec<String> = self
+                let entries: Vec<(String, super::inferred_types::Place)> = self
                     .decls
                     .named
                     .iter()
@@ -5552,9 +5600,9 @@ impl Printer<'_> {
                             && matches!(named.place, super::inferred_types::Place::Global(_))
                                 == global
                     })
-                    .map(|(index, _)| self.decls.named_name(index))
+                    .map(|(index, named)| (self.decls.named_name(index), named.place))
                     .collect();
-                if names.is_empty() {
+                if entries.is_empty() {
                     continue;
                 }
                 let mut line = Line::new(1);
@@ -5562,7 +5610,7 @@ impl Printer<'_> {
                     line.text.push_str("extern ");
                 }
                 line.text.push_str(&type_name(bits));
-                for (index, name) in names.iter().enumerate() {
+                for (index, (name, _)) in entries.iter().enumerate() {
                     line.text.push_str(if index == 0 { " " } else { ", " });
                     let kind = if global {
                         TokenKind::Global
@@ -5572,6 +5620,9 @@ impl Printer<'_> {
                     self.token(&mut line, name, kind, EMPTY_ORIGIN, Basis::Assumed);
                 }
                 line.text.push(';');
+                if self.var_storage {
+                    append_named_places_storage(&mut line, &entries);
+                }
                 lines.push(line);
             }
         }
@@ -5593,6 +5644,9 @@ impl Printer<'_> {
                 Basis::Assumed,
             );
             line.text.push_str("[];");
+            if self.var_storage {
+                let _ = write!(line.text, " // ram 0x{base:x}");
+            }
             lines.push(line);
         }
         // The field-types layer: arrays of structures at fixed addresses
@@ -5621,6 +5675,9 @@ impl Printer<'_> {
                 None,
             );
             line.text.push_str("[];");
+            if self.var_storage {
+                let _ = write!(line.text, " // ram 0x{:x}", array.base);
+            }
             lines.push(line);
         }
         // The field-types layer: recovered local stack structures
@@ -5644,13 +5701,20 @@ impl Printer<'_> {
                 Basis::Assumed,
             );
             line.text.push(';');
+            if self.var_storage {
+                let _ = write!(
+                    line.text,
+                    " // {}",
+                    place_storage(super::inferred_types::Place::Frame(ss.offset))
+                );
+            }
             lines.push(line);
         }
         // The propagated-types layer: the slots and globals of a library
         // type or `const char *`, by type; a pointer spelled with `*` on a
         // line of its own (`T *a, b` would not make `b` a pointer).
         for global in [false, true] {
-            let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
+            let mut groups: Vec<(&str, Vec<(String, super::inferred_types::Place)>)> = Vec::new();
             for (index, named) in self.decls.named.iter().enumerate() {
                 let Some(ty) = self.decls.named_types.get(&index) else {
                     continue;
@@ -5660,16 +5724,16 @@ impl Printer<'_> {
                 {
                     continue;
                 }
-                let name = self.decls.named_name(index);
+                let entry = (self.decls.named_name(index), named.place);
                 match groups
                     .iter_mut()
                     .find(|(known, _)| *known == ty.as_str() && !ty.ends_with('*'))
                 {
-                    Some((_, names)) => names.push(name),
-                    None => groups.push((ty.as_str(), vec![name])),
+                    Some((_, entries)) => entries.push(entry),
+                    None => groups.push((ty.as_str(), vec![entry])),
                 }
             }
-            for (ty, names) in groups {
+            for (ty, entries) in groups {
                 let mut line = Line::new(1);
                 if global {
                     line.text.push_str("extern ");
@@ -5680,7 +5744,7 @@ impl Printer<'_> {
                 } else {
                     TokenKind::Local
                 };
-                for (index, name) in names.iter().enumerate() {
+                for (index, (name, _)) in entries.iter().enumerate() {
                     if index > 0 {
                         line.text.push_str(", ");
                     } else if !ty.ends_with('*') {
@@ -5689,6 +5753,9 @@ impl Printer<'_> {
                     self.token(&mut line, name, kind, EMPTY_ORIGIN, Basis::Assumed);
                 }
                 line.text.push(';');
+                if self.var_storage {
+                    append_named_places_storage(&mut line, &entries);
+                }
                 lines.push(line);
             }
         }
@@ -5720,7 +5787,7 @@ impl Printer<'_> {
             lines.push(line);
         }
         for (bits, class, ty) in widths {
-            let mut names: Vec<u32> = self
+            let mut vars: Vec<(u32, VarIx)> = self
                 .tree
                 .vars
                 .iter()
@@ -5732,20 +5799,20 @@ impl Printer<'_> {
                         && typed(*var).as_deref() == ty.as_deref()
                         && self.names[*var] != 0
                 })
-                .map(|(var, _)| self.names[var])
+                .map(|(var, _)| (self.names[var], var as VarIx))
                 .collect();
-            names.sort_unstable();
-            let groups: Vec<Vec<u32>> = match ty {
-                Some(_) => names.into_iter().map(|name| vec![name]).collect(),
-                None => vec![names],
+            vars.sort_unstable();
+            let groups: Vec<Vec<(u32, VarIx)>> = match ty {
+                Some(_) => vars.into_iter().map(|entry| vec![entry]).collect(),
+                None => vec![vars],
             };
-            for names in groups {
+            for vars in groups {
                 let mut line = Line::new(1);
                 match &ty {
                     Some(ty) => line.text.push_str(ty),
                     None => line.text.push_str(&self.type_of(bits, class)),
                 }
-                for (index, name) in names.iter().enumerate() {
+                for (index, (name, _)) in vars.iter().enumerate() {
                     let separator = match (index, line.text.ends_with('*')) {
                         (0, true) => "",
                         (0, false) => " ",
@@ -5763,6 +5830,22 @@ impl Printer<'_> {
                     );
                 }
                 line.text.push(';');
+                if self.var_storage {
+                    if let [(_, var)] = vars.as_slice() {
+                        self.append_var_storage(&mut line, *var);
+                    } else {
+                        let mut first = true;
+                        for (name, var) in &vars {
+                            if let Some(label) = self.var_storage_labels.get(*var as usize)
+                                && !label.is_empty()
+                            {
+                                line.text.push_str(if first { " // " } else { "; " });
+                                let _ = write!(line.text, "v{name}: {label}");
+                                first = false;
+                            }
+                        }
+                    }
+                }
                 lines.push(line);
             }
         }
@@ -6167,6 +6250,12 @@ fn emit_with(
     } else {
         super::inferred_types::Inferred::default()
     };
+    let var_storage = profile.has_var_storage();
+    let var_storage_labels = if var_storage {
+        compute_var_storage(ir, function, &tree)
+    } else {
+        Vec::new()
+    };
     let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
         let mut printer = Printer {
             ir,
@@ -6230,6 +6319,8 @@ fn emit_with(
             array_types: profile.has_array_types(),
             cast_types: profile.has_exact_casts() && profile.has_cast_types(),
             field_types: profile.has_exact_casts() && profile.has_field_types(),
+            var_storage,
+            var_storage_labels: &var_storage_labels,
         };
         printer.number_all(&tree.nodes);
         printer.header();
@@ -6629,6 +6720,195 @@ fn emit_with(
     ))
 }
 
+/// Maximum storage locations shown per variable in a `PassSet::VAR_STORAGE`
+/// comment (`// eax | ebx | ram 0x4060`).
+const MAX_VAR_STORAGE_ENTRIES: usize = 4;
+
+fn place_storage(place: super::inferred_types::Place) -> String {
+    match place {
+        super::inferred_types::Place::Frame(offset) if offset < 0 => {
+            format!("stack -0x{:x}", offset.unsigned_abs())
+        }
+        super::inferred_types::Place::Frame(offset) => format!("stack +0x{offset:x}"),
+        super::inferred_types::Place::Global(address) => format!("ram 0x{address:x}"),
+    }
+}
+
+fn append_named_places_storage(
+    line: &mut Line,
+    entries: &[(String, super::inferred_types::Place)],
+) {
+    if let [(_, place)] = entries {
+        line.text.push_str(" // ");
+        line.text.push_str(&place_storage(*place));
+        return;
+    }
+    for (index, (name, place)) in entries.iter().enumerate() {
+        line.text.push_str(if index == 0 { " // " } else { "; " });
+        let _ = write!(line.text, "{name}: {}", place_storage(*place));
+    }
+}
+
+fn is_non_storage_register(root: &str) -> bool {
+    matches!(
+        root,
+        "rsp" | "esp" | "sp" | "rip" | "eip" | "pc" | "rflags" | "eflags" | "flags" | "nzcv"
+    )
+}
+
+fn storage_register_name(root: &str, bits: u16) -> String {
+    match (root, bits) {
+        ("rax", 32) => "eax".to_owned(),
+        ("rax", 16) => "ax".to_owned(),
+        ("rax", 8) => "al".to_owned(),
+        ("rbx", 32) => "ebx".to_owned(),
+        ("rbx", 16) => "bx".to_owned(),
+        ("rbx", 8) => "bl".to_owned(),
+        ("rcx", 32) => "ecx".to_owned(),
+        ("rcx", 16) => "cx".to_owned(),
+        ("rcx", 8) => "cl".to_owned(),
+        ("rdx", 32) => "edx".to_owned(),
+        ("rdx", 16) => "dx".to_owned(),
+        ("rdx", 8) => "dl".to_owned(),
+        ("rsi", 32) => "esi".to_owned(),
+        ("rsi", 16) => "si".to_owned(),
+        ("rsi", 8) => "sil".to_owned(),
+        ("rdi", 32) => "edi".to_owned(),
+        ("rdi", 16) => "di".to_owned(),
+        ("rdi", 8) => "dil".to_owned(),
+        ("rbp", 32) => "ebp".to_owned(),
+        ("rbp", 16) => "bp".to_owned(),
+        ("rbp", 8) => "bpl".to_owned(),
+        (r, 32) if r.starts_with('r') && r[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{r}d")
+        }
+        (r, 16) if r.starts_with('r') && r[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{r}w")
+        }
+        (r, 8) if r.starts_with('r') && r[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{r}b")
+        }
+        (x, 32) if x.starts_with('x') && x[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            format!("w{}", &x[1..])
+        }
+        _ => root.to_owned(),
+    }
+}
+
+fn load_storage_location(function: &Function, addr: ValueId) -> Option<String> {
+    match &function.value(addr).op {
+        Op::Const(constant) => {
+            let address = u64::try_from(constant.get()).ok()?;
+            (address != 0).then(|| format!("ram 0x{address:x}"))
+        }
+        Op::Bin(op @ (BinaryOp::Add | BinaryOp::Subtract), left, right) => {
+            let Op::LiveIn(var_id) = function.value(*left).op else {
+                return None;
+            };
+            let Variable::Register { root } = &function.vars.get(var_id as usize)?.variable else {
+                return None;
+            };
+            if !matches!(root.as_str(), "rsp" | "esp" | "sp") {
+                return None;
+            }
+            let Op::Const(constant) = function.value(*right).op else {
+                return None;
+            };
+            let raw = constant.get() as u64;
+            let signed = if *op == BinaryOp::Subtract {
+                (raw as i64).checked_neg()?
+            } else {
+                raw as i64
+            };
+            Some(place_storage(super::inferred_types::Place::Frame(signed)))
+        }
+        _ => None,
+    }
+}
+
+fn compute_var_storage(ir: &FunctionIr, function: &Function, tree: &Tree) -> Vec<String> {
+    let mut regs: Vec<Vec<String>> = vec![Vec::new(); tree.vars.len()];
+    let mut mems: Vec<Vec<String>> = vec![Vec::new(); tree.vars.len()];
+    let push_unique = |list: &mut Vec<String>, item: String| {
+        if list.len() < MAX_VAR_STORAGE_ENTRIES && !list.contains(&item) {
+            list.push(item);
+        }
+    };
+    for (slot, &var) in tree.var_of.iter().enumerate() {
+        let Some(var_regs) = regs.get_mut(var as usize) else {
+            continue;
+        };
+        let var_mems = &mut mems[var as usize];
+        let value = &function.values[slot];
+        match &value.op {
+            Op::LiveIn(var_id) | Op::Phi { var: var_id, .. } => {
+                if let Some(Variable::Register { root }) =
+                    function.vars.get(*var_id as usize).map(|v| &v.variable)
+                    && !is_non_storage_register(root)
+                {
+                    push_unique(var_regs, storage_register_name(root, value.bits));
+                }
+            }
+            Op::CallResult { loc, .. } => {
+                let var_id = loc.var();
+                if let Some(Variable::Register { root }) =
+                    function.vars.get(var_id as usize).map(|v| &v.variable)
+                    && !is_non_storage_register(root)
+                {
+                    push_unique(var_regs, storage_register_name(root, value.bits));
+                }
+            }
+            Op::Load { addr, .. } => {
+                if let Some(mem) = load_storage_location(function, *addr) {
+                    push_unique(var_mems, mem);
+                }
+            }
+            _ => {}
+        }
+        let members = function.origins.members(value.origin);
+        let inspect_ir = members.len() == 1
+            || (matches!(value.op, Op::Load { .. }) && !members.is_empty() && members.len() <= 2);
+        if inspect_ir {
+            for &insn_ix in members {
+                let Some(insn) = function.insns.get(insn_ix as usize) else {
+                    continue;
+                };
+                let Some(ir_insn) = ir
+                    .blocks
+                    .get(insn.ir_block as usize)
+                    .and_then(|block| block.instructions.get(insn.ir_index as usize))
+                else {
+                    continue;
+                };
+                for effect in &ir_insn.effects {
+                    if let Effect::Write {
+                        destination: Location::Register { slice },
+                        ..
+                    } = effect
+                        && !is_non_storage_register(&slice.root)
+                    {
+                        push_unique(
+                            var_regs,
+                            storage_register_name(&slice.root, u16::from(slice.bits)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    regs.into_iter()
+        .zip(mems)
+        .map(|(mut r, m)| {
+            for entry in m {
+                if r.len() < MAX_VAR_STORAGE_ENTRIES && !r.contains(&entry) {
+                    r.push(entry);
+                }
+            }
+            r.join(" | ")
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6720,6 +7000,81 @@ mod tests {
         assert!(
             listing.contains("__spu_store_quadword(((0x3fff0 & spu_lslr) & 0xfffffff0), "),
             "{listing}"
+        );
+    }
+
+    #[test]
+    fn var_storage_layer_annotates_register_ram_and_stack_declarations() {
+        let addr_4060 = || {
+            crate::ir::EffectiveAddress::from(crate::ir::EffectiveAddressParts {
+                segment: None,
+                linear_bits: None,
+                base: None,
+                index: None,
+                index_signed: false,
+                scale: 1,
+                displacement: 0,
+                address_bits: 64,
+                absolute: Some(0x4060),
+            })
+        };
+        let ir = straight_line(vec![
+            instruction(
+                0,
+                LiftStatus::Exact,
+                vec![Effect::Write {
+                    destination: Location::Register {
+                        slice: RegisterSlice {
+                            root: "rax".into(),
+                            low_bit: 0,
+                            bits: 32,
+                        },
+                    },
+                    value: IrValue::Read {
+                        location: Box::new(Location::Memory {
+                            address: addr_4060(),
+                            bits: 32,
+                        }),
+                    },
+                    zero_extend_upper: true,
+                }],
+            ),
+            instruction(
+                4,
+                LiftStatus::Exact,
+                vec![Effect::Write {
+                    destination: Location::Memory {
+                        address: addr_4060(),
+                        bits: 32,
+                    },
+                    value: IrValue::Binary {
+                        op: BinaryOp::Add,
+                        left: Box::new(read_bits("rax", 32)),
+                        right: Box::new(IrValue::Constant { value: 1, bits: 32 }),
+                        bits: 32,
+                    },
+                    zero_extend_upper: false,
+                }],
+            ),
+            instruction(
+                8,
+                LiftStatus::Exact,
+                vec![Effect::Return { stack_pop_bytes: 0 }],
+            ),
+        ]);
+        let before = run_profile(
+            &ir,
+            Some(side("elf", "x86_64")),
+            profile::before_var_storage(),
+        );
+        let before_text = text(&before);
+        assert!(!before_text.contains("// ram 0x4060"), "{before_text}");
+
+        let now = run_profile(&ir, Some(side("elf", "x86_64")), profile::current());
+        let now_text = text(&now);
+        assert!(
+            now_text.contains("// ram 0x4060") || now_text.contains("// eax | ram 0x4060"),
+            "{now_text}"
         );
     }
 }

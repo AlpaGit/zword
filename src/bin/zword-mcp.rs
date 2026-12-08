@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
@@ -4059,6 +4060,8 @@ struct DecompileOneCallRequest {
     types: Option<bool>,
     /// PE: load a matching local PDB first (default true); see reply pdb.
     pdb: Option<bool>,
+    /// Optional per-function wall-clock timeout in milliseconds.
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -10709,6 +10712,7 @@ impl Zword {
             compact_evidence: request.compact_evidence,
             assume_entry: request.assume_entry || special_entry,
             tables_first: detail == onecall::Detail::Brief,
+            timeout_ms: request.timeout_ms,
         };
         let mut arguments = if request.entry {
             json!({ "entry": true })
@@ -18972,6 +18976,7 @@ mod tests {
             detail: Some("full".to_owned()),
             types: None,
             pdb: None,
+            timeout_ms: None,
         })
     }
 

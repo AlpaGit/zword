@@ -826,6 +826,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_callee_arity)
         .map(profile::with_sliced_strings)
         .map(profile::with_merged_exits)
+        .map(profile::with_var_storage)
     })
 }
 

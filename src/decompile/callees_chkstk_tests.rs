@@ -395,8 +395,10 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     assert!(unknown_at(&v86, "x12", call_pc));
     let unverified = pipeline::run_with(&saved_x12, &current, &NoCallees);
     assert_eq!(
-        profile::without_merged_exits(profile::without_sliced_strings(
-            profile::without_callee_arity(profile::without_field_types(unverified.profile))
+        profile::without_var_storage(profile::without_merged_exits(
+            profile::without_sliced_strings(profile::without_callee_arity(
+                profile::without_field_types(unverified.profile)
+            ))
         )),
         // A Mach-O graph: the Objective-C message, constant-literal,
         // library-types, readable-text, inferred-types, readable-structure

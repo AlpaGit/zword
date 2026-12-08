@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Read-time presentation of classes in the one-call answers of
 //! `decompile`, `callees` and `callers`.
 //!
@@ -1340,7 +1341,8 @@ fn stored_decompilation(
         .ok()?;
     match outcome {
         crate::lookup::QuickOutcome::Decompiled(quick) => Some(*quick),
-        crate::lookup::QuickOutcome::Unsupported { .. } => None,
+        crate::lookup::QuickOutcome::Unsupported { .. }
+        | crate::lookup::QuickOutcome::TimedOut { .. } => None,
     }
 }
 

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Drive a native sweep to completion inside one process.
 //!
 //! A coordinator on the calling thread owns claims and receives candidates
@@ -999,9 +1000,10 @@ impl SweepRunner {
                     job.state.cancel.store(true, Ordering::SeqCst);
                     *lock(&pool.live) -= 1;
                     if let Some(job) = in_flight.remove(&index) {
+                        let address = self.addresses[index].0;
                         let row = SweepResult::failed(
-                            self.addresses[index].0,
-                            sweep_results::deadline_diagnostic(limit),
+                            address,
+                            sweep_results::deadline_diagnostic_for(address, limit),
                         );
                         ready.insert(index, (row, job.held, StagedPacks::new(), None));
                         report.deadline_expired += 1;

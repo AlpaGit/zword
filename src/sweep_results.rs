@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::cell::RefCell;
 use std::collections::HashSet;
 #[cfg(any(not(windows), test))]
@@ -248,11 +249,22 @@ pub(crate) fn retries_exhausted_diagnostic(attempts: u32, last_error: &str) -> S
     )
 }
 
+#[cfg(test)]
 pub(crate) fn deadline_diagnostic(limit: std::time::Duration) -> String {
     bounded_diagnostic(
         DEADLINE_DIAGNOSTIC_PREFIX,
         &format!(
             "analysis exceeded the {} ms per-candidate wall-clock limit and was abandoned",
+            limit.as_millis()
+        ),
+    )
+}
+
+pub(crate) fn deadline_diagnostic_for(address: u64, limit: std::time::Duration) -> String {
+    bounded_diagnostic(
+        DEADLINE_DIAGNOSTIC_PREFIX,
+        &format!(
+            "analysis exceeded the {} ms per-candidate wall-clock limit for function 0x{address:x} and was abandoned",
             limit.as_millis()
         ),
     )
@@ -2486,6 +2498,12 @@ mod tests {
         assert!(
             deadline_diagnostic(std::time::Duration::from_millis(1500))
                 .starts_with("deadline: analysis exceeded the 1500 ms")
+        );
+        let per_fn = deadline_diagnostic_for(0x14000_1234, std::time::Duration::from_millis(1500));
+        assert!(
+            per_fn.starts_with("deadline: analysis exceeded the 1500 ms")
+                && per_fn.contains("0x140001234"),
+            "{per_fn}"
         );
     }
 

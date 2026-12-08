@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The inferred-types layer (semantic profiles with
 //! `PassSet::INFERRED_TYPES`): each case is a PE32+ x86-64 function given by
 //! its instruction bytes, printed under the dispatcher before the
@@ -78,7 +79,9 @@ fn texts(instructions: &[&[u8]]) -> (String, String, Output) {
 
 fn has(text: &str, line: &str) {
     assert!(
-        text.lines().any(|candidate| candidate.trim() == line),
+        text.lines().any(|candidate| {
+            candidate.split(" // ").next().unwrap_or(candidate).trim() == line
+        }),
         "missing `{line}` in:\n{text}"
     );
 }

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Virtual call resolution in one function.
 //!
 //! The decompiler's SSA values of the function are read (the same pipeline
@@ -205,6 +206,9 @@ fn ssa_of(
     let quick = match outcome {
         Ok(QuickOutcome::Decompiled(quick)) => *quick,
         Ok(QuickOutcome::Unsupported { message, .. }) => return Ok(Err(message)),
+        Ok(QuickOutcome::TimedOut { address }) => {
+            return Ok(Err(format!("decompilation of 0x{address:x} timed out")));
+        }
         Err(error) => return Ok(Err(format!("{error:#}"))),
     };
     let graph = match crate::store::load_function_graph(

@@ -211,6 +211,11 @@ impl PassSet {
     /// `clean_loops` applies to non-SIMD functions as well. Applied last, over
     /// `SLICED_STRINGS` (profile bit 40).
     pub const MERGED_EXITS: Self = Self(1 << 33);
+    /// Per-variable storage comments on declarations (`emit_text`): each
+    /// variable, frame slot, and global declaration carries a trailing comment
+    /// naming its observed register and memory backing (`// eax | ram 0x4060`).
+    /// Applied last, over `MERGED_EXITS` (profile bit 41).
+    pub const VAR_STORAGE: Self = Self(1 << 34);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -498,6 +503,12 @@ impl SemanticProfile {
     pub const fn has_merged_exits(&self) -> bool {
         self.passes.contains(PassSet::MERGED_EXITS)
     }
+
+    /// Whether this profile prints per-variable storage comments on
+    /// declarations (offset `1 << 41`).
+    pub const fn has_var_storage(&self) -> bool {
+        self.passes.contains(PassSet::VAR_STORAGE)
+    }
 }
 
 /// Pruned SSA document schema stored in the manifest's `ssa` slot.
@@ -706,8 +717,12 @@ const SLICED_STRINGS_PROFILE_OFFSET: ProfileId = 1 << 39;
 /// key after the sliced-strings key: a twin of every row, for every format,
 /// applied last, over the sliced-strings layer (bit 40).
 const MERGED_EXITS_PROFILE_OFFSET: ProfileId = 1 << 40;
+/// The variable-storage comment layer (`PassSet::VAR_STORAGE`), from the sweep
+/// semantic key after the merged-exits key: a twin of every row, for every
+/// format, applied last, over the merged-exits layer (bit 41).
+const VAR_STORAGE_PROFILE_OFFSET: ProfileId = 1 << 41;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
-/// (`1 << 41`, then `1 << 42`, ...) here and its pass in `lazy_twin`.
+/// (`1 << 42`, then `1 << 43`, ...) here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
@@ -716,7 +731,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | FIELD_TYPES_PROFILE_OFFSET
     | CALLEE_ARITY_PROFILE_OFFSET
     | SLICED_STRINGS_PROFILE_OFFSET
-    | MERGED_EXITS_PROFILE_OFFSET;
+    | MERGED_EXITS_PROFILE_OFFSET
+    | VAR_STORAGE_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1112,6 +1128,9 @@ fn lazy_twin(row: &'static SemanticProfile, lazy: ProfileId) -> &'static Semanti
         if lazy & MERGED_EXITS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::MERGED_EXITS);
         }
+        if lazy & VAR_STORAGE_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::VAR_STORAGE);
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -1412,6 +1431,15 @@ pub(crate) fn with_merged_exits(base: &'static SemanticProfile) -> &'static Sema
 
 pub(crate) fn without_merged_exits(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, MERGED_EXITS_PROFILE_OFFSET)
+}
+
+/// The variable-storage twin of a native profile; any other profile as it is.
+pub(crate) fn with_var_storage(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, VAR_STORAGE_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_var_storage(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, VAR_STORAGE_PROFILE_OFFSET)
 }
 
 /// The Objective-C message twin of a selection for a Mach-O graph, the
@@ -1803,6 +1831,12 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_var_storage(before_var_storage())
+}
+
+/// The dispatcher of `current()` before the variable-storage layer: the
+/// merged-exits twin of the one before.
+pub(crate) fn before_var_storage() -> &'static SemanticProfile {
     with_merged_exits(before_merged_exits())
 }
 
@@ -2211,6 +2245,13 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.has_var_storage() {
+        return with_var_storage(for_graph_with_callees(
+            without_var_storage(requested),
+            graph,
+            callees,
+        ));
+    }
     if requested.has_merged_exits() {
         return with_merged_exits(for_graph_with_callees(
             without_merged_exits(requested),
@@ -2614,6 +2655,9 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.has_var_storage() {
+        return with_var_storage(for_graph(without_var_storage(requested), graph));
+    }
     if requested.has_merged_exits() {
         return with_merged_exits(for_graph(without_merged_exits(requested), graph));
     }
@@ -2910,8 +2954,10 @@ mod tests {
         assert_eq!(probe, before_array_types());
         assert_eq!(
             super::current(),
-            with_merged_exits(with_sliced_strings(with_callee_arity(with_field_types(
-                with_return_types(with_names(with_cast_types(with_array_types(probe))))
+            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
+                with_field_types(with_return_types(with_names(with_cast_types(
+                    with_array_types(probe)
+                ))))
             ))))
         );
         assert_eq!(probe.id, current.id | CALLEE_TYPES_PROFILE_OFFSET);
@@ -2948,7 +2994,7 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 41)), None);
+        assert_eq!(profile(current.id | (1 << 42)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -2958,6 +3004,7 @@ mod tests {
         assert_eq!(profile(1 << 38), None);
         assert_eq!(profile(1 << 39), None);
         assert_eq!(profile(1 << 40), None);
+        assert_eq!(profile(1 << 41), None);
     }
 
     #[test]
@@ -2967,8 +3014,8 @@ mod tests {
         assert_eq!(now, before_return_types());
         assert_eq!(
             current(),
-            with_merged_exits(with_sliced_strings(with_callee_arity(with_field_types(
-                with_return_types(now)
+            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
+                with_field_types(with_return_types(now))
             ))))
         );
         assert_eq!(now.id, before.id | NAMES_PROFILE_OFFSET);
@@ -3010,8 +3057,8 @@ mod tests {
         assert_eq!(now, before_field_types());
         assert_eq!(
             current(),
-            with_merged_exits(with_sliced_strings(with_callee_arity(with_field_types(
-                now
+            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
+                with_field_types(now)
             ))))
         );
         assert_eq!(now.id, before.id | RETURN_TYPES_PROFILE_OFFSET);
@@ -3046,7 +3093,9 @@ mod tests {
         assert_eq!(now, before_callee_arity());
         assert_eq!(
             current(),
-            with_merged_exits(with_sliced_strings(with_callee_arity(now)))
+            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
+                now
+            ))))
         );
         assert_eq!(now.id, before.id | FIELD_TYPES_PROFILE_OFFSET);
         assert_eq!(before.id, 0x1f_ffff_b053);
@@ -3073,7 +3122,10 @@ mod tests {
         let before = before_callee_arity();
         let now = with_callee_arity(before);
         assert_eq!(now, before_sliced_strings());
-        assert_eq!(current(), with_merged_exits(with_sliced_strings(now)));
+        assert_eq!(
+            current(),
+            with_var_storage(with_merged_exits(with_sliced_strings(now)))
+        );
         assert_eq!(now.id, before.id | CALLEE_ARITY_PROFILE_OFFSET);
         assert_eq!(before.id, 0x3f_ffff_b053);
         assert_eq!(now.id, 0x7f_ffff_b053);
@@ -3097,7 +3149,7 @@ mod tests {
         let before = before_sliced_strings();
         let now = with_sliced_strings(before);
         assert_eq!(now, before_merged_exits());
-        assert_eq!(current(), with_merged_exits(now));
+        assert_eq!(current(), with_var_storage(with_merged_exits(now)));
         assert_eq!(now.id, before.id | SLICED_STRINGS_PROFILE_OFFSET);
         assert_eq!(before.id, 0x7f_ffff_b053);
         assert_eq!(now.id, 0xff_ffff_b053);
@@ -3120,7 +3172,8 @@ mod tests {
     fn the_merged_exits_layer_is_bit_40_over_sliced_strings() {
         let before = before_merged_exits();
         let now = with_merged_exits(before);
-        assert_eq!(now, current());
+        assert_eq!(now, before_var_storage());
+        assert_eq!(current(), with_var_storage(now));
         assert_eq!(now.id, before.id | MERGED_EXITS_PROFILE_OFFSET);
         assert_eq!(before.id, 0xff_ffff_b053);
         assert_eq!(now.id, 0x1ff_ffff_b053);
@@ -3135,6 +3188,29 @@ mod tests {
         );
         assert!(without_sliced_strings(now).has_merged_exits());
         assert!(!without_sliced_strings(now).has_sliced_strings());
+        let text = serde_json::to_string(&now.id).unwrap();
+        assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
+    }
+
+    #[test]
+    fn the_var_storage_layer_is_bit_41_over_merged_exits() {
+        let before = before_var_storage();
+        let now = with_var_storage(before);
+        assert_eq!(now, current());
+        assert_eq!(now.id, before.id | VAR_STORAGE_PROFILE_OFFSET);
+        assert_eq!(before.id, 0x1ff_ffff_b053);
+        assert_eq!(now.id, 0x3ff_ffff_b053);
+        assert_eq!(now.passes, before.passes.union(PassSet::VAR_STORAGE));
+        assert!(now.has_var_storage() && !before.has_var_storage());
+        assert!(now.has_merged_exits() && now.has_sliced_strings());
+        assert_eq!(profile(now.id), Some(now));
+        assert_eq!(without_var_storage(now), before);
+        assert_eq!(
+            without_merged_exits(now).id,
+            before_merged_exits().id | VAR_STORAGE_PROFILE_OFFSET
+        );
+        assert!(without_merged_exits(now).has_var_storage());
+        assert!(!without_merged_exits(now).has_merged_exits());
         let text = serde_json::to_string(&now.id).unwrap();
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
@@ -3169,8 +3245,8 @@ mod tests {
         assert_eq!(now, before_names());
         assert_eq!(
             current(),
-            with_merged_exits(with_sliced_strings(with_callee_arity(with_field_types(
-                with_return_types(with_names(now))
+            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
+                with_field_types(with_return_types(with_names(now)))
             ))))
         );
         assert_eq!(now.id, before.id | CAST_TYPES_PROFILE_OFFSET);
@@ -3371,7 +3447,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b053);
         assert_eq!(
             current().id,
-            MERGED_EXITS_PROFILE_OFFSET
+            VAR_STORAGE_PROFILE_OFFSET
+                + MERGED_EXITS_PROFILE_OFFSET
                 + SLICED_STRINGS_PROFILE_OFFSET
                 + CALLEE_ARITY_PROFILE_OFFSET
                 + FIELD_TYPES_PROFILE_OFFSET
@@ -3812,10 +3889,15 @@ mod tests {
             assert_eq!(sliced, with_sliced_strings(arity));
             assert!(sliced.has_sliced_strings() && !arity.has_sliced_strings());
             assert_eq!(profile(sliced.id), Some(sliced));
-            // And today's: the merged-exits twin of that.
+            // The merged-exits twin of that.
+            let merged = for_graph(before_var_storage(), &graph);
+            assert_eq!(merged, with_merged_exits(sliced));
+            assert!(merged.has_merged_exits() && !sliced.has_merged_exits());
+            assert_eq!(profile(merged.id), Some(merged));
+            // And today's: the variable-storage twin of that.
             let now = for_graph(current(), &graph);
-            assert_eq!(now, with_merged_exits(sliced));
-            assert!(now.has_merged_exits() && !sliced.has_merged_exits());
+            assert_eq!(now, with_var_storage(merged));
+            assert!(now.has_var_storage() && !merged.has_var_storage());
             assert_eq!(profile(now.id), Some(now));
         }
         // Legacy rows have no twin; an unknown id stays unknown.
@@ -3850,6 +3932,7 @@ mod tests {
             CALLEE_ARITY_PROFILE_OFFSET,
             SLICED_STRINGS_PROFILE_OFFSET,
             MERGED_EXITS_PROFILE_OFFSET,
+            VAR_STORAGE_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -3961,6 +4044,10 @@ mod tests {
                     twin.has_merged_exits(),
                     lazy & MERGED_EXITS_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_var_storage(),
+                    lazy & VAR_STORAGE_PROFILE_OFFSET != 0
+                );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
@@ -3973,12 +4060,14 @@ mod tests {
         // over Objective-C messages; the ids do not depend on the order.
         assert_eq!(
             current(),
-            with_merged_exits(with_sliced_strings(with_callee_arity(with_field_types(
-                with_return_types(with_names(with_cast_types(with_array_types(
-                    with_callee_types(with_propagated_types(with_struct_types(with_exact_casts(
-                        with_named_types(with_readable_declarations(with_readable_structure(
-                            with_inferred_types(with_readable_text(with_library_types(
-                                with_constant_literals(with_objc_messages(before_objc_messages()))
+            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
+                with_field_types(with_return_types(with_names(with_cast_types(
+                    with_array_types(with_callee_types(with_propagated_types(with_struct_types(
+                        with_exact_casts(with_named_types(with_readable_declarations(
+                            with_readable_structure(with_inferred_types(with_readable_text(
+                                with_library_types(with_constant_literals(with_objc_messages(
+                                    before_objc_messages()
+                                )))
                             )))
                         )))
                     ))))
@@ -3992,7 +4081,7 @@ mod tests {
                         with_struct_types(with_propagated_types(with_callee_types(
                             with_array_types(with_cast_types(with_names(with_return_types(
                                 with_field_types(with_callee_arity(with_sliced_strings(
-                                    with_merged_exits(before_objc_messages())
+                                    with_merged_exits(with_var_storage(before_objc_messages()))
                                 )))
                             ))))
                         )))
@@ -4019,7 +4108,8 @@ mod tests {
         assert_eq!(before_callee_arity().id, 0x3f_ffff_b053);
         assert_eq!(before_sliced_strings().id, 0x7f_ffff_b053);
         assert_eq!(before_merged_exits().id, 0xff_ffff_b053);
-        assert_eq!(current().id, 0x1ff_ffff_b053);
+        assert_eq!(before_var_storage().id, 0x1ff_ffff_b053);
+        assert_eq!(current().id, 0x3ff_ffff_b053);
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -4078,7 +4168,11 @@ mod tests {
             without_sliced_strings(before_merged_exits()),
             before_sliced_strings()
         );
-        assert_eq!(without_merged_exits(current()), before_merged_exits());
+        assert_eq!(
+            without_merged_exits(before_var_storage()),
+            before_merged_exits()
+        );
+        assert_eq!(without_var_storage(current()), before_var_storage());
     }
 
     #[test]

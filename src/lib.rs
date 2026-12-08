@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 // `unsafe` is denied for the whole package by `[lints.rust]` in Cargo.toml.
 // Test builds are exempt: the emulator tests run fixed instruction bytes on
 // the host CPU and the import-path tests call libc to set up fixtures.
@@ -163,6 +164,7 @@ mod nav_format;
 pub mod objc;
 pub mod objc_types;
 pub mod onecall;
+pub mod packaging;
 pub mod pbzx;
 pub mod pbzx_xz;
 pub mod pe_header;

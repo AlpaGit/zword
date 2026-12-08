@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -1719,6 +1720,9 @@ enum Command {
         /// Treat an address as a function start without building the index.
         #[arg(long)]
         assume_entry: bool,
+        /// Optional per-function wall-clock timeout in milliseconds.
+        #[arg(long)]
+        timeout_ms: Option<u64>,
         /// Print only the pseudocode text instead of the JSON result.
         #[arg(long)]
         text: bool,
@@ -4234,6 +4238,7 @@ fn run(command: Command) -> Result<()> {
             max_bytes,
             evidence,
             assume_entry,
+            timeout_ms,
             text,
         } => {
             let subject = onecall::parse_subject(&function.function)?;
@@ -4246,6 +4251,7 @@ fn run(command: Command) -> Result<()> {
                 // A brief answer shows no function row or index summary,
                 // so a declared start needs no function index.
                 tables_first: detail.detail()? == onecall::Detail::Brief,
+                timeout_ms,
             };
             target.annotated_bytes = Some(max_bytes);
             let annotated = !target.no_annotations;

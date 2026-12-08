@@ -189,7 +189,9 @@ fn texts(blocks: &[(u64, &[u8], &[u64])]) -> (String, String) {
 
 fn has(text: &str, line: &str) {
     assert!(
-        text.lines().any(|candidate| candidate.trim() == line),
+        text.lines().any(|candidate| {
+            candidate.split(" // ").next().unwrap_or(candidate).trim() == line
+        }),
         "missing `{line}` in:\n{text}"
     );
 }

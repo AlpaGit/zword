@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Data-flow questions about one function, and about the call sites of one
 //! function, answered from the decompiler's own SSA values.
 //!
@@ -339,6 +340,13 @@ fn analyse(session: &Session<'_>, entry: u64) -> Result<Prepared> {
         Ok((QuickOutcome::Decompiled(quick), kept)) => (*quick, kept),
         Ok((QuickOutcome::Unsupported { message, .. }, _)) => {
             return Ok(Err(session.unsupported(&message)));
+        }
+        Ok((QuickOutcome::TimedOut { address }, _)) => {
+            return Ok(Err(failed(
+                session,
+                entry,
+                &format!("decompilation of function 0x{address:x} timed out"),
+            )));
         }
         Err(error) => return Ok(Err(failed(session, entry, &format!("{error:#}")))),
     };
