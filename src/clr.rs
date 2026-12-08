@@ -1471,21 +1471,32 @@ impl<'a> PseudocodeInput<'a> {
 const MAX_RESOLVED_TYPE_BYTES: usize = 200;
 const MAX_USER_STRING_CHARS: usize = 160;
 
+fn is_safe_clr_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_RESOLVED_TYPE_BYTES
+        && !name
+            .chars()
+            .any(crate::decompile::resource_calls::is_hidden_or_control)
+}
+
 fn push_sanitized_ident(out: &mut String, name: &str) -> bool {
-    if name.is_empty() || out.len() + name.len() > MAX_RESOLVED_TYPE_BYTES {
+    if !is_safe_clr_name(name) || out.len() + name.len() > MAX_RESOLVED_TYPE_BYTES {
         return false;
-    }
-    for ch in name.chars() {
-        if ch.is_control() {
-            return false;
-        }
     }
     out.push_str(name);
     true
 }
 
 fn format_qualified_type(namespace: Option<&str>, name: &str) -> Option<String> {
-    if name.is_empty() || name.chars().any(char::is_control) {
+    if !is_safe_clr_name(name) {
+        return None;
+    }
+    if namespace.is_some_and(|ns| {
+        ns.len() > MAX_RESOLVED_TYPE_BYTES
+            || ns
+                .chars()
+                .any(crate::decompile::resource_calls::is_hidden_or_control)
+    }) {
         return None;
     }
     let clean_name = name.split('`').next().unwrap_or(name);
@@ -1494,7 +1505,7 @@ fn format_qualified_type(namespace: Option<&str>, name: &str) -> Option<String> 
     } else {
         clean_name
     };
-    match namespace.filter(|ns| !ns.is_empty() && !ns.chars().any(char::is_control)) {
+    match namespace.filter(|ns| !ns.is_empty()) {
         Some(ns) if ns.len() + 1 + clean_name.len() <= MAX_RESOLVED_TYPE_BYTES => {
             let mut out = String::with_capacity(ns.len() + 1 + clean_name.len());
             out.push_str(ns);
@@ -1597,17 +1608,28 @@ impl<'a> Metadata<'a> {
             return None;
         }
         let name = self.token_name(heap_index(row, parent_width, self.string_width))?;
+        if !is_safe_clr_name(name) {
+            return None;
+        }
         let owner = match tag {
             0 => self.resolve_type_name(0x0200_0000 | rid, 0),
             1 => self.resolve_type_name(0x0100_0000 | rid, 0),
-            2 => metadata
-                .module_refs
-                .and_then(|rows| metadata_row(rows, self.string_width, 0x1a00_0000 | rid, 26))
-                .and_then(|mrow| self.token_name(heap_index(mrow, 0, self.string_width)))
-                .map(str::to_owned),
+            2 => {
+                let mod_name = metadata
+                    .module_refs
+                    .and_then(|rows| metadata_row(rows, self.string_width, 0x1a00_0000 | rid, 26))
+                    .and_then(|mrow| self.token_name(heap_index(mrow, 0, self.string_width)))?;
+                if !is_safe_clr_name(mod_name) {
+                    return None;
+                }
+                Some(mod_name.to_owned())
+            }
             4 => self.resolve_type_name(0x1b00_0000 | rid, 0),
             _ => None,
         };
+        if owner.as_deref().is_some_and(|o| !is_safe_clr_name(o)) {
+            return None;
+        }
         Some((owner, name))
     }
 
@@ -1617,7 +1639,7 @@ impl<'a> Metadata<'a> {
             6 => {
                 let row = metadata_row(self.methods, self.row_width, token, 6)?;
                 let name = self.token_name(heap_index(row, 8, self.string_width))?;
-                if name.chars().any(char::is_control) {
+                if !is_safe_clr_name(name) {
                     return None;
                 }
                 let rid = token & 0x00ff_ffff;
@@ -1633,7 +1655,7 @@ impl<'a> Metadata<'a> {
             }
             10 => {
                 let (owner, name) = self.resolve_member_ref_owner_and_name(token)?;
-                if name.chars().any(char::is_control) {
+                if !is_safe_clr_name(name) {
                     return None;
                 }
                 Some(match owner {
@@ -1687,7 +1709,7 @@ impl<'a> Metadata<'a> {
                 let width = 2 + self.string_width + self.blob_width;
                 let row = metadata_row(metadata.fields?, width, token, 4)?;
                 let name = self.token_name(heap_index(row, 2, self.string_width))?;
-                if name.chars().any(char::is_control) {
+                if !is_safe_clr_name(name) {
                     return None;
                 }
                 let rid = token & 0x00ff_ffff;
@@ -1700,7 +1722,7 @@ impl<'a> Metadata<'a> {
             }
             10 => {
                 let (owner, name) = self.resolve_member_ref_owner_and_name(token)?;
-                if name.chars().any(char::is_control) {
+                if !is_safe_clr_name(name) {
                     return None;
                 }
                 Some((owner, name.to_owned()))
@@ -1737,9 +1759,14 @@ impl<'a> Metadata<'a> {
                 Ok('\r') => out.push_str("\\r"),
                 Ok('\t') => out.push_str("\\t"),
                 Ok('\0') => out.push_str("\\0"),
-                Ok(ch) if ch.is_control() => {
+                Ok(ch) if crate::decompile::resource_calls::is_hidden_or_control(ch) => {
                     use std::fmt::Write;
-                    let _ = write!(out, "\\u{:04x}", ch as u32);
+                    let code = ch as u32;
+                    if code <= 0xffff {
+                        let _ = write!(out, "\\u{code:04x}");
+                    } else {
+                        let _ = write!(out, "\\u{{{code:x}}}");
+                    }
                 }
                 Ok(ch) => out.push(ch),
                 Err(unpaired) => {
@@ -3147,5 +3174,192 @@ mod tests {
         assert_eq!(v3.status, "complete", "{:?}", v3.diagnostics);
         assert!(v3.lines[0].text.contains("cil.ldstr(0x70000001)"));
         assert!(v3.lines[1].text.contains("cil.newobj(0x0a000001, s0)"));
+    }
+
+    #[test]
+    fn sanitizes_hostile_module_ref_clr_names_and_user_strings() {
+        // Build a string heap containing hostile ModuleRef, TypeDef, MethodDef, and FieldDef names.
+        let mut strings: Vec<u8> = vec![0];
+        let mut add_str = |s: &str| -> u16 {
+            let off = strings.len() as u16;
+            strings.extend_from_slice(s.as_bytes());
+            strings.push(0);
+            off
+        };
+        let s_mod_nl = add_str("evil\nfake();");
+        let s_mod_cr = add_str("evil\rfake");
+        let s_mod_osc = add_str("evil\x1b]0;pwn\x07");
+        let s_mod_bidi = add_str("mod\u{202e}txt");
+        let s_mod_comment = add_str("mod*/pwn/*end");
+        let s_mod_long = add_str(&"m".repeat(300));
+        let s_ok_member = add_str("Run");
+        let s_ok_field = add_str("val");
+        let s_type_bidi = add_str("Evil\u{2066}Type\u{202e}");
+        let s_ns_lsep = add_str("App\u{2028}Ns");
+        let s_method_zw = add_str("Bad\u{200b}Method");
+        let s_field_psep = add_str("Bad\u{2029}Field");
+
+        // Blobs:
+        //   1: [3, 0x00, 0, 0x01] -> static void () (len 4 -> next 5)
+        //   5: [2, 0x06, 0x08] -> field int (len 3 -> next 8)
+        let blobs = [0u8, 3, 0x00, 0, 0x01, 2, 0x06, 0x08];
+
+        // ModuleRef rows #1..#6 (1 string index each, 2 bytes)
+        let mut module_refs = Vec::new();
+        for off in [
+            s_mod_nl,
+            s_mod_cr,
+            s_mod_osc,
+            s_mod_bidi,
+            s_mod_comment,
+            s_mod_long,
+        ] {
+            module_refs.extend_from_slice(&off.to_le_bytes());
+        }
+        // MemberRef rows #1..#6: parent = ModuleRef #k ((k << 3) | 2), name = s_ok_member or s_ok_field
+        let mut member_refs = Vec::new();
+        for (idx, sig_off) in [
+            (1u16, 1u16), // nl -> method
+            (2, 1),       // cr -> method
+            (3, 1),       // osc -> method
+            (4, 1),       // bidi -> method
+            (5, 5),       // comment -> field (ldfld)
+            (6, 1),       // >200B -> method
+        ] {
+            let parent = (idx << 3) | 2;
+            let name_off = if sig_off == 5 {
+                s_ok_field
+            } else {
+                s_ok_member
+            };
+            member_refs.extend_from_slice(&parent.to_le_bytes());
+            member_refs.extend_from_slice(&name_off.to_le_bytes());
+            member_refs.extend_from_slice(&sig_off.to_le_bytes());
+        }
+        // TypeDef #1 with bidi name and U+2028 namespace
+        let mut type_defs = Vec::new();
+        type_defs.extend_from_slice(&0u32.to_le_bytes());
+        type_defs.extend_from_slice(&s_type_bidi.to_le_bytes());
+        type_defs.extend_from_slice(&s_ns_lsep.to_le_bytes());
+        type_defs.extend_from_slice(&0u16.to_le_bytes());
+        type_defs.extend_from_slice(&1u16.to_le_bytes());
+        type_defs.extend_from_slice(&1u16.to_le_bytes());
+        // MethodDef #1 with zero-width char
+        let mut methods = Vec::new();
+        methods.extend_from_slice(&0u32.to_le_bytes());
+        methods.extend_from_slice(&0u16.to_le_bytes());
+        methods.extend_from_slice(&0x10u16.to_le_bytes());
+        methods.extend_from_slice(&s_method_zw.to_le_bytes());
+        methods.extend_from_slice(&1u16.to_le_bytes());
+        methods.extend_from_slice(&1u16.to_le_bytes());
+        // Field #1 with U+2029 paragraph separator
+        let mut fields = Vec::new();
+        fields.extend_from_slice(&0u16.to_le_bytes());
+        fields.extend_from_slice(&s_field_psep.to_le_bytes());
+        fields.extend_from_slice(&5u16.to_le_bytes());
+
+        // #US heap entry at offset 1: "a" + U+202E + U+061C + U+2028 + U+2029 + U+FEFF + "b"
+        let us_units: [u16; 7] = [
+            b'a' as u16,
+            0x202e,
+            0x061c,
+            0x2028,
+            0x2029,
+            0xfeff,
+            b'b' as u16,
+        ];
+        let mut us_heap = vec![0u8, (us_units.len() * 2 + 1) as u8];
+        for unit in us_units {
+            us_heap.extend_from_slice(&unit.to_le_bytes());
+        }
+        us_heap.push(1);
+
+        let input = PseudocodeInput(Metadata {
+            pe: Pe {
+                data: &[],
+                sections: None,
+                headers_size: 0,
+                cli_rva: 0,
+                cli_size: 0,
+            },
+            cli_flags: 0,
+            managed_native_header_rva: 0,
+            methods: &methods,
+            strings: &strings,
+            row_width: 14,
+            string_width: 2,
+            blob_width: 2,
+            blobs: Some(&blobs),
+            standalone_signatures: None,
+            token_metadata: Some(TokenMetadata {
+                type_refs: None,
+                type_ref_scope_width: 2,
+                type_defs: Some(&type_defs),
+                type_def_width: 14,
+                type_def_field_list_offset: 10,
+                type_def_field_index_width: 2,
+                type_def_method_list_offset: 12,
+                type_def_method_index_width: 2,
+                module_refs: Some(&module_refs),
+                type_specs: None,
+                method_specs: None,
+                method_def_or_ref_width: 2,
+                fields: Some(&fields),
+                member_refs: Some(&member_refs),
+                member_ref_parent_width: 2,
+                member_ref_parent_counts: [1, 0, 6, 1, 0],
+                user_strings: Some(UserStrings {
+                    heap: &us_heap,
+                    entry_offsets: Default::default(),
+                }),
+            }),
+        });
+
+        // Hostile ModuleRef owners (\n, \r, OSC escape, U+202E, >200 bytes) are rejected.
+        assert_eq!(input.resolve_method_name(0x0a00_0001), None);
+        assert_eq!(input.resolve_method_name(0x0a00_0002), None);
+        assert_eq!(input.resolve_method_name(0x0a00_0003), None);
+        assert_eq!(input.resolve_method_name(0x0a00_0004), None);
+        assert_eq!(input.resolve_method_name(0x0a00_0006), None);
+        // Hostile TypeDef, MethodDef, and FieldDef names are rejected.
+        assert_eq!(input.resolve_type_name(0x0200_0001), None);
+        assert_eq!(input.resolve_method_name(0x0600_0001), None);
+        assert_eq!(input.resolve_field_name(0x0400_0001), None);
+        // `#US` escapes all bidi, line/paragraph separator, and BOM code points.
+        let lit = input.resolve_user_string(0x7000_0001).expect("us string");
+        assert_eq!(lit, r#""a\u202e\u061c\u2028\u2029\ufeffb""#);
+
+        // Rendering `ldfld` with a ModuleRef containing `*/` and `/*` must break
+        // both comment delimiters inside `/* ... */`.
+        let mut code = Vec::new();
+        code.push(0x02); // ldarg.0
+        code.push(0x7b);
+        code.extend_from_slice(&0x0a00_0005u32.to_le_bytes()); // ldfld MemberRef #5
+        code.push(0x26); // pop
+        code.push(0x2a); // ret
+        let body = super::ClrBody {
+            format: "fat",
+            header_size: 12,
+            code_file_offset: 0x200,
+            code_size: code.len(),
+            max_stack: 2,
+            local_signature_token: 0,
+            initializes_locals: false,
+            has_extra_sections: false,
+            exception_regions_status: "absent",
+            exception_regions_error: None,
+            exception_regions: Vec::new(),
+        };
+        let sig = Some(super::CilStackSignature {
+            argument_count: 1,
+            local_count: 0,
+            return_slots: 0,
+        });
+        let rendered = crate::cil_pseudocode::render(&code, &body, sig, Some(&input), true, true);
+        let ldfld_line = &rendered.lines[1].text;
+        assert!(
+            ldfld_line.contains("s0.val /* mod* /pwn/ *end */"),
+            "{ldfld_line}"
+        );
     }
 }

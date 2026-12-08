@@ -714,6 +714,24 @@ fn push_slot_args(text: &mut String, first: usize, before: usize) {
     }
 }
 
+/// Break any `/*` or `*/` sequences before interpolating untrusted metadata
+/// names inside a C-style block comment.
+fn sanitize_comment_fragment(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("/*") && !text.contains("*/") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut previous = '\0';
+    for ch in text.chars() {
+        if (previous == '*' && ch == '/') || (previous == '/' && ch == '*') {
+            out.push(' ');
+        }
+        out.push(ch);
+        previous = ch;
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn render_named_intrinsic(
     opcode: u16,
     mnemonic: &str,
@@ -757,6 +775,7 @@ fn render_named_intrinsic(
             let (owner, field) = input.resolve_field_name(token)?;
             match owner {
                 Some(owner) => {
+                    let owner = sanitize_comment_fragment(&owner);
                     let _ = write!(text, "s{first}.{field} /* {owner} */");
                 }
                 None => {
@@ -770,6 +789,7 @@ fn render_named_intrinsic(
             let (owner, field) = input.resolve_field_name(token)?;
             match owner {
                 Some(owner) => {
+                    let owner = sanitize_comment_fragment(&owner);
                     let _ = write!(text, "&s{first}.{field} /* {owner} */");
                 }
                 None => {
@@ -784,6 +804,7 @@ fn render_named_intrinsic(
             let value = first + 1;
             match owner {
                 Some(owner) => {
+                    let owner = sanitize_comment_fragment(&owner);
                     let _ = write!(text, "s{first}.{field} = s{value} /* {owner} */");
                 }
                 None => {
@@ -1100,5 +1121,15 @@ mod tests {
                 .iter()
                 .any(|message| message.contains("invalid branch target"))
         );
+    }
+
+    #[test]
+    fn comment_sanitizer_breaks_nested_and_closing_sequences() {
+        for sample in ["a*/b", "a/*b", "*/*", "/*/", "**//", "/*/*/*/"] {
+            let safe = sanitize_comment_fragment(sample);
+            assert!(!safe.contains("/*"), "{sample} -> {safe}");
+            assert!(!safe.contains("*/"), "{sample} -> {safe}");
+        }
+        assert_eq!(sanitize_comment_fragment("System.String"), "System.String");
     }
 }

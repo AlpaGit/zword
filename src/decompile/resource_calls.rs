@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! PE resources named by the calls that load them (semantic row 82).
 //!
 //! A call to `LoadStringW`, `FormatMessageW` (from a module), `FindResource`
@@ -1034,7 +1035,7 @@ fn plain(text: &str) -> String {
 /// Whether a character must not appear raw in the text: controls, format
 /// characters (bidirectional overrides and isolates, zero-width marks, the
 /// byte order mark) and line or paragraph separators.
-fn hidden(ch: char) -> bool {
+pub(crate) fn is_hidden_or_control(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
@@ -1070,7 +1071,7 @@ pub(crate) fn quoted(text: &str) -> String {
             '\t' => out.push_str("\\t"),
             '/' if previous == '*' => out.push_str("\\/"),
             '*' if previous == '/' => out.push_str("\\*"),
-            ch if hidden(ch) => {
+            ch if is_hidden_or_control(ch) => {
                 let _ = write!(out, "\\u{:04x}", u32::from(ch));
             }
             ch => out.push(ch),
