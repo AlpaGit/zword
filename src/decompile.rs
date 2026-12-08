@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Bounded C-like rendering of the recorded CFG and SSA state.
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -880,6 +881,7 @@ fn render_instructions(
                         FlagRule::X86Bextr => "x86_bextr_flags",
                         FlagRule::X86Bzhi => "x86_bzhi_flags",
                         FlagRule::X86StoreAh => "x86_sahf_flags",
+                        FlagRule::X86VectorTest => "x86_vector_test_flags",
                     };
                     let lhs = expression.value(left);
                     let rhs = expression.value(right);
@@ -2047,6 +2049,18 @@ impl Expression<'_> {
                 let operands: Vec<String> =
                     operands.iter().map(|operand| self.value(operand)).collect();
                 format!("aarch64_{}({})", op.name(), operands.join(", "))
+            }
+            Value::X86Intrinsic { op, operands } => {
+                let mut shown: Vec<String> = operands
+                    .get(op.hidden_operands()..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|operand| self.value(operand))
+                    .collect();
+                if let Some(trailing) = op.trailing_argument() {
+                    shown.push(trailing.to_owned());
+                }
+                format!("{}({})", op.name(), shown.join(", "))
             }
             Value::Aarch64Aes {
                 op,
@@ -3444,7 +3458,7 @@ mod tests {
         assert_eq!(pipeline::Context::legacy_for_ir(32).profile.id, 35);
         assert_eq!(
             profile::base_profile_id(pipeline::Context::current().profile.id),
-            profile::PE_RESOURCE_CALLS_PROFILE
+            profile::X86_SIMD_PROFILE
         );
         let previous = profile::profile(profile::MACHO_VECTOR_COMPARE_ADD_PROFILE).unwrap();
         assert_eq!(previous.id, 59);

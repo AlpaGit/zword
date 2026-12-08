@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Simplification rules.
 //!
 //! A rule looks at one value and either says it equals a value that already
@@ -1157,6 +1158,30 @@ fn build_form(
             Some(Action::Rewrite(Op::Cmp {
                 pred,
                 a: result,
+                b: zero,
+            }))
+        }
+        Form::LeftZero(pred) => {
+            if !operands_fit {
+                return None;
+            }
+            cx.consume(def.id);
+            let zero = cx.make_const(0, def.bits)?;
+            Some(Action::Rewrite(Op::Cmp {
+                pred,
+                a: def.a,
+                b: zero,
+            }))
+        }
+        Form::RightZero(pred) => {
+            if cx.class(def.b) != Class::Int || cx.bits(def.b) != def.bits {
+                return None;
+            }
+            cx.consume(def.id);
+            let zero = cx.make_const(0, def.bits)?;
+            Some(Action::Rewrite(Op::Cmp {
+                pred,
+                a: def.b,
                 b: zero,
             }))
         }

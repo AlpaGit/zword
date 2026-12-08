@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Test-only reference interpreter for scalar x86-64 effects.
 //!
 //! It runs one instruction's effects on a concrete machine state so tests can
@@ -621,6 +622,15 @@ impl Machine {
                 zf: Some(left & 0x40 != 0),
                 sf: Some(left & 0x80 != 0),
                 of: self.flags.of,
+                df: self.flags.df,
+            },
+            FlagRule::X86VectorTest => Flags {
+                zf: Some(left & mask(bits) == 0),
+                cf: Some(right & mask(bits) == 0),
+                sf: Some(false),
+                of: Some(false),
+                pf: Some(false),
+                af: Some(false),
                 df: self.flags.df,
             },
             other => panic!("flag rule is not evaluated: {other:?}"),

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Text of the C-like emitter: the statement tree printed as bounded
 //! pseudocode lines whose tokens carry provenance.
 //!
@@ -904,6 +905,38 @@ impl Printer<'_> {
                 line.text.push_str(", ");
             }
             self.operand(line, arg, TERNARY + 1);
+        }
+        line.text.push(')');
+    }
+
+    fn x86_intrinsic_call(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        name: &str,
+        args: &[ValueId],
+        trailing: Option<&str>,
+    ) {
+        let value = self.function.value(id);
+        self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+        line.text.push('(');
+        for (index, &arg) in args.iter().enumerate() {
+            if index > 0 {
+                line.text.push_str(", ");
+            }
+            self.operand(line, arg, TERNARY + 1);
+        }
+        if let Some(trailing) = trailing {
+            if !args.is_empty() {
+                line.text.push_str(", ");
+            }
+            self.token(
+                line,
+                trailing,
+                TokenKind::Literal,
+                value.origin,
+                value.basis,
+            );
         }
         line.text.push(')');
     }
@@ -2099,6 +2132,14 @@ impl Printer<'_> {
                     self.dereference(line, inner, bits, addr);
                 } else if let Some(divide) = emit::mips_division(function, id) {
                     self.mips_division(line, id, &divide);
+                } else if let Some(IntrinsicDef::Value {
+                    op: super::hir::ValueOp::X86Intrinsic { op },
+                }) = function.intrinsics.get(*name as usize)
+                {
+                    let mut args = Vec::new();
+                    emit::printed_operands(function, self.calls, id, &mut args);
+                    let shown = args.get(op.hidden_operands()..).unwrap_or(&[]);
+                    self.x86_intrinsic_call(line, id, op.name(), shown, op.trailing_argument());
                 } else {
                     let text = match function.intrinsics.get(*name as usize) {
                         Some(IntrinsicDef::Value {

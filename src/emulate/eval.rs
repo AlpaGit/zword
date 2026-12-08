@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Concrete evaluation of zword's lifted effects (`crate::ir`).
 //!
 //! Every expression of an instruction reads the state before the
@@ -492,6 +493,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | Value::Select { bits, .. } => *bits,
             Value::MultiplyHigh { .. } => 64,
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
+            Value::X86Intrinsic { op, .. } => op.result_bits(),
             other => {
                 return Err(Stop::Unmodeled(format!(
                     "value {} is not evaluated",
@@ -654,6 +656,26 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 }
                 crate::ir::aarch64_intrinsic::evaluate(*op, &values)
                     .ok_or_else(|| Stop::Unmodeled("malformed AArch64 intrinsic".to_owned()))?
+            }
+            Value::X86Intrinsic { op, operands } => {
+                if matches!(
+                    op,
+                    crate::ir::X86IntrinsicOp::Float { .. }
+                        | crate::ir::X86IntrinsicOp::FloatCompare { .. }
+                        | crate::ir::X86IntrinsicOp::FusedMultiply { .. }
+                ) {
+                    self.notes.float = true;
+                }
+                let widths = op.operand_bits();
+                if !op.valid() || operands.len() != widths.len() {
+                    return Err(Stop::Unmodeled("malformed x86 intrinsic".to_owned()));
+                }
+                let mut values = Vec::with_capacity(operands.len());
+                for (operand, &width) in operands.iter().zip(widths) {
+                    values.push(self.value(operand)? & mask(width));
+                }
+                crate::ir::x86_intrinsic::evaluate(*op, &values)
+                    .ok_or_else(|| Stop::Unmodeled("undetermined x86 intrinsic".to_owned()))?
             }
             other => {
                 return Err(Stop::Unmodeled(format!(
@@ -1790,6 +1812,15 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 of: previous.of,
                 df: previous.df,
             },
+            FlagRule::X86VectorTest => X86Flags {
+                zf: Some(left & mask(bits) == 0),
+                cf: Some(right & mask(bits) == 0),
+                sf: Some(false),
+                of: Some(false),
+                pf: Some(false),
+                af: Some(false),
+                df: previous.df,
+            },
             other => {
                 return Err(Stop::Unmodeled(format!("flag rule {other:?}")));
             }
@@ -2588,6 +2619,7 @@ fn value_name(value: &Value) -> &'static str {
         Value::PackedBinary { .. } => "packed_binary",
         Value::Aarch64Aes { .. } => "aarch64_aes",
         Value::Aarch64Intrinsic { .. } => "aarch64_intrinsic",
+        Value::X86Intrinsic { .. } => "x86_intrinsic",
         Value::Select { .. } => "select",
     }
 }

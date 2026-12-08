@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Static single assignment over the recorded semantic effects.
 //!
 //! Bindings refer to effects in the source IR. Each instruction reads the state
@@ -848,6 +849,13 @@ fn effect_access(
             {
                 return Err(SsaIssue::SourceSchema);
             }
+            if *rule == FlagRule::X86VectorTest
+                && (schema_version < crate::ir::X86_SIMD_IR_SCHEMA_VERSION
+                    || guarded
+                    || *bits != 128)
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
             value_reads([left, right], &mut access.reads, remaining_nodes)?;
             let flags = if rule.uses_nzcv() {
                 Variable::Nzcv
@@ -1489,6 +1497,10 @@ fn value_reads<'a>(
             }
             // IR schema 47, which the legacy SSA never reads.
             Value::Aarch64Intrinsic { .. } => return Err(SsaIssue::SourceSchema),
+            // IR schema 50: traversed here so `effect_variables` tracks reads
+            // of XMM and YMM halves for `xmm_results`. Legacy `build_ssa`
+            // rejects schema 50 up front.
+            Value::X86Intrinsic { operands, .. } => pending.extend(operands.iter()),
             Value::ReadMemoryLanes {
                 address,
                 bits,

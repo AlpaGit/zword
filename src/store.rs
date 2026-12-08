@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -3920,7 +3921,8 @@ fn pinned_selection(
     let row_72 = profile::with_x86_float_values(profile::native(), &graph) != profile::native()
         || crate::decompile::pe_catch::has_continuations(&graph)
         || profile::graph_has_pe_x64_call(&graph)
-        || crate::decompile::resource_calls::graph_calls_resource_loader(&graph);
+        || crate::decompile::resource_calls::graph_calls_resource_loader(&graph)
+        || crate::ir::graph_has_x86_simd(&graph);
     if complete_base && !row_72 && (!macho_arm64 || graph.call_targets.is_empty()) {
         return Ok(with_call_site_evidence(profile::native()));
     }
@@ -3932,10 +3934,7 @@ fn pinned_selection(
         }
         _ => {}
     }
-    if arm
-        || graph.architecture == "mipsel"
-        || (graph.architecture == "x86_64" && graph.format == "pe")
-    {
+    if arm || graph.architecture == "mipsel" || graph.architecture == "x86_64" {
         // A graph with an A64 system instruction gets today's system twin
         // (IR schema 47); no earlier profile's answer is the current one.
         if crate::ir::graph_has_aarch64_system(
@@ -4017,12 +4016,15 @@ fn pinned_selection(
         // floating-point value row 74, one with a call row 81 (row 75 before
         // sweep v122), and one that calls a resource loader row 82, as
         // `current()` selects them.
-        return Ok(with_call_site_evidence(profile::with_pe_resource_calls(
-            profile::with_x86_guard_dispatch(
-                profile::with_x86_carried_load(
-                    profile::with_x86_float_values(
-                        profile::with_pe_catch_continuation(
-                            profile::with_x86_packed_convert(base, &graph),
+        return Ok(with_call_site_evidence(profile::with_x86_simd(
+            profile::with_pe_resource_calls(
+                profile::with_x86_guard_dispatch(
+                    profile::with_x86_carried_load(
+                        profile::with_x86_float_values(
+                            profile::with_pe_catch_continuation(
+                                profile::with_x86_packed_convert(base, &graph),
+                                &graph,
+                            ),
                             &graph,
                         ),
                         &graph,

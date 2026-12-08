@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! x86-64 semantics introduced by the core IR schema: carry and exchange
 //! arithmetic, rotates, double shifts, BMI, flag and string instructions,
 //! counted branches, system instructions, atomic and repeat prefixes, and
@@ -98,6 +99,15 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     }
     if instruction.flow_control() != FlowControl::Next {
         return lift_control_flow(instruction, schema_version);
+    }
+    // SSE, SSSE3, SSE4, AVX, AVX2 and FMA3 vector operations, from IR schema
+    // 50 only. Runs ahead of the earlier legacy shuffles and packed arithmetic
+    // so vector instructions lift as named Intel intrinsics rather than
+    // expanded bit-vector expressions.
+    if schema_version >= super::X86_SIMD_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_simd_vector::lift(instruction)
+    {
+        return exact(effects);
     }
     // SSE lane rearrangements, from IR schema 33 only (native profiles).
     if schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION

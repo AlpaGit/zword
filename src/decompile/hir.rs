@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! High-level IR of the native decompiler pipeline.
 //!
 //! A function is a control-flow graph of blocks over one value arena in
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::BoundaryConfidence;
 use crate::ir::{
     Aarch64AesOp, Aarch64IntrinsicOp, BinaryOp, CallConvention, Effect, FlagRule, LiftStatus,
-    PackedBinaryOp,
+    PackedBinaryOp, X86IntrinsicOp,
 };
 use crate::pe_import_calls::PeImportTransfer;
 use crate::ssa::Variable;
@@ -410,6 +411,8 @@ pub enum ValueOp {
     Aarch64Aes { op: Aarch64AesOp },
     /// `Value::Aarch64Intrinsic`: arguments are the operands in order.
     Aarch64Intrinsic { op: Aarch64IntrinsicOp },
+    /// `Value::X86Intrinsic`: arguments are the operands in order.
+    X86Intrinsic { op: X86IntrinsicOp },
     /// `Value::ReadMemoryLanes`: arguments are the memory state and address.
     LoadLanes { lane_bits: u16 },
 }

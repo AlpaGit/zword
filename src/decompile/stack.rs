@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -243,7 +244,7 @@ impl<'a> Resolver<'a> {
                 self.observe_value(right, binding, accesses);
                 self.observe_value(ge, binding, accesses);
             }
-            Value::Aarch64Intrinsic { operands, .. } => {
+            Value::Aarch64Intrinsic { operands, .. } | Value::X86Intrinsic { operands, .. } => {
                 for operand in operands {
                     self.observe_value(operand, binding, accesses);
                 }

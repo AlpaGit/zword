@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Reference evaluator for translation validation.
 //!
 //! A concrete interpreter for the scalar-integer and memory subset of
@@ -275,7 +276,7 @@ pub fn flags(
     bits: u16,
     previous: Option<&FlagsValue>,
 ) -> Result<FlagsValue, Unmodeled> {
-    if !matches!(bits, 8 | 16 | 32 | 64) {
+    if !matches!(bits, 8 | 16 | 32 | 64) && !(rule == FlagRule::X86VectorTest && bits == 128) {
         return unmodeled(format!("flag rule at {bits} bits"));
     }
     let previous = previous.copied().unwrap_or_default();
@@ -431,6 +432,15 @@ pub fn flags(
             zf: Some(left & 0x40 != 0),
             sf: Some(left & 0x80 != 0),
             of: previous.of,
+            ..FlagsValue::default()
+        },
+        FlagRule::X86VectorTest => FlagsValue {
+            zf: Some(left == 0),
+            cf: Some(right & all == 0),
+            sf: Some(false),
+            of: Some(false),
+            pf: Some(false),
+            af: Some(false),
             ..FlagsValue::default()
         },
         FlagRule::Aarch64Add | FlagRule::Arm32Add => nzcv_add(left, right & all, false, bits),
@@ -1004,6 +1014,7 @@ impl Machine {
             Value::MipsDivide { .. } => 32,
             Value::Aarch64Aes { .. } => 128,
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
+            Value::X86Intrinsic { op, .. } => op.result_bits(),
             Value::PackedBinary {
                 op: PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs,
                 bits,
@@ -1193,6 +1204,17 @@ impl Machine {
                     values.push((self.value_at(operand, depth + 1)?, width));
                 }
                 aarch64_intrinsic(*op, &values)?
+            }
+            Value::X86Intrinsic { op, operands } => {
+                let widths = op.operand_bits();
+                if operands.len() != widths.len() {
+                    return unmodeled("x86 intrinsic operands");
+                }
+                let mut values = Vec::with_capacity(operands.len());
+                for (operand, &width) in operands.iter().zip(widths) {
+                    values.push((self.value_at(operand, depth + 1)?, width));
+                }
+                x86_intrinsic(*op, &values)?
             }
             Value::Aarch64Aes {
                 op,
@@ -2411,6 +2433,27 @@ fn aarch64_intrinsic(
     }
 }
 
+/// An x86 SIMD intrinsic (IR schema 50) on operands given with their widths:
+/// the shared definition, undetermined when any operand is or when the
+/// operation's result depends on state the IR does not determine.
+fn x86_intrinsic(
+    op: crate::ir::X86IntrinsicOp,
+    operands: &[(Scalar, u16)],
+) -> Result<Scalar, Unmodeled> {
+    let widths = op.operand_bits();
+    if !op.valid() || operands.len() != widths.len() {
+        return unmodeled("x86 intrinsic operands");
+    }
+    let mut values = Vec::with_capacity(operands.len());
+    for (&(value, _), &width) in operands.iter().zip(widths) {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        values.push(value & mask(width));
+    }
+    Ok(crate::ir::x86_intrinsic::evaluate(op, &values))
+}
+
 /// A HIR value intrinsic on operands given with their widths.
 fn value_op(
     op: &super::hir::ValueOp,
@@ -2458,6 +2501,7 @@ fn value_op(
         },
         ValueOp::Aarch64Aes { op } => aarch64_aes(*op, operands, bits)?,
         ValueOp::Aarch64Intrinsic { op } => aarch64_intrinsic(*op, operands)?,
+        ValueOp::X86Intrinsic { op } => x86_intrinsic(*op, operands)?,
         ValueOp::PackedBinary {
             op: op @ (PackedBinaryOp::CompareEqual | PackedBinaryOp::AddPairs),
             lane_bits,

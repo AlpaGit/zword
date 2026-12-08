@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Pruned SSA construction and lowering of function IR to HIR.
 //!
 //! The legacy builder allocates a phi for every tracked variable at every
@@ -1658,6 +1659,18 @@ impl<S: Sink> Lower<'_, S> {
                     op.result_bits(),
                 )
             }
+            Value::X86Intrinsic { op, operands } => {
+                let widths = op.operand_bits();
+                if !op.valid() || operands.len() != widths.len() {
+                    return Err(Stop::Malformed);
+                }
+                let mut args = Vec::with_capacity(operands.len());
+                for (operand, &bits) in operands.iter().zip(widths) {
+                    let operand = self.value(operand, depth)?;
+                    args.push(self.fit(operand, bits)?);
+                }
+                self.value_op(ValueOp::X86Intrinsic { op: *op }, &args, op.result_bits())
+            }
             Value::Aarch64Aes {
                 op,
                 state,
@@ -1710,7 +1723,10 @@ impl<S: Sink> Lower<'_, S> {
         bits: u16,
         guard: Option<u8>,
     ) -> Result<(), Stop> {
-        if !matches!(bits, 8 | 16 | 32 | 64) {
+        if !matches!(bits, 8 | 16 | 32 | 64) && !(rule == FlagRule::X86VectorTest && bits == 128) {
+            return Err(Stop::Malformed);
+        }
+        if rule == FlagRule::X86VectorTest && guard.is_some() {
             return Err(Stop::Malformed);
         }
         if matches!(
@@ -2691,6 +2707,12 @@ fn value_reads<'a>(
                 }
                 pending.extend(operands.iter());
             }
+            Value::X86Intrinsic { op, operands } => {
+                if !op.valid() || operands.len() != op.operand_bits().len() {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend(operands.iter());
+            }
             Value::Aarch64Aes {
                 op,
                 state,
@@ -2800,7 +2822,9 @@ pub(crate) fn x86_float_valid(
             && Some(u16::from(slice.bits)) == integer_bits
             && !slice.root.starts_with("xmm")
     } else {
-        slice.low_bit == 0 && slice.bits == 128 && slice.root.starts_with("xmm")
+        slice.low_bit == 0
+            && slice.bits == 128
+            && (slice.root.starts_with("xmm") || slice.root.starts_with("ymmh"))
     };
     widths && integer && register
 }

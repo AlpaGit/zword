@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Versioned semantic effects for the decompiler pipeline.
 //!
 //! Every expression reads the machine state immediately before its instruction.
@@ -42,10 +43,15 @@ mod x86_core;
 mod x86_eval;
 #[path = "x86_integer_bits.rs"]
 mod x86_integer_bits;
+#[path = "x86_intrinsic.rs"]
+pub(crate) mod x86_intrinsic;
 #[path = "x86_simd.rs"]
 mod x86_simd;
 #[path = "x86_simd_shuffle.rs"]
 mod x86_simd_shuffle;
+#[path = "x86_simd_vector.rs"]
+mod x86_simd_vector;
+pub use x86_intrinsic::{X86FloatArith, X86ImmediateShuffle, X86IntrinsicOp, X86LaneOp, X86Shift};
 
 pub(crate) const LEGACY_IR_SCHEMA_VERSION: u32 = 7;
 pub(crate) const PREVIOUS_IR_SCHEMA_VERSION: u32 = 8;
@@ -121,6 +127,10 @@ pub(crate) const AARCH64_PE_GAPS_IR_SCHEMA_VERSION: u32 = 60;
 /// modeled under `__cdecl`, `__stdcall`, `__fastcall` or `__thiscall` from
 /// the evidence `crate::x86_32_abi` reads (`CallConvention::I386`).
 pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
+/// x86-64 SSE, SSSE3, SSE4, AVX, AVX2 and FMA3 vector operations lifted as
+/// named Intel intrinsics (`x86_intrinsic`, `x86_simd_vector`), plus 256-bit
+/// YMM upper halves (`ymmh0` to `ymmh15`) and PTEST/VPTEST (`FlagRule::X86VectorTest`).
+pub(crate) const X86_SIMD_IR_SCHEMA_VERSION: u32 = 50;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -170,6 +180,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | AARCH64_SYSTEM_IR_SCHEMA_VERSION
             | X86_PACKED_CONVERT_IR_SCHEMA_VERSION
             | I386_ABI_IR_SCHEMA_VERSION
+            | X86_SIMD_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
     )
 }
@@ -579,6 +590,7 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
         return 16;
     }
     if root.starts_with("xmm")
+        || root.starts_with("ymmh")
         || root.starts_with("r5900_r")
         || aarch64_vector_index(root).is_some()
     {
@@ -830,6 +842,14 @@ pub enum Value {
         op: Aarch64IntrinsicOp,
         operands: Vec<Value>,
     },
+    /// An exact x86 SSE, SSSE3, SSE4, AVX, AVX2 or FMA3 operation of IR
+    /// schema 50 that has no first-class value (see `x86_intrinsic`). Each
+    /// operand is reduced to the width `op.operand_bits()` names, and the
+    /// result has `op.result_bits()` bits.
+    X86Intrinsic {
+        op: X86IntrinsicOp,
+        operands: Vec<Value>,
+    },
     /// Evaluate both inputs in the pre-instruction state, then return the
     /// chosen input. In particular, a CMOV's memory input is loaded even
     /// when its condition is false.
@@ -1060,6 +1080,10 @@ pub enum FlagRule {
     /// SAHF: the 8-bit left operand is AH (right is zero). SF, ZF, AF, PF
     /// and CF load from its bits 7, 6, 4, 2 and 0. OF is preserved.
     X86StoreAh,
+    /// PTEST, VPTEST, VTESTPS and VTESTPD: ZF is set when the 128-bit left
+    /// operand is zero, CF is set when the 128-bit right operand is zero,
+    /// and AF, OF, PF and SF are cleared.
+    X86VectorTest,
 }
 
 impl FlagRule {
@@ -3709,6 +3733,48 @@ pub(crate) fn graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
                 !instruction.is_invalid()
                     && instruction.len() == length
                     && x86_simd::lift_packed_convert(&instruction).is_some()
+            })
+}
+
+/// Whether IR schema 50 lifts any SIMD or AVX instruction of this x86-64
+/// graph (`x86_simd_vector`). Applies to every x86-64 format (PE, ELF,
+/// Mach-O).
+pub(crate) fn graph_has_x86_simd(graph: &FunctionGraph) -> bool {
+    graph.architecture == "x86_64"
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| {
+                if record.flow != "next"
+                    || record.size < 3
+                    || record.bytes.len() != record.size as usize * 2
+                {
+                    return false;
+                }
+                if !x86_simd_vector::candidate_hex(record.bytes.as_bytes()) {
+                    return false;
+                }
+                let mut bytes = [0; 15];
+                let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
+                    return false;
+                };
+                if length != record.size as usize || length > bytes.len() {
+                    return false;
+                }
+                let instruction =
+                    Decoder::with_ip(64, &bytes[..length], record.address, DecoderOptions::NONE)
+                        .decode();
+                if instruction.is_invalid() || instruction.len() != length {
+                    return false;
+                }
+                if graph.format == "pe"
+                    && vex_extract_candidate(record)
+                    && x86_simd::lift_vex_extract(&instruction).is_some()
+                {
+                    return false;
+                }
+                x86_simd_vector::lift(&instruction).is_some()
             })
 }
 

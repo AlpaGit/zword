@@ -1095,7 +1095,8 @@ pub(crate) fn native(
     let keeps_stack_check_x12 = profile::keeps_darwin_stack_check_x12(profile.id);
     // The places that need a floating-point value the text would not show:
     // the builder observes the value there, so that it can be rendered.
-    let renders_xmm_values = profile.renders_xmm_values();
+    let pe_format = side.as_ref().is_none_or(|side| side.format == "pe");
+    let renders_xmm_values = profile.renders_xmm_values() && pe_format;
     let float_sites = |ir: &FunctionIr| {
         if renders_xmm_values {
             super::xmm_results::sites(ir)
@@ -1229,7 +1230,7 @@ pub(crate) fn native(
             }
             // A floating-point result the text will not show makes the
             // function partial, with the instruction that left it.
-            if profile.reports_unrendered_xmm_results() {
+            if profile.reports_unrendered_xmm_results() && pe_format {
                 super::xmm_results::report(&ir, &mut function);
             }
             // Simplification spends what construction left of the

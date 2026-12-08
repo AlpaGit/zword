@@ -238,7 +238,10 @@ fn source_digest_before_callee_types(profile: super::profile::ProfileId) -> &'st
 /// them.
 fn source_digest_before_structure(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_resources(profile);
-    if super::profile::base_profile_id(profile) != super::profile::PE_RESOURCE_CALLS_PROFILE {
+    if !matches!(
+        super::profile::base_profile_id(profile),
+        super::profile::PE_RESOURCE_CALLS_PROFILE | super::profile::X86_SIMD_PROFILE
+    ) {
         return digest;
     }
     // Row 82 also asks for the image's resources (`resource_calls`).
