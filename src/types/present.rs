@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Read-time application of types to `decompile` answers.
 //!
 //! Stored pseudocode is never rewritten. When the binary's annotation set
@@ -267,6 +268,7 @@ fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Op
             "uint16_t" => 2,
             "uint32_t" => 4,
             "uint64_t" | "pointer" => 8,
+            "uint128_t" => 16,
             _ => continue,
         };
         if !name.starts_with("field_") {
@@ -327,6 +329,7 @@ fn named_widths<'l>(
             Some(("uint16_t", names)) => (2, names.split(", ").collect()),
             Some(("uint32_t", names)) => (4, names.split(", ").collect()),
             Some(("uint64_t", names)) => (8, names.split(", ").collect()),
+            Some(("uint128_t", names)) => (16, names.split(", ").collect()),
             _ => match declaration.rsplit_once(" *") {
                 Some((_, name)) if !name.contains([' ', ',', '*']) => (pointer_size, vec![name]),
                 _ => continue,

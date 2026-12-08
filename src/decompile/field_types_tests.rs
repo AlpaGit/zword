@@ -1,3 +1,4 @@
+// Added in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The field-types layer (`PassSet::FIELD_TYPES`, profile bit 37): each
 //! case is a PE32+ x86-64 function given by its instruction bytes, decoded
 //! and lifted through the whole pipeline, printed under the dispatcher
@@ -483,4 +484,123 @@ fn a_derived_pointer_is_not_poisoned_by_a_cast_heavy_base() {
     assert!(after.contains("(uint64_t *)v1"), "{after}");
     assert!(after.contains("*v2"), "{after}");
     assert!(!after.contains("*(uint64_t*)"), "{after}");
+}
+
+#[test]
+fn a_single_offset_struct_pointer_ignores_dead_home_store() {
+    // PE x86-64: mov [rsp+0x10], rdx (unread Win64 home save);
+    // mov eax, [rdx+0x28]; ret.
+    let code: &[u8] = &[
+        0x48, 0x89, 0x54, 0x24, 0x10, // mov [rsp+0x10], rdx
+        0x8b, 0x42, 0x28, // mov eax, [rdx+0x28]
+        0xc3, // ret
+    ];
+    let (before, after) = texts(&[(ENTRY, code, &[])]);
+    assert!(!before.contains("struct s_"), "{before}");
+    assert!(after.contains("struct s_140001000_1 {"), "{after}");
+    has(&after, "uint8_t pad_0[0x28];");
+    has(&after, "uint32_t field_28;");
+    assert!(after.contains("struct s_140001000_1 *rdx"), "{after}");
+    assert!(after.contains("return rdx->field_28;"), "{after}");
+}
+
+#[test]
+fn call_arg_constant_steps_become_field_addresses_or_keep_offset() {
+    // PE x86-64: sub rsp, 0x28; mov eax, [rcx+0x10]; mov [rcx+0x14], eax;
+    // mov [rcx+0x18], eax; lea rdx, [rcx+0x10] (field_10);
+    // lea r8, [rcx+0x40] (non-field); call 0x140002000; add rsp, 0x28; ret.
+    let code: &[u8] = &[
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28
+        0x8b, 0x41, 0x10, // mov eax, [rcx+0x10]
+        0x89, 0x41, 0x14, // mov [rcx+0x14], eax
+        0x89, 0x41, 0x18, // mov [rcx+0x18], eax
+        0x48, 0x8d, 0x51, 0x10, // lea rdx, [rcx+0x10]
+        0x4c, 0x8d, 0x41, 0x40, // lea r8, [rcx+0x40]
+        0xe8, 0xe6, 0x0f, 0x00, 0x00, // call 0x140002000
+        0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
+        0xc3, // ret
+    ];
+    let graph = graph_with("pe", &[(ENTRY, code, &[])], &[0x1_4000_2000]);
+    let before = text(&graph, profile::before_field_types());
+    let after = text(&graph, profile::current());
+    assert!(!before.contains("struct s_"), "{before}");
+    assert!(after.contains("struct s_140001000_1 *rcx"), "{after}");
+    assert!(after.contains("&rcx->field_10"), "{after}");
+    assert!(after.contains("(uint64_t)rcx + 0x40"), "{after}");
+    assert!(!after.contains("*(uint"), "{after}");
+}
+
+#[test]
+fn nested_pointer_fields_and_typed_scalar_pointer_fields() {
+    // PE x86-64: mov rax, [rcx+0x10]; mov r8d, [rax+0x20];
+    // mov r9, [rcx+0x18]; add r8d, [r9]; mov eax, r8d; ret.
+    let code: &[u8] = &[
+        0x48, 0x8b, 0x41, 0x10, // mov rax, [rcx+0x10]
+        0x44, 0x8b, 0x40, 0x20, // mov r8d, [rax+0x20]
+        0x4c, 0x8b, 0x49, 0x18, // mov r9, [rcx+0x18]
+        0x45, 0x03, 0x01, // add r8d, [r9]
+        0x44, 0x89, 0xc0, // mov eax, r8d
+        0xc3, // ret
+    ];
+    let (before, after) = texts(&[(ENTRY, code, &[])]);
+    assert!(before.contains("*(uint32_t*)"), "{before}");
+    assert!(after.contains("struct s_140001000_2 *field_10;"), "{after}");
+    assert!(after.contains("uint32_t *field_18;"), "{after}");
+    assert!(after.contains("rcx->field_10->field_20"), "{after}");
+    assert!(after.contains("*rcx->field_18"), "{after}");
+    assert!(!after.contains("*(uint"), "{after}");
+}
+
+#[test]
+fn aligned_uint128_struct_field_and_frame_local() {
+    // PE x86-64: sub rsp, 0x28; movups xmm0, [rcx]; movups [rsp+0x10], xmm0;
+    // mov rax, [rcx+0x10]; mov [rdx+0x10], rax; movups xmm1, [rsp+0x10];
+    // movups [rdx], xmm1; add rsp, 0x28; ret.
+    let code: &[u8] = &[
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28
+        0x0f, 0x10, 0x01, // movups xmm0, [rcx]
+        0x0f, 0x11, 0x44, 0x24, 0x10, // movups [rsp+0x10], xmm0
+        0x48, 0x8b, 0x41, 0x10, // mov rax, [rcx+0x10]
+        0x48, 0x89, 0x42, 0x10, // mov [rdx+0x10], rax
+        0x0f, 0x10, 0x4c, 0x24, 0x10, // movups xmm1, [rsp+0x10]
+        0x0f, 0x11, 0x0a, // movups [rdx], xmm1
+        0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
+        0xc3, // ret
+    ];
+    let (before, after) = texts(&[(ENTRY, code, &[])]);
+    assert!(before.contains("*(uint128_t*)"), "{before}");
+    has(&after, "uint128_t field_0;");
+    has(&after, "uint64_t field_10;");
+    has(&after, "uint128_t local_18;");
+    assert!(after.contains("local_18 = rcx->field_0;"), "{after}");
+    assert!(after.contains("rdx->field_0 = local_18;"), "{after}");
+    assert!(!after.contains("*(uint"), "{after}");
+}
+
+#[test]
+fn an_escaped_frame_aggregate_recovers_a_stack_struct() {
+    // PE x86-64: sub rsp, 0x38; mov [rsp+0x20], rcx; mov [rsp+0x28], edx;
+    // lea rcx, [rsp+0x20]; call 0x140002000; mov eax, [rsp+0x28];
+    // add rsp, 0x38; ret.
+    let code: &[u8] = &[
+        0x48, 0x83, 0xec, 0x38, // sub rsp, 0x38
+        0x48, 0x89, 0x4c, 0x24, 0x20, // mov [rsp+0x20], rcx
+        0x89, 0x54, 0x24, 0x28, // mov [rsp+0x28], edx
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // lea rcx, [rsp+0x20]
+        0xe8, 0xe9, 0x0f, 0x00, 0x00, // call 0x140002000
+        0x8b, 0x44, 0x24, 0x28, // mov eax, [rsp+0x28]
+        0x48, 0x83, 0xc4, 0x38, // add rsp, 0x38
+        0xc3, // ret
+    ];
+    let graph = graph_with("pe", &[(ENTRY, code, &[])], &[0x1_4000_2000]);
+    let before = text(&graph, profile::before_field_types());
+    let after = text(&graph, profile::current());
+    assert!(before.contains("*(uint64_t*)(rsp - 0x18)"), "{before}");
+    assert!(after.contains("struct s_140001000_1 {"), "{after}");
+    has(&after, "struct s_140001000_1 local_18;");
+    assert!(after.contains("local_18.field_0 = rcx;"), "{after}");
+    assert!(after.contains("local_18.field_8 = rdx;"), "{after}");
+    assert!(after.contains("sub_140002000(&local_18)"), "{after}");
+    assert!(after.contains("return local_18.field_8;"), "{after}");
+    assert!(!after.contains("*(uint"), "{after}");
 }

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The propagated-types layer (semantic profiles with
 //! `PassSet::PROPAGATED_TYPES`, the twin at id offset 0x80000000 applied
 //! last; docs/pseudocode-semantics.md "Propagated types"): the analysis

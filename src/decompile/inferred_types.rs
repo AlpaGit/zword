@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Types inferred from use (semantic profiles with
 //! `PassSet::INFERRED_TYPES`, the twin at id offset 0x2000000 over the
 //! readable-text layer; docs/pseudocode-semantics.md "Inferred types").
@@ -42,7 +43,7 @@
 //! metadata lists each with its evidence (`inferred_from_use`). A variable
 //! that a library type already types keeps its type.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::calls::CallTable;
 use super::emit::{self, Node, Tree, VarIx};
@@ -149,6 +150,22 @@ pub struct StructArrayRef {
     pub field: bool,
 }
 
+/// A recovered local structure in the function's frame (field-types layer,
+/// `struct s_<entry>_<n> local_<hex>;`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackStruct {
+    /// Negative byte offset from the entry stack pointer.
+    pub offset: i64,
+    /// Index of the structure definition in `Inferred::structs`.
+    pub structure: usize,
+}
+
+impl StackStruct {
+    pub fn name(&self) -> String {
+        format!("local_{:x}", self.offset.unsigned_abs())
+    }
+}
+
 /// Layer switches and callbacks for [`infer`].
 pub struct InferOptions<'a> {
     pub pointers: bool,
@@ -206,6 +223,13 @@ pub struct Inferred {
     /// RHS (`idx << k` or `idx * S`) prints unscaled (`idx`) because every
     /// printed use indexes one [`GlobalStructArray`].
     pub unscaled_vars: HashMap<ValueId, ValueId>,
+    /// The field-types layer: local stack structures whose addresses escape.
+    pub stack_structs: Vec<StackStruct>,
+    /// The field-types layer: frame address values printed as `&local_<hex>`.
+    pub stack_struct_addrs: HashMap<ValueId, usize>,
+    /// The field-types layer: frame address values accessing a field of a
+    /// local stack structure (`(stack_struct_index, relative_byte_offset)`).
+    pub stack_struct_fields: HashMap<ValueId, (usize, u64)>,
     /// The propagated-types layer: the declared types of named slots and
     /// globals that hold only strings or values of one library type, by
     /// slot.
@@ -322,6 +346,29 @@ impl Inferred {
     /// The unscaled index expression of a single-def scaled index variable.
     pub fn unscaled_var(&self, id: ValueId) -> Option<ValueId> {
         self.unscaled_vars.get(&id).copied()
+    }
+
+    /// The local stack structure field accessed at `address` with `bits`.
+    pub fn stack_struct_field(
+        &self,
+        address: ValueId,
+        bits: u16,
+    ) -> Option<(usize, StackStruct, StructField)> {
+        let &(ss_idx, rel) = self.stack_struct_fields.get(&address)?;
+        let ss = *self.stack_structs.get(ss_idx)?;
+        let structure = self.structs.get(ss.structure)?;
+        let field = structure
+            .fields
+            .iter()
+            .copied()
+            .find(|f| f.offset == rel && f.bits == bits)?;
+        Some((ss_idx, ss, field))
+    }
+
+    /// The local stack structure whose address `id` computes (`&local_<hex>`).
+    pub fn stack_struct_addr(&self, id: ValueId) -> Option<(usize, StackStruct)> {
+        let &ss_idx = self.stack_struct_addrs.get(&id)?;
+        Some((ss_idx, *self.stack_structs.get(ss_idx)?))
     }
 }
 
@@ -533,11 +580,14 @@ pub fn infer(
         nodes.clear();
         refined.clear();
     }
+    let sp = (0..function.vars.len())
+        .filter_map(|index| VarId::try_from(index).ok())
+        .find(|&var| matches!(function.var_name(var).as_str(), "rsp" | "sp" | "esp"));
     // Pointers to structures (struct-types layer), before the pointer rule,
     // which then skips them. `structs` is the function's entry address,
     // which names them.
     if let Some(entry) = structs {
-        let typed = pass.structs(&nodes, &refined, entry, &mut inferred);
+        let typed = pass.structs(&nodes, &refined, entry, sp, &mut inferred);
         for &(owner, decl) in &typed {
             match owner {
                 Owner::Var(var) => vars[var as usize] = Some(decl),
@@ -561,11 +611,12 @@ pub fn infer(
         }
     }
     inferred.vars = vars;
+    if fields && let Some(entry) = structs {
+        pass.nested_field_structs(entry, &typed, &mut inferred);
+        pass.typed_pointer_fields(&typed, &mut inferred);
+    }
     if pointers {
-        let sp = (0..function.vars.len())
-            .filter_map(|index| VarId::try_from(index).ok())
-            .find(|&var| matches!(function.var_name(var).as_str(), "rsp" | "sp" | "esp"));
-        pass.named_memory(calls, sp, frame.as_ref(), exact, &mut inferred);
+        pass.named_memory(calls, sp, frame.as_ref(), exact, structs, &mut inferred);
     }
     // The propagated-types layer, over what the rules above decided.
     if let Some(inputs) = propagate {
@@ -1528,6 +1579,10 @@ impl Pass<'_> {
         // Steps printed in place: the step, its pointer, the node, how far.
         let mut inline: Vec<(ValueId, ValueId, usize, Stepped, Vec<u16>)> = Vec::new();
         let mut loads: Vec<(ValueId, usize)> = Vec::new();
+        // Loads and stores of 64-bit non-pointee struct fields that may become
+        // `uintN_t *field_<off>` under the field-types layer.
+        let mut field_loads: Vec<(ValueId, usize, usize, u64)> = Vec::new();
+        let mut field_stores: Vec<(ValueId, usize, usize, u64)> = Vec::new();
         // Unsigned comparisons between two candidate nodes (field-types layer):
         // 0 casts when both sides land in the same typed pointer group.
         let mut peer_cmps: Vec<(usize, usize)> = Vec::new();
@@ -1572,8 +1627,23 @@ impl Pass<'_> {
                         Op::Load { addr, .. } if function.value(member).bits == 64 => {
                             // Under the field-types layer, a load of a struct
                             // field declared as an integer needs a pointer cast
-                            // (unless typed as a pointer field itself).
+                            // unless the field itself becomes a typed pointer.
                             if self.fields && inferred.fields.contains_key(addr) {
+                                if let Some(&(_, sidx, off)) = inferred.fields.get(addr)
+                                    && inferred
+                                        .structs
+                                        .get(sidx)
+                                        .and_then(|s| {
+                                            s.fields
+                                                .iter()
+                                                .find(|f| f.offset == off && f.bits == 64)
+                                        })
+                                        .is_some_and(|f| {
+                                            f.pointee.is_none() && f.typed_pointee.is_none()
+                                        })
+                                {
+                                    field_loads.push((member, index, sidx, off));
+                                }
                                 ev.casts += 1;
                             } else {
                                 loads.push((member, index));
@@ -1720,6 +1790,24 @@ impl Pass<'_> {
                             }
                             inline.push((reader, member, index, stepped, widths));
                         }
+                        Op::Store { addr, v, .. }
+                            if self.fields && *v == member && *addr != member =>
+                        {
+                            if let Some(&(_, sidx, off)) = inferred.fields.get(addr)
+                                && inferred
+                                    .structs
+                                    .get(sidx)
+                                    .and_then(|s| {
+                                        s.fields.iter().find(|f| f.offset == off && f.bits == 64)
+                                    })
+                                    .is_some_and(|f| {
+                                        f.pointee.is_none() && f.typed_pointee.is_none()
+                                    })
+                            {
+                                field_stores.push((reader, index, sidx, off));
+                            }
+                            ev.casts += 1;
+                        }
                         _ => ev.casts += 1,
                     }
                 }
@@ -1748,6 +1836,92 @@ impl Pass<'_> {
                 groups.entry(ra).or_default().casts += 1;
             }
         }
+        // The field-types layer: when every load and store of a 64-bit struct
+        // field belongs to one pointer group (or standalone node), declaring
+        // the field `uintN_t *` saves those casts.
+        let mut field_pointees: Vec<(usize, u64, usize, Option<usize>)> = Vec::new();
+        let mut node_field_credits: Vec<usize> = vec![0; nodes.len()];
+        if self.fields && !field_loads.is_empty() {
+            let mut candidate_fields: Vec<(usize, u64)> = field_loads
+                .iter()
+                .map(|&(_, _, sidx, off)| (sidx, off))
+                .collect();
+            candidate_fields.sort_unstable();
+            candidate_fields.dedup();
+            let candidate_set: HashSet<(usize, u64)> = candidate_fields.iter().copied().collect();
+            let mut accesses_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::new();
+            for (ix, value) in function.values.iter().enumerate() {
+                let id = ix as ValueId;
+                let (addr, bits) = match value.op {
+                    Op::Load { addr, .. } => (addr, value.bits),
+                    Op::Store { addr, v, .. } => (addr, function.value(v).bits),
+                    _ => continue,
+                };
+                if bits != 64 {
+                    continue;
+                }
+                if let Some(&(_, sidx, off)) = inferred.fields.get(&addr)
+                    && candidate_set.contains(&(sidx, off))
+                {
+                    accesses_by_field.entry((sidx, off)).or_default().push(id);
+                }
+            }
+            for (sidx, off) in candidate_fields {
+                let Some(field_accesses) = accesses_by_field.get(&(sidx, off)) else {
+                    continue;
+                };
+                let mut target_root: Option<usize> = None;
+                let mut single_node: Option<Option<usize>> = None;
+                let mut ok = true;
+                let mut load_count = 0usize;
+                for &access_id in field_accesses {
+                    let node = match function.value(access_id).op {
+                        Op::Load { .. } => {
+                            load_count += 1;
+                            node_of.get(&access_id).copied()
+                        }
+                        Op::Store { v, .. } if self.constant(v) == Some(0) => continue,
+                        Op::Store { v, .. } => node_of.get(&v).copied(),
+                        _ => None,
+                    };
+                    let Some(node) = node else {
+                        ok = false;
+                        break;
+                    };
+                    let root = find(&mut parent, node);
+                    if target_root.is_some_and(|known| known != root) {
+                        ok = false;
+                        break;
+                    }
+                    target_root = Some(root);
+                    single_node = match single_node {
+                        None => Some(Some(node)),
+                        Some(Some(known)) if known == node => Some(Some(node)),
+                        _ => Some(None),
+                    };
+                }
+                if ok
+                    && load_count > 0
+                    && let Some(root) = target_root
+                {
+                    let credit = field_loads
+                        .iter()
+                        .filter(|&&(_, _, s, o)| s == sidx && o == off)
+                        .count()
+                        + field_stores
+                            .iter()
+                            .filter(|&&(_, _, s, o)| s == sidx && o == off)
+                            .count();
+                    let group = groups.entry(root).or_default();
+                    group.casts = group.casts.saturating_sub(credit);
+                    let only_node = single_node.flatten();
+                    if let Some(node) = only_node {
+                        node_field_credits[node] += credit;
+                    }
+                    field_pointees.push((sidx, off, root, only_node));
+                }
+            }
+        }
         let mut group_links: HashMap<usize, Vec<Stepped>> = HashMap::new();
         for &(a, _, stepped) in &links {
             let root = find(&mut parent, a);
@@ -1763,48 +1937,50 @@ impl Pass<'_> {
                         .is_some_and(|(_, bytes)| bytes == u64::from(width / 8))
             }
         };
-        let best_width = |group: &Evidence, link_steps: &[Stepped], extra_casts: usize| {
-            if group.refused {
-                return None;
-            }
-            let mut best: Option<(i64, u16)> = None;
-            for width in [8u16, 16, 32, 64] {
-                if link_steps.iter().any(|&step| !whole(step, width)) {
-                    continue;
+        let best_width =
+            |group: &Evidence, link_steps: &[Stepped], extra_casts: usize, saved_casts: usize| {
+                if group.refused {
+                    return None;
                 }
-                // At the pointer itself an access of another width keeps
-                // its cast (`*(uint64_t*)p`).
-                let mut saved: i64 = 0;
-                for &(access, _) in &group.accesses {
-                    if access == width {
-                        saved += 1;
+                let mut best: Option<(i64, u16)> = None;
+                for width in [8u16, 16, 32, 64] {
+                    if link_steps.iter().any(|&step| !whole(step, width)) {
+                        continue;
+                    }
+                    // At the pointer itself an access of another width keeps
+                    // its cast (`*(uint64_t*)p`).
+                    let mut saved: i64 = 0;
+                    for &(access, _) in &group.accesses {
+                        if access == width {
+                            saved += 1;
+                        }
+                    }
+                    // A step of whole elements prints in elements (`p + k`,
+                    // with its bytes in a comment); an access of the width there
+                    // saves its cast (`p[k]`), one of another width keeps it
+                    // (`*(uint64_t*)(p + 2 /* 0x10 */)`). Any other step is the
+                    // byte arithmetic of the integer the pointer converts to,
+                    // which costs a cast at each access
+                    // (`*(uint64_t*)((uint64_t)p + 3)`).
+                    for (stepped, widths) in &group.steps {
+                        if whole(*stepped, width) {
+                            saved +=
+                                widths.iter().filter(|&&access| access == width).count() as i64;
+                        } else {
+                            saved -= (widths.len() as i64).max(1);
+                        }
+                    }
+                    saved -= (group.casts + extra_casts).saturating_sub(saved_casts) as i64;
+                    if saved > 0 && best.is_none_or(|(most, _)| saved > most) {
+                        best = Some((saved, width));
                     }
                 }
-                // A step of whole elements prints in elements (`p + k`,
-                // with its bytes in a comment); an access of the width there
-                // saves its cast (`p[k]`), one of another width keeps it
-                // (`*(uint64_t*)(p + 2 /* 0x10 */)`). Any other step is the
-                // byte arithmetic of the integer the pointer converts to,
-                // which costs a cast at each access
-                // (`*(uint64_t*)((uint64_t)p + 3)`).
-                for (stepped, widths) in &group.steps {
-                    if whole(*stepped, width) {
-                        saved += widths.iter().filter(|&&access| access == width).count() as i64;
-                    } else {
-                        saved -= (widths.len() as i64).max(1);
-                    }
-                }
-                saved -= (group.casts + extra_casts) as i64;
-                if saved > 0 && best.is_none_or(|(most, _)| saved > most) {
-                    best = Some((saved, width));
-                }
-            }
-            best.map(|(_, width)| width)
-        };
+                best.map(|(_, width)| width)
+            };
         let mut width_of: HashMap<usize, u16> = HashMap::new();
         for (&root, group) in &groups {
             let link_steps = group_links.get(&root).map_or(&[][..], Vec::as_slice);
-            if let Some(width) = best_width(group, link_steps, 0) {
+            if let Some(width) = best_width(group, link_steps, 0, 0) {
                 width_of.insert(root, width);
             }
         }
@@ -1816,17 +1992,24 @@ impl Pass<'_> {
         // derived pointer (`v4 = v3 + 8`) still saves its own dereferences.
         if self.fields {
             let mut self_steps: Vec<Stepped> = Vec::new();
+            let mut seen_edges: Vec<(usize, usize)> = Vec::new();
             for index in 0..nodes.len() {
                 if width_by_node[index].is_some() || evidence[index].refused {
                     continue;
                 }
                 self_steps.clear();
+                seen_edges.clear();
                 let mut extra_casts = 0usize;
                 for &(from, to, stepped) in &links {
                     if from == index && to == index {
                         self_steps.push(stepped);
                     } else if from == index || to == index {
-                        extra_casts += 1;
+                        // A phi edge is recorded from both the assignment and
+                        // the read side; count each external edge once.
+                        if !seen_edges.contains(&(from, to)) {
+                            seen_edges.push((from, to));
+                            extra_casts += 1;
+                        }
                     }
                 }
                 for &(a, b) in &peer_cmps {
@@ -1834,9 +2017,29 @@ impl Pass<'_> {
                         extra_casts += 1;
                     }
                 }
-                if let Some(width) = best_width(&evidence[index], &self_steps, extra_casts) {
+                if let Some(width) = best_width(
+                    &evidence[index],
+                    &self_steps,
+                    extra_casts,
+                    node_field_credits[index],
+                ) {
                     width_by_node[index] = Some(width);
                 }
+            }
+        }
+        for (sidx, off, root, only_node) in field_pointees {
+            let width = width_of
+                .get(&root)
+                .copied()
+                .or_else(|| only_node.and_then(|node| width_by_node[node]));
+            if let Some(width) = width
+                && let Some(structure) = inferred.structs.get_mut(sidx)
+                && let Some(field) = structure
+                    .fields
+                    .iter_mut()
+                    .find(|f| f.offset == off && f.bits == 64)
+            {
+                field.typed_pointee = Some(width);
             }
         }
         let step = |stepped: Stepped, width: u16| match stepped {
@@ -2031,11 +2234,16 @@ impl Pass<'_> {
         sp: Option<VarId>,
         frame: Option<&FrameInputs<'_>>,
         exact: bool,
+        structs: Option<u64>,
         inferred: &mut Inferred,
     ) {
         let function = self.function;
         // (place, width, address value) of each access.
         let mut accesses: Vec<(Place, u16, ValueId)> = Vec::new();
+        // Frame accesses with their access ValueId (for stack struct recovery).
+        let mut frame_records: Vec<(i64, u16, ValueId, ValueId)> = Vec::new();
+        // Frame offsets loaded at 128 bits (for read-and-written uint128_t locals).
+        let mut loaded_128: HashSet<i64> = HashSet::new();
         let mut taken: Vec<(i64, u16, ValueId)> = Vec::new();
         // Frame addresses passed to calls: the offset and the value.
         let mut escapes: Vec<(i64, ValueId)> = Vec::new();
@@ -2084,10 +2292,18 @@ impl Pass<'_> {
                     match user {
                         User::Value(reader) => {
                             if let Some(bits) = self.access_width(reader, id) {
+                                if bits == 128
+                                    && matches!(function.value(reader).op, Op::Load { .. })
+                                {
+                                    loaded_128.insert(offset);
+                                }
+                                frame_records.push((offset, bits, id, reader));
                                 if matches!(bits, 8 | 16 | 32 | 64) {
                                     accesses.push((Place::Frame(offset), bits, id));
                                 } else {
-                                    // A vector access: the slot stays memory.
+                                    // A vector access: the slot stays memory
+                                    // unless admitted as a read-and-written
+                                    // uint128_t local under the field-types layer.
                                     accesses.push((Place::Frame(offset), bits, id));
                                 }
                                 continue;
@@ -2133,6 +2349,8 @@ impl Pass<'_> {
         }
         if !frame_ok {
             accesses.retain(|(place, ..)| matches!(place, Place::Global(_)));
+            frame_records.clear();
+            loaded_128.clear();
             escapes.clear();
         }
         // A frame address passed to a call, stored or kept in a variable is
@@ -2157,6 +2375,7 @@ impl Pass<'_> {
                     Place::Global(_) => None,
                 })
                 .collect();
+            let mut struct_regions: Vec<(i64, i64)> = Vec::new();
             for &(offset, address) in &escapes {
                 let typed = frame
                     .and_then(|frame| (frame.typed_slot)(offset))
@@ -2188,7 +2407,132 @@ impl Pass<'_> {
                     [bits] if !elsewhere && offset + i64::from(bits / 8) == end => {
                         taken.push((offset, bits, address));
                     }
-                    _ => refused.push((i128::from(offset), i128::from(end.max(offset + 1)))),
+                    _ => {
+                        refused.push((i128::from(offset), i128::from(end.max(offset + 1))));
+                        if self.fields
+                            && typed.is_none()
+                            && offset < 0
+                            && end > offset
+                            && end - offset <= structs::MAX_OFFSET
+                        {
+                            struct_regions.push((offset, end));
+                        }
+                    }
+                }
+            }
+            // The field-types layer: recover an escaped frame region as a
+            // local structure (`struct s_<entry>_<n> local_<hex>;`) when every
+            // access intersecting it lays out cleanly as aligned scalar fields.
+            if self.fields
+                && let Some(entry) = structs
+                && !struct_regions.is_empty()
+            {
+                struct_regions.sort_unstable();
+                struct_regions.dedup();
+                for (cand_offset, end) in struct_regions {
+                    if inferred.structs.len() >= structs::MAX_STRUCTS {
+                        break;
+                    }
+                    let size = (end - cand_offset) as u64;
+                    let escapes_inline = escapes
+                        .iter()
+                        .filter(|&&(eo, _)| eo == cand_offset)
+                        .all(|&(_, eid)| self.tree.var(eid).is_none());
+                    if !escapes_inline {
+                        continue;
+                    }
+                    let hits_buffer = frame.is_some_and(|f| {
+                        f.buffers.iter().any(|&(boff, bsize)| {
+                            let bend = boff.saturating_add(bsize as i64);
+                            cand_offset < bend && boff < end
+                        })
+                    });
+                    let hits_taken = taken.iter().any(|&(toff, tbits, _)| {
+                        let tend = toff + i64::from(tbits / 8);
+                        cand_offset < tend && toff < end
+                    });
+                    if hits_buffer || hits_taken {
+                        continue;
+                    }
+                    let mut layout: BTreeMap<u64, u16> = BTreeMap::new();
+                    let mut region_records: Vec<(i64, ValueId, ValueId)> = Vec::new();
+                    let mut ok = true;
+                    for &(at, bits, addr_id, access_id) in &frame_records {
+                        let bytes = i64::from(bits / 8);
+                        let last = at + bytes;
+                        if at >= end || last <= cand_offset {
+                            continue;
+                        }
+                        let val_class = match function.value(access_id).op {
+                            Op::Load { .. } => function.value(access_id).class,
+                            Op::Store { v, .. } => function.value(v).class,
+                            _ => Class::Flags,
+                        };
+                        if at < cand_offset
+                            || last > end
+                            || !matches!(bits, 8 | 16 | 32 | 64)
+                            || val_class != Class::Int
+                        {
+                            ok = false;
+                            break;
+                        }
+                        let rel = (at - cand_offset) as u64;
+                        let ubytes = u64::from(bits / 8);
+                        if !rel.is_multiple_of(ubytes)
+                            || layout.insert(rel, bits).is_some_and(|known| known != bits)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        region_records.push((at, addr_id, access_id));
+                    }
+                    if !ok || layout.len() < 2 || layout.len() > structs::MAX_FIELDS {
+                        continue;
+                    }
+                    let mut fields = Vec::with_capacity(layout.len());
+                    let mut field_end = 0u64;
+                    let mut max_align = 1u64;
+                    for (&rel, &bits) in &layout {
+                        if rel < field_end {
+                            ok = false;
+                            break;
+                        }
+                        let ubytes = u64::from(bits / 8);
+                        field_end = rel + ubytes;
+                        max_align = max_align.max(ubytes);
+                        fields.push(StructField {
+                            offset: rel,
+                            bits,
+                            pointee: None,
+                            typed_pointee: None,
+                        });
+                    }
+                    if !ok || field_end > size || !size.is_multiple_of(max_align) {
+                        continue;
+                    }
+                    let sidx = inferred.structs.len();
+                    inferred.structs.push(StructDef {
+                        name: format!("s_{entry:x}_{}", sidx + 1),
+                        fields,
+                        accesses: region_records.len(),
+                        size: Some(size),
+                    });
+                    let ss_idx = inferred.stack_structs.len();
+                    inferred.stack_structs.push(StackStruct {
+                        offset: cand_offset,
+                        structure: sidx,
+                    });
+                    for &(eo, eid) in &escapes {
+                        if eo == cand_offset {
+                            inferred.stack_struct_addrs.insert(eid, ss_idx);
+                        }
+                    }
+                    for (at, addr_id, access_id) in region_records {
+                        inferred
+                            .stack_struct_fields
+                            .insert(addr_id, (ss_idx, (at - cand_offset) as u64));
+                        inferred.pointer_loads.remove(&access_id);
+                    }
                 }
             }
             inferred.escapes_assumed = true;
@@ -2305,8 +2649,13 @@ impl Pass<'_> {
                 Place::Frame(_) => bytes.1 <= 0,
                 Place::Global(_) => true,
             };
+            let width_ok = matches!(candidate.bits, 8 | 16 | 32 | 64)
+                || (self.fields
+                    && candidate.bits == 128
+                    && !candidate.taken
+                    && matches!(candidate.place, Place::Frame(offset) if loaded_128.contains(&offset)));
             below
-                && matches!(candidate.bits, 8 | 16 | 32 | 64)
+                && width_ok
                 && !refused.iter().any(|&other| overlaps(bytes, other))
                 && !all.iter().any(|other| {
                     other.place != candidate.place

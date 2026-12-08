@@ -437,6 +437,8 @@ struct Printer<'a> {
     arrays_used: Vec<bool>,
     /// Which global struct arrays the text printed (field-types).
     struct_arrays_used: Vec<bool>,
+    /// Which local stack structures the text printed (field-types).
+    stack_structs_used: Vec<bool>,
     /// The field-types layer (`PassSet::FIELD_TYPES`).
     field_types: bool,
     /// The array-types layer: a library field is read only through a
@@ -1176,6 +1178,18 @@ impl Printer<'_> {
     fn give(&mut self, line: &mut Line, id: ValueId, dest: Dest, min: u8, operation: bool) {
         // The inferred-types layer: a destination of M bits reads the low
         // M bits of what it is given.
+        // The field-types layer: an operation printing a pointer field load
+        // into an integer destination converts to `uint64_t`.
+        if operation
+            && self.field_types
+            && matches!(dest, Dest::Unsigned(64) | Dest::Other)
+            && (self.pointer_field_load(id).is_some()
+                || self.typed_pointer_field_load(id).is_some())
+        {
+            self.cast(line, id, "uint64_t");
+            self.operation(line, id, UNARY);
+            return;
+        }
         if let Dest::Unsigned(bits) = dest
             && self.inferred()
             && self.bits(id) >= bits
@@ -1216,7 +1230,12 @@ impl Printer<'_> {
                         .struct_array_addr(id)
                         .is_some_and(|(entry, array, _)| {
                             !entry.field && array.structure == usize::from(index)
-                        }))
+                        })
+                    || (self.field_types
+                        && self
+                            .decls
+                            .stack_struct_addr(id)
+                            .is_some_and(|(_, ss)| ss.structure == usize::from(index))))
             {
                 self.operation(line, id, min);
                 return;
@@ -1270,17 +1289,21 @@ impl Printer<'_> {
                     .is_some_and(|(base, index, field)| {
                         self.struct_pointer(base) == Some(index as u16)
                             && field.pointee.is_none()
+                            && field.typed_pointee.is_none()
                             && field.bits == bits
                     })
                     || self
                         .decls
                         .struct_array_addr(id)
                         .is_some_and(|(_, _, field)| {
-                            field.is_some_and(|f| f.pointee.is_none() && f.bits == bits)
+                            field.is_some_and(|f| {
+                                f.pointee.is_none() && f.typed_pointee.is_none() && f.bits == bits
+                            })
                         });
             let pointer = if operation {
                 if self.field_types {
                     self.decls.pointer_loads.get(&id) == Some(&bits)
+                        || self.typed_pointer_field_load(id) == Some(bits)
                         || self
                             .decls
                             .step(id)
@@ -1887,6 +1910,16 @@ impl Printer<'_> {
             }
             return;
         }
+        // The field-types layer: the address of a recovered stack structure
+        // (`&local_20`).
+        if self.field_types
+            && let Some((ss_idx, ss)) = self.decls.stack_struct_addr(id)
+        {
+            let name = format!("&{}", ss.name());
+            self.token(line, &name, TokenKind::Local, value.origin, value.basis);
+            self.stack_structs_used[ss_idx] = true;
+            return;
+        }
         // The address of a named frame slot passed to a call.
         if self.inferred()
             && let Some((index, named)) = self.decls.taken_slot(id)
@@ -2313,6 +2346,26 @@ impl Printer<'_> {
                 value.origin,
                 Basis::Assumed,
             );
+            return;
+        }
+        // The field-types layer: a field of a recovered stack structure
+        // (`local_20.field_8`).
+        if self.field_types
+            && !self.decls.pointer_loads.contains_key(&id)
+            && let Some((ss_idx, ss, field)) = self.decls.stack_struct_field(address, bits)
+        {
+            let name = ss.name();
+            self.cite(line, address);
+            self.token(line, &name, TokenKind::Local, value.origin, value.basis);
+            self.token(line, ".", TokenKind::Operator, value.origin, value.basis);
+            self.token(
+                line,
+                &field.name(),
+                TokenKind::Field,
+                value.origin,
+                Basis::Assumed,
+            );
+            self.stack_structs_used[ss_idx] = true;
             return;
         }
         // An element of a global struct array (field-types layer).
@@ -3360,6 +3413,9 @@ impl Printer<'_> {
                     } else if let Some(pointee) = self.pointer_field(*addr, bits) {
                         // A field that points to a recovered structure.
                         Dest::StructPointer(pointee)
+                    } else if let Some(width) = self.typed_pointer_field(*addr, bits) {
+                        // A field that points to scalars of one width (field-types layer).
+                        Dest::TypedPointer(width)
                     } else if self.readable_text && !field && width {
                         Dest::Unsigned(bits)
                     } else {
@@ -4840,9 +4896,11 @@ impl Printer<'_> {
             _ => None,
         };
         let (addr, first, bits) = store(nodes.get(start)?)?;
-        // A field that points to a recovered structure is given its value
-        // on its own line (`effect`).
-        if self.pointer_field(addr, bits).is_some() {
+        // A field that points to a recovered structure or typed scalar is
+        // given its value on its own line (`effect`).
+        if self.pointer_field(addr, bits).is_some()
+            || self.typed_pointer_field(addr, bits).is_some()
+        {
             return None;
         }
         // The value is evaluated once: a variable, a constant or an entry
@@ -4880,6 +4938,7 @@ impl Printer<'_> {
             let (other, at) = self.base_offset(next);
             if width != bits
                 || self.pointer_field(next, width).is_some()
+                || self.typed_pointer_field(next, width).is_some()
                 || !same_value(v)
                 || !self.same_base(base, other)
                 || taken
@@ -5076,11 +5135,12 @@ impl Printer<'_> {
         // addresses are passed to calls: what that rests on.
         if self.inferred()
             && self.decls.escapes_assumed
-            && self
+            && (self
                 .decls
                 .named
                 .iter()
                 .any(|named| matches!(named.place, super::inferred_types::Place::Frame(_)))
+                || !self.decls.stack_structs.is_empty())
         {
             parts.push("a callee given a frame address touches only the object there".to_owned());
         }
@@ -5474,7 +5534,12 @@ impl Printer<'_> {
         // The frame slots and globals the inferred-types layer names, by
         // width: `uint64_t local_28, local_30;`, `extern uint32_t g_6b094;`.
         for global in [false, true] {
-            for bits in [8u16, 16, 32, 64] {
+            let widths: &[u16] = if global || !self.field_types {
+                &[8, 16, 32, 64]
+            } else {
+                &[8, 16, 32, 64, 128]
+            };
+            for &bits in widths {
                 let names: Vec<String> = self
                     .decls
                     .named
@@ -5556,6 +5621,29 @@ impl Printer<'_> {
                 None,
             );
             line.text.push_str("[];");
+            lines.push(line);
+        }
+        // The field-types layer: recovered local stack structures
+        // (`struct s_1000_1 local_20;`).
+        for (index, ss) in self.decls.stack_structs.iter().enumerate() {
+            if !self.stack_structs_used[index] {
+                continue;
+            }
+            let Some(structure) = self.decls.structs.get(ss.structure) else {
+                continue;
+            };
+            let mut line = Line::new(1);
+            line.text.push_str("struct ");
+            line.text.push_str(&structure.name);
+            line.text.push(' ');
+            self.token(
+                &mut line,
+                &ss.name(),
+                TokenKind::Local,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+            );
+            line.text.push(';');
             lines.push(line);
         }
         // The propagated-types layer: the slots and globals of a library
@@ -6138,6 +6226,7 @@ fn emit_with(
             named_used: vec![false; decls.named.len()],
             arrays_used: vec![false; decls.global_arrays.len()],
             struct_arrays_used: vec![false; decls.struct_arrays.len()],
+            stack_structs_used: vec![false; decls.stack_structs.len()],
             array_types: profile.has_array_types(),
             cast_types: profile.has_exact_casts() && profile.has_cast_types(),
             field_types: profile.has_exact_casts() && profile.has_field_types(),

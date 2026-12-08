@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Structures recovered from use (semantic profiles with
 //! `PassSet::STRUCT_TYPES`, the twin at id offset 0x40000000 applied last;
 //! docs/pseudocode-semantics.md "Struct types").
@@ -46,9 +47,9 @@ use super::{
     Decl, GlobalStructArray, Inferred, MIN_GLOBAL, Owner, Pass, Place, Step, Stepped,
     StructArrayRef, User, find,
 };
-use crate::decompile::calls::CallTable;
+use crate::decompile::calls::{self, CallTable};
 use crate::decompile::emit::VarIx;
-use crate::decompile::hir::{Class, Op, Pred, RetLoc, ValueId};
+use crate::decompile::hir::{Class, Op, Pred, RetLoc, ValueId, VarId};
 use crate::ir::BinaryOp;
 
 /// Structures per function.
@@ -56,7 +57,7 @@ pub const MAX_STRUCTS: usize = 32;
 /// Fields per structure.
 pub const MAX_FIELDS: usize = 64;
 /// The end of the highest field (exclusive).
-const MAX_OFFSET: i64 = 0x10000;
+pub(super) const MAX_OFFSET: i64 = 0x10000;
 /// Rounds of the pointer-field search.
 const MAX_ROUNDS: usize = 8;
 
@@ -75,13 +76,15 @@ pub struct StructDef {
     pub size: Option<u64>,
 }
 
-/// A field: an integer of `bits` at `offset` bytes, or a pointer to the
-/// structure `pointee` (64 bits).
+/// A field: an integer of `bits` at `offset` bytes, a pointer to the
+/// structure `pointee` (64 bits), or a typed scalar pointer `typed_pointee`
+/// (`uintN_t *`, 64 bits, field-types layer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StructField {
     pub offset: u64,
     pub bits: u16,
     pub pointee: Option<u16>,
+    pub typed_pointee: Option<u16>,
 }
 
 impl StructField {
@@ -129,9 +132,12 @@ impl StructDef {
 
 /// A field's type as a declaration spells it before the name.
 fn field_type(field: &StructField, all: &[StructDef]) -> String {
-    match field.pointee.and_then(|index| all.get(usize::from(index))) {
-        Some(pointee) => format!("struct {} *", pointee.name),
-        None => format!("uint{}_t ", field.bits),
+    if let Some(pointee) = field.pointee.and_then(|index| all.get(usize::from(index))) {
+        format!("struct {} *", pointee.name)
+    } else if let Some(width) = field.typed_pointee {
+        format!("uint{width}_t *")
+    } else {
+        format!("uint{}_t ", field.bits)
     }
 }
 
@@ -178,6 +184,10 @@ struct Evidence {
     /// The field-types layer: field addresses `&p->field_<offset>` kept in
     /// a dedicated variable (`uintW_t *v = &p->field_18`) or passed to calls.
     field_addrs: Vec<FieldAddr>,
+    /// The field-types layer: inline constant steps passed as call arguments
+    /// (`(step_value, base, offset)`), resolved after layout to either
+    /// `&p->field_<offset>` (0 casts) or `(uint64_t)p + offset` (+1 cast).
+    arg_steps: Vec<(ValueId, ValueId, i64)>,
     refused: Option<&'static str>,
 }
 
@@ -202,6 +212,9 @@ struct Candidate {
     fields: Vec<StructField>,
     /// The size its strides give it (field-types layer).
     size: Option<u64>,
+    /// Inline constant-step call arguments matching a laid-out field
+    /// (`&base->field_<offset>`).
+    resolved_arg_addrs: Vec<(ValueId, ValueId, u64)>,
     evidence: Evidence,
 }
 
@@ -225,8 +238,8 @@ impl Pass<'_> {
             })
     }
 
-    /// The width of an integer load or store of 8 to 64 bits at `address`
-    /// by `access`.
+    /// The width of an integer load or store of 8 to 64 bits (or 128 bits
+    /// under the field-types layer) at `address` by `access`.
     fn field_width(&self, access: ValueId, address: ValueId) -> Option<u16> {
         let width = self.access_width(access, address)?;
         let value = match self.function.value(access).op {
@@ -234,10 +247,72 @@ impl Pass<'_> {
             Op::Store { v, .. } => self.function.value(v),
             _ => return None,
         };
-        (value.class == Class::Int && matches!(width, 8 | 16 | 32 | 64)).then_some(width)
+        let ok = value.class == Class::Int
+            && (matches!(width, 8 | 16 | 32 | 64) || (self.fields && width == 128));
+        ok.then_some(width)
+    }
+
+    /// The field-types layer: which of the four Microsoft x64 home slots
+    /// (`rsp + 8`, `+ 0x10`, `+ 0x18`, `+ 0x20`) are never read or escaped
+    /// by the function, so a prologue home store of a register parameter
+    /// does not count against recovering that parameter's structure type.
+    fn dead_home_stores(&self, sp: Option<VarId>) -> [bool; 4] {
+        let Some(sp) = sp.filter(|_| self.fields) else {
+            return [false; 4];
+        };
+        if self.function.var_name(sp) != "rsp" {
+            return [false; 4];
+        }
+        let function = self.function;
+        if function
+            .values
+            .iter()
+            .any(|v| matches!(v.op, Op::SlotAddr(_) | Op::OpaqueEffect { .. }))
+        {
+            return [false; 4];
+        }
+        let mut dead = [true; 4];
+        for (ix, _) in function.values.iter().enumerate() {
+            let id = ix as ValueId;
+            let Some(off) = calls::entry_stack_offset(function, id, sp) else {
+                continue;
+            };
+            for &user in self.printed.get(&id).map_or(&[][..], Vec::as_slice) {
+                match user {
+                    User::Value(reader) => {
+                        let rv = function.value(reader);
+                        match rv.op {
+                            Op::Load { addr, .. } if addr == id => {
+                                let end = off.saturating_add(i64::from(rv.bits.div_ceil(8)));
+                                for (slot, flag) in dead.iter_mut().enumerate() {
+                                    let slot_off = 8 * (slot as i64 + 1);
+                                    if off < slot_off + 8 && end > slot_off {
+                                        *flag = false;
+                                    }
+                                }
+                            }
+                            Op::Store { addr, v, .. } if addr == id && v != id => {}
+                            Op::Bin(..)
+                                if calls::entry_stack_offset(function, reader, sp).is_some() => {}
+                            _ if (0..0x28).contains(&off)
+                                || matches!(rv.op, Op::Store { v, .. } if v == id) =>
+                            {
+                                return [false; 4];
+                            }
+                            _ => {}
+                        }
+                    }
+                    User::Argument if (0..0x28).contains(&off) => return [false; 4],
+                    User::Argument => {}
+                    User::Whole(_) => return [false; 4],
+                }
+            }
+        }
+        dead
     }
 
     /// What one node's members say about a structure pointer.
+    #[allow(clippy::too_many_arguments)]
     fn struct_evidence(
         &self,
         nodes: &[(Owner, Vec<ValueId>)],
@@ -245,6 +320,8 @@ impl Pass<'_> {
         values: &[ValueId],
         index: usize,
         node_of: &HashMap<ValueId, usize>,
+        sp: Option<VarId>,
+        dead_homes: [bool; 4],
         links: &mut Vec<(usize, usize)>,
     ) -> Evidence {
         let function = self.function;
@@ -299,7 +376,11 @@ impl Pass<'_> {
                                     )
                             });
                         if !stride {
-                            ev.refuse("assigned a step of another pointer");
+                            if self.fields {
+                                ev.costs += 1;
+                            } else {
+                                ev.refuse("assigned a step of another pointer");
+                            }
                         }
                     }
                     _ if self.integer(member) => ev.costs += 1,
@@ -345,8 +426,18 @@ impl Pass<'_> {
                         None => ev.refuse("joined into a value outside the group"),
                     },
                     Op::Store { v, addr, .. } if *v == member && *addr != member => {
-                        ev.costs += 1;
-                        ev.stores.push(reader);
+                        let dead_home = self.fields
+                            && matches!(owner, Owner::Param(_))
+                            && sp
+                                .and_then(|sp| calls::entry_stack_offset(function, *addr, sp))
+                                .is_some_and(|off| {
+                                    matches!(off, 8 | 0x10 | 0x18 | 0x20)
+                                        && dead_homes[((off / 8) - 1) as usize]
+                                });
+                        if !dead_home {
+                            ev.costs += 1;
+                            ev.stores.push(reader);
+                        }
                     }
                     Op::Bin(..) => {
                         let step = self.step_of(reader, member, node_of);
@@ -415,6 +506,7 @@ impl Pass<'_> {
                                 continue;
                             }
                         }
+                        let mut step_arg = false;
                         for &next in readers {
                             match next {
                                 User::Value(access) => match self.field_width(access, reader) {
@@ -425,10 +517,20 @@ impl Pass<'_> {
                                         base: member,
                                         access,
                                     }),
+                                    None if self.fields
+                                        && matches!(function.value(access).op, Op::Call(_))
+                                        && self.passes(access, reader) =>
+                                    {
+                                        step_arg = true;
+                                    }
                                     None => ev.refuse("a step read other than as an address"),
                                 },
+                                User::Argument if self.fields => step_arg = true,
                                 _ => ev.refuse("a step passed on whole"),
                             }
+                        }
+                        if step_arg {
+                            ev.arg_steps.push((reader, member, offset));
                         }
                     }
                     // Any other read takes the pointer as an integer.
@@ -469,7 +571,7 @@ impl Pass<'_> {
                 User::Argument => {}
                 User::Whole(_) => return None,
                 User::Value(access) => {
-                    if let Some(bits) = self.field_width(access, reader) {
+                    if let Some(bits) = self.field_width(access, reader).filter(|&b| b <= 64) {
                         if width.is_some_and(|w| w != bits) {
                             return None;
                         }
@@ -490,14 +592,20 @@ impl Pass<'_> {
             .then_some((bits, accesses))
     }
 
-    /// The layout of a group's accesses and field addresses, or why there is none.
+    /// The layout of a group's accesses and field addresses, or why there is
+    /// none. Returns the fields and the count of unaligned or overlapping
+    /// 128-bit accesses kept as raw casts (field-types layer).
     fn layout(
+        &self,
         accesses: &[Access],
         field_addrs: &[FieldAddr],
-    ) -> Result<Vec<StructField>, &'static str> {
+        strides: &[(ValueId, ValueId, i64)],
+        is_refined: bool,
+    ) -> Result<(Vec<StructField>, usize), &'static str> {
         let mut layout: BTreeMap<i64, u16> = BTreeMap::new();
         for (offset, bits) in accesses
             .iter()
+            .filter(|a| a.bits <= 64)
             .map(|a| (a.offset, a.bits))
             .chain(field_addrs.iter().map(|fa| (fa.offset, fa.bits)))
         {
@@ -512,14 +620,53 @@ impl Pass<'_> {
                 return Err("two widths at one offset");
             }
         }
-        if layout.len() < 2 {
+        // Check scalar fields for overlaps before admitting aligned 128-bit
+        // fields.
+        let mut scalar_end = 0i64;
+        for (&offset, &bits) in &layout {
+            if offset < scalar_end {
+                return Err("fields overlap");
+            }
+            scalar_end = offset + i64::from(bits / 8);
+        }
+        let mut skipped_128 = 0usize;
+        if self.fields && !layout.is_empty() {
+            let strides_ok_16 = strides
+                .iter()
+                .all(|&(_, _, bytes)| bytes.unsigned_abs().is_multiple_of(16));
+            let mut vec_counts: BTreeMap<i64, usize> = BTreeMap::new();
+            for access in accesses.iter().filter(|a| a.bits == 128) {
+                *vec_counts.entry(access.offset).or_insert(0) += 1;
+            }
+            for (offset, count) in vec_counts {
+                let aligned =
+                    strides_ok_16 && offset >= 0 && offset + 16 <= MAX_OFFSET && offset % 16 == 0;
+                let overlaps_scalar = layout
+                    .iter()
+                    .any(|(&so, &sb)| so < offset + 16 && offset < so + i64::from(sb / 8));
+                if aligned && !overlaps_scalar {
+                    layout.insert(offset, 128);
+                } else {
+                    skipped_128 += count;
+                }
+            }
+        }
+        let allow_single = self.fields
+            && strides.is_empty()
+            && !is_refined
+            && layout.len() == 1
+            && layout
+                .iter()
+                .next()
+                .is_some_and(|(&offset, &bits)| offset >= 8 && bits <= 64);
+        if layout.len() < if allow_single { 1 } else { 2 } {
             return Err("fewer than two offsets");
         }
         if layout.len() > MAX_FIELDS {
             return Err("too many fields");
         }
         let mut end = 0i64;
-        let mut fields = Vec::new();
+        let mut fields = Vec::with_capacity(layout.len());
         for (&offset, &bits) in &layout {
             if offset < end {
                 return Err("fields overlap");
@@ -529,9 +676,10 @@ impl Pass<'_> {
                 offset: offset as u64,
                 bits,
                 pointee: None,
+                typed_pointee: None,
             });
         }
-        Ok(fields)
+        Ok((fields, skipped_128))
     }
 
     /// The field-types layer: the size of a structure whose pointers step
@@ -561,7 +709,7 @@ impl Pass<'_> {
             .map(|field| u64::from(field.bits / 8))
             .max()
             .unwrap_or(1);
-        if size < end || size % align != 0 || size >= MAX_OFFSET as u64 {
+        if size < end || !size.is_multiple_of(align) || size >= MAX_OFFSET as u64 {
             return Err("a step that is no size of the structure");
         }
         Ok(Some(size))
@@ -576,9 +724,11 @@ impl Pass<'_> {
         nodes: &[(Owner, Vec<ValueId>)],
         refined: &[bool],
         entry: u64,
+        sp: Option<VarId>,
         inferred: &mut Inferred,
     ) -> Vec<(Owner, Decl)> {
         let function = self.function;
+        let dead_homes = self.dead_home_stores(sp);
         let mut node_of: HashMap<ValueId, usize> = HashMap::new();
         for (index, (_, values)) in nodes.iter().enumerate() {
             for &value in values {
@@ -590,7 +740,9 @@ impl Pass<'_> {
             .iter()
             .enumerate()
             .map(|(index, (owner, values))| {
-                self.struct_evidence(nodes, *owner, values, index, &node_of, &mut links)
+                self.struct_evidence(
+                    nodes, *owner, values, index, &node_of, sp, dead_homes, &mut links,
+                )
             })
             .collect();
         let mut parent: Vec<usize> = (0..nodes.len()).collect();
@@ -615,6 +767,7 @@ impl Pass<'_> {
             group.stores.extend(ev.stores);
             group.strides.extend(ev.strides);
             group.field_addrs.extend(ev.field_addrs);
+            group.arg_steps.extend(ev.arg_steps);
             group.costs += ev.costs;
             group.refused = group.refused.or(ev.refused);
             if refined.get(index).copied().unwrap_or(false) {
@@ -636,26 +789,54 @@ impl Pass<'_> {
         // The groups whose accesses lay out as a structure.
         let mut candidates: Vec<Candidate> = Vec::new();
         for root in roots {
-            let Some(group) = groups.remove(&root) else {
+            let Some(mut group) = groups.remove(&root) else {
                 continue;
             };
             let is_refined = group_refined.get(&root).copied().unwrap_or(false);
             let laid = match group.refused {
                 Some(reason) => Err(reason),
-                None => Self::layout(&group.accesses, &group.field_addrs).and_then(|fields| {
-                    if is_refined && fields.iter().any(|field| field.bits <= 8) {
-                        return Err("refining a generic pointer needs non-byte fields");
-                    }
-                    Self::stride(&group.strides, &fields).map(|size| (fields, size))
-                }),
+                None => self
+                    .layout(
+                        &group.accesses,
+                        &group.field_addrs,
+                        &group.strides,
+                        is_refined,
+                    )
+                    .and_then(|(fields, skipped_128)| {
+                        if is_refined && fields.iter().any(|field| field.bits <= 8) {
+                            return Err("refining a generic pointer needs non-byte fields");
+                        }
+                        Self::stride(&group.strides, &fields)
+                            .map(|size| (fields, size, skipped_128))
+                    }),
             };
             match laid {
-                Ok((fields, size)) => candidates.push(Candidate {
-                    root,
-                    fields,
-                    size,
-                    evidence: group,
-                }),
+                Ok((fields, size, skipped_128)) => {
+                    if skipped_128 > 0 {
+                        group.accesses.retain(|a| {
+                            a.bits <= 64
+                                || fields
+                                    .iter()
+                                    .any(|f| f.offset == a.offset as u64 && f.bits == a.bits)
+                        });
+                        group.costs += skipped_128;
+                    }
+                    let mut resolved_arg_addrs = Vec::new();
+                    for &(step_val, base, offset) in &group.arg_steps {
+                        if offset >= 0 && fields.iter().any(|f| f.offset == offset as u64) {
+                            resolved_arg_addrs.push((step_val, base, offset as u64));
+                        } else {
+                            group.costs += 1;
+                        }
+                    }
+                    candidates.push(Candidate {
+                        root,
+                        fields,
+                        size,
+                        resolved_arg_addrs,
+                        evidence: group,
+                    });
+                }
                 Err(reason) => {
                     if group.accesses.len() >= 2 {
                         debug(entry, &names(&parent, root), reason);
@@ -752,7 +933,13 @@ impl Pass<'_> {
                         })
                         .count();
                 let fa_accesses: usize = ev.field_addrs.iter().map(|fa| fa.accesses).sum();
-                if ev.accesses.len() + fa_accesses + saved <= ev.costs {
+                let total_saved = ev.accesses.len() + fa_accesses + saved;
+                let too_costly = if self.fields && saved > 0 && !ev.accesses.is_empty() {
+                    total_saved < ev.costs
+                } else {
+                    total_saved <= ev.costs
+                };
+                if too_costly {
                     next[index] = false;
                     debug(
                         entry,
@@ -821,6 +1008,11 @@ impl Pass<'_> {
                 inferred
                     .field_addrs
                     .insert(fa.value, (fa.base, structure, fa.offset as u64));
+            }
+            for &(step_val, base, offset) in &candidate.resolved_arg_addrs {
+                inferred
+                    .field_addrs
+                    .insert(step_val, (base, structure, offset));
             }
         }
         let mut typed: Vec<(Owner, Decl)> = Vec::new();
@@ -1055,7 +1247,7 @@ impl Pass<'_> {
                                 all_arg = false;
                             }
                             User::Value(reader) => {
-                                if let Some(w) = self.field_width(reader, id)
+                                if let Some(w) = self.field_width(reader, id).filter(|&b| b <= 64)
                                     && !inferred.pointer_loads.contains_key(&reader)
                                 {
                                     widths.push(w);
@@ -1105,7 +1297,7 @@ impl Pass<'_> {
                             User::Argument => {}
                             User::Whole(_) => ok = false,
                             User::Value(reader) => {
-                                if let Some(w) = self.field_width(reader, id) {
+                                if let Some(w) = self.field_width(reader, id).filter(|&b| b <= 64) {
                                     if width.is_some_and(|known| known != w) {
                                         ok = false;
                                     } else {
@@ -1281,9 +1473,10 @@ impl Pass<'_> {
                     offset,
                     bits,
                     pointee: None,
+                    typed_pointee: None,
                 });
             }
-            if !layout_ok || end > stride || stride % max_align != 0 {
+            if !layout_ok || end > stride || !stride.is_multiple_of(max_align) {
                 continue;
             }
             // Require clear structure evidence: at least two fields, an
@@ -1459,6 +1652,501 @@ impl Pass<'_> {
         }
         None
     }
+
+    /// The field-types layer: recover nested structure pointers loaded inline
+    /// (or into single-source untyped variables) from 64-bit fields of
+    /// recovered structures (`rdx->field_30->field_10`), up to two levels.
+    pub(super) fn nested_field_structs(
+        &self,
+        entry: u64,
+        typed: &impl Fn(VarIx) -> bool,
+        inferred: &mut Inferred,
+    ) {
+        let function = self.function;
+        let mut var_members: Vec<Vec<ValueId>> = vec![Vec::new(); self.tree.vars.len()];
+        for (ix, _) in function.values.iter().enumerate() {
+            let id = ix as ValueId;
+            if let Some(var) = self.tree.var(id)
+                && let Some(slot) = var_members.get_mut(var as usize)
+            {
+                slot.push(id);
+            }
+        }
+        let empty_nodes: HashMap<ValueId, usize> = HashMap::new();
+        for _ in 0..2 {
+            let mut changed = false;
+            let mut candidates: Vec<(usize, usize, u64)> = Vec::new();
+            for (sidx, structure) in inferred.structs.iter().enumerate() {
+                for (fidx, field) in structure.fields.iter().enumerate() {
+                    if field.bits == 64 && field.pointee.is_none() && field.typed_pointee.is_none()
+                    {
+                        candidates.push((sidx, fidx, field.offset));
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                break;
+            }
+            let cand_set: HashSet<(usize, u64)> =
+                candidates.iter().map(|&(s, _, o)| (s, o)).collect();
+            let mut loads_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::new();
+            let mut stores_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::new();
+            for (ix, value) in function.values.iter().enumerate() {
+                let id = ix as ValueId;
+                match value.op {
+                    Op::Load { addr, .. } if value.bits == 64 => {
+                        if let Some(&(_, sidx, off)) = inferred.fields.get(&addr)
+                            && cand_set.contains(&(sidx, off))
+                        {
+                            loads_by_field.entry((sidx, off)).or_default().push(id);
+                        }
+                    }
+                    Op::Store { addr, v, .. } if function.value(v).bits == 64 => {
+                        if let Some(&(_, sidx, off)) = inferred.fields.get(&addr)
+                            && cand_set.contains(&(sidx, off))
+                        {
+                            stores_by_field.entry((sidx, off)).or_default().push(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (sidx, fidx, off) in candidates {
+                if inferred.structs.len() >= MAX_STRUCTS {
+                    break;
+                }
+                let Some(field_loads) = loads_by_field.get(&(sidx, off)) else {
+                    continue;
+                };
+                if field_loads.is_empty() {
+                    continue;
+                }
+                let load_set: HashSet<ValueId> = field_loads.iter().copied().collect();
+                let mut costs = stores_by_field.get(&(sidx, off)).map_or(0, |stores| {
+                    stores
+                        .iter()
+                        .filter(|&&v| self.constant(v) != Some(0))
+                        .count()
+                });
+                let mut whole_costs = 0usize;
+                let mut refused = false;
+                let mut promoted_vars: Vec<VarIx> = Vec::new();
+                let mut checked_vars: HashSet<VarIx> = HashSet::new();
+                let mut roots: Vec<(ValueId, Option<VarIx>)> = Vec::new();
+                for &load_id in field_loads {
+                    match self.tree.var(load_id) {
+                        None => roots.push((load_id, None)),
+                        Some(var) => {
+                            if typed(var)
+                                || matches!(
+                                    inferred.vars.get(var as usize).copied().flatten(),
+                                    Some(Decl::Pointer(_) | Decl::Struct(_))
+                                )
+                            {
+                                refused = true;
+                                break;
+                            }
+                            if checked_vars.insert(var) {
+                                let info = self.tree.vars[var as usize];
+                                let members = &var_members[var as usize];
+                                let single_source = info.class == Class::Int
+                                    && info.bits == 64
+                                    && inferred.vars.get(var as usize).copied().flatten().is_none()
+                                    && !members.is_empty()
+                                    && members.iter().all(|&m| {
+                                        load_set.contains(&m)
+                                            || matches!(
+                                                &function.value(m).op,
+                                                Op::Phi { inputs, .. }
+                                                    if inputs.iter().all(|&(_, input)| {
+                                                        self.constant(input) == Some(0)
+                                                            || self.tree.var(input) == Some(var)
+                                                    })
+                                            )
+                                    });
+                                if single_source {
+                                    promoted_vars.push(var);
+                                    for &m in members {
+                                        roots.push((m, Some(var)));
+                                    }
+                                } else {
+                                    costs += 1;
+                                }
+                            } else if !promoted_vars.contains(&var) {
+                                costs += 1;
+                            }
+                        }
+                    }
+                }
+                if refused || roots.is_empty() {
+                    continue;
+                }
+                let mut accesses: Vec<Access> = Vec::new();
+                let mut arg_steps: Vec<(ValueId, ValueId, i64)> = Vec::new();
+                for (root_val, root_var) in roots {
+                    for &user in self.printed.get(&root_val).map_or(&[][..], Vec::as_slice) {
+                        let reader = match user {
+                            User::Argument => continue,
+                            User::Whole(_) => {
+                                costs += 1;
+                                whole_costs += 1;
+                                continue;
+                            }
+                            User::Value(reader) => reader,
+                        };
+                        if let Some(bits) = self.field_width(reader, root_val) {
+                            if inferred.fields.contains_key(&root_val)
+                                || inferred.steps.contains_key(&root_val)
+                            {
+                                refused = true;
+                                break;
+                            }
+                            accesses.push(Access {
+                                offset: 0,
+                                bits,
+                                address: root_val,
+                                base: root_val,
+                                access: reader,
+                            });
+                            continue;
+                        }
+                        match &function.value(reader).op {
+                            Op::Cmp {
+                                pred: Pred::Eq | Pred::Ne,
+                                a,
+                                b,
+                            } if self.constant(if *a == root_val { *b } else { *a }) == Some(0) => {
+                            }
+                            Op::Call(_) => {
+                                if !self.passes(reader, root_val) {
+                                    refused = true;
+                                    break;
+                                }
+                            }
+                            Op::Phi { .. } => {
+                                if (root_var.is_some() && self.tree.var(reader) == root_var)
+                                    || self.unprinted_join(reader, 0)
+                                {
+                                } else if let Some(other_var) = self.tree.var(reader)
+                                    && !typed(other_var)
+                                    && inferred
+                                        .vars
+                                        .get(other_var as usize)
+                                        .copied()
+                                        .flatten()
+                                        .is_none()
+                                {
+                                    costs += 1;
+                                    if self.returned_only(reader) {
+                                        whole_costs += 1;
+                                    }
+                                } else {
+                                    refused = true;
+                                    break;
+                                }
+                            }
+                            Op::Bin(..) => {
+                                if self.tree.var(reader).is_some()
+                                    || inferred.fields.contains_key(&reader)
+                                    || inferred.steps.contains_key(&reader)
+                                {
+                                    refused = true;
+                                    break;
+                                }
+                                let Some(Stepped::Bytes(offset)) =
+                                    self.step_of(reader, root_val, &empty_nodes)
+                                else {
+                                    refused = true;
+                                    break;
+                                };
+                                let readers =
+                                    self.printed.get(&reader).map_or(&[][..], Vec::as_slice);
+                                if readers.is_empty() {
+                                    refused = true;
+                                    break;
+                                }
+                                let mut step_arg = false;
+                                for &next in readers {
+                                    match next {
+                                        User::Value(access) => {
+                                            match self.field_width(access, reader) {
+                                                Some(bits) => accesses.push(Access {
+                                                    offset,
+                                                    bits,
+                                                    address: reader,
+                                                    base: root_val,
+                                                    access,
+                                                }),
+                                                None if matches!(
+                                                    function.value(access).op,
+                                                    Op::Call(_)
+                                                ) && self.passes(access, reader) =>
+                                                {
+                                                    step_arg = true;
+                                                }
+                                                None => {
+                                                    refused = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        User::Argument => step_arg = true,
+                                        _ => {
+                                            refused = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if refused {
+                                    break;
+                                }
+                                if step_arg {
+                                    arg_steps.push((reader, root_val, offset));
+                                }
+                            }
+                            _ => costs += 1,
+                        }
+                    }
+                    if refused {
+                        break;
+                    }
+                }
+                if refused || accesses.is_empty() {
+                    continue;
+                }
+                let Ok((fields, skipped_128)) = self.layout(&accesses, &[], &[], false) else {
+                    continue;
+                };
+                if skipped_128 > 0 {
+                    accesses.retain(|a| {
+                        a.bits <= 64
+                            || fields
+                                .iter()
+                                .any(|f| f.offset == a.offset as u64 && f.bits == a.bits)
+                    });
+                    costs += skipped_128;
+                }
+                let mut resolved_arg_addrs = Vec::new();
+                for &(step_val, base, offset) in &arg_steps {
+                    if offset >= 0 && fields.iter().any(|f| f.offset == offset as u64) {
+                        resolved_arg_addrs.push((step_val, base, offset as u64));
+                    } else {
+                        costs += 1;
+                    }
+                }
+                let saved = accesses.len();
+                let worthwhile =
+                    saved > costs || (saved >= costs && saved >= 1 && costs == whole_costs);
+                if !worthwhile {
+                    continue;
+                }
+                let new_idx = inferred.structs.len();
+                let Ok(new_u16) = u16::try_from(new_idx) else {
+                    break;
+                };
+                inferred.structs.push(StructDef {
+                    name: format!("s_{entry:x}_{}", new_idx + 1),
+                    fields,
+                    accesses: saved,
+                    size: None,
+                });
+                inferred.structs[sidx].fields[fidx].pointee = Some(new_u16);
+                for access in accesses {
+                    inferred
+                        .fields
+                        .insert(access.address, (access.base, new_idx, access.offset as u64));
+                    inferred.pointer_loads.remove(&access.access);
+                }
+                for (step_val, base, offset) in resolved_arg_addrs {
+                    inferred
+                        .field_addrs
+                        .insert(step_val, (base, new_idx, offset));
+                }
+                for var in promoted_vars {
+                    inferred.vars[var as usize] = Some(Decl::Struct(new_u16));
+                }
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// The field-types layer: type 64-bit struct fields whose every load and
+    /// store uses them as a typed scalar pointer `uintN_t *` (either via a
+    /// `Decl::Pointer(N)` variable or direct inline dereferences `*p->field_k`).
+    pub(super) fn typed_pointer_fields(
+        &self,
+        typed: &impl Fn(VarIx) -> bool,
+        inferred: &mut Inferred,
+    ) {
+        let function = self.function;
+        let mut candidates: Vec<(usize, usize, u64)> = Vec::new();
+        for (sidx, structure) in inferred.structs.iter().enumerate() {
+            for (fidx, field) in structure.fields.iter().enumerate() {
+                if field.bits == 64 && field.pointee.is_none() && field.typed_pointee.is_none() {
+                    candidates.push((sidx, fidx, field.offset));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let cand_set: HashSet<(usize, u64)> = candidates.iter().map(|&(s, _, o)| (s, o)).collect();
+        let mut accesses_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::new();
+        for (ix, value) in function.values.iter().enumerate() {
+            let id = ix as ValueId;
+            let (addr, bits) = match value.op {
+                Op::Load { addr, .. } => (addr, value.bits),
+                Op::Store { addr, v, .. } => (addr, function.value(v).bits),
+                _ => continue,
+            };
+            if bits != 64 {
+                continue;
+            }
+            if let Some(&(_, sidx, off)) = inferred.fields.get(&addr)
+                && cand_set.contains(&(sidx, off))
+            {
+                accesses_by_field.entry((sidx, off)).or_default().push(id);
+            }
+        }
+        for (sidx, fidx, off) in candidates {
+            let Some(field_accesses) = accesses_by_field.get(&(sidx, off)) else {
+                continue;
+            };
+            let mut width: Option<u16> = None;
+            let mut ok = true;
+            let mut loads = 0usize;
+            let mut witness = false;
+            for &access_id in field_accesses {
+                match function.value(access_id).op {
+                    Op::Load { .. } => {
+                        loads += 1;
+                        match self.tree.var(access_id) {
+                            Some(var) => {
+                                if typed(var) {
+                                    ok = false;
+                                    break;
+                                }
+                                match inferred.vars.get(var as usize).copied().flatten() {
+                                    Some(Decl::Pointer(w))
+                                        if matches!(w, 8 | 16 | 32 | 64)
+                                            && width.is_none_or(|known| known == w) =>
+                                    {
+                                        width = Some(w);
+                                        witness = true;
+                                    }
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            None => {
+                                let readers =
+                                    self.printed.get(&access_id).map_or(&[][..], Vec::as_slice);
+                                if readers.is_empty() {
+                                    ok = false;
+                                    break;
+                                }
+                                for &user in readers {
+                                    match user {
+                                        User::Argument => {}
+                                        User::Whole(_) => {
+                                            ok = false;
+                                            break;
+                                        }
+                                        User::Value(reader) => {
+                                            if let Some(w) = self.access_width(reader, access_id) {
+                                                let val_class = match function.value(reader).op {
+                                                    Op::Load { .. } => function.value(reader).class,
+                                                    Op::Store { v, .. } => function.value(v).class,
+                                                    _ => Class::Flags,
+                                                };
+                                                if matches!(w, 8 | 16 | 32 | 64)
+                                                    && val_class == Class::Int
+                                                    && !inferred.pointer_loads.contains_key(&reader)
+                                                    && !inferred.fields.contains_key(&access_id)
+                                                    && !inferred.steps.contains_key(&access_id)
+                                                    && width.is_none_or(|known| known == w)
+                                                {
+                                                    width = Some(w);
+                                                    witness = true;
+                                                } else {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            } else if matches!(
+                                                function.value(reader).op,
+                                                Op::Cmp {
+                                                    pred: Pred::Eq | Pred::Ne,
+                                                    a,
+                                                    b,
+                                                } if self.constant(if a == access_id { b } else { a })
+                                                    == Some(0)
+                                            ) || (matches!(
+                                                function.value(reader).op,
+                                                Op::Call(_)
+                                            ) && self.passes(reader, access_id))
+                                                || (matches!(
+                                                    function.value(reader).op,
+                                                    Op::Phi { .. }
+                                                ) && self.unprinted_join(reader, 0))
+                                            {
+                                            } else {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Op::Store { v, .. } if self.constant(v) == Some(0) => {}
+                    Op::Store { v, .. } => {
+                        let decl = match self.tree.var(v) {
+                            Some(var) if !typed(var) => {
+                                inferred.vars.get(var as usize).copied().flatten()
+                            }
+                            None => match function.value(v).op {
+                                Op::LiveIn(reg) => inferred.params.get(&reg).copied(),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        match decl {
+                            Some(Decl::Pointer(w))
+                                if matches!(w, 8 | 16 | 32 | 64)
+                                    && width.is_none_or(|known| known == w) =>
+                            {
+                                width = Some(w);
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if ok
+                && loads > 0
+                && witness
+                && let Some(w) = width
+            {
+                inferred.structs[sidx].fields[fidx].typed_pointee = Some(w);
+            }
+        }
+    }
 }
 
 impl Inferred {
@@ -1526,16 +2214,19 @@ mod tests {
                     offset: 0,
                     bits: 64,
                     pointee: Some(0),
+                    typed_pointee: None,
                 },
                 StructField {
                     offset: 0xc,
                     bits: 32,
                     pointee: None,
+                    typed_pointee: None,
                 },
                 StructField {
                     offset: 0x20,
                     bits: 8,
                     pointee: None,
+                    typed_pointee: None,
                 },
             ],
             accesses: 3,
