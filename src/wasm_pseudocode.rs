@@ -11,6 +11,7 @@ const MAX_TABLE_TARGETS: u32 = 64;
 const MAX_WIDE_TABLE_TARGETS: u32 = 512;
 const MAX_FOLDED_EXPR_BYTES: usize = 72;
 const MAX_FOLDED_EXPR_DEPTH: u8 = 5;
+const MAX_PENDING_FOLDED_EXPRS: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Profile {
@@ -43,7 +44,7 @@ impl Profile {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Function,
     Block,
@@ -57,6 +58,10 @@ struct Frame {
     base_depth: usize,
     params: usize,
     results: usize,
+    param_vars: Vec<String>,
+    result_vars: Vec<String>,
+    has_else: bool,
+    unreachable: bool,
 }
 
 impl Frame {
@@ -64,6 +69,14 @@ impl Frame {
         match self.kind {
             Kind::Function => "F".to_owned(),
             _ => format!("L{}", self.index),
+        }
+    }
+
+    fn branch_vars(&self) -> &[String] {
+        match self.kind {
+            Kind::Loop => &self.param_vars,
+            Kind::Block | Kind::If => &self.result_vars,
+            Kind::Function => &[],
         }
     }
 }
@@ -87,6 +100,10 @@ impl VarMask {
                 any_high: true,
             }
         }
+    }
+
+    fn is_empty(self) -> bool {
+        self.low == 0 && !self.any_high
     }
 
     fn contains(self, index: u32) -> bool {
@@ -159,6 +176,10 @@ impl Control {
                 base_depth: 0,
                 params: 0,
                 results,
+                param_vars: Vec::new(),
+                result_vars: Vec::new(),
+                has_else: false,
+                unreachable: false,
             }],
             results,
             opaque_control: false,
@@ -202,6 +223,10 @@ impl Control {
                     base_depth: 0,
                     params,
                     results,
+                    param_vars: Vec::new(),
+                    result_vars: Vec::new(),
+                    has_else: false,
+                    unreachable: false,
                 });
                 Some(format!(
                     "{name} L{index}({params}, {results}{condition}) {{"
@@ -332,9 +357,24 @@ impl Control {
         args
     }
 
-    fn materialize_conflicting_local(&mut self, local_index: u32, prefix: &mut String) {
+    fn peek_top_exprs(&self, count: usize) -> Vec<String> {
         let base = self.current_base();
-        for slot in &mut self.exprs[base..] {
+        let available = self.exprs.len().saturating_sub(base);
+        let mut vals = Vec::with_capacity(count);
+        for offset in 0..count {
+            let from_top = count - 1 - offset;
+            if from_top < available {
+                let idx = self.exprs.len() - 1 - from_top;
+                vals.push(self.exprs[idx].text.clone());
+            } else {
+                vals.push(format!("top({from_top})"));
+            }
+        }
+        vals
+    }
+
+    fn materialize_conflicting_local(&mut self, local_index: u32, prefix: &mut String) {
+        for slot in &mut self.exprs {
             if slot.reads_locals.contains(local_index) {
                 let tmp = format!("v{}", self.next_temp);
                 self.next_temp += 1;
@@ -345,8 +385,7 @@ impl Control {
     }
 
     fn materialize_conflicting_global(&mut self, global_index: u32, prefix: &mut String) {
-        let base = self.current_base();
-        for slot in &mut self.exprs[base..] {
+        for slot in &mut self.exprs {
             if slot.reads_globals.contains(global_index) {
                 let tmp = format!("v{}", self.next_temp);
                 self.next_temp += 1;
@@ -356,8 +395,34 @@ impl Control {
         }
     }
 
+    fn materialize_all_global_reads(&mut self, prefix: &mut String) {
+        for slot in &mut self.exprs {
+            if !slot.reads_globals.is_empty() {
+                let tmp = format!("v{}", self.next_temp);
+                self.next_temp += 1;
+                let _ = write!(prefix, "{tmp} = {}; ", slot.text);
+                *slot = FoldedExpr::temp(tmp);
+            }
+        }
+    }
+
+    fn materialize_var_reads_in_range(&mut self, start: usize, end: usize, prefix: &mut String) {
+        for slot in &mut self.exprs[start..end] {
+            if !slot.reads_locals.is_empty() || !slot.reads_globals.is_empty() {
+                let tmp = format!("v{}", self.next_temp);
+                self.next_temp += 1;
+                let _ = write!(prefix, "{tmp} = {}; ", slot.text);
+                *slot = FoldedExpr::temp(tmp);
+            }
+        }
+    }
+
     fn push_or_materialize(&mut self, expr: FoldedExpr, pure: bool) -> String {
-        if pure && expr.text.len() <= MAX_FOLDED_EXPR_BYTES && expr.depth <= MAX_FOLDED_EXPR_DEPTH {
+        if pure
+            && self.exprs.len() < MAX_PENDING_FOLDED_EXPRS
+            && expr.text.len() <= MAX_FOLDED_EXPR_BYTES
+            && expr.depth <= MAX_FOLDED_EXPR_DEPTH
+        {
             let comment = format!("// {}", expr.text);
             self.exprs.push(expr);
             comment
@@ -367,6 +432,13 @@ impl Control {
             self.exprs.push(FoldedExpr::temp(tmp));
             stmt
         }
+    }
+
+    fn mark_current_unreachable(&mut self) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.unreachable = true;
+        }
+        self.exprs.truncate(self.current_base());
     }
 
     fn render_folded(
@@ -393,7 +465,24 @@ impl Control {
                 } else {
                     None
                 };
-                let base_depth = self.exprs.len().saturating_sub(params);
+                let param_exprs = self.pop_args(params);
+                let base_depth = self.exprs.len();
+                let mut prefix = String::new();
+                // Materialize outer-frame local/global reads before entering a
+                // structured block so mutations in any branch or loop iteration
+                // cannot corrupt values already pushed on the outer stack.
+                self.materialize_var_reads_in_range(0, base_depth, &mut prefix);
+                let mut param_vars = Vec::with_capacity(params);
+                for expr in param_exprs {
+                    let tmp = self.alloc_temp();
+                    let _ = write!(prefix, "{tmp} = {expr}; ");
+                    self.exprs.push(FoldedExpr::temp(tmp.clone()));
+                    param_vars.push(tmp);
+                }
+                let mut result_vars = Vec::with_capacity(results);
+                for _ in 0..results {
+                    result_vars.push(self.alloc_temp());
+                }
                 let kind = match op {
                     Loop { .. } => Kind::Loop,
                     If { .. } => Kind::If,
@@ -405,58 +494,85 @@ impl Control {
                     base_depth,
                     params,
                     results,
+                    param_vars,
+                    result_vars,
+                    has_else: false,
+                    unreachable: false,
                 });
                 let line = match (op, cond) {
-                    (If { .. }, Some(cond)) => format!("if ({cond}) {{ // L{index}"),
-                    (Loop { .. }, _) => format!("loop L{index} {{"),
-                    _ => format!("block L{index} {{"),
+                    (If { .. }, Some(cond)) => format!("{prefix}if ({cond}) {{ // L{index}"),
+                    (Loop { .. }, _) => format!("{prefix}loop L{index} {{"),
+                    _ => format!("{prefix}block L{index} {{"),
                 };
                 Some(line)
             }
             Else => {
                 indent = indent.saturating_sub(1);
-                if let Some(frame) = self.frames.last() {
-                    let base = frame.base_depth;
-                    let params = frame.params;
-                    self.exprs.truncate(base);
-                    for _ in 0..params {
-                        let tmp = self.alloc_temp();
-                        self.exprs.push(FoldedExpr::temp(tmp));
+                let mut prefix = String::new();
+                if let Some(frame) = self.frames.last()
+                    && !frame.unreachable
+                    && frame.results > 0
+                {
+                    let results = frame.results;
+                    let result_vars = frame.result_vars.clone();
+                    let vals = self.pop_args(results);
+                    for (var, val) in result_vars.iter().zip(vals) {
+                        let _ = write!(prefix, "{var} = {val}; ");
                     }
                 }
-                Some("} else {".to_owned())
+                if let Some(frame) = self.frames.last_mut() {
+                    let base = frame.base_depth;
+                    let param_vars = frame.param_vars.clone();
+                    frame.unreachable = false;
+                    frame.has_else = true;
+                    self.exprs.truncate(base);
+                    for var in param_vars {
+                        self.exprs.push(FoldedExpr::temp(var));
+                    }
+                }
+                Some(format!("{prefix}}} else {{"))
             }
             End => {
                 let popped = self.frames.pop().expect("validated frame");
                 if self.frames.is_empty() {
-                    Some(self.folded_return())
+                    if popped.unreachable {
+                        Some("return;".to_owned())
+                    } else {
+                        Some(self.folded_return())
+                    }
                 } else {
                     indent = indent.saturating_sub(1);
-                    let base = popped.base_depth;
-                    if popped.results == 0 {
-                        self.exprs.truncate(base);
-                    } else if self.exprs.len() > base + popped.results {
-                        self.exprs.truncate(base + popped.results);
-                    } else {
-                        while self.exprs.len() < base + popped.results {
-                            let tmp = self.alloc_temp();
-                            self.exprs.push(FoldedExpr::temp(tmp));
+                    let mut prefix = String::new();
+                    if !popped.unreachable && popped.results > 0 {
+                        let vals = self.pop_args_from_base(popped.base_depth, popped.results);
+                        for (var, val) in popped.result_vars.iter().zip(vals) {
+                            let _ = write!(prefix, "{var} = {val}; ");
                         }
                     }
-                    Some("}".to_owned())
+                    self.exprs.truncate(popped.base_depth);
+                    for var in &popped.result_vars {
+                        self.exprs.push(FoldedExpr::temp(var.clone()));
+                    }
+                    if popped.kind == Kind::If && !popped.has_else && popped.results > 0 {
+                        let mut fallback = String::new();
+                        for (res, param) in popped.result_vars.iter().zip(&popped.param_vars) {
+                            let _ = write!(fallback, "{res} = {param}; ");
+                        }
+                        Some(format!("{prefix}}} else {{ {fallback}}}"))
+                    } else {
+                        Some(format!("{prefix}}}"))
+                    }
                 }
             }
             Br { relative_depth } => {
-                let stmt = self.folded_transfer(*relative_depth)?;
-                self.exprs.truncate(self.current_base());
+                let stmt = self.folded_branch(*relative_depth)?;
+                self.mark_current_unreachable();
                 Some(stmt)
             }
             BrIf { relative_depth } => {
                 let cond = self.pop_expr().text;
-                Some(format!(
-                    "if ({cond}) {}",
-                    self.folded_transfer(*relative_depth)?
-                ))
+                let stmt = self.folded_branch_if(*relative_depth, &cond)?;
+                Some(stmt)
             }
             BrTable { targets } if targets.len() <= MAX_TABLE_TARGETS => {
                 let selector = self.pop_expr().text;
@@ -464,12 +580,27 @@ impl Control {
                     .targets()
                     .map(|depth| Ok(self.target(depth?)?.label()))
                     .collect::<Result<Vec<_>>>()?;
-                let default = self.target(targets.default())?.label();
-                self.exprs.truncate(self.current_base());
-                Some(format!(
-                    "branch_table({selector}, [{}], {default});",
-                    labels.join(", ")
-                ))
+                let default_target = self.target(targets.default())?;
+                let default = default_target.label();
+                let arity = match default_target.kind {
+                    Kind::Function => self.results,
+                    Kind::Loop => default_target.params,
+                    Kind::Block | Kind::If => default_target.results,
+                };
+                let vals = if arity > 0 {
+                    Some(self.pop_args(arity))
+                } else {
+                    None
+                };
+                self.mark_current_unreachable();
+                Some(match vals {
+                    Some(vals) => format!(
+                        "branch_table({selector}, [{}], [{}], {default});",
+                        vals.join(", "),
+                        labels.join(", ")
+                    ),
+                    None => format!("branch_table({selector}, [{}], {default});", labels.join(", ")),
+                })
             }
             BrTable { targets } if targets.len() <= MAX_WIDE_TABLE_TARGETS => {
                 let selector = self.pop_expr().text;
@@ -482,16 +613,16 @@ impl Control {
                     write!(text, "{}", depth?)?;
                 }
                 write!(text, "], {});", targets.default())?;
-                self.exprs.truncate(self.current_base());
+                self.mark_current_unreachable();
                 Some(text)
             }
             Return => {
                 let stmt = self.folded_return();
-                self.exprs.truncate(self.current_base());
+                self.mark_current_unreachable();
                 Some(stmt)
             }
             Unreachable => {
-                self.exprs.truncate(self.current_base());
+                self.mark_current_unreachable();
                 Some("trap();".to_owned())
             }
             Call { function_index } | ReturnCall { function_index } => {
@@ -499,10 +630,13 @@ impl Control {
                 let args = self.pop_args(ty.params().len());
                 let call = format!("f_{function_index}({})", args.join(", "));
                 if matches!(op, ReturnCall { .. }) {
-                    self.exprs.truncate(self.current_base());
+                    self.mark_current_unreachable();
                     Some(format!("return {call};"))
                 } else {
-                    Some(self.emit_call_results(call, ty.results().len()))
+                    let mut prefix = String::new();
+                    self.materialize_all_global_reads(&mut prefix);
+                    let stmt = self.emit_call_results(call, ty.results().len());
+                    Some(format!("{prefix}{stmt}"))
                 }
             }
             CallIndirect {
@@ -525,10 +659,13 @@ impl Control {
                     )
                 };
                 if matches!(op, ReturnCallIndirect { .. }) {
-                    self.exprs.truncate(self.current_base());
+                    self.mark_current_unreachable();
                     Some(format!("return {call};"))
                 } else {
-                    Some(self.emit_call_results(call, ty.results().len()))
+                    let mut prefix = String::new();
+                    self.materialize_all_global_reads(&mut prefix);
+                    let stmt = self.emit_call_results(call, ty.results().len());
+                    Some(format!("{prefix}{stmt}"))
                 }
             }
             MemoryCopy { dst_mem, src_mem } => {
@@ -591,13 +728,21 @@ impl Control {
                 let value = self.pop_expr().text;
                 let mut prefix = String::new();
                 self.materialize_conflicting_local(*local_index, &mut prefix);
-                self.exprs.push(FoldedExpr {
-                    text: format!("local[{local_index}]"),
-                    reads_locals: VarMask::single(*local_index),
-                    reads_globals: VarMask::default(),
-                    depth: 0,
-                });
-                Some(format!("{prefix}local[{local_index}] = {value};"))
+                if self.exprs.len() < MAX_PENDING_FOLDED_EXPRS {
+                    self.exprs.push(FoldedExpr {
+                        text: format!("local[{local_index}]"),
+                        reads_locals: VarMask::single(*local_index),
+                        reads_globals: VarMask::default(),
+                        depth: 0,
+                    });
+                    Some(format!("{prefix}local[{local_index}] = {value};"))
+                } else {
+                    let tmp = self.alloc_temp();
+                    self.exprs.push(FoldedExpr::temp(tmp.clone()));
+                    Some(format!(
+                        "{prefix}local[{local_index}] = {value}; {tmp} = local[{local_index}];"
+                    ))
+                }
             }
             GlobalGet { global_index } => {
                 let expr = FoldedExpr {
@@ -671,12 +816,65 @@ impl Control {
         }
     }
 
-    fn folded_transfer(&self, depth: u32) -> Result<String> {
+    fn pop_args_from_base(&mut self, base: usize, count: usize) -> Vec<String> {
+        let mut args = vec![String::new(); count];
+        for slot in args.iter_mut().rev() {
+            if self.exprs.len() > base {
+                *slot = self.exprs.pop().expect("non-empty frame stack").text;
+            } else {
+                *slot = "pop()".to_owned();
+            }
+        }
+        args
+    }
+
+    fn folded_branch(&mut self, depth: u32) -> Result<String> {
         let target = self.target(depth)?;
-        Ok(match target.kind {
-            Kind::Function => self.folded_return_peek(),
-            Kind::Loop => format!("continue_at({});", target.label()),
-            Kind::Block | Kind::If => format!("break_to({});", target.label()),
+        let kind = target.kind;
+        let label = target.label();
+        let vars = target.branch_vars().to_vec();
+        Ok(match kind {
+            Kind::Function => self.folded_return(),
+            Kind::Loop | Kind::Block | Kind::If => {
+                let vals = self.pop_args(vars.len());
+                let mut stmt = String::new();
+                for (var, val) in vars.iter().zip(vals) {
+                    let _ = write!(stmt, "{var} = {val}; ");
+                }
+                if kind == Kind::Loop {
+                    let _ = write!(stmt, "continue_at({label});");
+                } else {
+                    let _ = write!(stmt, "break_to({label});");
+                }
+                stmt
+            }
+        })
+    }
+
+    fn folded_branch_if(&self, depth: u32, cond: &str) -> Result<String> {
+        let target = self.target(depth)?;
+        let kind = target.kind;
+        let label = target.label();
+        let vars = target.branch_vars();
+        Ok(match kind {
+            Kind::Function => format!("if ({cond}) {}", self.folded_return_peek()),
+            Kind::Loop | Kind::Block | Kind::If => {
+                let transfer = if kind == Kind::Loop {
+                    format!("continue_at({label});")
+                } else {
+                    format!("break_to({label});")
+                };
+                if vars.is_empty() {
+                    format!("if ({cond}) {transfer}")
+                } else {
+                    let vals = self.peek_top_exprs(vars.len());
+                    let mut body = String::new();
+                    for (var, val) in vars.iter().zip(vals) {
+                        let _ = write!(body, "{var} = {val}; ");
+                    }
+                    format!("if ({cond}) {{ {body}{transfer} }}")
+                }
+            }
         })
     }
 
@@ -690,7 +888,10 @@ impl Control {
                     .map_or("top(0)", |expr| expr.text.as_str());
                 format!("return {val};")
             }
-            n => format!("return_values({n});"),
+            n => {
+                let vals = self.peek_top_exprs(n);
+                format!("return ({});", vals.join(", "))
+            }
         }
     }
 
@@ -1068,5 +1269,300 @@ mod tests {
         // V3 stays untouched.
         assert_eq!(v3[0].text, "push(local[0]);");
         assert_eq!(v3[2].text, "replace(2, i32_add(top(1), top(0)));");
+    }
+
+    fn leb_u32(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn section(module: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        module.push(id);
+        leb_u32(module, payload.len() as u32);
+        module.extend_from_slice(payload);
+    }
+
+    fn build_single_func_module(
+        types: &[(&[u8], &[u8])],
+        globals: &[(u8, bool, i32)],
+        func_types: &[u32],
+        bodies: &[&[u8]],
+    ) -> Vec<u8> {
+        let mut module = vec![0, 97, 115, 109, 1, 0, 0, 0];
+        let mut type_sec = Vec::new();
+        leb_u32(&mut type_sec, types.len() as u32);
+        for (params, results) in types {
+            type_sec.push(0x60);
+            leb_u32(&mut type_sec, params.len() as u32);
+            type_sec.extend_from_slice(params);
+            leb_u32(&mut type_sec, results.len() as u32);
+            type_sec.extend_from_slice(results);
+        }
+        section(&mut module, 1, &type_sec);
+
+        let mut func_sec = Vec::new();
+        leb_u32(&mut func_sec, func_types.len() as u32);
+        for &ty in func_types {
+            leb_u32(&mut func_sec, ty);
+        }
+        section(&mut module, 3, &func_sec);
+
+        if !globals.is_empty() {
+            let mut glob_sec = Vec::new();
+            leb_u32(&mut glob_sec, globals.len() as u32);
+            for &(valtype, mutable, init) in globals {
+                glob_sec.push(valtype);
+                glob_sec.push(u8::from(mutable));
+                glob_sec.push(0x41);
+                glob_sec.push((init & 0x7f) as u8);
+                glob_sec.push(0x0b);
+            }
+            section(&mut module, 6, &glob_sec);
+        }
+
+        let mut code_sec = Vec::new();
+        leb_u32(&mut code_sec, bodies.len() as u32);
+        for body in bodies {
+            leb_u32(&mut code_sec, body.len() as u32);
+            code_sec.extend_from_slice(body);
+        }
+        section(&mut module, 10, &code_sec);
+        module
+    }
+
+    fn collect_v4_lines(module: &[u8], func_index: u32) -> Vec<crate::wasm::WasmPseudocodeLine> {
+        let mut lines = Vec::new();
+        let summary = visit_pseudocode(
+            Path::new("i1.wasm"),
+            module,
+            func_index,
+            Profile::V4,
+            |line| {
+                lines.push(line);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.status, crate::wasm::WasmStatus::Complete);
+        assert_eq!(summary.unmodeled_operator_count, 0);
+        for (idx, line) in lines.iter().enumerate() {
+            assert_eq!(line.operator_index, idx);
+        }
+        lines
+    }
+
+    #[test]
+    fn v4_if_else_with_result_preserves_both_branch_values() {
+        // (i32) -> i32: local.get 0; if (result i32) { i32.const 10 } else { i32.const 20 } end
+        let body = [
+            0, // 0 locals
+            0x20, 0, // local.get 0
+            0x04, 0x7f, // if (result i32)
+            0x41, 10, // i32.const 10
+            0x05, // else
+            0x41, 20, // i32.const 20
+            0x0b, // end if
+            0x0b, // end fn
+        ];
+        let module = build_single_func_module(&[(&[0x7f], &[0x7f])], &[], &[0], &[&body]);
+        let texts: Vec<String> = collect_v4_lines(&module, 0)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert!(texts.iter().any(|t| t == "v0 = 10; } else {"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "v0 = 20; }"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "return v0;"), "{texts:?}");
+    }
+
+    #[test]
+    fn v4_block_with_result_and_br_br_if_assigns_result_variable() {
+        // (i32) -> i32:
+        // block (result i32) { i32.const 10; local.get 0; br_if 0; drop; i32.const 20; br 0; } end
+        let body = [
+            0, // 0 locals
+            0x02, 0x7f, // block (result i32)
+            0x41, 10, // i32.const 10
+            0x20, 0, // local.get 0
+            0x0d, 0, // br_if 0
+            0x1a, // drop
+            0x41, 20, // i32.const 20
+            0x0c, 0, // br 0
+            0x0b, // end block
+            0x0b, // end fn
+        ];
+        let module = build_single_func_module(&[(&[0x7f], &[0x7f])], &[], &[0], &[&body]);
+        let texts: Vec<String> = collect_v4_lines(&module, 0)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "if (local[0]) { v0 = 10; break_to(L0); }"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "v0 = 20; break_to(L0);"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "return v0;"), "{texts:?}");
+    }
+
+    #[test]
+    fn v4_if_with_param_and_result_assigns_entry_and_exit_variables() {
+        // Type 0: (i32, i32) -> i32; Type 1: (i32) -> i32
+        // local.get 0; local.get 1; if (type 1) { i32.const 1; i32.add } else { i32.const 2; i32.add } end
+        let body = [
+            0, // 0 locals
+            0x20, 0, // param
+            0x20, 1, // cond
+            0x04, 1, // if (type 1: (i32) -> i32)
+            0x41, 1, // i32.const 1
+            0x6a, // i32.add
+            0x05, // else
+            0x41, 2, // i32.const 2
+            0x6a, // i32.add
+            0x0b, // end if
+            0x0b, // end fn
+        ];
+        let module = build_single_func_module(
+            &[(&[0x7f, 0x7f], &[0x7f]), (&[0x7f], &[0x7f])],
+            &[],
+            &[0],
+            &[&body],
+        );
+        let texts: Vec<String> = collect_v4_lines(&module, 0)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "v0 = local[0]; if (local[1]) { // L2"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "v1 = (v0 + 1); } else {"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "v1 = (v0 + 2); }"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "return v1;"), "{texts:?}");
+
+        // Also test `if (param i32) (result i32)` without `else`:
+        let body_no_else = [
+            0, 0x20, 0, 0x20, 1, 0x04, 1, 0x41, 1, 0x6a, 0x0b, 0x0b,
+        ];
+        let module_no_else = build_single_func_module(
+            &[(&[0x7f, 0x7f], &[0x7f]), (&[0x7f], &[0x7f])],
+            &[],
+            &[0],
+            &[&body_no_else],
+        );
+        let texts_no_else: Vec<String> = collect_v4_lines(&module_no_else, 0)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert!(
+            texts_no_else
+                .iter()
+                .any(|t| t == "v1 = (v0 + 1); } else { v1 = v0; }"),
+            "{texts_no_else:?}"
+        );
+    }
+
+    #[test]
+    fn v4_materializes_global_reads_before_call() {
+        // func 0: () -> i32: global.get 0; call 1; i32.add; end
+        // func 1: () -> i32: i32.const 5; global.set 0; i32.const 1; end
+        let body0 = [0, 0x23, 0, 0x10, 1, 0x6a, 0x0b];
+        let body1 = [0, 0x41, 5, 0x24, 0, 0x41, 1, 0x0b];
+        let module = build_single_func_module(
+            &[(&[], &[0x7f])],
+            &[(0x7f, true, 0)],
+            &[0, 0],
+            &[&body0, &body1],
+        );
+        let texts: Vec<String> = collect_v4_lines(&module, 0)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "v0 = global[0]; v1 = f_1();"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "return (v0 + v1);"), "{texts:?}");
+    }
+
+    #[test]
+    fn v4_materializes_outer_local_reads_across_nested_block() {
+        // (i32) -> i32: local.get 0; block { i32.const 42; local.set 0; }; local.get 0; i32.add; end
+        let body = [
+            0, 0x20, 0, // local.get 0
+            0x02, 0x40, // block (empty)
+            0x41, 42, // i32.const 42
+            0x21, 0, // local.set 0
+            0x0b, // end block
+            0x20, 0, // local.get 0
+            0x6a, // i32.add
+            0x0b, // end fn
+        ];
+        let module = build_single_func_module(&[(&[0x7f], &[0x7f])], &[], &[0], &[&body]);
+        let texts: Vec<String> = collect_v4_lines(&module, 0)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "v0 = local[0]; block L1 {"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "return (v0 + local[0]);"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn v4_bounds_line_length_on_deep_local_stack_and_persists_cleanly() {
+        let depth = 20_000usize;
+        let mut body = Vec::with_capacity(depth * 3 + 16);
+        body.push(0); // 0 locals
+        for _ in 0..depth {
+            body.push(0x20);
+            body.push(0); // local.get 0
+        }
+        body.extend_from_slice(&[0x41, 1, 0x21, 0]); // i32.const 1; local.set 0
+        body.extend(std::iter::repeat_n(0x1a, depth)); // drop x 20_000
+        body.push(0x0b); // end fn
+
+        let module = build_single_func_module(&[(&[0x7f], &[])], &[], &[0], &[&body]);
+        let lines = collect_v4_lines(&module, 0);
+        assert_eq!(lines.len(), depth * 2 + 3);
+        let max_line_bytes = lines.iter().map(|l| l.text.len()).max().unwrap_or(0);
+        assert!(
+            max_line_bytes < 4096,
+            "deep local stack produced oversized line of {max_line_bytes} bytes"
+        );
+
+        // Verify the resulting pseudocode persists through wasm_store within MAX_CHUNK_BYTES.
+        let root = crate::store::trust::tests::scratch("wasm-deep-stack");
+        let staging = crate::store::Materialization::new(&root).unwrap();
+        let store_root = staging.directory();
+        let path = store_root.join("deep.wasm");
+        std::fs::write(&path, &module).unwrap();
+        let snap =
+            crate::store::snapshot_input(&path, store_root, crate::store::default_max_input_bytes())
+                .unwrap();
+        let artifact =
+            crate::wasm_store::build_pseudocode_with_snapshot(store_root, &snap.binary_id, 0, &snap.path)
+                .unwrap();
+        assert_eq!(artifact.metadata.status, crate::wasm::WasmStatus::Complete);
+        assert_eq!(artifact.metadata.operator_count, depth * 2 + 3);
     }
 }
