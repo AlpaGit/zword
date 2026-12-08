@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Compiler-split parts of x86-64 functions, read from DWARF call frame
 //! information (`.eh_frame`).
 //!
@@ -74,6 +75,160 @@ pub(crate) fn facts(
         }
     }
     found
+}
+
+/// Architecture-neutral extraction of `(start, address_range)` pairs from
+/// `.eh_frame` FDEs for `rows` (`(function_start, fde_address)`). Every row's
+/// start address is preserved even when its CIE or FDE cannot be decoded,
+/// returning `None` for the size in that case.
+pub(crate) fn fde_ranges(
+    rows: &[(u64, u64)],
+    ptr_bytes: usize,
+    mut read_into: impl FnMut(u64, &mut [u8]) -> Option<usize>,
+) -> Vec<(u64, Option<u64>)> {
+    let mut cies: crate::fast_hash::FastHashMap<u64, Option<u8>> =
+        crate::fast_hash::FastHashMap::default();
+    let mut out = Vec::with_capacity(rows.len());
+    let mut fde_buf = [0u8; 32];
+    let mut cie_buf = [0u8; ENTRY_BYTES];
+    for &(start, fde) in rows {
+        let mut size = None;
+        if let Some(fde_len) = read_into(fde, &mut fde_buf) {
+            let fde_slice = &fde_buf[..fde_len];
+            if let Some(cie_address) = cie_of(fde_slice, fde) {
+                let encoding = *cies.entry(cie_address).or_insert_with(|| {
+                    read_into(cie_address, &mut cie_buf)
+                        .and_then(|n| parse_cie_range_encoding(&cie_buf[..n], ptr_bytes))
+                });
+                if let Some(encoding) = encoding
+                    && let Some((begin, range)) =
+                        parse_fde_range(fde_slice, fde, encoding, ptr_bytes)
+                    && begin == start
+                    && range > 0
+                {
+                    size = Some(range);
+                }
+            }
+        }
+        out.push((start, size));
+    }
+    out
+}
+
+/// Parse only the pointer encoding of a CIE, independent of target ABI
+/// (supports x86-64, AArch64, RISC-V and 32-bit targets, CIE v1/v3/v4, and
+/// `z`/`R`/`L`/`P`/`S`/`B`/`G` augmentations).
+fn parse_cie_range_encoding(bytes: &[u8], ptr_bytes: usize) -> Option<u8> {
+    let mut cursor = Cursor { bytes, at: 0 };
+    let length = cursor.u32()?;
+    if length == 0 || length == u32::MAX || cursor.u32()? != 0 {
+        return None;
+    }
+    let version = cursor.u8()?;
+    if !matches!(version, 1 | 3 | 4) {
+        return None;
+    }
+    let mut augmentation = [0u8; 16];
+    let mut aug_len = 0usize;
+    loop {
+        match cursor.u8()? {
+            0 => break,
+            byte => {
+                if aug_len >= augmentation.len() {
+                    return None;
+                }
+                augmentation[aug_len] = byte;
+                aug_len += 1;
+            }
+        }
+    }
+    let aug = &augmentation[..aug_len];
+    if version == 4 {
+        let addr_size = cursor.u8()? as usize;
+        if addr_size != ptr_bytes {
+            return None;
+        }
+        let _segment_size = cursor.u8()?;
+    }
+    let _code_align = cursor.uleb()?;
+    let _data_align = cursor.sleb()?;
+    if version == 1 {
+        let _return_column = cursor.u8()?;
+    } else {
+        let _return_column = cursor.uleb()?;
+    }
+    let mut pointer_encoding = 0u8;
+    if aug.first() == Some(&b'z') {
+        let _data_end = cursor.uleb_span()?;
+        for &letter in &aug[1..] {
+            match letter {
+                b'R' => pointer_encoding = cursor.u8()?,
+                b'L' => {
+                    let _ = cursor.u8()?;
+                }
+                b'P' => {
+                    let enc = cursor.u8()?;
+                    cursor.skip(pointer_size_for(enc, ptr_bytes)?)?;
+                }
+                b'S' | b'B' | b'G' => {}
+                _ => return None,
+            }
+        }
+    } else if !aug.is_empty() {
+        return None;
+    }
+    Some(pointer_encoding)
+}
+
+fn pointer_size_for(encoding: u8, ptr_bytes: usize) -> Option<usize> {
+    if encoding == 0xff {
+        return None;
+    }
+    match encoding & 0x0f {
+        0x00 => Some(ptr_bytes),
+        0x02 | 0x0a => Some(2),
+        0x03 | 0x0b => Some(4),
+        0x04 | 0x0c => Some(8),
+        _ => None,
+    }
+}
+
+fn parse_fde_range(bytes: &[u8], address: u64, encoding: u8, ptr_bytes: usize) -> Option<(u64, u64)> {
+    // Reject indirect pointer encodings (DW_EH_PE_indirect = 0x80).
+    if encoding & 0x80 != 0 {
+        return None;
+    }
+    let mut cursor = Cursor { bytes, at: 0 };
+    let length = cursor.u32()?;
+    if length == 0 || length == u32::MAX || cursor.u32()? == 0 {
+        return None;
+    }
+    let field = address.checked_add(cursor.at as u64)?;
+    let size = pointer_size_for(encoding, ptr_bytes)?;
+    let raw = bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
+    let value: i64 = match (encoding & 0x0f, size) {
+        (0x02, 2) => i64::from(u16::from_le_bytes(raw.try_into().ok()?)),
+        (0x0a, 2) => i64::from(i16::from_le_bytes(raw.try_into().ok()?)),
+        (0x03, 4) => i64::from(u32::from_le_bytes(raw.try_into().ok()?)),
+        (0x0b, 4) => i64::from(i32::from_le_bytes(raw.try_into().ok()?)),
+        (0x00, 4) => i64::from(u32::from_le_bytes(raw.try_into().ok()?)),
+        (0x00 | 0x04 | 0x0c, 8) => i64::from_le_bytes(raw.try_into().ok()?),
+        _ => return None,
+    };
+    cursor.skip(size)?;
+    let begin = match encoding & 0x70 {
+        0x00 => value as u64,
+        0x10 => field.checked_add_signed(value)?,
+        _ => return None,
+    };
+    let raw = bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
+    let range = match size {
+        2 => u64::from(u16::from_le_bytes(raw.try_into().ok()?)),
+        4 => u64::from(u32::from_le_bytes(raw.try_into().ok()?)),
+        8 => u64::from_le_bytes(raw.try_into().ok()?),
+        _ => return None,
+    };
+    Some((begin, range))
 }
 
 /// The parts of an FDE this module reads.
@@ -456,6 +611,51 @@ mod tests {
         assert_eq!(
             found.without_handlers.into_iter().collect::<Vec<_>>(),
             vec![0x4000, 0x5000, 0x6000]
+        );
+    }
+
+    #[test]
+    fn fde_ranges_decodes_aarch64_cie_and_fde_address_range() {
+        // AArch64 CIE: version 1, augmentation "zRB" (B = PAC B-key),
+        // code_align = 4, data_align = -8 (0x78), return_column = 30 (x30),
+        // aug_len = 1, R = 0x1b (pcrel | sdata4).
+        let mut aarch64_cie = Vec::new();
+        aarch64_cie.extend_from_slice(&0u32.to_le_bytes()); // CIE id
+        aarch64_cie.push(1); // version
+        aarch64_cie.extend_from_slice(b"zRB\0");
+        aarch64_cie.push(4); // code alignment factor
+        aarch64_cie.push(0x78); // data alignment factor (-8)
+        aarch64_cie.push(30); // return register x30
+        aarch64_cie.push(1); // augmentation data length
+        aarch64_cie.push(0x1b); // pcrel sdata4
+        let mut framed_cie = (aarch64_cie.len() as u32).to_le_bytes().to_vec();
+        framed_cie.extend(aarch64_cie);
+
+        let cie_at = 0x1000u64;
+        let fde1 = fde(0x1100, cie_at, 0x4000, 0x84, &[]);
+        let fde2 = fde(0x1140, cie_at, 0x4084, 0x3c, &[]);
+        let ranges = fde_ranges(
+            &[(0x4000, 0x1100), (0x4084, 0x1140), (0x5000, 0x9999)],
+            8,
+            |address, dst| {
+                let src = match address {
+                    0x1000 => framed_cie.as_slice(),
+                    0x1100 => fde1.as_slice(),
+                    0x1140 => fde2.as_slice(),
+                    _ => return None,
+                };
+                let n = src.len().min(dst.len());
+                dst[..n].copy_from_slice(&src[..n]);
+                Some(n)
+            },
+        );
+        assert_eq!(
+            ranges,
+            vec![
+                (0x4000, Some(0x84)),
+                (0x4084, Some(0x3c)),
+                (0x5000, None),
+            ]
         );
     }
 }

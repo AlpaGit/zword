@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use iced_x86::FlowControl;
 use yaxpeax_arch::{Decoder, U8Reader};
 use yaxpeax_arm::armv8::a64::{DecodeError, InstDecoder, Instruction, Opcode, Operand};
@@ -58,6 +59,16 @@ pub(crate) fn flow(instruction: &Instruction) -> Option<FlowControl> {
 }
 
 pub(crate) fn direct_target(address: u64, instruction: &Instruction) -> Option<u64> {
+    if !matches!(
+        flow(instruction),
+        Some(
+            FlowControl::Call
+                | FlowControl::UnconditionalBranch
+                | FlowControl::ConditionalBranch
+        )
+    ) {
+        return None;
+    }
     instruction.operands.iter().find_map(|operand| {
         if let Operand::PCOffset(offset) = operand {
             Some(address.wrapping_add_signed(*offset))
@@ -84,5 +95,60 @@ pub(crate) fn frame_sequence(bytes: &[u8]) -> Option<usize> {
     let save = word(&bytes[frame..])?;
     let setup = word(&bytes[frame + INSTRUCTION_BYTES..])?;
     // STP x29, x30, [sp, #-offset]!; MOV x29, sp
-    (save & 0xffe0_7fff == 0xa9a0_7bfd && setup == 0x9100_03fd).then_some(frame)
+    let pre_index_frame = save & 0xffe0_7fff == 0xa9a0_7bfd && setup == 0x9100_03fd;
+    // SUB sp, sp, #imm; STP x29, x30, [sp, #offset] (with non-negative offset)
+    let sub_then_stp_frame = save & 0xff80_03ff == 0xd100_03ff
+        && ((save >> 10) & 0xfff) != 0
+        && setup & 0xffe0_7fff == 0xa900_7bfd;
+    (pre_index_frame || sub_then_stp_frame).then_some(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_target_only_accepts_control_flow_instructions() {
+        let decode_word = |word: u32| decode(&word.to_le_bytes()).expect("valid aarch64 word");
+        // ADRP x0, #0x1000
+        let adrp = decode_word(0x9000_0000);
+        assert_eq!(direct_target(0x4000, &adrp), None);
+        // ADR x0, #0x10
+        let adr = decode_word(0x1000_0080);
+        assert_eq!(direct_target(0x4000, &adr), None);
+        // LDR x0, #0x10 (literal)
+        let ldr_lit = decode_word(0x5800_0080);
+        assert_eq!(direct_target(0x4000, &ldr_lit), None);
+        // BL #0x20
+        let bl = decode_word(0x9400_0008);
+        assert_eq!(direct_target(0x4000, &bl), Some(0x4020));
+        // B #0x20
+        let b = decode_word(0x1400_0008);
+        assert_eq!(direct_target(0x4000, &b), Some(0x4020));
+        // B.EQ #0x10
+        let beq = decode_word(0x5400_0080);
+        assert_eq!(direct_target(0x4000, &beq), Some(0x4010));
+        // CBZ x0, #0x10
+        let cbz = decode_word(0xb400_0080);
+        assert_eq!(direct_target(0x4000, &cbz), Some(0x4010));
+    }
+
+    #[test]
+    fn frame_sequence_recognizes_pre_index_and_sub_then_stp_prologues() {
+        let words = |items: &[u32]| {
+            items
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        // STP x29, x30, [sp, #-0x20]!; MOV x29, sp
+        assert_eq!(frame_sequence(&words(&[0xa9be_7bfd, 0x9100_03fd])), Some(0));
+        // BTI c; SUB sp, sp, #0x40; STP x29, x30, [sp, #0x10]
+        assert_eq!(
+            frame_sequence(&words(&[0xd503_245f, 0xd101_03ff, 0xa901_7bfd])),
+            Some(4)
+        );
+        // SUB sp, sp, #0 (no-op immediate) must not match.
+        assert_eq!(frame_sequence(&words(&[0xd100_03ff, 0xa901_7bfd])), None);
+    }
 }

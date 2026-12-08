@@ -1399,9 +1399,9 @@ impl Image {
             for &(address, size, _) in self.evidence_symbols() {
                 declare(address, size);
             }
-            if let Ok(starts) = self.unwind_function_starts() {
-                for address in starts {
-                    declare(address, None);
+            if let Ok(ranges) = self.unwind_function_ranges() {
+                for (address, size) in ranges {
+                    declare(address, size);
                 }
             }
             if let Some(go) = self.go_call_index() {
@@ -3383,6 +3383,51 @@ impl Image {
         Ok(Some(collect_macho_starts(starts, limit, |address| {
             self.is_executable_address(address)
         })?))
+    }
+
+    /// Reads `(start, address_range)` pairs declared by an ELF `.eh_frame_hdr`
+    /// / `.eh_frame` unwind index, using a sliding 4 KiB window over mapped
+    /// bytes so large unwind tables require only a handful of reads.
+    pub(crate) fn unwind_function_ranges(&self) -> Result<Vec<(u64, Option<u64>)>> {
+        let rows = self.unwind_index_rows()?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ptr_bytes = if matches!(
+            self.info.architecture.as_str(),
+            "x86_64" | "aarch64" | "riscv64" | "powerpc64" | "mips64" | "sparc64" | "s390x"
+        ) {
+            8
+        } else {
+            4
+        };
+        let mut window_start = 0u64;
+        let mut window: Vec<u8> = Vec::new();
+        let mut ranges = crate::unwind_fragments::fde_ranges(&rows, ptr_bytes, |address, dst| {
+            let need = dst.len();
+            let in_window = !window.is_empty()
+                && address >= window_start
+                && address - window_start < window.len() as u64
+                && ((address - window_start) as usize + need <= window.len()
+                    || window.len() < MAX_MAPPED_BYTE_READ);
+            if !in_window {
+                let mapped = self
+                    .read_mapped_prefix(address, MAX_MAPPED_BYTE_READ)
+                    .ok()?;
+                window_start = address;
+                window = mapped.bytes;
+            }
+            let offset = (address - window_start) as usize;
+            let slice = window.get(offset..)?;
+            if slice.is_empty() {
+                return None;
+            }
+            let n = slice.len().min(need);
+            dst[..n].copy_from_slice(&slice[..n]);
+            Some(n)
+        });
+        ranges.dedup_by_key(|(address, _)| *address);
+        Ok(ranges)
     }
 
     /// Reads addresses declared by an ELF unwind index. The index does not
