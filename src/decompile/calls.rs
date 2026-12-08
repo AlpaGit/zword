@@ -859,6 +859,69 @@ pub fn argument_registers(convention: CallConvention) -> &'static [&'static str]
     }
 }
 
+/// Floating-point argument registers passed in an independent register bank
+/// alongside integer arguments (Go's internal ABI: `xmm0` to `xmm14` on amd64,
+/// `v0` to `v15` on arm64).
+pub fn float_argument_registers(convention: CallConvention) -> &'static [&'static str] {
+    match convention {
+        CallConvention::GoInternalAmd64 => super::abi::GO_INTERNAL_AMD64.fp_args,
+        CallConvention::GoInternalArm64 => super::abi::GO_INTERNAL_ARM64.fp_args,
+        _ => &[],
+    }
+}
+
+/// Whether a Go runtime stub takes zero user-level arguments (its hidden
+/// runtime inputs are goroutine, stack pointer, or closure context registers).
+fn is_go_zero_arg_runtime_stub(
+    site: &CallSite,
+    name: Option<&str>,
+    callees: &dyn CalleeSource,
+) -> bool {
+    if matches!(
+        site.convention,
+        Some(
+            CallConvention::GoMorestackAmd64
+                | CallConvention::GoMorestackArm64
+                | CallConvention::GoWriteBarrierAmd64
+                | CallConvention::GoWriteBarrierArm64
+        )
+    ) {
+        return true;
+    }
+    let Target::Direct { address } = site.target else {
+        return false;
+    };
+    if callees.start(address) != Some(Start::Go) {
+        return false;
+    }
+    let raw = callees.name(address);
+    let candidate = raw.as_deref().or(name);
+    let Some(candidate) = candidate else {
+        return false;
+    };
+    let base = candidate
+        .strip_suffix(".abi0")
+        .or_else(|| candidate.strip_suffix("_abi0"))
+        .unwrap_or(candidate);
+    if matches!(
+        base,
+        "runtime.morestack"
+            | "runtime_morestack"
+            | "runtime.morestack_noctxt"
+            | "runtime_morestack_noctxt"
+            | "runtime.morestackc"
+            | "runtime_morestackc"
+            | "runtime.spillArgs"
+            | "runtime_spillArgs"
+    ) {
+        return true;
+    }
+    let rest = base
+        .strip_prefix("runtime.gcWriteBarrier")
+        .or_else(|| base.strip_prefix("runtime_gcWriteBarrier"));
+    rest.is_some_and(|digit| digit.len() == 1 && matches!(digit.as_bytes()[0], b'1'..=b'8'))
+}
+
 pub fn stack_pointer(convention: CallConvention) -> Option<&'static str> {
     match convention {
         CallConvention::SysvAmd64
@@ -2801,7 +2864,9 @@ fn passed_through<'a>(
     };
     // The earlier call's own argument list, as recovered without further
     // results, must reach the register.
-    let (handed, _) = arguments(function, earlier, None, None, callees, 0, calls_at, false);
+    let (handed, _) = arguments(
+        function, earlier, None, None, callees, 0, calls_at, false, false,
+    );
     handed
         .iter()
         .any(|handed| handed.place == ArgPlace::Register(result))
@@ -2811,6 +2876,7 @@ fn passed_through<'a>(
 /// `further` is how many argument positions the further results the
 /// function reads after a Go call reach (`further_positions`); `calls_at`
 /// as for `narrow_argument`.
+#[allow(clippy::too_many_arguments)]
 fn arguments(
     function: &Function,
     site: &CallSite,
@@ -2820,6 +2886,7 @@ fn arguments(
     further: usize,
     calls_at: &BTreeSet<InsnIx>,
     callee_arity: bool,
+    extended_abi_arity: bool,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
         return (Vec::new(), Source::Unknown);
@@ -2878,6 +2945,7 @@ fn arguments(
     // (including zero-argument callees and trimming caller writes the callee
     // ignores), and a partial callee still supplies a lower bound for
     // forwarded arguments.
+    let mut callee_arity_checked = false;
     if callee_arity
         && source == Source::Heuristic
         && prototype.is_none()
@@ -2885,8 +2953,10 @@ fn arguments(
         && reads_are_asked(convention)
         && let Some(arity) = callees.callee_arity(address, convention)
     {
+        callee_arity_checked = true;
+        let is_exact = arity.exact || (extended_abi_arity && arity.exact_extended);
         let mask_count = (32 - arity.reads.leading_zeros()) as usize;
-        if arity.exact && floats.iter().all(Option::is_none) && mask_count <= state.len() {
+        if is_exact && floats.iter().all(Option::is_none) && mask_count <= state.len() {
             let mut exact_args = Vec::with_capacity(mask_count);
             let mut all_known = true;
             for (index, entry) in state.iter().take(mask_count).enumerate() {
@@ -2944,9 +3014,12 @@ fn arguments(
     }
     // Nothing the caller wrote and no declaration shows an argument: the
     // callee's own reads may (a wrapper forwarding its arguments, a tail
-    // jump).
+    // jump). Under `EXTENDED_ABI_ARITY`, skip the legacy fallback when
+    // `callee_arity` already scanned the callee with lazy sub-register
+    // extracts so zeroing idioms (`xor reg, reg`) cannot produce false reads.
     if count == 0
         && source == Source::Heuristic
+        && !(extended_abi_arity && callee_arity_checked)
         && let Some(args) = read_arguments(function, &state, site, convention, callees, calls_at)
     {
         return (args, Source::Summary);
@@ -3007,6 +3080,53 @@ fn arguments(
                 value: narrow_argument(function, arg.value, calls_at),
                 confidence: Confidence::Low,
             });
+        }
+        // Under `EXTENDED_ABI_ARITY`, recover Go floating-point arguments from
+        // the independent FP register bank (`xmm0` to `xmm14` on amd64, `v0`
+        // to `v15` on arm64) when the caller wrote a register specifically for
+        // the call (not a leftover read by another instruction).
+        if extended_abi_arity {
+            let fp_regs = float_argument_registers(convention);
+            let fp_state: Vec<Option<(&Arg, Held)>> = fp_regs
+                .iter()
+                .map(|root| {
+                    let var = register(function, root)?;
+                    let arg = site
+                        .args
+                        .iter()
+                        .find(|arg| arg.loc == ArgLoc::Register(var))?;
+                    let h = float_held(function, arg);
+                    (h != Held::Unknown).then_some((arg, h))
+                })
+                .collect();
+            let fp_count = fp_state
+                .iter()
+                .rposition(|entry| {
+                    entry.is_some_and(|(arg, h)| {
+                        h == Held::Set && !leftover(function, arg.value, false)
+                    })
+                })
+                .map_or(0, |last| last + 1);
+            for entry in fp_state.iter().take(fp_count) {
+                let Some((arg, _)) = entry else {
+                    break;
+                };
+                let ArgLoc::Register(var) = arg.loc;
+                let (value, float) = if convention == CallConvention::GoInternalAmd64 {
+                    match float_lane(function, arg.value) {
+                        Some((v, lane)) => (v, Some(lane)),
+                        None => (arg.value, Some(FloatLane::Register)),
+                    }
+                } else {
+                    (arg.value, None)
+                };
+                args.push(RecoveredArg {
+                    place: ArgPlace::Register(var),
+                    value,
+                    confidence: Confidence::Medium,
+                    float,
+                });
+            }
         }
     }
     // Stack arguments exist only past a full set of register arguments.
@@ -3100,6 +3220,7 @@ fn describe(
     arc_contracts: bool,
     guard_dispatch: bool,
     callee_arity: bool,
+    extended_abi_arity: bool,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -3336,6 +3457,8 @@ fn describe(
                 })
             });
         (argument.into_iter().collect(), Source::Summary)
+    } else if extended_abi_arity && is_go_zero_arg_runtime_stub(site, name.as_deref(), callees) {
+        (Vec::new(), Source::Summary)
     } else {
         arguments(
             function,
@@ -3346,6 +3469,7 @@ fn describe(
             further,
             calls_at,
             callee_arity,
+            extended_abi_arity,
         )
     };
     // Keep the candidate ABI inputs for use analysis and the recovered
@@ -3663,6 +3787,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        false,
     )
 }
 
@@ -3672,7 +3797,9 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
 /// the profile shows a Control Flow Guard dispatch as a call through its
 /// target (`SemanticProfile::dispatches_guard_targets`). `callee_arity`:
 /// the profile asks complete callee bodies for exact internal-call arity
-/// (`SemanticProfile::has_callee_arity`).
+/// (`SemanticProfile::has_callee_arity`). `extended_abi_arity`: the profile
+/// enables Go floating-point call arguments, Go zero-arg runtime stubs, and
+/// `NoReturn`/prefix callee arity (`SemanticProfile::has_extended_abi_arity`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recover_with_objc_arc(
     function: &Function,
@@ -3683,6 +3810,7 @@ pub(super) fn recover_with_objc_arc(
     carry_through_loads: bool,
     guard_dispatch: bool,
     callee_arity: bool,
+    extended_abi_arity: bool,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -3753,6 +3881,7 @@ pub(super) fn recover_with_objc_arc(
             arc_contracts,
             guard_dispatch,
             callee_arity,
+            extended_abi_arity,
         );
         let index = table.calls.len() as u32;
         match value {

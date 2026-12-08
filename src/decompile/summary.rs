@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Local function summary: what one function's own body says about its
 //! interface, with no knowledge of its callers or callees.
 //!
@@ -16,7 +17,8 @@ use crate::ir::CallConvention;
 use crate::ssa::Variable;
 
 use super::calls::{
-    CallTable, argument_registers, entry_stack_offset, incoming_stack_base, stack_pointer,
+    CallTable, argument_registers, entry_stack_offset, float_argument_registers,
+    incoming_stack_base, stack_pointer,
 };
 use super::confidence::Confidence;
 use super::emit::{printed_operands, terminator_operands};
@@ -166,6 +168,20 @@ pub fn summarize(
     convention: Option<CallConvention>,
     float_parameters: bool,
 ) -> FunctionSummary {
+    summarize_with_go_floats(function, calls, convention, float_parameters, false)
+}
+
+/// As [`summarize`], and when `go_float_parameters` is set
+/// (`PassSet::EXTENDED_ABI_ARITY`), also lists floating-point parameters passed
+/// in Go's independent FP register bank (`xmm0` to `xmm14` on amd64, `v0` to
+/// `v15` on arm64).
+pub(super) fn summarize_with_go_floats(
+    function: &Function,
+    calls: &CallTable,
+    convention: Option<CallConvention>,
+    float_parameters: bool,
+    go_float_parameters: bool,
+) -> FunctionSummary {
     let used = real_uses(function, calls);
     let live_in = |var: VarId| {
         function
@@ -234,6 +250,36 @@ pub fn summarize(
                 name: (*root).to_owned(),
                 confidence,
             });
+        }
+        // Independent floating-point parameter register bank (Go internal ABI:
+        // `xmm0` to `xmm14` on amd64, `v0` to `v15` on arm64).
+        if go_float_parameters {
+            let fp_regs = float_argument_registers(convention);
+            if !fp_regs.is_empty() {
+                let fp_read: Vec<Option<(VarId, bool)>> = fp_regs
+                    .iter()
+                    .map(|root| {
+                        let var = register(function, root)?;
+                        Some((var, live_in(var).is_some_and(|value| used[value])))
+                    })
+                    .collect();
+                let fp_count = fp_read
+                    .iter()
+                    .rposition(|entry| entry.is_some_and(|(_, used)| used))
+                    .map_or(0, |last| last + 1);
+                for (index, root) in fp_regs.iter().enumerate().take(fp_count) {
+                    let (var, confidence) = match fp_read[index] {
+                        Some((var, true)) => (Some(var), Confidence::Medium),
+                        Some((var, false)) => (Some(var), Confidence::Low),
+                        None => (None, Confidence::Low),
+                    };
+                    params.push(Param {
+                        place: ParamPlace::Register(var.unwrap_or(VarId::MAX)),
+                        name: (*root).to_owned(),
+                        confidence,
+                    });
+                }
+            }
         }
         // Stack parameters: slots above the incoming base that the body
         // loads and never stores. They follow a full set of register

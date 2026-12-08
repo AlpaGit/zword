@@ -72,7 +72,8 @@ pub struct BodyReads {
     pub forwarded: Vec<(u64, u32)>,
 }
 
-/// Summary of the argument registers a callee reads (`PassSet::CALLEE_ARITY`).
+/// Summary of the argument registers a callee reads (`PassSet::CALLEE_ARITY`,
+/// refined by `PassSet::EXTENDED_ABI_ARITY`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CalleeArity {
     /// Mask of integer argument registers read (bit `i` for register `i`).
@@ -80,6 +81,10 @@ pub struct CalleeArity {
     /// True when the callee's complete closed body proves it reads no other
     /// integer, floating-point, or stack arguments.
     pub exact: bool,
+    /// True when the callee's complete closed body (including `NoReturn` exits
+    /// and zero-read chains that overwrite the first argument register before
+    /// forwarding) proves no other argument is read (`PassSet::EXTENDED_ABI_ARITY`).
+    pub exact_extended: bool,
 }
 
 /// Per-body arity facts before resolving forwarded calls.
@@ -87,6 +92,13 @@ pub struct CalleeArity {
 pub struct BodyArity {
     pub reads: BodyReads,
     pub exact: bool,
+    /// True when the body itself is closed under `EXTENDED_ABI_ARITY`
+    /// (allowing `Terminator::NoReturn` exits).
+    pub exact_extended: bool,
+    /// True when the first argument register is unconditionally overwritten in
+    /// the entry block before any read, call, or opaque effect (and the body
+    /// is non-variadic with no float live-in or caller-stack argument load).
+    pub arg0_killed: bool,
 }
 
 impl BodyReads {
@@ -492,6 +504,18 @@ pub fn analyze_arity(image: &Image, entry: u64, convention: CallConvention) -> O
                 warning.starts_with(crate::analysis::TAIL_JUMP_WARNING_PREFIX)
                     || warning.starts_with(crate::analysis::NORETURN_WARNING_PREFIX)
             }));
+    let graph_complete_extended = graph_complete
+        || (graph.status == AnalysisStatus::Partial
+            && graph.warnings.iter().all(|warning| {
+                warning.starts_with(crate::analysis::TAIL_JUMP_WARNING_PREFIX)
+                    || warning.starts_with(crate::analysis::NORETURN_WARNING_PREFIX)
+                    || warning.starts_with(crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX)
+                    || warning.starts_with(crate::callee_effects::CALLEE_WRITES_WARNING_PREFIX)
+                    || warning.starts_with(
+                        crate::callee_effects::CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX,
+                    )
+                    || warning.starts_with("interrupt or exception at ")
+            }));
     let ir_schema = super::profile::for_graph(super::profile::current(), &graph).ir_schema;
     let ir = lift_function_for_schema(&graph, ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
@@ -502,11 +526,12 @@ pub fn analyze_arity(image: &Image, entry: u64, convention: CallConvention) -> O
         ..BuildOptions::default()
     };
     let build = ssa_build::build(&ir, &options).ok()?;
-    Some(body_arity(
+    Some(body_arity_with(
         &build.function,
         convention,
         &tail_jumps,
         graph_complete,
+        graph_complete_extended,
     ))
 }
 
@@ -610,6 +635,22 @@ pub fn body_arity(
     tail_jumps: &[u64],
     graph_complete: bool,
 ) -> BodyArity {
+    body_arity_with(
+        function,
+        convention,
+        tail_jumps,
+        graph_complete,
+        graph_complete,
+    )
+}
+
+fn body_arity_with(
+    function: &Function,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+    graph_complete: bool,
+    graph_complete_extended: bool,
+) -> BodyArity {
     let (mut reads, used, variadic) = scan_reads(function, convention, tail_jumps, true);
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
@@ -625,8 +666,7 @@ pub fn body_arity(
     }
     let sp_var = stack_pointer(convention).and_then(&var_of);
     let min_stack_arg = caller_stack_arg_offset(convention);
-    let mut exact = graph_complete
-        && !variadic
+    let issues_clean = !variadic
         && !function.blocks.is_empty()
         && function.issues.iter().all(|issue| {
             matches!(
@@ -634,6 +674,8 @@ pub fn body_arity(
                 IssueKind::SourcePartial | IssueKind::InferredCallAbi
             )
         });
+    let mut exact = graph_complete && issues_clean;
+    let mut exact_extended = graph_complete_extended && issues_clean;
     let is_float_var = |var: usize| -> bool {
         function.vars.get(var).is_some_and(|info| {
             matches!(&info.variable, Variable::Register { root } if is_float_or_vector_register(root))
@@ -642,6 +684,7 @@ pub fn body_arity(
     let mut used_float_live_in = function.values.iter().enumerate().any(|(id, value)| {
         used[id] && matches!(value.op, Op::LiveIn(var) if is_float_var(usize::from(var)))
     });
+    let mut stack_arg_load = false;
     for block in &function.blocks {
         for &id in &block.body {
             let Some(value) = function.values.get(id as usize) else {
@@ -650,12 +693,14 @@ pub fn body_arity(
             match &value.op {
                 Op::OpaqueEffect { .. } => {
                     exact = false;
+                    exact_extended = false;
                 }
                 Op::Call(site) => {
                     if !matches!(site.target, Target::Direct { .. })
                         || site.convention != Some(convention)
                     {
                         exact = false;
+                        exact_extended = false;
                     }
                     for arg in &site.args {
                         let ArgLoc::Register(var) = arg.loc;
@@ -677,6 +722,8 @@ pub fn body_arity(
                         && offset >= min_stack_arg
                     {
                         exact = false;
+                        exact_extended = false;
+                        stack_arg_load = true;
                     }
                 }
                 _ => {}
@@ -687,6 +734,9 @@ pub fn body_arity(
             | Terminator::Branch { .. }
             | Terminator::Switch { .. }
             | Terminator::Return { .. } => {}
+            Terminator::NoReturn => {
+                exact = false;
+            }
             Terminator::Unrecovered {
                 target: Some(_),
                 targets,
@@ -706,13 +756,43 @@ pub fn body_arity(
             }
             _ => {
                 exact = false;
+                exact_extended = false;
             }
         }
     }
     if used_float_live_in {
         exact = false;
+        exact_extended = false;
     }
-    BodyArity { reads, exact }
+    let entry_has_opaque = function.blocks.first().is_some_and(|entry| {
+        entry.body.iter().any(|&id| {
+            matches!(
+                function.values.get(id as usize).map(|value| &value.op),
+                Some(Op::OpaqueEffect { .. })
+            )
+        })
+    });
+    let arg0_killed = !function.blocks.is_empty()
+        && !variadic
+        && !used_float_live_in
+        && !stack_arg_load
+        && !entry_has_opaque
+        && reads.direct & 1 == 0
+        && registers
+            .first()
+            .and_then(|root| var_of(root))
+            .is_some_and(|v0| {
+                !function
+                    .values
+                    .iter()
+                    .any(|value| matches!(value.op, Op::LiveIn(var) if usize::from(var) == v0))
+            });
+    BodyArity {
+        reads,
+        exact,
+        exact_extended,
+        arg0_killed,
+    }
 }
 
 /// If `address` has a known non-variadic prototype whose every parameter passes
@@ -772,6 +852,8 @@ fn prototype_integer_arity(
             forwarded: Vec::new(),
         },
         exact: true,
+        exact_extended: true,
+        arg0_killed: count == 0,
     })
 }
 
@@ -791,20 +873,38 @@ pub fn resolve_arity(
         entry: u64,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<BodyArity>,
-    ) -> Option<CalleeArity> {
+    ) -> Option<(CalleeArity, u32)> {
         let info = body(entry)?;
         let mut mask = info.reads.direct;
         let mut exact = info.exact;
+        let mut uncertain = if info.exact_extended {
+            0
+        } else if info.arg0_killed {
+            !mask & !1
+        } else {
+            !mask
+        };
         let has_unresolved_forward = info
             .reads
             .forwarded
             .iter()
             .any(|&(_, handed)| handed & !mask != 0);
         if chain.len() >= MAX_DEPTH {
-            return Some(CalleeArity {
-                reads: mask,
-                exact: exact && !has_unresolved_forward,
-            });
+            if info.exact_extended {
+                for &(_, handed) in &info.reads.forwarded {
+                    uncertain |= handed & !mask;
+                }
+            }
+            let exact_extended =
+                info.exact_extended && (uncertain == 0 || (mask == 0 && uncertain & 1 == 0));
+            return Some((
+                CalleeArity {
+                    reads: mask,
+                    exact: exact && !has_unresolved_forward,
+                    exact_extended,
+                },
+                uncertain,
+            ));
         }
         chain.push(entry);
         for &(destination, handed) in &info.reads.forwarded {
@@ -814,24 +914,37 @@ pub fn resolve_arity(
             }
             if chain.contains(&destination) {
                 exact = false;
+                uncertain |= needed;
                 continue;
             }
             match visit(destination, chain, body) {
-                Some(child) => {
+                Some((child, child_uncertain)) => {
                     mask |= handed & child.reads;
                     if !child.exact && (handed & !mask) != 0 {
                         exact = false;
                     }
+                    uncertain |= handed & child_uncertain & !mask;
                 }
                 None => {
                     exact = false;
+                    uncertain |= needed;
                 }
             }
         }
         chain.pop();
-        Some(CalleeArity { reads: mask, exact })
+        uncertain &= !mask;
+        let exact_extended =
+            info.exact_extended && (uncertain == 0 || (mask == 0 && uncertain & 1 == 0));
+        Some((
+            CalleeArity {
+                reads: mask,
+                exact,
+                exact_extended,
+            },
+            uncertain,
+        ))
     }
-    visit(entry, &mut Vec::new(), &mut limited)
+    visit(entry, &mut Vec::new(), &mut limited).map(|(arity, _)| arity)
 }
 
 type BodyArityMap = HashMap<(u64, Discriminant<CallConvention>), Option<BodyArity>>;

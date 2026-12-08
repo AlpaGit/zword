@@ -2594,6 +2594,7 @@ fn callee_arity_layer_resolves_zero_arg_and_trims_spurious_writes() {
     let zero_src = AritySource(CalleeArity {
         reads: 0,
         exact: true,
+        exact_extended: true,
     });
     let after = crate::decompile::pipeline::native(
         zero_ir,
@@ -2618,6 +2619,7 @@ fn callee_arity_layer_resolves_zero_arg_and_trims_spurious_writes() {
     let one_src = AritySource(CalleeArity {
         reads: 0b1,
         exact: true,
+        exact_extended: true,
     });
     let before = crate::decompile::pipeline::native(
         two_writes_ir.clone(),
@@ -2645,4 +2647,136 @@ fn callee_arity_layer_resolves_zero_arg_and_trims_spurious_writes() {
         after.emitted.as_ref().unwrap().calls.calls[0].arity,
         Source::Summary
     );
+}
+
+#[test]
+fn extended_abi_arity_recovers_go_floats_runtime_stubs_and_noreturn_callees() {
+    use crate::decompile::callee_reads::CalleeArity;
+    use crate::decompile::ssa_build::tests::{add, call, constant, read, write};
+    use crate::ir::{ControlTarget, Effect};
+
+    struct GoRuntimeStubs;
+    impl CalleeSource for GoRuntimeStubs {
+        fn name(&self, address: u64) -> Option<String> {
+            match address {
+                0x9001 => Some("runtime.morestack_noctxt".to_owned()),
+                0x9002 => Some("runtime.gcWriteBarrier1".to_owned()),
+                _ => None,
+            }
+        }
+        fn start(&self, address: u64) -> Option<Start> {
+            matches!(address, 0x9001 | 0x9002).then_some(Start::Go)
+        }
+    }
+
+    let go_evidence = Some(Box::new(crate::analysis::GoCallEvidence {
+        layout: crate::go_pclntab::GoPclnLayout::Go120,
+        caller_entry: 0,
+        caller_table_entry_file_offset: 0x100,
+        callee: None,
+        stack_callee: None,
+        abi: None,
+    }));
+    let go_ir = program(vec![
+        store(based("rsp", 8), add(read("xmm0"), read("xmm1"))),
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9001 },
+            convention: CallConvention::GoMorestackAmd64,
+            link_address: Some(0x1002),
+            go_evidence: go_evidence.clone(),
+        },
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9002 },
+            convention: CallConvention::GoWriteBarrierAmd64,
+            link_address: Some(0x1003),
+            go_evidence: go_evidence.clone(),
+        },
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x9003 },
+            convention: CallConvention::GoInternalAmd64,
+            link_address: Some(0x1004),
+            go_evidence,
+        },
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    let before = crate::decompile::pipeline::native(
+        go_ir.clone(),
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::before_extended_abi_arity(),
+        &options,
+        &GoRuntimeStubs,
+    );
+    let before_text = text(&before);
+    assert!(
+        before_text.contains("runtime_morestack_noctxt(?)"),
+        "{before_text}"
+    );
+    assert!(
+        before_text.contains("runtime_gcWriteBarrier1(?)"),
+        "{before_text}"
+    );
+    assert!(before.emitted.as_ref().unwrap().summary.params.is_empty());
+
+    let after = crate::decompile::pipeline::native(
+        go_ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &GoRuntimeStubs,
+    );
+    let after_text = text(&after);
+    assert!(
+        after_text.contains("runtime_morestack_noctxt()"),
+        "{after_text}"
+    );
+    assert!(
+        after_text.contains("runtime_gcWriteBarrier1()"),
+        "{after_text}"
+    );
+    let param_names: Vec<&str> = after
+        .emitted
+        .as_ref()
+        .unwrap()
+        .summary
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(param_names, vec!["xmm0", "xmm1"]);
+
+    // NoReturn callee with `exact = false, exact_extended = true` drops `(?)`
+    // under current() while keeping archived output unchanged.
+    struct NoreturnCallee;
+    impl CalleeSource for NoreturnCallee {
+        fn argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+            // Simulate legacy false-positive read from `xor esi, esi`.
+            (address == 0x9000).then_some(0b10)
+        }
+        fn callee_arity(&self, address: u64, _convention: CallConvention) -> Option<CalleeArity> {
+            (address == 0x9000).then_some(CalleeArity {
+                reads: 0,
+                exact: false,
+                exact_extended: true,
+            })
+        }
+    }
+    let nr_ir = program(vec![
+        call(CallConvention::SysvAmd64, None),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let nr_after = crate::decompile::pipeline::native(
+        nr_ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &NoreturnCallee,
+    );
+    let nr_text = text(&nr_after);
+    assert!(nr_text.contains("sub_9000()"), "{nr_text}");
+    assert!(!nr_text.contains("sub_9000(?)"), "{nr_text}");
+    let _ = constant(0);
 }

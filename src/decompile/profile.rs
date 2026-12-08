@@ -214,8 +214,16 @@ impl PassSet {
     /// Per-variable storage comments on declarations (`emit_text`): each
     /// variable, frame slot, and global declaration carries a trailing comment
     /// naming its observed register and memory backing (`// eax | ram 0x4060`).
-    /// Applied last, over `MERGED_EXITS` (profile bit 41).
+    /// Applied over `MERGED_EXITS` (profile bit 41).
     pub const VAR_STORAGE: Self = Self(1 << 34);
+    /// Extended Go ABI and noreturn callee arity (`calls`, `summary`,
+    /// `callee_reads`): recovers Go floating-point parameters and arguments
+    /// (`xmm0` to `xmm14` on amd64, `v0` to `v15` on arm64), recognizes Go
+    /// runtime stack-growth and write-barrier stubs as zero user-argument
+    /// calls, and recovers exact arity for closed `NoReturn`/trap helpers and
+    /// zero-read wrappers that overwrite the first argument register before
+    /// forwarding. Applied last, over `VAR_STORAGE` (profile bit 42).
+    pub const EXTENDED_ABI_ARITY: Self = Self(1 << 35);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -509,6 +517,13 @@ impl SemanticProfile {
     pub const fn has_var_storage(&self) -> bool {
         self.passes.contains(PassSet::VAR_STORAGE)
     }
+
+    /// Whether this profile recovers Go floating-point ABI parameters and
+    /// arguments, Go zero-arg runtime stubs, and `NoReturn`/prefix callee
+    /// arity (offset `1 << 42`).
+    pub const fn has_extended_abi_arity(&self) -> bool {
+        self.passes.contains(PassSet::EXTENDED_ABI_ARITY)
+    }
 }
 
 /// Pruned SSA document schema stored in the manifest's `ssa` slot.
@@ -719,10 +734,15 @@ const SLICED_STRINGS_PROFILE_OFFSET: ProfileId = 1 << 39;
 const MERGED_EXITS_PROFILE_OFFSET: ProfileId = 1 << 40;
 /// The variable-storage comment layer (`PassSet::VAR_STORAGE`), from the sweep
 /// semantic key after the merged-exits key: a twin of every row, for every
-/// format, applied last, over the merged-exits layer (bit 41).
+/// format, applied over the merged-exits layer (bit 41).
 const VAR_STORAGE_PROFILE_OFFSET: ProfileId = 1 << 41;
+/// The extended Go ABI and noreturn callee-arity layer
+/// (`PassSet::EXTENDED_ABI_ARITY`), from the sweep semantic key after the
+/// variable-storage key: a twin of every row, for every format, applied last,
+/// over the variable-storage layer (bit 42).
+const EXTENDED_ABI_ARITY_PROFILE_OFFSET: ProfileId = 1 << 42;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
-/// (`1 << 42`, then `1 << 43`, ...) here and its pass in `lazy_twin`.
+/// (`1 << 43`, then `1 << 44`, ...) here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
@@ -732,7 +752,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | CALLEE_ARITY_PROFILE_OFFSET
     | SLICED_STRINGS_PROFILE_OFFSET
     | MERGED_EXITS_PROFILE_OFFSET
-    | VAR_STORAGE_PROFILE_OFFSET;
+    | VAR_STORAGE_PROFILE_OFFSET
+    | EXTENDED_ABI_ARITY_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1131,6 +1152,9 @@ fn lazy_twin(row: &'static SemanticProfile, lazy: ProfileId) -> &'static Semanti
         if lazy & VAR_STORAGE_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::VAR_STORAGE);
         }
+        if lazy & EXTENDED_ABI_ARITY_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::EXTENDED_ABI_ARITY);
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -1440,6 +1464,18 @@ pub(crate) fn with_var_storage(base: &'static SemanticProfile) -> &'static Seman
 
 pub(crate) fn without_var_storage(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, VAR_STORAGE_PROFILE_OFFSET)
+}
+
+/// The extended Go ABI and noreturn callee-arity twin of a native profile; any
+/// other profile as it is.
+pub(crate) fn with_extended_abi_arity(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, EXTENDED_ABI_ARITY_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_extended_abi_arity(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, EXTENDED_ABI_ARITY_PROFILE_OFFSET)
 }
 
 /// The Objective-C message twin of a selection for a Mach-O graph, the
@@ -1831,6 +1867,12 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_extended_abi_arity(before_extended_abi_arity())
+}
+
+/// The dispatcher of `current()` before the extended Go ABI and noreturn
+/// callee-arity layer: the variable-storage twin of the one before.
+pub(crate) fn before_extended_abi_arity() -> &'static SemanticProfile {
     with_var_storage(before_var_storage())
 }
 
@@ -2245,6 +2287,13 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.has_extended_abi_arity() {
+        return with_extended_abi_arity(for_graph_with_callees(
+            without_extended_abi_arity(requested),
+            graph,
+            callees,
+        ));
+    }
     if requested.has_var_storage() {
         return with_var_storage(for_graph_with_callees(
             without_var_storage(requested),
@@ -2655,6 +2704,9 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.has_extended_abi_arity() {
+        return with_extended_abi_arity(for_graph(without_extended_abi_arity(requested), graph));
+    }
     if requested.has_var_storage() {
         return with_var_storage(for_graph(without_var_storage(requested), graph));
     }
@@ -2954,9 +3006,9 @@ mod tests {
         assert_eq!(probe, before_array_types());
         assert_eq!(
             super::current(),
-            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
-                with_field_types(with_return_types(with_names(with_cast_types(
-                    with_array_types(probe)
+            with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
+                with_callee_arity(with_field_types(with_return_types(with_names(
+                    with_cast_types(with_array_types(probe))
                 ))))
             ))))
         );
@@ -2994,7 +3046,7 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 42)), None);
+        assert_eq!(profile(current.id | (1 << 43)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -3005,6 +3057,7 @@ mod tests {
         assert_eq!(profile(1 << 39), None);
         assert_eq!(profile(1 << 40), None);
         assert_eq!(profile(1 << 41), None);
+        assert_eq!(profile(1 << 42), None);
     }
 
     #[test]
@@ -3014,8 +3067,8 @@ mod tests {
         assert_eq!(now, before_return_types());
         assert_eq!(
             current(),
-            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
-                with_field_types(with_return_types(now))
+            with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
+                with_callee_arity(with_field_types(with_return_types(now)))
             ))))
         );
         assert_eq!(now.id, before.id | NAMES_PROFILE_OFFSET);
@@ -3057,8 +3110,8 @@ mod tests {
         assert_eq!(now, before_field_types());
         assert_eq!(
             current(),
-            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
-                with_field_types(now)
+            with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
+                with_callee_arity(with_field_types(now))
             ))))
         );
         assert_eq!(now.id, before.id | RETURN_TYPES_PROFILE_OFFSET);
@@ -3093,8 +3146,8 @@ mod tests {
         assert_eq!(now, before_callee_arity());
         assert_eq!(
             current(),
-            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
-                now
+            with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
+                with_callee_arity(now)
             ))))
         );
         assert_eq!(now.id, before.id | FIELD_TYPES_PROFILE_OFFSET);
@@ -3124,7 +3177,9 @@ mod tests {
         assert_eq!(now, before_sliced_strings());
         assert_eq!(
             current(),
-            with_var_storage(with_merged_exits(with_sliced_strings(now)))
+            with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
+                now
+            ))))
         );
         assert_eq!(now.id, before.id | CALLEE_ARITY_PROFILE_OFFSET);
         assert_eq!(before.id, 0x3f_ffff_b053);
@@ -3149,7 +3204,10 @@ mod tests {
         let before = before_sliced_strings();
         let now = with_sliced_strings(before);
         assert_eq!(now, before_merged_exits());
-        assert_eq!(current(), with_var_storage(with_merged_exits(now)));
+        assert_eq!(
+            current(),
+            with_extended_abi_arity(with_var_storage(with_merged_exits(now)))
+        );
         assert_eq!(now.id, before.id | SLICED_STRINGS_PROFILE_OFFSET);
         assert_eq!(before.id, 0x7f_ffff_b053);
         assert_eq!(now.id, 0xff_ffff_b053);
@@ -3173,7 +3231,7 @@ mod tests {
         let before = before_merged_exits();
         let now = with_merged_exits(before);
         assert_eq!(now, before_var_storage());
-        assert_eq!(current(), with_var_storage(now));
+        assert_eq!(current(), with_extended_abi_arity(with_var_storage(now)));
         assert_eq!(now.id, before.id | MERGED_EXITS_PROFILE_OFFSET);
         assert_eq!(before.id, 0xff_ffff_b053);
         assert_eq!(now.id, 0x1ff_ffff_b053);
@@ -3196,7 +3254,8 @@ mod tests {
     fn the_var_storage_layer_is_bit_41_over_merged_exits() {
         let before = before_var_storage();
         let now = with_var_storage(before);
-        assert_eq!(now, current());
+        assert_eq!(now, before_extended_abi_arity());
+        assert_eq!(current(), with_extended_abi_arity(now));
         assert_eq!(now.id, before.id | VAR_STORAGE_PROFILE_OFFSET);
         assert_eq!(before.id, 0x1ff_ffff_b053);
         assert_eq!(now.id, 0x3ff_ffff_b053);
@@ -3211,6 +3270,29 @@ mod tests {
         );
         assert!(without_merged_exits(now).has_var_storage());
         assert!(!without_merged_exits(now).has_merged_exits());
+        let text = serde_json::to_string(&now.id).unwrap();
+        assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
+    }
+
+    #[test]
+    fn the_extended_abi_arity_layer_is_bit_42_over_var_storage() {
+        let before = before_extended_abi_arity();
+        let now = with_extended_abi_arity(before);
+        assert_eq!(now, current());
+        assert_eq!(now.id, before.id | EXTENDED_ABI_ARITY_PROFILE_OFFSET);
+        assert_eq!(before.id, 0x3ff_ffff_b053);
+        assert_eq!(now.id, 0x7ff_ffff_b053);
+        assert_eq!(now.passes, before.passes.union(PassSet::EXTENDED_ABI_ARITY));
+        assert!(now.has_extended_abi_arity() && !before.has_extended_abi_arity());
+        assert!(now.has_var_storage() && now.has_callee_arity());
+        assert_eq!(profile(now.id), Some(now));
+        assert_eq!(without_extended_abi_arity(now), before);
+        assert_eq!(
+            without_var_storage(now).id,
+            before_var_storage().id | EXTENDED_ABI_ARITY_PROFILE_OFFSET
+        );
+        assert!(without_var_storage(now).has_extended_abi_arity());
+        assert!(!without_var_storage(now).has_var_storage());
         let text = serde_json::to_string(&now.id).unwrap();
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
@@ -3245,8 +3327,8 @@ mod tests {
         assert_eq!(now, before_names());
         assert_eq!(
             current(),
-            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
-                with_field_types(with_return_types(with_names(now)))
+            with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
+                with_callee_arity(with_field_types(with_return_types(with_names(now))))
             ))))
         );
         assert_eq!(now.id, before.id | CAST_TYPES_PROFILE_OFFSET);
@@ -3447,7 +3529,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b053);
         assert_eq!(
             current().id,
-            VAR_STORAGE_PROFILE_OFFSET
+            EXTENDED_ABI_ARITY_PROFILE_OFFSET
+                + VAR_STORAGE_PROFILE_OFFSET
                 + MERGED_EXITS_PROFILE_OFFSET
                 + SLICED_STRINGS_PROFILE_OFFSET
                 + CALLEE_ARITY_PROFILE_OFFSET
@@ -3894,10 +3977,15 @@ mod tests {
             assert_eq!(merged, with_merged_exits(sliced));
             assert!(merged.has_merged_exits() && !sliced.has_merged_exits());
             assert_eq!(profile(merged.id), Some(merged));
-            // And today's: the variable-storage twin of that.
+            // The variable-storage twin of that.
+            let storage = for_graph(before_extended_abi_arity(), &graph);
+            assert_eq!(storage, with_var_storage(merged));
+            assert!(storage.has_var_storage() && !merged.has_var_storage());
+            assert_eq!(profile(storage.id), Some(storage));
+            // And today's: the extended Go ABI and noreturn callee-arity twin.
             let now = for_graph(current(), &graph);
-            assert_eq!(now, with_var_storage(merged));
-            assert!(now.has_var_storage() && !merged.has_var_storage());
+            assert_eq!(now, with_extended_abi_arity(storage));
+            assert!(now.has_extended_abi_arity() && !storage.has_extended_abi_arity());
             assert_eq!(profile(now.id), Some(now));
         }
         // Legacy rows have no twin; an unknown id stays unknown.
@@ -3933,6 +4021,7 @@ mod tests {
             SLICED_STRINGS_PROFILE_OFFSET,
             MERGED_EXITS_PROFILE_OFFSET,
             VAR_STORAGE_PROFILE_OFFSET,
+            EXTENDED_ABI_ARITY_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -4048,6 +4137,10 @@ mod tests {
                     twin.has_var_storage(),
                     lazy & VAR_STORAGE_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_extended_abi_arity(),
+                    lazy & EXTENDED_ABI_ARITY_PROFILE_OFFSET != 0
+                );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
@@ -4060,15 +4153,17 @@ mod tests {
         // over Objective-C messages; the ids do not depend on the order.
         assert_eq!(
             current(),
-            with_var_storage(with_merged_exits(with_sliced_strings(with_callee_arity(
-                with_field_types(with_return_types(with_names(with_cast_types(
-                    with_array_types(with_callee_types(with_propagated_types(with_struct_types(
-                        with_exact_casts(with_named_types(with_readable_declarations(
-                            with_readable_structure(with_inferred_types(with_readable_text(
-                                with_library_types(with_constant_literals(with_objc_messages(
-                                    before_objc_messages()
+            with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
+                with_callee_arity(with_field_types(with_return_types(with_names(
+                    with_cast_types(with_array_types(with_callee_types(with_propagated_types(
+                        with_struct_types(with_exact_casts(with_named_types(
+                            with_readable_declarations(with_readable_structure(
+                                with_inferred_types(with_readable_text(with_library_types(
+                                    with_constant_literals(with_objc_messages(
+                                        before_objc_messages()
+                                    ))
                                 )))
-                            )))
+                            ))
                         )))
                     ))))
                 ))))
@@ -4081,7 +4176,9 @@ mod tests {
                         with_struct_types(with_propagated_types(with_callee_types(
                             with_array_types(with_cast_types(with_names(with_return_types(
                                 with_field_types(with_callee_arity(with_sliced_strings(
-                                    with_merged_exits(with_var_storage(before_objc_messages()))
+                                    with_merged_exits(with_var_storage(with_extended_abi_arity(
+                                        before_objc_messages()
+                                    )))
                                 )))
                             ))))
                         )))
@@ -4109,7 +4206,8 @@ mod tests {
         assert_eq!(before_sliced_strings().id, 0x7f_ffff_b053);
         assert_eq!(before_merged_exits().id, 0xff_ffff_b053);
         assert_eq!(before_var_storage().id, 0x1ff_ffff_b053);
-        assert_eq!(current().id, 0x3ff_ffff_b053);
+        assert_eq!(before_extended_abi_arity().id, 0x3ff_ffff_b053);
+        assert_eq!(current().id, 0x7ff_ffff_b053);
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -4172,7 +4270,14 @@ mod tests {
             without_merged_exits(before_var_storage()),
             before_merged_exits()
         );
-        assert_eq!(without_var_storage(current()), before_var_storage());
+        assert_eq!(
+            without_var_storage(before_extended_abi_arity()),
+            before_var_storage()
+        );
+        assert_eq!(
+            without_extended_abi_arity(current()),
+            before_extended_abi_arity()
+        );
     }
 
     #[test]

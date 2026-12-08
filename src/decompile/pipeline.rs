@@ -827,6 +827,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_sliced_strings)
         .map(profile::with_merged_exits)
         .map(profile::with_var_storage)
+        .map(profile::with_extended_abi_arity)
     })
 }
 
@@ -1280,6 +1281,7 @@ pub(crate) fn native(
                     profile.carries_registers_through_loads(),
                     profile.dispatches_guard_targets(),
                     profile.has_callee_arity(),
+                    profile.has_extended_abi_arity(),
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
@@ -1331,8 +1333,13 @@ pub(crate) fn native(
                     .then(|| super::return_uses::forget_unread_result(&ir, &mut function, callees))
                     .flatten();
                 let convention = calls::function_convention(&ir, side.as_ref());
-                let mut summary =
-                    summary::summarize(&function, &table, convention, renders_xmm_values);
+                let mut summary = summary::summarize_with_go_floats(
+                    &function,
+                    &table,
+                    convention,
+                    renders_xmm_values,
+                    profile.has_extended_abi_arity(),
+                );
                 if unread.is_some() {
                     // Its tail calls hand on no result either.
                     summary.returns = summary::Returns::Nothing;

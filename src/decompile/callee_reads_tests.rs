@@ -443,6 +443,8 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
                 forwarded: vec![(0x2000, 0b11)],
             },
             exact: true,
+            exact_extended: true,
+            arg0_killed: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -450,6 +452,8 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
                 forwarded: Vec::new(),
             },
             exact: true,
+            exact_extended: true,
+            arg0_killed: false,
         }),
         _ => None,
     });
@@ -457,7 +461,8 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
         found,
         Some(CalleeArity {
             reads: 0b01,
-            exact: true
+            exact: true,
+            exact_extended: true,
         })
     );
 
@@ -470,6 +475,8 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
                 forwarded: vec![(0x2000, 0b11)],
             },
             exact: true,
+            exact_extended: true,
+            arg0_killed: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -477,6 +484,8 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
                 forwarded: Vec::new(),
             },
             exact: false,
+            exact_extended: false,
+            arg0_killed: false,
         }),
         _ => None,
     });
@@ -484,7 +493,74 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
         partial,
         Some(CalleeArity {
             reads: 0b01,
-            exact: false
+            exact: false,
+            exact_extended: false,
+        })
+    );
+}
+
+#[test]
+fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    // A short helper that sets rdi and traps with `int3` (`Terminator::NoReturn`):
+    // `exact` stays false for archived profiles, while `exact_extended` is true.
+    let trap_helper = function(vec![block(
+        0,
+        &[],
+        vec![
+            write("rdi", constant(0x4000)),
+            call(CallConvention::SysvAmd64, None),
+            Effect::X86System {
+                op: crate::ir::X86SystemOp::Breakpoint,
+            },
+        ],
+    )]);
+    let build = ssa_build::build(&trap_helper, &options).expect("builds");
+    let helper_arity = body_arity(&build.function, CallConvention::SysvAmd64, &[], true);
+    assert_eq!(helper_arity.reads.direct, 0);
+    assert!(!helper_arity.exact);
+    assert!(helper_arity.exact_extended);
+    assert!(helper_arity.arg0_killed);
+
+    // Even if the inner runtime helper is unanalyzed (`None`), overwriting
+    // `rdi` (arg 0) before forwarding only higher registers leaves `arg 0`
+    // proved unread, so `exact_extended` resolves to 0 arguments.
+    let resolved = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(helper_arity.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        resolved,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: true,
+        })
+    );
+
+    // By contrast, a wrapper that forwards arg 0 untouched to an unanalyzed
+    // callee keeps `exact_extended = false`.
+    let forwarding = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x9000, 0b1111)],
+            },
+            exact: true,
+            exact_extended: true,
+            arg0_killed: false,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        forwarding,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: false,
         })
     );
 }
