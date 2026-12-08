@@ -169,6 +169,9 @@ struct ImageTables {
     /// sorted/merged loader writes), built once per image.
     pe_dispatch_tables: OnceLock<Result<PeDispatchTableLayout, String>>,
     import_slots: OnceLock<BTreeMap<u64, ImportSlot>>,
+    /// ELF64 RELRO / read-only slots bound by `R_X86_64_RELATIVE` or
+    /// `R_AARCH64_RELATIVE` to a local executable address.
+    elf_relro_code_slots: OnceLock<BTreeMap<u64, u64>>,
     /// Mach-O symbol stubs, read with the import slots.
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
@@ -195,7 +198,14 @@ struct FunctionEvidence {
     /// shallower examination can fail where a deeper one succeeds: an answer
     /// remembered without it would make a function's graph depend on which
     /// other functions were analyzed first.
-    proofs: Mutex<std::collections::HashMap<(u64, u32), Option<crate::analysis::NoReturnProof>>>,
+    proofs: Mutex<
+        std::collections::HashMap<(u64, u32), (Option<crate::analysis::NoReturnProof>, bool)>,
+    >,
+    /// Conditional constant-argument noreturn proofs keyed by
+    /// `(target, depth_key, arg_fingerprint)`.
+    arg_proofs: Mutex<
+        crate::fast_hash::FastHashMap<(u64, u32, u64), Option<crate::analysis::NoReturnProof>>,
+    >,
     strict_preview_stack_failure: bool,
     macho_preview_chained_executable: OnceLock<bool>,
     macho_preview_linkage: OnceLock<Option<MachoPreviewLinkage>>,
@@ -355,6 +365,8 @@ struct DyldSegmentSource {
 struct ElfMetadata {
     unwind_headers: Vec<ElfMetadataRegion>,
     dynamic_regions: Vec<ElfMetadataRegion>,
+    /// Virtual address ranges covered by `PT_GNU_RELRO` program headers.
+    relro_ranges: Vec<Range<u64>>,
     linked_sections: bool,
     lifecycle_file_type: Option<elf::FileType>,
     little_endian_elf64: bool,
@@ -1545,22 +1557,64 @@ impl Image {
             .proofs
             .lock()
             .ok()
-            .and_then(|proofs| proofs.get(&(target, depth)).copied())
+            .and_then(|proofs| proofs.get(&(target, depth)).map(|&(proof, _)| proof))
     }
 
-    /// Remember an answer. It must be a function of the image, the target
-    /// and the depth alone, so that forgetting it changes nothing.
-    pub(crate) fn record_noreturn_proof(
+    /// Whether an earlier unconditional traversal of `(target, depth)` failed
+    /// only because of a conditional branch alongside a noreturn/trap exit,
+    /// making `target` a candidate for constant-argument noreturn proving.
+    pub(crate) fn noreturn_conditional_candidate(&self, target: u64, depth: u32) -> bool {
+        self.function_evidence
+            .proofs
+            .lock()
+            .ok()
+            .and_then(|proofs| proofs.get(&(target, depth)).map(|&(_, cand)| cand))
+            .unwrap_or(false)
+    }
+
+    /// Remember an answer and whether `target` is a conditional-noreturn
+    /// candidate. It must be a function of the image, the target and the
+    /// depth alone, so that forgetting it changes nothing.
+    pub(crate) fn record_noreturn_proof_with_candidate(
         &self,
         target: u64,
         depth: u32,
         proof: Option<crate::analysis::NoReturnProof>,
+        conditional_candidate: bool,
     ) {
         const MAX_PROOFS: usize = 1 << 20;
         if let Ok(mut proofs) = self.function_evidence.proofs.lock()
             && (proofs.len() < MAX_PROOFS || proofs.contains_key(&(target, depth)))
         {
-            proofs.insert((target, depth), proof);
+            proofs.insert((target, depth), (proof, conditional_candidate));
+        }
+    }
+
+    pub(crate) fn noreturn_arg_proof(
+        &self,
+        target: u64,
+        depth: u32,
+        arg_key: u64,
+    ) -> Option<Option<crate::analysis::NoReturnProof>> {
+        self.function_evidence
+            .arg_proofs
+            .lock()
+            .ok()
+            .and_then(|proofs| proofs.get(&(target, depth, arg_key)).copied())
+    }
+
+    pub(crate) fn record_noreturn_arg_proof(
+        &self,
+        target: u64,
+        depth: u32,
+        arg_key: u64,
+        proof: Option<crate::analysis::NoReturnProof>,
+    ) {
+        const MAX_ARG_PROOFS: usize = 16_384;
+        if let Ok(mut proofs) = self.function_evidence.arg_proofs.lock()
+            && (proofs.len() < MAX_ARG_PROOFS || proofs.contains_key(&(target, depth, arg_key)))
+        {
+            proofs.insert((target, depth, arg_key), proof);
         }
     }
 
@@ -1771,6 +1825,105 @@ impl Image {
                 _ => BTreeMap::new(),
             }
         })
+    }
+
+    /// ELF64 GOT slots inside `PT_GNU_RELRO` or read-only mapped segments
+    /// bound by `R_X86_64_RELATIVE` or `R_AARCH64_RELATIVE` to a local
+    /// executable address (standard `-fno-plt -Wl,-z,relro,-z,now` PIE output).
+    pub(crate) fn elf_relro_code_slots(&self) -> &BTreeMap<u64, u64> {
+        self.function_evidence
+            .elf_relro_code_slots
+            .get_or_init(|| {
+                if self.info.format == "elf" {
+                    self.parse_elf_relro_code_slots().unwrap_or_default()
+                } else {
+                    BTreeMap::new()
+                }
+            })
+    }
+
+    fn is_elf_relro_or_readonly(&self, slot: u64) -> bool {
+        let Some(slot_end) = slot.checked_add(8) else {
+            return false;
+        };
+        if self
+            .elf_metadata
+            .relro_ranges
+            .iter()
+            .any(|range| slot >= range.start && slot_end <= range.end)
+        {
+            return true;
+        }
+        self.info.segments.iter().any(|segment| {
+            !segment.writable
+                && slot >= segment.address
+                && segment
+                    .address
+                    .checked_add(segment.memory_size)
+                    .is_some_and(|end| slot_end <= end)
+        })
+    }
+
+    fn parse_elf_relro_code_slots(&self) -> Result<BTreeMap<u64, u64>> {
+        const RELA_BYTES: u64 = 24;
+        const MAX_RELOCATIONS: u64 = 262_144;
+        let mut slots = BTreeMap::new();
+        if !self.elf_metadata.little_endian_elf64 {
+            return Ok(slots);
+        }
+        let relative = match self.info.architecture.as_str() {
+            "x86_64" => 8_u64,     // R_X86_64_RELATIVE
+            "aarch64" => 1027_u64, // R_AARCH64_RELATIVE
+            _ => return Ok(slots),
+        };
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
+            return Ok(slots);
+        };
+        let mut tags = BTreeMap::new();
+        for row in dynamic.chunks_exact(16) {
+            let tag = u64_at(row, 0, endian)?;
+            if tag == 0 {
+                break;
+            }
+            tags.entry(tag).or_insert(u64_at(row, 8, endian)?);
+        }
+        let mut remaining = MAX_RELOCATIONS;
+        let tables = [
+            (tags.get(&7), tags.get(&8), true),
+            (tags.get(&23), tags.get(&2), tags.get(&20) == Some(&7)),
+        ];
+        for (address, size, rela) in tables {
+            let (Some(&address), Some(&size), true) = (address, size, rela) else {
+                continue;
+            };
+            let rows = (size / RELA_BYTES).min(remaining);
+            remaining -= rows;
+            let mut row = 0;
+            while row < rows {
+                let batch = (rows - row).min(2048);
+                let Some(start) = address.checked_add(row * RELA_BYTES) else {
+                    break;
+                };
+                let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
+                for entry in bytes.chunks_exact(RELA_BYTES as usize) {
+                    let info = u64_at(entry, 8, endian)?;
+                    if info != relative {
+                        continue;
+                    }
+                    let slot = u64_at(entry, 0, endian)?;
+                    let target = u64_at(entry, 16, endian)?;
+                    if target != 0
+                        && self.is_elf_relro_or_readonly(slot)
+                        && self.is_executable_address(target)
+                        && self.elf_file_offset(slot, 8).is_some()
+                    {
+                        slots.entry(slot).or_insert(target);
+                    }
+                }
+                row += batch;
+            }
+        }
+        Ok(slots)
     }
 
     /// Entries of the Mach-O symbol stub sections (`S_SYMBOL_STUBS`, such
@@ -9298,6 +9451,12 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
             _ => None,
         };
         elf_metadata.has_interpreter |= type_ == elf::PT_INTERP.0;
+        if type_ == 0x6474_e552
+            && memory_size > 0
+            && let Some(end) = address.checked_add(memory_size)
+        {
+            elf_metadata.relro_ranges.push(address..end);
+        }
         if let Some(regions) = regions {
             regions.push(ElfMetadataRegion {
                 address,

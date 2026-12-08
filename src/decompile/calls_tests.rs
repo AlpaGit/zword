@@ -2799,3 +2799,56 @@ fn extended_abi_arity_recovers_go_floats_runtime_stubs_and_noreturn_callees() {
     assert!(!nr_text.contains("sub_9000(?)"), "{nr_text}");
     let _ = constant(0);
 }
+
+#[test]
+fn relro_got_slot_resolves_indirect_call_target_and_arity() {
+    use crate::decompile::callee_reads::CalleeArity;
+
+    struct RelroGotCallees;
+    impl CalleeSource for RelroGotCallees {
+        fn slot_local_target(&self, slot: u64) -> Option<u64> {
+            (slot == 0x227_4438).then_some(0xb6_fc90)
+        }
+
+        fn callee_arity(&self, address: u64, _convention: CallConvention) -> Option<CalleeArity> {
+            (address == 0xb6_fc90).then_some(CalleeArity {
+                reads: 0b01,
+                exact: true,
+                exact_extended: true,
+            })
+        }
+    }
+
+    let ir = program(vec![
+        set("rdi", 0x42),
+        Effect::AbiCall {
+            target: ControlTarget::Indirect {
+                value: load(absolute(0x227_4438)),
+            },
+            convention: CallConvention::SysvAmd64,
+            link_address: None,
+            go_evidence: None,
+        },
+        ret(),
+    ]);
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..crate::decompile::ssa_build::BuildOptions::default()
+    };
+    let output = crate::decompile::pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &RelroGotCallees,
+    );
+    let rendered = text(&output);
+    assert!(
+        rendered.contains("sub_b6fc90(0x42)"),
+        "expected RELRO GOT slot to resolve to sub_b6fc90(0x42), got:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("(?)"),
+        "expected no (?) after RELRO GOT resolution, got:\n{rendered}"
+    );
+}

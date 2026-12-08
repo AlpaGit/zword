@@ -3701,11 +3701,25 @@ fn noreturn_calls_with_strength(
                                 true,
                             ));
                         }
+                        if let Some((mut reason, needs_call_site)) =
+                            noreturn_target(image, target, isa, depth)
+                        {
+                            if needs_call_site {
+                                let next = address.checked_add(u64::from(record.size))?;
+                                reason =
+                                    format!("{reason}, and {}", dead_fallthrough(image, isa, next)?);
+                            }
+                            return Some((
+                                format!("call at 0x{address:x} to 0x{target:x}: {reason}"),
+                                !needs_call_site,
+                            ));
+                        }
                         let (mut reason, needs_call_site) =
-                            noreturn_target(image, target, isa, depth)?;
+                            conditional_noreturn_call(image, block, index, target, isa, depth)?;
                         if needs_call_site {
                             let next = address.checked_add(u64::from(record.size))?;
-                            reason = format!("{reason}, and {}", dead_fallthrough(image, isa, next)?);
+                            reason =
+                                format!("{reason}, and {}", dead_fallthrough(image, isa, next)?);
                         }
                         Some((
                             format!("call at 0x{address:x} to 0x{target:x}: {reason}"),
@@ -3713,19 +3727,35 @@ fn noreturn_calls_with_strength(
                         ))
                     })
                 }
-                "indirect_call" => {
-                    pe_import_calls::find_slot(isa, block, index).and_then(|slot| {
-                        image.noreturn_slot_name(slot.slot_address).map(|name| {
-                            (
-                                format!(
-                                    "call at 0x{address:x} through import slot 0x{:x}: {name} does not return",
-                                    slot.slot_address
-                                ),
-                                true,
-                            )
-                        })
-                    })
-                }
+                "indirect_call" => pe_import_calls::find_slot(isa, block, index).and_then(|slot| {
+                    if let Some(name) = image.noreturn_slot_name(slot.slot_address) {
+                        return Some((
+                            format!(
+                                "call at 0x{address:x} through import slot 0x{:x}: {name} does not return",
+                                slot.slot_address
+                            ),
+                            true,
+                        ));
+                    }
+                    let local_target = image
+                        .elf_relro_code_slots()
+                        .get(&slot.slot_address)
+                        .copied()
+                        .or_else(|| image.local_plt_slot_target(slot.slot_address))?;
+                    let (mut reason, needs_call_site) =
+                        noreturn_target(image, local_target, isa, depth)?;
+                    if needs_call_site {
+                        let next = address.checked_add(u64::from(record.size))?;
+                        reason = format!("{reason}, and {}", dead_fallthrough(image, isa, next)?);
+                    }
+                    Some((
+                        format!(
+                            "call at 0x{address:x} through slot 0x{:x} to 0x{local_target:x}: {reason}",
+                            slot.slot_address
+                        ),
+                        !needs_call_site,
+                    ))
+                }),
                 _ => None,
             };
             if let Some((evidence, strong)) = evidence {
@@ -4056,6 +4086,581 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
     Some(slot)
 }
 
+fn noreturn_proof_key(isa: InstructionSet, depth: u32) -> u32 {
+    if hybrid_scope::active() {
+        depth | 1 << 31 | u32::from(isa == InstructionSet::X86) << 30
+    } else {
+        depth
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KnownFlags {
+    zf: bool,
+    sf: bool,
+    cf: bool,
+    of: bool,
+}
+
+fn x86_gpr_index(reg: iced_x86::Register) -> Option<usize> {
+    use iced_x86::Register;
+    match reg.full_register() {
+        Register::RAX => Some(0),
+        Register::RCX => Some(1),
+        Register::RDX => Some(2),
+        Register::RBX => Some(3),
+        Register::RSP => Some(4),
+        Register::RBP => Some(5),
+        Register::RSI => Some(6),
+        Register::RDI => Some(7),
+        Register::R8 => Some(8),
+        Register::R9 => Some(9),
+        Register::R10 => Some(10),
+        Register::R11 => Some(11),
+        Register::R12 => Some(12),
+        Register::R13 => Some(13),
+        Register::R14 => Some(14),
+        Register::R15 => Some(15),
+        _ => None,
+    }
+}
+
+fn x86_gpr_width_bits(reg: iced_x86::Register) -> Option<u8> {
+    use iced_x86::Register;
+    if reg.is_gpr64() {
+        Some(64)
+    } else if reg.is_gpr32() {
+        Some(32)
+    } else if reg.is_gpr16() {
+        Some(16)
+    } else if reg.is_gpr8() && !matches!(reg, Register::AH | Register::CH | Register::DH | Register::BH) {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+fn x86_mask_for_width(bits: u8) -> u64 {
+    match bits {
+        8 => 0xff,
+        16 => 0xffff,
+        32 => 0xffff_ffff,
+        _ => u64::MAX,
+    }
+}
+
+fn x86_read_gpr(state: &[Option<u64>; 16], reg: iced_x86::Register) -> Option<(u64, u8)> {
+    let idx = x86_gpr_index(reg)?;
+    let bits = x86_gpr_width_bits(reg)?;
+    let val = state[idx]? & x86_mask_for_width(bits);
+    Some((val, bits))
+}
+
+fn x86_sign_extend(val: u64, from_bits: u8) -> u64 {
+    match from_bits {
+        8 => (val as u8 as i8 as i64) as u64,
+        16 => (val as u16 as i16 as i64) as u64,
+        32 => (val as u32 as i32 as i64) as u64,
+        _ => val,
+    }
+}
+
+fn x86_compute_cmp_flags(a: u64, b: u64, bits: u8) -> KnownFlags {
+    let mask = x86_mask_for_width(bits);
+    let a = a & mask;
+    let b = b & mask;
+    let res = a.wrapping_sub(b) & mask;
+    let sign_bit = 1_u64 << (bits - 1);
+    let sa = (a & sign_bit) != 0;
+    let sb = (b & sign_bit) != 0;
+    let sr = (res & sign_bit) != 0;
+    KnownFlags {
+        zf: res == 0,
+        sf: sr,
+        cf: a < b,
+        of: (sa != sb) && (sa != sr),
+    }
+}
+
+fn x86_eval_condition(cc: iced_x86::ConditionCode, f: KnownFlags) -> Option<bool> {
+    use iced_x86::ConditionCode;
+    match cc {
+        ConditionCode::e => Some(f.zf),
+        ConditionCode::ne => Some(!f.zf),
+        ConditionCode::b => Some(f.cf),
+        ConditionCode::ae => Some(!f.cf),
+        ConditionCode::be => Some(f.cf || f.zf),
+        ConditionCode::a => Some(!f.cf && !f.zf),
+        ConditionCode::s => Some(f.sf),
+        ConditionCode::ns => Some(!f.sf),
+        ConditionCode::l => Some(f.sf != f.of),
+        ConditionCode::ge => Some(f.sf == f.of),
+        ConditionCode::le => Some(f.zf || (f.sf != f.of)),
+        ConditionCode::g => Some(!f.zf && (f.sf == f.of)),
+        _ => None,
+    }
+}
+
+fn x86_step_const_state(
+    record: &InstructionRecord,
+    instruction: &iced_x86::Instruction,
+    factory: &mut iced_x86::InstructionInfoFactory,
+    state: &mut [Option<u64>; 16],
+    flags: &mut Option<KnownFlags>,
+    windows_abi: bool,
+) {
+    use iced_x86::OpAccess;
+    if matches!(record.flow.as_str(), "call" | "indirect_call") {
+        // Clear caller-saved registers; preserve callee-saved registers.
+        for idx in [0usize, 1, 2, 8, 9, 10, 11] {
+            state[idx] = None;
+        }
+        if !windows_abi {
+            state[6] = None; // RSI
+            state[7] = None; // RDI
+        }
+        *flags = None;
+        return;
+    }
+    match instruction.mnemonic() {
+        Mnemonic::Xor | Mnemonic::Sub
+            if instruction.op_count() == 2
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op0_register() == instruction.op1_register() =>
+        {
+            if let (Some(idx), Some(bits)) = (
+                x86_gpr_index(instruction.op0_register()),
+                x86_gpr_width_bits(instruction.op0_register()),
+            ) && matches!(bits, 32 | 64)
+            {
+                state[idx] = Some(0);
+                *flags = Some(KnownFlags {
+                    zf: true,
+                    sf: false,
+                    cf: false,
+                    of: false,
+                });
+                return;
+            }
+        }
+        Mnemonic::Mov if instruction.op_count() == 2 && instruction.op0_kind() == OpKind::Register => {
+            if let (Some(dst), Some(bits)) = (
+                x86_gpr_index(instruction.op0_register()),
+                x86_gpr_width_bits(instruction.op0_register()),
+            ) && matches!(bits, 32 | 64)
+            {
+                match instruction.op1_kind() {
+                    OpKind::Immediate8
+                    | OpKind::Immediate16
+                    | OpKind::Immediate32
+                    | OpKind::Immediate64
+                    | OpKind::Immediate8to16
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32to64 => {
+                        let imm = instruction.immediate(1);
+                        state[dst] = Some(if bits == 32 {
+                            imm as u32 as u64
+                        } else {
+                            imm
+                        });
+                        return;
+                    }
+                    OpKind::Register => {
+                        if let Some((val, src_bits)) =
+                            x86_read_gpr(state, instruction.op1_register())
+                            && src_bits == bits
+                        {
+                            state[dst] = Some(val);
+                            return;
+                        }
+                        state[dst] = None;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Mnemonic::Movzx
+            if instruction.op_count() == 2
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register =>
+        {
+            if let (Some(dst), Some(dst_bits)) = (
+                x86_gpr_index(instruction.op0_register()),
+                x86_gpr_width_bits(instruction.op0_register()),
+            ) && matches!(dst_bits, 32 | 64)
+            {
+                state[dst] = x86_read_gpr(state, instruction.op1_register()).map(|(v, _)| v);
+                return;
+            }
+        }
+        Mnemonic::Movsx | Mnemonic::Movsxd
+            if instruction.op_count() == 2
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register =>
+        {
+            if let (Some(dst), Some(dst_bits)) = (
+                x86_gpr_index(instruction.op0_register()),
+                x86_gpr_width_bits(instruction.op0_register()),
+            ) && matches!(dst_bits, 32 | 64)
+            {
+                state[dst] = x86_read_gpr(state, instruction.op1_register()).map(|(v, src_bits)| {
+                    let ext = x86_sign_extend(v, src_bits);
+                    if dst_bits == 32 {
+                        ext as u32 as u64
+                    } else {
+                        ext
+                    }
+                });
+                return;
+            }
+        }
+        Mnemonic::Test if instruction.op_count() == 2 && instruction.op0_kind() == OpKind::Register => {
+            if let Some((a, bits)) = x86_read_gpr(state, instruction.op0_register()) {
+                let b = match instruction.op1_kind() {
+                    OpKind::Register => x86_read_gpr(state, instruction.op1_register())
+                        .filter(|&(_, b_bits)| b_bits == bits)
+                        .map(|(v, _)| v),
+                    OpKind::Immediate8
+                    | OpKind::Immediate16
+                    | OpKind::Immediate32
+                    | OpKind::Immediate8to16
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32to64 => Some(instruction.immediate(1)),
+                    _ => None,
+                };
+                if let Some(b) = b {
+                    let mask = x86_mask_for_width(bits);
+                    let res = (a & b) & mask;
+                    let sign_bit = 1_u64 << (bits - 1);
+                    *flags = Some(KnownFlags {
+                        zf: res == 0,
+                        sf: (res & sign_bit) != 0,
+                        cf: false,
+                        of: false,
+                    });
+                    return;
+                }
+            }
+            *flags = None;
+            return;
+        }
+        Mnemonic::Cmp if instruction.op_count() == 2 && instruction.op0_kind() == OpKind::Register => {
+            if let Some((a, bits)) = x86_read_gpr(state, instruction.op0_register()) {
+                let b = match instruction.op1_kind() {
+                    OpKind::Register => x86_read_gpr(state, instruction.op1_register())
+                        .filter(|&(_, b_bits)| b_bits == bits)
+                        .map(|(v, _)| v),
+                    OpKind::Immediate8
+                    | OpKind::Immediate16
+                    | OpKind::Immediate32
+                    | OpKind::Immediate8to16
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32to64 => Some(instruction.immediate(1)),
+                    _ => None,
+                };
+                if let Some(b) = b {
+                    *flags = Some(x86_compute_cmp_flags(a, b, bits));
+                    return;
+                }
+            }
+            *flags = None;
+            return;
+        }
+        _ => {}
+    }
+    if instruction.rflags_modified() != 0 {
+        *flags = None;
+    }
+    for used in factory.info(instruction).used_registers() {
+        if !matches!(
+            used.access(),
+            OpAccess::Read | OpAccess::CondRead | OpAccess::None
+        ) && let Some(idx) = x86_gpr_index(used.register())
+        {
+            state[idx] = None;
+        }
+    }
+}
+
+/// Extract known constant integer argument register values at a direct call site.
+fn call_site_const_args(
+    image: &Image,
+    isa: InstructionSet,
+    block: &Block,
+    index: usize,
+) -> Option<([Option<u64>; 16], u64)> {
+    if isa != InstructionSet::X86 {
+        return None;
+    }
+    let windows_abi = image.info.format == "pe";
+    let mut state = [None; 16];
+    let mut flags = None;
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+    for record in &block.instructions[..index] {
+        if matches!(record.flow.as_str(), "call" | "indirect_call") {
+            x86_step_const_state(
+                record,
+                &iced_x86::Instruction::default(),
+                &mut factory,
+                &mut state,
+                &mut flags,
+                windows_abi,
+            );
+            continue;
+        }
+        let mut buffer = [0; 15];
+        let Some(bytes) = record_bytes(record, &mut buffer) else {
+            state = [None; 16];
+            flags = None;
+            continue;
+        };
+        let DecodedInstruction::X86(instruction) =
+            InstructionDecoder::new(isa, bytes, record.address).decode()
+        else {
+            state = [None; 16];
+            flags = None;
+            continue;
+        };
+        x86_step_const_state(
+            record,
+            &instruction,
+            &mut factory,
+            &mut state,
+            &mut flags,
+            windows_abi,
+        );
+    }
+    let arg_indices: &[usize] = if windows_abi {
+        &[1, 2, 8, 9] // RCX, RDX, R8, R9
+    } else {
+        &[7, 6, 2, 1, 8, 9] // RDI, RSI, RDX, RCX, R8, R9
+    };
+    let mut arg_state = [None; 16];
+    let mut any = false;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &idx in arg_indices {
+        arg_state[idx] = state[idx];
+        hash ^= idx as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        if let Some(val) = state[idx] {
+            any = true;
+            hash ^= 1;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            hash ^= val;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    any.then_some((arg_state, hash))
+}
+
+/// Forward constant-value reachability over an x86-64 proof graph, pruning
+/// conditional branches whose condition is statically decided by known GPR
+/// constants. Returns `(reachable_blocks, pruned_any_edge, active_edges_closed)`.
+fn x86_pruned_reachability(
+    graph: &FunctionGraph,
+    initial_state: [Option<u64>; 16],
+    windows_abi: bool,
+) -> (Vec<bool>, bool, bool) {
+    let n = graph.blocks.len();
+    if n == 0 {
+        return (Vec::new(), false, false);
+    }
+    let Ok(entry_idx) = graph
+        .blocks
+        .binary_search_by_key(&graph.entry, |block| block.start)
+    else {
+        return (vec![true; n], false, false);
+    };
+    let mut states: Vec<Option<[Option<u64>; 16]>> = vec![None; n];
+    let mut queue = VecDeque::with_capacity(n.min(64));
+    let mut in_queue = vec![false; n];
+    let mut pruned_any = false;
+    let mut active_edges_closed = true;
+    states[entry_idx] = Some(initial_state);
+    queue.push_back(entry_idx);
+    in_queue[entry_idx] = true;
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+    let max_visits = n.saturating_mul(16).max(64);
+    let mut visits = 0usize;
+    while let Some(block_idx) = queue.pop_front() {
+        in_queue[block_idx] = false;
+        visits += 1;
+        if visits > max_visits {
+            return (vec![true; n], false, false);
+        }
+        let Some(mut state) = states[block_idx] else {
+            continue;
+        };
+        let block = &graph.blocks[block_idx];
+        let mut flags = None;
+        let mut decided_successor: Option<u64> = None;
+        for (i, record) in block.instructions.iter().enumerate() {
+            let is_last = i + 1 == block.instructions.len();
+            if is_last && record.flow == "conditional_branch" {
+                if let Some(known_flags) = flags {
+                    let mut buffer = [0; 15];
+                    if let Some(bytes) = record_bytes(record, &mut buffer)
+                        && let DecodedInstruction::X86(insn) =
+                            InstructionDecoder::new(InstructionSet::X86, bytes, record.address)
+                                .decode()
+                        && let Some(taken) = x86_eval_condition(insn.condition_code(), known_flags)
+                    {
+                        let chosen = if taken {
+                            Some(insn.near_branch_target())
+                        } else {
+                            record.address.checked_add(u64::from(record.size))
+                        };
+                        if let Some(addr) = chosen
+                            && block.successors.contains(&addr)
+                        {
+                            decided_successor = Some(addr);
+                            if block.successors.len() > 1 {
+                                pruned_any = true;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            if matches!(record.flow.as_str(), "call" | "indirect_call") {
+                x86_step_const_state(
+                    record,
+                    &iced_x86::Instruction::default(),
+                    &mut factory,
+                    &mut state,
+                    &mut flags,
+                    windows_abi,
+                );
+                continue;
+            }
+            let mut buffer = [0; 15];
+            let Some(bytes) = record_bytes(record, &mut buffer) else {
+                state = [None; 16];
+                flags = None;
+                continue;
+            };
+            let DecodedInstruction::X86(instruction) =
+                InstructionDecoder::new(InstructionSet::X86, bytes, record.address).decode()
+            else {
+                state = [None; 16];
+                flags = None;
+                continue;
+            };
+            x86_step_const_state(
+                record,
+                &instruction,
+                &mut factory,
+                &mut state,
+                &mut flags,
+                windows_abi,
+            );
+        }
+        let succ_iter = block.successors.iter().copied().filter(|&succ| {
+            decided_successor.is_none_or(|chosen| chosen == succ)
+        });
+        for succ in succ_iter {
+            let Ok(succ_idx) = graph.blocks.binary_search_by_key(&succ, |b| b.start) else {
+                active_edges_closed = false;
+                continue;
+            };
+            let changed = match &mut states[succ_idx] {
+                None => {
+                    states[succ_idx] = Some(state);
+                    true
+                }
+                Some(existing) => {
+                    let mut updated = false;
+                    for (slot, &incoming) in existing.iter_mut().zip(&state) {
+                        if *slot != incoming && slot.is_some() {
+                            *slot = None;
+                            updated = true;
+                        }
+                    }
+                    updated
+                }
+            };
+            if changed && !in_queue[succ_idx] {
+                in_queue[succ_idx] = true;
+                queue.push_back(succ_idx);
+            }
+        }
+    }
+    let reachable = states.iter().map(Option::is_some).collect();
+    (reachable, pruned_any, active_edges_closed)
+}
+
+fn is_true_noreturn_trap(isa: InstructionSet, record: &InstructionRecord) -> bool {
+    match isa {
+        InstructionSet::X86 | InstructionSet::X86_32 => {
+            matches!(record.bytes.as_str(), "0f0b" | "cd29")
+        }
+        InstructionSet::Aarch64 => {
+            record.bytes == "200020d4" || record.bytes.ends_with("0000")
+        }
+        InstructionSet::Arm32(_)
+        | InstructionSet::MipsI
+        | InstructionSet::R5900
+        | InstructionSet::Cell(_)
+        | InstructionSet::Sparc(_)
+        | InstructionSet::Avr
+        | InstructionSet::Mips(_) => false,
+        InstructionSet::Xtensa => matches!(record.bytes.as_str(), "000000" | "6df0"),
+        InstructionSet::Riscv(_) => matches!(record.bytes.as_str(), "0000" | "731000c0"),
+        InstructionSet::Power(_) => matches!(record.bytes.as_str(), "7fe00008" | "0800e07f"),
+    }
+}
+
+/// Try proving a direct call does not return given constant integer arguments
+/// set at the call site. Runs only when the callee was already observed as a
+/// conditional-noreturn candidate (zero extra traversals on ordinary callees).
+fn conditional_noreturn_call(
+    image: &Image,
+    block: &Block,
+    index: usize,
+    target: u64,
+    isa: InstructionSet,
+    depth: u32,
+) -> Option<(String, bool)> {
+    if depth == 0 || isa != InstructionSet::X86 {
+        return None;
+    }
+    let resolved = stub_slot(image, target, isa)
+        .and_then(|slot| image.local_plt_slot_target(slot))
+        .filter(|&local| local != target)
+        .unwrap_or(target);
+    let sub_depth = depth - 1;
+    let key = noreturn_proof_key(isa, sub_depth);
+    if !image.noreturn_conditional_candidate(resolved, key) {
+        return None;
+    }
+    let (arg_state, arg_hash) = call_site_const_args(image, isa, block, index)?;
+    let proof = if let Some(cached) = image.noreturn_arg_proof(resolved, key, arg_hash) {
+        cached
+    } else {
+        let (computed, _) =
+            proves_no_return_inner(image, resolved, isa, sub_depth, Some(arg_state));
+        image.record_noreturn_arg_proof(resolved, key, arg_hash, computed);
+        computed
+    }?;
+    let reason = if !proof.call_free && proof.grounded {
+        format!(
+            "with constant argument(s), every reachable path of the {} instructions ends in a call that does not return",
+            proof.instructions
+        )
+    } else {
+        format!(
+            "with constant argument(s), none of the {} reachable instructions returns",
+            proof.instructions
+        )
+    };
+    Some((reason, !proof.stands_alone()))
+}
+
 /// Traverse the function at `target` within small bounds and report its
 /// instruction count when nothing reachable from it returns: every path ends
 /// in a call that does not return or in an instruction that always faults.
@@ -4070,16 +4675,23 @@ fn proves_no_return(
     isa: InstructionSet,
     depth: u32,
 ) -> Option<NoReturnProof> {
-    // Under an ARM64X scope the answer also depends on the code map and the
-    // instruction set, which the remembered key then carries.
-    let key = if hybrid_scope::active() {
-        depth | 1 << 31 | u32::from(isa == InstructionSet::X86) << 30
-    } else {
-        depth
-    };
+    let key = noreturn_proof_key(isa, depth);
     if let Some(known) = image.noreturn_proof(target, key) {
         return known;
     }
+    let (proof, conditional_candidate) = proves_no_return_inner(image, target, isa, depth, None);
+    image.record_noreturn_proof_with_candidate(target, key, proof, conditional_candidate);
+    proof
+}
+
+fn proves_no_return_inner(
+    image: &Image,
+    target: u64,
+    isa: InstructionSet,
+    depth: u32,
+    initial_gprs: Option<[Option<u64>; 16]>,
+) -> (Option<NoReturnProof>, bool) {
+    let mut conditional_candidate = false;
     let proof = (|| {
         if isa.arm_mode().is_some() || !isa.is_aligned(target) {
             return None;
@@ -4102,7 +4714,10 @@ fn proves_no_return(
         };
         let mut graph = analyze(&BTreeMap::new()).ok()?;
         let strengths = noreturn_calls_with_strength(image, &graph, isa, depth);
-        let all_strong = strengths.iter().all(|(_, _, strong)| *strong);
+        let strong_calls: BTreeMap<u64, bool> = strengths
+            .iter()
+            .map(|&(address, _, strong)| (address, strong))
+            .collect();
         let noreturn: BTreeMap<u64, String> = strengths
             .into_iter()
             .map(|(address, evidence, _)| (address, evidence))
@@ -4115,87 +4730,112 @@ fn proves_no_return(
                 || warning.starts_with("unresolved indirect call at")
                 || warning.starts_with("interrupt or exception at")
         });
-        let closed = graph.blocks.iter().all(|block| {
-            block.successors.iter().all(|successor| {
-                graph
-                    .blocks
-                    .binary_search_by_key(successor, |block| block.start)
-                    .is_ok()
-            }) && block.instructions.iter().all(|record| {
-                match record.flow.as_str() {
-                    "next" | "call" | "indirect_call" | "conditional_branch" | "branch" => true,
-                    // UD2 and INT 29h (__fastfail) on x86; UDF and BRK #1 on
-                    // AArch64. A breakpoint can be continued and proves nothing.
-                    "trap" => match isa {
-                        InstructionSet::X86 | InstructionSet::X86_32 => {
-                            matches!(record.bytes.as_str(), "0f0b" | "cd29")
-                        }
-                        InstructionSet::Aarch64 => {
-                            record.bytes == "200020d4" || record.bytes.ends_with("0000")
-                        }
-                        // A MIPS `break` can be continued by its handler.
-                        InstructionSet::Arm32(_)
-                        | InstructionSet::MipsI
-                        | InstructionSet::R5900
-                        | InstructionSet::Cell(_)
-                        | InstructionSet::Sparc(_) => false,
-                        // `break` stops the core only under a debugger.
-                        InstructionSet::Avr => false,
-                        // `ill` and `ill.n` (illegal by definition).
-                        InstructionSet::Xtensa => {
-                            matches!(record.bytes.as_str(), "000000" | "6df0")
-                        }
-                        InstructionSet::Mips(_) => false,
-                        // UNIMP (C.UNIMP, or CSRRW zero, cycle, zero) is
-                        // illegal by definition; EBREAK can be continued.
-                        InstructionSet::Riscv(_) => {
-                            matches!(record.bytes.as_str(), "0000" | "731000c0")
-                        }
-                        // `trap` (tw 31,0,0) in either byte order.
-                        InstructionSet::Power(_) => {
-                            matches!(record.bytes.as_str(), "7fe00008" | "0800e07f")
-                        }
-                    },
-                    _ => false,
-                }
-            })
+        if !explained || graph.instruction_count == 0 {
+            return None;
+        }
+        let has_cond_branch = graph.blocks.iter().any(|block| {
+            block
+                .instructions
+                .last()
+                .is_some_and(|record| record.flow == "conditional_branch")
         });
-        let call_free = graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.instructions)
-            .all(|record| !matches!(record.flow.as_str(), "call" | "indirect_call"));
-        // Grounded: every path ends in a call with evidence of its own; no
-        // trap and no indirect branch is reachable. (A call on the way may
-        // return or not; either way the path ends in one that does not.)
-        // Only where the unwind table shows that no handler covers the
-        // function (an x86-64 ELF row without a language-specific data
-        // area): a function with a landing pad or an exception filter may
-        // catch what a call on its way raises and return, and a Go function
-        // that defers a recovering function returns after a panic through
-        // its own deferred return. None of that is in the graph.
-        let grounded = all_strong
-            && !noreturn.is_empty()
-            && image.go_call_index().is_none()
-            && image.unwind_facts().without_handlers.contains(&target)
-            && graph
-                .blocks
+        let has_noreturn_or_trap = !noreturn.is_empty()
+            || graph.blocks.iter().any(|block| {
+                block
+                    .instructions
+                    .iter()
+                    .any(|record| record.flow == "trap" && is_true_noreturn_trap(isa, record))
+            });
+        let has_return = graph.blocks.iter().any(|block| {
+            block
+                .instructions
                 .iter()
-                .flat_map(|block| &block.instructions)
-                .all(|record| {
-                    matches!(
-                        record.flow.as_str(),
-                        "next" | "call" | "indirect_call" | "conditional_branch" | "branch"
-                    )
-                });
-        (explained && closed && graph.instruction_count != 0).then_some(NoReturnProof {
-            instructions: graph.instruction_count,
+                .any(|record| record.flow == "return")
+        });
+        let (reachable, used_pruning, active_edges_closed) = if isa == InstructionSet::X86
+            && (initial_gprs.is_some() || (has_cond_branch && has_noreturn_or_trap && has_return))
+        {
+            let windows_abi = image.info.format == "pe";
+            x86_pruned_reachability(&graph, initial_gprs.unwrap_or([None; 16]), windows_abi)
+        } else {
+            (vec![true; graph.blocks.len()], false, true)
+        };
+        let mut reached_instructions = 0usize;
+        let mut reached_noreturn_count = 0usize;
+        let mut reached_all_strong = true;
+        let mut call_free = true;
+        let mut has_trap = false;
+        let mut closed = active_edges_closed;
+        for (block_idx, block) in graph.blocks.iter().enumerate() {
+            if !reachable[block_idx] {
+                continue;
+            }
+            reached_instructions += block.instructions.len();
+            // When branch pruning was active, a pruned successor does not need
+            // to be reached, but any successor still outside `graph.blocks`
+            // (other than a pruned edge) means the traversal was incomplete.
+            if !used_pruning
+                && !block.successors.iter().all(|successor| {
+                    graph
+                        .blocks
+                        .binary_search_by_key(successor, |b| b.start)
+                        .is_ok()
+                })
+            {
+                closed = false;
+                break;
+            }
+            for record in &block.instructions {
+                if let Some(&strong) = strong_calls.get(&record.address) {
+                    reached_noreturn_count += 1;
+                    if !strong {
+                        reached_all_strong = false;
+                    }
+                }
+                match record.flow.as_str() {
+                    "next" | "conditional_branch" | "branch" => {}
+                    "call" | "indirect_call" => {
+                        call_free = false;
+                    }
+                    "trap" if is_true_noreturn_trap(isa, record) => {
+                        has_trap = true;
+                    }
+                    _ => {
+                        closed = false;
+                        break;
+                    }
+                }
+            }
+            if !closed {
+                break;
+            }
+        }
+        if used_pruning && closed {
+            // Confirm every active (unpruned) successor of every reached block
+            // landed inside `graph.blocks` (never off into unmapped code).
+            let entry_ok = graph
+                .blocks
+                .binary_search_by_key(&graph.entry, |b| b.start)
+                .is_ok();
+            if !entry_ok || reached_instructions == 0 {
+                closed = false;
+            }
+        }
+        if !closed && initial_gprs.is_none() && isa == InstructionSet::X86 && has_cond_branch && has_noreturn_or_trap {
+            conditional_candidate = true;
+        }
+        let grounded = reached_all_strong
+            && reached_noreturn_count > 0
+            && !has_trap
+            && image.go_call_index().is_none()
+            && image.unwind_facts().without_handlers.contains(&target);
+        (closed && reached_instructions != 0).then_some(NoReturnProof {
+            instructions: reached_instructions,
             call_free,
             grounded,
         })
     })();
-    image.record_noreturn_proof(target, key, proof);
-    proof
+    (proof, conditional_candidate)
 }
 
 /// Classify the function's boundary from the image's own tables. `verified`
@@ -7399,5 +8039,91 @@ mod table_proposal_tests {
             "expected truncation warning, got {:?}",
             capped.warnings
         );
+    }
+
+    #[test]
+    fn constant_argument_proves_conditional_noreturn_and_keeps_returning_call_open() -> Result<()> {
+        // Synthetic ELF64 x86-64 image with 3 functions:
+        // 0x1000: caller_zero:   xor edi, edi; call 0x1040; ret
+        // 0x1020: caller_one:    mov edi, 1;   call 0x1040; ret
+        // 0x1040: maybe_die:     push rbp; mov ebp, edi; test ebp, ebp; je 0x104c; pop rbp; ret;
+        //                        0x104c: ud2
+        let mut code = vec![0x90_u8; 0x80];
+        // caller_zero at 0x1000: xor edi, edi (31 ff); call +0x39 (e8 39 00 00 00 -> 0x1040); ret (c3)
+        code[0x00..0x08].copy_from_slice(&[0x31, 0xff, 0xe8, 0x39, 0x00, 0x00, 0x00, 0xc3]);
+        // caller_one at 0x1020: mov edi, 1 (bf 01 00 00 00); call +0x16 (e8 16 00 00 00 -> 0x1040); ret (c3)
+        code[0x20..0x2b].copy_from_slice(&[
+            0xbf, 0x01, 0x00, 0x00, 0x00, 0xe8, 0x16, 0x00, 0x00, 0x00, 0xc3,
+        ]);
+        // maybe_die at 0x1040:
+        //   0x1040: 55       push rbp
+        //   0x1041: 89 fd    mov ebp, edi
+        //   0x1043: 85 ed    test ebp, ebp
+        //   0x1045: 74 02    je 0x1049
+        //   0x1047: 5d       pop rbp
+        //   0x1048: c3       ret
+        //   0x1049: 0f 0b    ud2
+        code[0x40..0x4b].copy_from_slice(&[
+            0x55, 0x89, 0xfd, 0x85, 0xed, 0x74, 0x02, 0x5d, 0xc3, 0x0f, 0x0b,
+        ]);
+
+        let elf = crate::strings::fixtures::elf64_code(&code);
+        let dir = crate::store::trust::tests::scratch("const-arg-noreturn");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("sample.elf");
+        std::fs::write(&path, &elf)?;
+        let image = Image::open(&path)?;
+        let base = image
+            .info
+            .segments
+            .iter()
+            .find(|s| s.executable)
+            .expect("exec segment")
+            .address;
+        let limits = Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+
+        // Calling maybe_die with edi == 0 prunes the trailing dead `ret` (proved noreturn).
+        let zero_graph = analyze_function(&image, base, limits)?;
+        assert!(
+            zero_graph
+                .warnings
+                .iter()
+                .any(|w| w.starts_with(NORETURN_WARNING_PREFIX) && w.contains("constant argument")),
+            "expected constant-argument noreturn warning, got {:?}",
+            zero_graph.warnings
+        );
+        assert!(
+            !zero_graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .any(|i| i.flow == "return"),
+            "dead ret after maybe_die(0) must be pruned"
+        );
+
+        // Calling maybe_die with edi == 1 keeps the fallthrough `ret` reachable.
+        let one_graph = analyze_function(&image, base + 0x20, limits)?;
+        assert!(
+            !one_graph
+                .warnings
+                .iter()
+                .any(|w| w.starts_with(NORETURN_WARNING_PREFIX)),
+            "maybe_die(1) must NOT be proved noreturn, got {:?}",
+            one_graph.warnings
+        );
+        assert!(
+            one_graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .any(|i| i.flow == "return"),
+            "ret after maybe_die(1) must stay reachable"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

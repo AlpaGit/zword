@@ -307,6 +307,14 @@ pub trait CalleeSource {
         None
     }
 
+    /// When `slot` is an ELF GOT/RELRO slot bound to a local executable
+    /// function (`R_X86_64_RELATIVE` / `R_AARCH64_RELATIVE` in `PT_GNU_RELRO`
+    /// or read-only segments, or exported local `GLOB_DAT` / `JUMP_SLOT`),
+    /// return that local function's entry address.
+    fn slot_local_target(&self, _slot: u64) -> Option<u64> {
+        None
+    }
+
     /// The signature the text of the function of the image at `address`
     /// gives itself when it is decompiled on its own under `profile`: the
     /// library types of its parameters and result, and whether it is
@@ -2874,7 +2882,7 @@ fn passed_through<'a>(
     // The earlier call's own argument list, as recovered without further
     // results, must reach the register.
     let (handed, _) = arguments(
-        function, earlier, None, None, callees, 0, calls_at, false, false,
+        function, earlier, None, None, callees, 0, calls_at, false, false, None,
     );
     handed
         .iter()
@@ -2896,6 +2904,7 @@ fn arguments(
     calls_at: &BTreeSet<InsnIx>,
     callee_arity: bool,
     extended_abi_arity: bool,
+    resolved_address: Option<u64>,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
         return (Vec::new(), Source::Unknown);
@@ -2958,7 +2967,10 @@ fn arguments(
     if callee_arity
         && source == Source::Heuristic
         && prototype.is_none()
-        && let Target::Direct { address } = site.target
+        && let Some(address) = match site.target {
+            Target::Direct { address } => Some(address),
+            Target::Indirect { .. } => resolved_address,
+        }
         && reads_are_asked(convention)
         && let Some(arity) = callees.callee_arity(address, convention)
     {
@@ -3358,21 +3370,52 @@ fn describe(
                 .then(|| super::emit::whole_byte_swap(function, value))
                 .flatten()
                 .unwrap_or(value);
-            match loaded_slot(function, value)
-                .and_then(|address| Some((address, callees.slot_name(address)?)))
-            {
-                // The target is read from a fixed slot that a table binds
-                // to an import: the call goes to that import as long as
-                // nothing rewrote the slot, which is what the loader
-                // tables promise for import slots.
-                Some((address, name)) => {
-                    slot = Some(address);
-                    (
-                        CalleeKind::Symbol,
-                        Some(super::callees::c_identifier(&name)),
-                        None,
-                        Some(Callee::Slot(address)),
-                    )
+            match loaded_slot(function, value) {
+                Some(slot_addr) => {
+                    if extended_abi_arity
+                        && let Some(local_target) = callees.slot_local_target(slot_addr)
+                    {
+                        slot = Some(slot_addr);
+                        if let Some(name) = callees.name(local_target) {
+                            (
+                                CalleeKind::Symbol,
+                                Some(super::callees::c_identifier(&name)),
+                                Some(local_target),
+                                Some(Callee::Address(local_target)),
+                            )
+                        } else if let Some(name) = callees.inferred_name(local_target) {
+                            inferred = callees
+                                .name_evidence(local_target)
+                                .or_else(|| Some("inferred".to_owned()));
+                            (
+                                CalleeKind::Address,
+                                Some(super::callees::c_identifier(&name)),
+                                Some(local_target),
+                                Some(Callee::Address(local_target)),
+                            )
+                        } else {
+                            (
+                                CalleeKind::Address,
+                                Some(format!("sub_{local_target:x}")),
+                                Some(local_target),
+                                Some(Callee::Address(local_target)),
+                            )
+                        }
+                    } else if let Some(name) = callees.slot_name(slot_addr) {
+                        // The target is read from a fixed slot that a table binds
+                        // to an import: the call goes to that import as long as
+                        // nothing rewrote the slot, which is what the loader
+                        // tables promise for import slots.
+                        slot = Some(slot_addr);
+                        (
+                            CalleeKind::Symbol,
+                            Some(super::callees::c_identifier(&name)),
+                            None,
+                            Some(Callee::Slot(slot_addr)),
+                        )
+                    } else {
+                        (CalleeKind::Indirect, None, None, None)
+                    }
                 }
                 None => (CalleeKind::Indirect, None, None, None),
             }
@@ -3469,6 +3512,10 @@ fn describe(
     } else if extended_abi_arity && is_go_zero_arg_runtime_stub(site, name.as_deref(), callees) {
         (Vec::new(), Source::Summary)
     } else {
+        let resolved_address = match callee {
+            Some(Callee::Address(addr)) => Some(addr),
+            _ => None,
+        };
         arguments(
             function,
             site,
@@ -3479,6 +3526,7 @@ fn describe(
             calls_at,
             callee_arity,
             extended_abi_arity,
+            resolved_address,
         )
     };
     // Keep the candidate ABI inputs for use analysis and the recovered

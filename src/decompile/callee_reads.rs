@@ -104,6 +104,9 @@ pub struct BodyArity {
     /// the entry block before any read, call, or opaque effect (and the body
     /// is non-variadic with no float live-in or caller-stack argument load).
     pub arg0_killed: bool,
+    /// Bitmask of integer argument registers unconditionally overwritten before
+    /// any read on all paths (under the same ABI guards as `arg0_killed`).
+    pub killed_args: u32,
     /// True when every closed exit of the body is a `NoReturn` or trap/breakpoint
     /// exit with no normal `Return` path.
     pub noreturn_or_trap: bool,
@@ -798,21 +801,25 @@ fn body_arity_with(
             )
         })
     });
-    let arg0_killed = !function.blocks.is_empty()
+    let mut killed_args = 0u32;
+    if !function.blocks.is_empty()
         && !variadic
         && !used_float_live_in
         && !stack_arg_load
         && !entry_has_opaque
-        && reads.direct & 1 == 0
-        && registers
-            .first()
-            .and_then(|root| var_of(root))
-            .is_some_and(|v0| {
-                !function
+    {
+        for (index, root) in registers.iter().enumerate().take(32) {
+            if let Some(var) = var_of(root)
+                && !function
                     .values
                     .iter()
-                    .any(|value| matches!(value.op, Op::LiveIn(var) if usize::from(var) == v0))
-            });
+                    .any(|value| matches!(value.op, Op::LiveIn(v) if usize::from(v) == var))
+            {
+                killed_args |= 1 << index;
+            }
+        }
+    }
+    let arg0_killed = (killed_args & 1) != 0 && (reads.direct & 1) == 0;
     // A body is proved `noreturn_or_trap` on its own only when its entire
     // closed CFG is complete (`exact_extended`), has at least one `NoReturn`/trap
     // exit, and has neither a `Return` nor a tail jump (a tail jump must be
@@ -824,6 +831,7 @@ fn body_arity_with(
         exact,
         exact_extended,
         arg0_killed,
+        killed_args,
         noreturn_or_trap,
         has_return,
     }
@@ -888,6 +896,7 @@ fn prototype_integer_arity(
         exact: true,
         exact_extended: true,
         arg0_killed: count == 0,
+        killed_args: u32::from(count == 0),
         noreturn_or_trap: false,
         has_return: true,
     })
@@ -916,7 +925,7 @@ fn resolve_arity_arc(
         entry: u64,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<Arc<BodyArity>>,
-    ) -> Option<(CalleeArity, u32, bool)> {
+    ) -> Option<(CalleeArity, u32, bool, bool)> {
         let info = body(entry)?;
         let mut mask = info.reads.direct;
         let mut exact = info.exact;
@@ -951,6 +960,7 @@ fn resolve_arity_arc(
                 },
                 uncertain,
                 noreturn_or_trap,
+                info.exact_extended,
             ));
         }
         // Only check transitive `noreturn_or_trap` when the body is complete
@@ -964,6 +974,12 @@ fn resolve_arity_arc(
             && !noreturn_or_trap
             && !info.reads.forwarded.is_empty()
             && (!chain.is_empty() || (mask == 0 && (uncertain & 1) == 0));
+        let killed = info.killed_args | u32::from(info.arg0_killed);
+        let mut all_uncertain_killed = info.exact_extended
+            && mask == 0
+            && info.arg0_killed
+            && (uncertain & 1) == 0
+            && !info.reads.forwarded.is_empty();
         chain.push(entry);
         for &(destination, handed) in &info.reads.forwarded {
             let needed = handed & !mask;
@@ -975,11 +991,12 @@ fn resolve_arity_arc(
                 if needed != 0 {
                     exact = false;
                     uncertain |= needed;
+                    all_uncertain_killed = false;
                 }
                 continue;
             }
             match visit(destination, chain, body) {
-                Some((child, child_uncertain, child_noreturn)) => {
+                Some((child, child_uncertain, child_noreturn, child_body_closed)) => {
                     if !child_noreturn {
                         all_forwarded_noreturn = false;
                     }
@@ -988,7 +1005,15 @@ fn resolve_arity_arc(
                         if !child.exact && (handed & !mask) != 0 {
                             exact = false;
                         }
-                        uncertain |= handed & child_uncertain & !mask;
+                        let edge_uncertain = handed & child_uncertain & !mask;
+                        uncertain |= edge_uncertain;
+                        if edge_uncertain != 0
+                            && !(child_body_closed
+                                && child.reads != 0
+                                && (child.reads & !killed) == 0)
+                        {
+                            all_uncertain_killed = false;
+                        }
                     }
                 }
                 None => {
@@ -996,6 +1021,7 @@ fn resolve_arity_arc(
                     if needed != 0 {
                         exact = false;
                         uncertain |= needed;
+                        all_uncertain_killed = false;
                     }
                 }
             }
@@ -1005,8 +1031,11 @@ fn resolve_arity_arc(
             noreturn_or_trap = true;
         }
         uncertain &= !mask;
+        let killed_target_args =
+            all_uncertain_killed && mask == 0 && info.arg0_killed && (uncertain & 1) == 0;
         let exact_extended = info.exact_extended
-            && (uncertain == 0 || (noreturn_or_trap && mask == 0 && uncertain & 1 == 0));
+            && (uncertain == 0
+                || ((noreturn_or_trap || killed_target_args) && mask == 0 && uncertain & 1 == 0));
         Some((
             CalleeArity {
                 reads: mask,
@@ -1015,9 +1044,10 @@ fn resolve_arity_arc(
             },
             uncertain,
             noreturn_or_trap,
+            info.exact_extended,
         ))
     }
-    visit(entry, &mut Vec::new(), &mut limited).map(|(arity, _, _)| arity)
+    visit(entry, &mut Vec::new(), &mut limited).map(|(arity, _, _, _)| arity)
 }
 
 struct CacheShard<K, V> {

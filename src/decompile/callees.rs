@@ -498,6 +498,10 @@ pub struct CalleeNames {
     /// ELF PLT stub address to uniquely defined local executable function
     /// address in the same image (for `-rdynamic` and shared-library self-calls).
     local_plt_targets: crate::fast_hash::FastHashMap<u64, u64>,
+    /// ELF GOT/RELRO slot address to local executable function target
+    /// (`R_X86_64_RELATIVE` / `R_AARCH64_RELATIVE` inside `PT_GNU_RELRO` or
+    /// read-only segments, and exported local `GLOB_DAT` / `JUMP_SLOT` slots).
+    slot_local_targets: crate::fast_hash::FastHashMap<u64, u64>,
 }
 
 /// Rows of the image's runtime function tables read for
@@ -1546,6 +1550,10 @@ impl CalleeSource for CalleeNames {
 
     fn local_plt_target(&self, address: u64) -> Option<u64> {
         self.local_plt_targets.get(&address).copied()
+    }
+
+    fn slot_local_target(&self, slot: u64) -> Option<u64> {
+        self.slot_local_targets.get(&slot).copied()
     }
 
     fn body_signature(
@@ -3562,11 +3570,20 @@ impl Builder {
         } else {
             crate::fast_hash::FastHashMap::default()
         };
+        let mut slot_local_targets = crate::fast_hash::FastHashMap::default();
         if image.info.format == "elf" {
             for (stub, target) in self.direct_local_plt_targets {
                 if stub != target && image.is_executable_address(target) {
                     local_plt_targets.entry(stub).or_insert(target);
                 }
+            }
+            for (slot, _, target) in &self.export_plt_slots {
+                if image.is_executable_address(*target) {
+                    slot_local_targets.entry(*slot).or_insert(*target);
+                }
+            }
+            for (&slot, &target) in image.elf_relro_code_slots() {
+                slot_local_targets.entry(slot).or_insert(target);
             }
         }
         let slots = self
@@ -3619,6 +3636,7 @@ impl Builder {
             runtime_starts: Vec::new(),
             address_book: super::names::AddressBook::default(),
             local_plt_targets,
+            slot_local_targets,
         }
     }
 }

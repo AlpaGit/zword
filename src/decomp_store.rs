@@ -3307,6 +3307,11 @@ mod callee_log {
         /// unread results, which are then written even when empty, only when
         /// there is one.
         callee_arities: BTreeMap<u64, CalleeArity>,
+        /// `CalleeSource::slot_local_target` answers (ELF RELRO / GOT slots
+        /// bound to a local executable function), by slot address. Encoded
+        /// after `callee_arities`, which is then written even when empty, only
+        /// when there is one.
+        slot_local_targets: BTreeMap<u64, u64>,
     }
 
     impl Extension {
@@ -3322,6 +3327,7 @@ mod callee_log {
                 && self.body_signatures.is_empty()
                 && self.unread_results.is_empty()
                 && self.callee_arities.is_empty()
+                && self.slot_local_targets.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3344,7 +3350,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let has_arities = !self.callee_arities.is_empty();
+            let has_slot_local = !self.slot_local_targets.is_empty();
+            let has_arities = !self.callee_arities.is_empty() || has_slot_local;
             let later = !self.unread_results.is_empty() || has_arities;
             if !self.objc_arc_registers.is_empty()
                 || !self.guard_dispatch.is_empty()
@@ -3391,6 +3398,15 @@ mod callee_log {
                     out.push(flags);
                     push_varint(out, u64::from(arity.reads));
                     previous = address;
+                }
+            }
+            if has_slot_local {
+                push_varint(out, self.slot_local_targets.len() as u64);
+                let mut previous = entry;
+                for (&slot, &target) in &self.slot_local_targets {
+                    push_varint(out, zigzag(slot.wrapping_sub(previous) as i64));
+                    push_varint(out, zigzag(target.wrapping_sub(entry) as i64));
+                    previous = slot;
                 }
             }
         }
@@ -3505,8 +3521,20 @@ mod callee_log {
                     })
                 })?;
                 ensure!(
-                    !answers.is_empty(),
+                    !answers.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty callee arity section"
+                );
+                answers
+            };
+            let slot_local_targets = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    Ok(entry.wrapping_add(unzigzag(input.varint()?) as u64))
+                })?;
+                ensure!(
+                    !answers.is_empty(),
+                    "callee answers have an empty slot local target section"
                 );
                 answers
             };
@@ -3522,6 +3550,7 @@ mod callee_log {
                 body_signatures,
                 unread_results,
                 callee_arities,
+                slot_local_targets,
             };
             ensure!(
                 !extension.is_empty(),
@@ -3705,7 +3734,8 @@ mod callee_log {
 
     impl CalleeLog {
         pub(crate) fn encode(&self, entry: u64) -> Result<Vec<u8>> {
-            let has_arities = !self.extension.callee_arities.is_empty();
+            let has_arities = !self.extension.callee_arities.is_empty()
+                || !self.extension.slot_local_targets.is_empty();
             let mut out = if self.darwin_stack_checks.is_empty() {
                 vec![if has_arities {
                     CALLEE_ARITY_VERSION
@@ -3859,6 +3889,10 @@ mod callee_log {
 
         fn slot_name(&self, slot: u64) -> Option<String> {
             self.slot_names.get(&slot).cloned()
+        }
+
+        fn slot_local_target(&self, slot: u64) -> Option<u64> {
+            self.extension.slot_local_targets.get(&slot).copied()
         }
 
         fn inferred_name(&self, address: u64) -> Option<String> {
@@ -4040,6 +4074,18 @@ mod callee_log {
             let answer = self.inner.slot_name(slot);
             if let Some(name) = &answer {
                 self.log.borrow_mut().slot_names.insert(slot, name.clone());
+            }
+            answer
+        }
+
+        fn slot_local_target(&self, slot: u64) -> Option<u64> {
+            let answer = self.inner.slot_local_target(slot);
+            if let Some(target) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .slot_local_targets
+                    .insert(slot, target);
             }
             answer
         }
