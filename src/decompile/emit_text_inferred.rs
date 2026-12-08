@@ -920,10 +920,12 @@ impl Printer<'_> {
             return true;
         }
         self.tree.var(id).is_none()
-            && self
+            && (self.decls.step(id).is_some_and(|(base, _)| {
+                self.typed_pointer(base).is_some() || self.struct_pointer(base).is_some()
+            }) || self
                 .decls
-                .step(id)
-                .is_some_and(|(base, _)| self.typed_pointer(base).is_some())
+                .field_addr(id)
+                .is_some_and(|(base, index, _)| self.struct_pointer(base) == Some(index as u16)))
     }
 
     /// An access of `bits` at `address` through a typed pointer: `*p` at
@@ -990,7 +992,12 @@ impl Printer<'_> {
         let Some((base, step)) = self.decls.step(id) else {
             return false;
         };
-        if self.typed_pointer(base).is_none() {
+        // The field-types layer: a structure pointer steps by its size.
+        let structure = self
+            .struct_pointer(base)
+            .and_then(|index| self.decls.structs.get(usize::from(index)))
+            .and_then(|structure| structure.size);
+        if self.typed_pointer(base).is_none() && structure.is_none() {
             return false;
         }
         let value = self.function.value(id);
@@ -1019,8 +1026,12 @@ impl Printer<'_> {
                     value.basis,
                 );
                 // The bytes the elements make, which the instructions show.
-                if let Some(width) = self.typed_pointer(base).filter(|&width| width > 8) {
-                    let bytes = elements.unsigned_abs() * u64::from(width / 8);
+                let size = match self.typed_pointer(base) {
+                    Some(width) => u64::from(width / 8),
+                    None => structure.unwrap_or(1),
+                };
+                if size > 1 {
+                    let bytes = elements.unsigned_abs().wrapping_mul(size);
                     let _ = write!(line.text, " /* {} bytes */", literal(u128::from(bytes)));
                 }
                 if parens {

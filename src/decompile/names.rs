@@ -261,8 +261,22 @@ pub(crate) fn resolve(
     // Data the text only reads or writes through: named where it does so
     // (`Constants::place`), and left a constant for every other rule.
     let places = std::cell::RefCell::new(HashMap::new());
+    // Addresses of data however they are used, for the field-types layer
+    // (`Constants::image_address`): an offset added to one is an index.
+    let data = std::cell::RefCell::new(HashSet::new());
     let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &HashSet<String>| {
-        if uses.other || uses.offset || !computed(function, ir, id, address) {
+        if uses.other {
+            return None;
+        }
+        if uses.offset {
+            if callees.address_name(address) == Some(AddressName::Data)
+                && computed(function, ir, id, address)
+            {
+                data.borrow_mut().insert(id);
+            }
+            return None;
+        }
+        if !computed(function, ir, id, address) {
             return None;
         }
         if uses.address {
@@ -298,6 +312,7 @@ pub(crate) fn resolve(
     let mut constants =
         super::literals::resolve_hooked(function, callees, function_starts, Some(&hook));
     constants.set_places(places.take());
+    constants.set_data(data.take());
     constants
 }
 

@@ -821,6 +821,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_cast_types)
         .map(profile::with_names)
         .map(profile::with_return_types)
+        .map(profile::with_field_types)
     })
 }
 

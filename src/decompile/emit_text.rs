@@ -1141,10 +1141,17 @@ impl Printer<'_> {
         // The struct-types layer: a join of the pointer's group or 0 is a
         // pointer to the structure; anything else is converted to one.
         if let Dest::StructPointer(index) = dest {
-            // A load of a field that points to the structure is one too.
-            if operation
+            // A load of a field that points to the structure is one too, and
+            // so is a step of the pointer by its size (field-types layer, both
+            // as a variable's own statement and as an inline phi copy).
+            let inline = operation || self.tree.var(id).is_none();
+            if inline
                 && (self.pointer_field_load(id) == Some(index)
-                    || self.named_slot_load(id) == Some(super::inferred_types::Decl::Struct(index)))
+                    || self.named_slot_load(id) == Some(super::inferred_types::Decl::Struct(index))
+                    || self
+                        .decls
+                        .step(id)
+                        .is_some_and(|(base, _)| self.struct_pointer(base) == Some(index)))
             {
                 self.operation(line, id, min);
                 return;
@@ -1162,7 +1169,25 @@ impl Printer<'_> {
                     .decls
                     .spelling(super::inferred_types::Decl::Struct(index));
                 self.cast(line, id, &spelling);
-                if operation {
+                if inline
+                    && let Op::Const(_) = self.function.value(id).op
+                    && let Some(shown) = self.calls.constants.get(id)
+                    && let Some(bare) = without_integer_cast(&shown.text, self.bits(id))
+                {
+                    let value = self.function.value(id);
+                    let (kind, entity) = super::literals::token_of(shown);
+                    let comment = shown.comment.clone();
+                    self.token_with(
+                        line,
+                        bare,
+                        kind,
+                        value.origin,
+                        value.basis.weakest(Basis::Assumed),
+                        entity,
+                        None,
+                    );
+                    line.text.push_str(&comment);
+                } else if operation {
                     self.operation(line, id, UNARY);
                 } else {
                     self.operand(line, id, UNARY);
@@ -1171,12 +1196,24 @@ impl Printer<'_> {
             return;
         }
         if let Dest::TypedPointer(bits) = dest {
-            // A join or step of the pointer's group, a load of it, or 0 is
-            // a pointer; anything else is converted to one.
+            // A join or step of the pointer's group, a load of it, a field
+            // address of a matching field (field-types layer), or 0 is a
+            // pointer; anything else is converted to one.
+            let matching_field_addr =
+                self.decls
+                    .field_addr(id)
+                    .is_some_and(|(base, index, field)| {
+                        self.struct_pointer(base) == Some(index as u16)
+                            && field.pointee.is_none()
+                            && field.bits == bits
+                    });
             let pointer = if operation {
-                self.decls.pointer_loads.contains_key(&id) || self.pointer_step_of(id)
+                self.decls.pointer_loads.contains_key(&id)
+                    || self.pointer_step_of(id)
+                    || matching_field_addr
             } else {
                 (self.pointer_expression(id) && self.decls.taken_slot(id).is_none())
+                    || (self.tree.var(id).is_none() && matching_field_addr)
                     || (self.tree.var(id).is_none()
                         && matches!(self.function.value(id).op, Op::Const(c) if c.get() == 0))
             };
@@ -1676,6 +1713,36 @@ impl Printer<'_> {
         let value = function.value(id);
         let bits = value.bits;
         if self.inferred() && self.pointer_step(line, id, min) {
+            return;
+        }
+        // The field-types layer: the address of a structure field
+        // (`&p->field_18`).
+        if self.inferred()
+            && let Some((base, index, field)) = self.decls.field_addr(id)
+            && self.struct_pointer(base) == Some(index as u16)
+        {
+            let parens = UNARY < min;
+            if parens {
+                line.text.push('(');
+            }
+            if let Op::Bin(_, a, b) = value.op {
+                self.cite(line, if a == base { b } else { a });
+            }
+            self.token(line, "&", TokenKind::Operator, value.origin, value.basis);
+            self.pointer_ok = Some(base);
+            self.operand(line, base, PRIMARY);
+            self.pointer_ok = None;
+            self.token(line, "->", TokenKind::Operator, value.origin, value.basis);
+            self.token(
+                line,
+                &field.name(),
+                TokenKind::Field,
+                value.origin,
+                Basis::Assumed,
+            );
+            if parens {
+                line.text.push(')');
+            }
             return;
         }
         // The address of a named frame slot passed to a call.
@@ -5765,6 +5832,9 @@ fn emit_with(
             profile.has_exact_casts() && profile.has_array_types(),
             // The cast-types layer: 64-bit signed variables.
             profile.has_exact_casts() && profile.has_cast_types(),
+            // The field-types layer: addresses are no steps; structures
+            // step by their size.
+            profile.has_exact_casts() && profile.has_field_types(),
         )
     } else {
         super::inferred_types::Inferred::default()

@@ -122,6 +122,10 @@ pub struct Constants {
     /// Addresses a later layer names only where the text reads or writes
     /// through them (`*(T *)&g_X`): no other rule sees them as printed.
     places: HashMap<ValueId, Shown>,
+    /// Constants the names layer found to be addresses the instructions
+    /// compute in a mapped section that is not executable, however they
+    /// are used (the field-types layer: such a constant is no offset).
+    data: HashSet<ValueId>,
 }
 
 impl Constants {
@@ -146,6 +150,17 @@ impl Constants {
 
     pub(crate) fn set_places(&mut self, places: HashMap<ValueId, Shown>) {
         self.places = places;
+    }
+
+    pub(crate) fn set_data(&mut self, data: HashSet<ValueId>) {
+        self.data = data;
+    }
+
+    /// Whether the constant is an address the image names: one printed as
+    /// what it points at, or one the instructions compute in a mapped
+    /// section that is not executable (the names layer).
+    pub fn image_address(&self, value: ValueId) -> bool {
+        self.data.contains(&value) || self.shown.contains_key(&value)
     }
 
     pub fn len(&self) -> usize {

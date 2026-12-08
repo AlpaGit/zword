@@ -394,12 +394,13 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     assert!(unknown_at(&v86, "x12", call_pc));
     let unverified = pipeline::run_with(&saved_x12, &current, &NoCallees);
     assert_eq!(
-        unverified.profile,
+        profile::without_field_types(unverified.profile),
         // A Mach-O graph: the Objective-C message, constant-literal,
         // library-types, readable-text, inferred-types, readable-structure
         // readable-declarations, named-types, exact-casts, struct-types and
         // propagated-types, callee-types, array-types, cast-types, names
-        // and return-types twins of the selection.
+        // and return-types twins of the selection (and the field-types twin
+        // over them).
         profile::with_return_types(profile::with_names(profile::with_cast_types(
             profile::with_array_types(profile::with_callee_types(profile::with_propagated_types(
                 profile::with_struct_types(profile::with_exact_casts(profile::with_named_types(

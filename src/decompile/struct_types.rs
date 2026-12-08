@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::{Decl, Inferred, Owner, Pass, Stepped, User, find};
+use super::{Decl, Inferred, Owner, Pass, Step, Stepped, User, find};
 use crate::decompile::hir::{Class, Op, Pred, RetLoc, ValueId};
 
 /// Structures per function.
@@ -63,6 +63,10 @@ pub struct StructDef {
     pub fields: Vec<StructField>,
     /// Loads and stores printed as fields.
     pub accesses: usize,
+    /// The field-types layer: the size a pointer to the structure steps
+    /// by, when one does (`p + 1` for `p + 0x20`); the definition pads the
+    /// structure to it.
+    pub size: Option<u64>,
 }
 
 /// A field: an integer of `bits` at `offset` bytes, or a pointer to the
@@ -105,6 +109,13 @@ impl StructDef {
             lines.push(format!("    {}{};", field_type(field, all), field.name()));
             at = field.offset + u64::from(field.bits / 8);
         }
+        if let Some(size) = self.size.filter(|&size| size > at) {
+            lines.push(format!(
+                "    uint8_t pad_{:x}[{}];",
+                at,
+                size_literal(size - at)
+            ));
+        }
         lines.push("};".to_owned());
         lines
     }
@@ -129,6 +140,20 @@ struct Access {
     access: ValueId,
 }
 
+/// One field-address variable (`uintW_t *v = &base->field_<offset>`) or
+/// inline field address (`&base->field_<offset>`): the value computing
+/// `base + offset`, the base pointer, optional variable node, offset, field
+/// width, and the number of dereferences saved through it.
+#[derive(Debug, Clone, Copy)]
+struct FieldAddr {
+    value: ValueId,
+    base: ValueId,
+    var_node: Option<usize>,
+    offset: i64,
+    bits: u16,
+    accesses: usize,
+}
+
 #[derive(Debug, Default, Clone)]
 struct Evidence {
     accesses: Vec<Access>,
@@ -139,6 +164,14 @@ struct Evidence {
     /// Stores of a member as a value, each costing a cast unless the store
     /// is to a field that points to the group's structure.
     stores: Vec<ValueId>,
+    /// The field-types layer: steps by a constant kept in a member of the
+    /// group (or fed directly into its phi), with the member stepped from
+    /// (`p = p + 0x20`): the group points into an array of the structure,
+    /// whose size is the step.
+    strides: Vec<(ValueId, ValueId, i64)>,
+    /// The field-types layer: field addresses `&p->field_<offset>` kept in
+    /// a dedicated variable (`uintW_t *v = &p->field_18`) or passed to calls.
+    field_addrs: Vec<FieldAddr>,
     refused: Option<&'static str>,
 }
 
@@ -161,6 +194,8 @@ fn debug(entry: u64, names: &[String], reason: &str) {
 struct Candidate {
     root: usize,
     fields: Vec<StructField>,
+    /// The size its strides give it (field-types layer).
+    size: Option<u64>,
     evidence: Evidence,
 }
 
@@ -199,6 +234,7 @@ impl Pass<'_> {
     /// What one node's members say about a structure pointer.
     fn struct_evidence(
         &self,
+        nodes: &[(Owner, Vec<ValueId>)],
         owner: Owner,
         values: &[ValueId],
         index: usize,
@@ -216,6 +252,21 @@ impl Pass<'_> {
                             match node_of.get(&input) {
                                 Some(&other) => links.push((other, index)),
                                 None if self.constant(input) == Some(0) => {}
+                                // The field-types layer: an inline constant
+                                // stride fed straight into the phi (`v = v + 0x20`)
+                                // prints as `v + 1` with no cast.
+                                None if self.fields
+                                    && matches!(
+                                        function.value(input).op,
+                                        Op::Bin(_, a, b)
+                                            if [a, b].into_iter().any(|operand| {
+                                                node_of.contains_key(&operand)
+                                                    && matches!(
+                                                        self.step_of(input, operand, node_of),
+                                                        Some(Stepped::Bytes(bytes)) if bytes != 0
+                                                    )
+                                            })
+                                    ) => {}
                                 None if self.integer(input) => ev.costs += 1,
                                 None => ev.refuse("assigned a value that is no integer"),
                             }
@@ -229,9 +280,21 @@ impl Pass<'_> {
                         loc: RetLoc::Integer(_),
                         ..
                     } => ev.costs += 1,
-                    // A step of another node is pointer arithmetic.
+                    // A step of another node is pointer arithmetic; the
+                    // field-types layer takes a constant step, which the
+                    // read side records as a stride.
                     Op::Bin(_, a, b) if node_of.contains_key(a) || node_of.contains_key(b) => {
-                        ev.refuse("assigned a step of another pointer");
+                        let stride = self.fields
+                            && [*a, *b].into_iter().any(|operand| {
+                                node_of.contains_key(&operand)
+                                    && matches!(
+                                        self.step_of(member, operand, node_of),
+                                        Some(Stepped::Bytes(bytes)) if bytes != 0
+                                    )
+                            });
+                        if !stride {
+                            ev.refuse("assigned a step of another pointer");
+                        }
                     }
                     _ if self.integer(member) => ev.costs += 1,
                     _ => ev.refuse("assigned a value that is no integer"),
@@ -285,15 +348,66 @@ impl Pass<'_> {
                             ev.refuse("in arithmetic other than a constant step");
                             continue;
                         };
+                        // The field-types layer: a step kept in a variable
+                        // is either a field-address variable (`uintW_t *v =
+                        // &p->field_k`) or a stride through an array of the
+                        // structure (`p = p + 1`).
+                        if self.fields
+                            && offset != 0
+                            && let Some(&other) = node_of.get(&reader)
+                        {
+                            if let Some((bits, accesses)) =
+                                self.field_addr_var(nodes, index, other, reader, offset)
+                            {
+                                ev.field_addrs.push(FieldAddr {
+                                    value: reader,
+                                    base: member,
+                                    var_node: Some(other),
+                                    offset,
+                                    bits,
+                                    accesses,
+                                });
+                                continue;
+                            }
+                            links.push((index, other));
+                            ev.strides.push((reader, member, offset));
+                            continue;
+                        }
                         if node_of.contains_key(&reader) || self.tree.var(reader).is_some() {
                             ev.refuse("a step kept in a variable");
                             continue;
                         }
                         // Every reader of the step is the address of an
-                        // access: a field.
+                        // access: a field. Under the field-types layer, an
+                        // inline step whose only readers are phis in
+                        // `node_of` (and unprinted joins) is a stride
+                        // (`v = v + 0x20` at the end of a loop body).
                         let readers = self.printed.get(&reader).map_or(&[][..], Vec::as_slice);
                         if readers.is_empty() {
                             ev.refuse("a step nothing reads");
+                        }
+                        if self.fields && offset != 0 && !readers.is_empty() {
+                            let mut phi_targets = Vec::new();
+                            let all_phi = readers.iter().all(|&next| match next {
+                                User::Value(phi)
+                                    if matches!(function.value(phi).op, Op::Phi { .. }) =>
+                                {
+                                    if let Some(&other) = node_of.get(&phi) {
+                                        phi_targets.push(other);
+                                        true
+                                    } else {
+                                        self.unprinted_join(phi, 0)
+                                    }
+                                }
+                                _ => false,
+                            });
+                            if all_phi && !phi_targets.is_empty() {
+                                for other in phi_targets {
+                                    links.push((index, other));
+                                }
+                                ev.strides.push((reader, member, offset));
+                                continue;
+                            }
                         }
                         for &next in readers {
                             match next {
@@ -319,18 +433,75 @@ impl Pass<'_> {
         ev
     }
 
-    /// The layout of a group's accesses, or why there is none.
-    fn layout(accesses: &[Access]) -> Result<Vec<StructField>, &'static str> {
+    /// The field-types layer: whether `other` (a node other than `index`
+    /// assigned solely `member + offset`) is a field-address variable
+    /// (`uintW_t *v = &p->field_k`), read only as offset-0 loads/stores of
+    /// one naturally-aligned width `W` (at least one) or as call arguments.
+    fn field_addr_var(
+        &self,
+        nodes: &[(Owner, Vec<ValueId>)],
+        index: usize,
+        other: usize,
+        reader: ValueId,
+        offset: i64,
+    ) -> Option<(u16, usize)> {
+        if other == index || offset <= 0 || offset >= MAX_OFFSET {
+            return None;
+        }
+        let (owner, values) = &nodes[other];
+        if !matches!(owner, Owner::Var(_)) || values.as_slice() != [reader] {
+            return None;
+        }
+        let readers = self.printed.get(&reader).map_or(&[][..], Vec::as_slice);
+        if readers.is_empty() {
+            return None;
+        }
+        let mut width: Option<u16> = None;
+        let mut accesses = 0usize;
+        for &user in readers {
+            match user {
+                User::Argument => {}
+                User::Whole(_) => return None,
+                User::Value(access) => {
+                    if let Some(bits) = self.field_width(access, reader) {
+                        if width.is_some_and(|w| w != bits) {
+                            return None;
+                        }
+                        width = Some(bits);
+                        accesses += 1;
+                    } else if matches!(self.function.value(access).op, Op::Call(_))
+                        && self.passes(access, reader)
+                    {
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+        let bits = width?;
+        let bytes = i64::from(bits / 8);
+        (accesses > 0 && offset + bytes <= MAX_OFFSET && offset % bytes == 0)
+            .then_some((bits, accesses))
+    }
+
+    /// The layout of a group's accesses and field addresses, or why there is none.
+    fn layout(
+        accesses: &[Access],
+        field_addrs: &[FieldAddr],
+    ) -> Result<Vec<StructField>, &'static str> {
         let mut layout: BTreeMap<i64, u16> = BTreeMap::new();
-        for access in accesses {
-            let bytes = i64::from(access.bits / 8);
-            if access.offset < 0 || access.offset + bytes > MAX_OFFSET || access.offset % bytes != 0
-            {
+        for (offset, bits) in accesses
+            .iter()
+            .map(|a| (a.offset, a.bits))
+            .chain(field_addrs.iter().map(|fa| (fa.offset, fa.bits)))
+        {
+            let bytes = i64::from(bits / 8);
+            if offset < 0 || offset + bytes > MAX_OFFSET || offset % bytes != 0 {
                 return Err("an offset out of range or not a multiple of its width");
             }
             if layout
-                .insert(access.offset, access.bits)
-                .is_some_and(|bits| bits != access.bits)
+                .insert(offset, bits)
+                .is_some_and(|known| known != bits)
             {
                 return Err("two widths at one offset");
             }
@@ -357,15 +528,49 @@ impl Pass<'_> {
         Ok(fields)
     }
 
-    /// The groups of `nodes` printed as pointers to structures; their
-    /// structures, field addresses and declarations go to `inferred`. The
-    /// owners typed are returned so the pointer rule skips them.
+    /// The field-types layer: the size of a structure whose pointers step
+    /// by `strides` (none without a stride). Every stride must be the same
+    /// number of bytes either way, past the last field and a multiple of
+    /// the widest field's width, so the definition padded to it has that
+    /// size in C and `p + 1` is the step.
+    fn stride(
+        strides: &[(ValueId, ValueId, i64)],
+        fields: &[StructField],
+    ) -> Result<Option<u64>, &'static str> {
+        let Some(&(_, _, first)) = strides.first() else {
+            return Ok(None);
+        };
+        let size = first.unsigned_abs();
+        if strides
+            .iter()
+            .any(|&(_, _, bytes)| bytes.unsigned_abs() != size)
+        {
+            return Err("steps of several sizes");
+        }
+        let end = fields
+            .last()
+            .map_or(0, |field| field.offset + u64::from(field.bits / 8));
+        let align = fields
+            .iter()
+            .map(|field| u64::from(field.bits / 8))
+            .max()
+            .unwrap_or(1);
+        if size < end || size % align != 0 || size >= MAX_OFFSET as u64 {
+            return Err("a step that is no size of the structure");
+        }
+        Ok(Some(size))
+    }
+
+    /// The groups of `nodes` printed as pointers to structures (and their
+    /// field-address variables printed as typed pointers); their structures,
+    /// field addresses and declarations go to `inferred`. The owners typed
+    /// are returned so the pointer rule skips them.
     pub(super) fn structs(
         &self,
         nodes: &[(Owner, Vec<ValueId>)],
         entry: u64,
         inferred: &mut Inferred,
-    ) -> Vec<(Owner, usize)> {
+    ) -> Vec<(Owner, Decl)> {
         let function = self.function;
         let mut node_of: HashMap<ValueId, usize> = HashMap::new();
         for (index, (_, values)) in nodes.iter().enumerate() {
@@ -378,7 +583,7 @@ impl Pass<'_> {
             .iter()
             .enumerate()
             .map(|(index, (owner, values))| {
-                self.struct_evidence(*owner, values, index, &node_of, &mut links)
+                self.struct_evidence(nodes, *owner, values, index, &node_of, &mut links)
             })
             .collect();
         let mut parent: Vec<usize> = (0..nodes.len()).collect();
@@ -400,6 +605,8 @@ impl Pass<'_> {
             group.accesses.extend(ev.accesses);
             group.loads.extend(ev.loads);
             group.stores.extend(ev.stores);
+            group.strides.extend(ev.strides);
+            group.field_addrs.extend(ev.field_addrs);
             group.costs += ev.costs;
             group.refused = group.refused.or(ev.refused);
         }
@@ -423,12 +630,15 @@ impl Pass<'_> {
             };
             let laid = match group.refused {
                 Some(reason) => Err(reason),
-                None => Self::layout(&group.accesses),
+                None => Self::layout(&group.accesses, &group.field_addrs).and_then(|fields| {
+                    Self::stride(&group.strides, &fields).map(|size| (fields, size))
+                }),
             };
             match laid {
-                Ok(fields) => candidates.push(Candidate {
+                Ok((fields, size)) => candidates.push(Candidate {
                     root,
                     fields,
+                    size,
                     evidence: group,
                 }),
                 Err(reason) => {
@@ -526,7 +736,8 @@ impl Pass<'_> {
                             _ => false,
                         })
                         .count();
-                if ev.accesses.len() + saved <= ev.costs {
+                let fa_accesses: usize = ev.field_addrs.iter().map(|fa| fa.accesses).sum();
+                if ev.accesses.len() + fa_accesses + saved <= ev.costs {
                     next[index] = false;
                     debug(
                         entry,
@@ -565,25 +776,57 @@ impl Pass<'_> {
                 })
                 .collect();
             debug_assert_eq!(structure, inferred.structs.len());
+            let fa_accesses: usize = candidate
+                .evidence
+                .field_addrs
+                .iter()
+                .map(|fa| fa.accesses)
+                .sum();
             inferred.structs.push(StructDef {
                 name: format!("s_{entry:x}_{}", structure + 1),
                 fields,
-                accesses: candidate.evidence.accesses.len(),
+                accesses: candidate.evidence.accesses.len() + fa_accesses,
+                size: candidate.size,
             });
+            // Strides print in elements of the structure (`p + 1`).
+            if let Some(size) = candidate.size {
+                for &(step, from, bytes) in &candidate.evidence.strides {
+                    inferred
+                        .steps
+                        .insert(step, (from, Step::Elements(bytes / size as i64)));
+                }
+            }
             for access in &candidate.evidence.accesses {
                 inferred.fields.insert(
                     access.address,
                     (access.base, structure, access.offset as u64),
                 );
             }
+            for fa in &candidate.evidence.field_addrs {
+                inferred
+                    .field_addrs
+                    .insert(fa.value, (fa.base, structure, fa.offset as u64));
+            }
         }
-        let mut typed: Vec<(Owner, usize)> = Vec::new();
+        let mut typed: Vec<(Owner, Decl)> = Vec::new();
+        let mut field_ptr_nodes: HashMap<usize, u16> = HashMap::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            if number[index].is_some() {
+                for fa in &candidate.evidence.field_addrs {
+                    if let Some(var_node) = fa.var_node {
+                        field_ptr_nodes.insert(var_node, fa.bits);
+                    }
+                }
+            }
+        }
         for (index, (owner, _)) in nodes.iter().enumerate() {
             let root = find(&mut parent, index);
             if let Some(&candidate) = candidate_of.get(&root)
                 && let Some(structure) = number[candidate]
             {
-                typed.push((*owner, structure));
+                typed.push((*owner, Decl::Struct(structure as u16)));
+            } else if let Some(&bits) = field_ptr_nodes.get(&index) {
+                typed.push((*owner, Decl::Pointer(bits)));
             }
         }
         typed
@@ -604,6 +847,18 @@ impl Inferred {
             .fields
             .iter()
             .find(|field| field.offset == offset && field.bits == bits)?;
+        Some((base, index, *field))
+    }
+
+    /// The field-types layer: the field whose address `value` computes
+    /// (`&base->field_<offset>`): the base pointer, the structure and the field.
+    pub fn field_addr(&self, value: ValueId) -> Option<(ValueId, usize, StructField)> {
+        let &(base, index, offset) = self.field_addrs.get(&value)?;
+        let structure = self.structs.get(index)?;
+        let field = structure
+            .fields
+            .iter()
+            .find(|field| field.offset == offset)?;
         Some((base, index, *field))
     }
 
@@ -656,6 +911,7 @@ mod tests {
                 },
             ],
             accesses: 3,
+            size: None,
         };
         let all = [node.clone()];
         assert_eq!(

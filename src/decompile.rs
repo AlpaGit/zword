@@ -49,6 +49,8 @@ pub mod emit_text;
 #[cfg(test)]
 mod emit_text_inferred_tests;
 pub mod eval;
+#[cfg(test)]
+mod field_types_tests;
 pub mod go_recovery;
 pub mod hir;
 pub mod inferred_types;

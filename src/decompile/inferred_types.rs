@@ -143,6 +143,10 @@ pub struct Inferred {
     /// The address values of their field accesses: the pointer the field
     /// is relative to, the structure and the field's offset.
     pub fields: HashMap<ValueId, (ValueId, usize, u64)>,
+    /// The field-types layer: values printed as `&base->field_<offset>`,
+    /// either a field-address variable (`uint32_t *v3 = &v2->field_18;`) or
+    /// an inline field address passed to a call (`f(&p->field_18)`).
+    pub field_addrs: HashMap<ValueId, (ValueId, usize, u64)>,
     /// The propagated-types layer: the declared types of named slots and
     /// globals that hold only strings or values of one library type, by
     /// slot.
@@ -236,6 +240,12 @@ struct Pass<'a> {
     /// The cast-types layer: a signed variable may also be compared for
     /// equality with another value of its width.
     casts: bool,
+    /// The field-types layer: a constant the image names as an address is
+    /// no step, and structure pointers step by their size.
+    fields: bool,
+    /// The constants the text prints as what they point at, and the data
+    /// addresses the names layer found.
+    constants: &'a super::literals::Constants,
 }
 
 /// A variable or a parameter.
@@ -276,6 +286,7 @@ pub fn infer(
     propagate: Option<PropagateInputs<'_>>,
     arrays: bool,
     casts: bool,
+    fields: bool,
 ) -> Inferred {
     let mut pass = Pass {
         function,
@@ -285,6 +296,8 @@ pub fn infer(
         exact,
         arrays,
         casts,
+        fields,
+        constants: &calls.constants,
     };
     pass.index(calls);
     let mut members: Vec<Vec<ValueId>> = vec![Vec::new(); tree.vars.len()];
@@ -391,8 +404,7 @@ pub fn infer(
     // which names them.
     if let Some(entry) = structs {
         let typed = pass.structs(&nodes, entry, &mut inferred);
-        for &(owner, index) in &typed {
-            let decl = Decl::Struct(index as u16);
+        for &(owner, decl) in &typed {
             match owner {
                 Owner::Var(var) => vars[var as usize] = Some(decl),
                 Owner::Param(register) => {
@@ -785,6 +797,13 @@ impl Pass<'_> {
         }
     }
 
+    /// The field-types layer: whether `id` is a constant the image names as
+    /// an address (a string, a data object, mapped data). Added to a value,
+    /// it is the base the value indexes, never a step of that value.
+    fn image_address(&self, id: ValueId) -> bool {
+        self.fields && self.constant(id).is_some() && self.constants.image_address(id)
+    }
+
     /// How `reader` steps from `pointer`: a constant number of bytes, or
     /// an integer value added.
     fn step_of(
@@ -796,7 +815,7 @@ impl Pass<'_> {
         match self.function.value(reader).op {
             Op::Bin(BinaryOp::Add, a, b) if (a == pointer) != (b == pointer) => {
                 let other = if a == pointer { b } else { a };
-                if node_of.contains_key(&other) {
+                if node_of.contains_key(&other) || self.image_address(other) {
                     return None;
                 }
                 Some(match self.constant(other) {
@@ -804,9 +823,12 @@ impl Pass<'_> {
                     None => Stepped::Integer(other),
                 })
             }
-            Op::Bin(BinaryOp::Subtract, a, b) if a == pointer && b != pointer => self
-                .constant(b)
-                .map(|bytes| Stepped::Bytes(bytes.wrapping_neg())),
+            Op::Bin(BinaryOp::Subtract, a, b)
+                if a == pointer && b != pointer && !self.image_address(b) =>
+            {
+                self.constant(b)
+                    .map(|bytes| Stepped::Bytes(bytes.wrapping_neg()))
+            }
             _ => None,
         }
     }
