@@ -1050,7 +1050,7 @@ fn call_shapes(
     calls::complete_tail_inputs(function);
     calls::keep_go_runtime_registers(function, callees);
     super::narrow_args::narrow_arguments(function);
-    super::call_results::name_extra_results_with_objc_arc(function, side, objc_arc_calls);
+    super::call_results::name_extra_results_with_objc_arc(function, side, callees, objc_arc_calls);
     if arc_contracts {
         calls::forget_void_results(function, callees);
     }

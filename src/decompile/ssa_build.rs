@@ -5265,6 +5265,30 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|value| matches!(value.op, Op::Unknown { .. }))
             .collect();
+        let extra_result_unknown: Vec<bool> = if self.options.call_results {
+            self.function
+                .values
+                .iter()
+                .map(|value| match value.op {
+                    Op::Unknown { var, cause } => self
+                        .plans
+                        .get(cause as usize)
+                        .and_then(|plan| plan.unknowns)
+                        .is_some_and(|u| match u {
+                            Unknowns::Call(cause_conv) => matches!(
+                                &self.vars.list[usize::from(var)].variable,
+                                Variable::Register { root }
+                                    if super::call_results::extra_result_registers(cause_conv)
+                                        .contains(&root.as_str())
+                            ),
+                            _ => false,
+                        }),
+                    _ => false,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let keep_all = self.options.observe_all_exits;
         let assumptions = &self.function.assumptions;
         for value in &mut self.function.values {
@@ -5284,7 +5308,13 @@ impl<'a> Builder<'a> {
                             .and_then(|&instruction| self.function.insns.get(instruction as usize))
                             .is_some_and(|insn| self.objc_arc_calls.contains_key(&insn.address));
                 if !proved {
-                    site.args.retain(|arg| !unknown[arg.value as usize]);
+                    site.args.retain(|arg| {
+                        !unknown[arg.value as usize]
+                            || extra_result_unknown
+                                .get(arg.value as usize)
+                                .copied()
+                                .unwrap_or(false)
+                    });
                 }
             }
         }
@@ -5703,18 +5733,46 @@ impl Sink for Builder<'_> {
             }
             // A join that merges what the paths left in the register is
             // not itself a write; call recovery looks through it.
-            let written = match self.stacks[usize::from(var)].last() {
+            let top = self.stacks[usize::from(var)].last().copied();
+            let written = match top {
                 None => false,
                 Some(Reach::Value(id)) => {
-                    !matches!(self.function.values[*id as usize].op, Op::Phi { .. })
+                    !matches!(self.function.values[id as usize].op, Op::Phi { .. })
                 }
+                // A lazy unknown from an earlier call was explicitly written
+                // to this argument register only when copied from a different
+                // register (e.g. `mov rsi, rdx`, `mov x2, x1`, `movupd xmm1, xmm0`).
+                Some(Reach::Lazy { var: src_var, .. }) => src_var != var,
                 Some(_) => true,
             };
             let spare = MICROSOFT_X64_FLOAT_ARGUMENTS
                 .iter()
                 .position(|name| name == root)
                 .is_some_and(|index| float_spare & (1 << index) != 0);
-            if let Some(value) = self.peek(var)? {
+            let value = match top {
+                Some(Reach::Lazy {
+                    cause,
+                    var: src_var,
+                }) if self.options.call_results
+                    && self
+                        .plans
+                        .get(cause as usize)
+                        .and_then(|plan| plan.unknowns)
+                        .is_some_and(|u| match u {
+                            Unknowns::Call(cause_conv) => matches!(
+                                &self.vars.list[usize::from(src_var)].variable,
+                                Variable::Register { root }
+                                    if super::call_results::extra_result_registers(cause_conv)
+                                        .contains(&root.as_str())
+                            ),
+                            _ => false,
+                        }) =>
+                {
+                    Some(self.read(var)?)
+                }
+                _ => self.peek(var)?,
+            };
+            if let Some(value) = value {
                 args.push(Arg {
                     loc: ArgLoc::Register(var),
                     value: value.id,

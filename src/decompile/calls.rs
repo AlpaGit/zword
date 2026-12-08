@@ -2660,14 +2660,37 @@ fn held(function: &Function, arg: &Arg) -> Held {
             Op::Phi { inputs, .. } if depth < 6 && seen.len() < 64 => {
                 work.extend(inputs.iter().map(|&(_, input)| (input, depth + 1)));
             }
-            // What an earlier Go call left in a further result register is
-            // no evidence that this call takes the register: as an unknown
-            // would, it ends the list unless a read of this call's own
-            // further results asks for more (`arguments`).
+            // What an earlier Go call left untouched in a further result
+            // register is no evidence that this call takes the register: as an
+            // unknown would, it ends the list unless a read of this call's own
+            // further results asks for more (`arguments`). For a non-Go call,
+            // an untouched extra result (`*res_var == var && !arg.written`)
+            // behaves like an incoming entry value: it does not extend
+            // heuristic arity on its own (so `mov rsi, rdx; call g` passes 2
+            // arguments, not 3), while still satisfying a known prototype or
+            // exact `callee_arity`. When the caller explicitly moved the
+            // result (`*res_var != var` or `arg.written`), it is `Held::Set`.
             Op::CallResult {
-                loc: RetLoc::Live(_),
-                ..
-            } => return Held::Unknown,
+                call,
+                loc: RetLoc::Live(res_var),
+            } => {
+                let from_go = matches!(
+                    &function.value(*call).op,
+                    Op::Call(prev)
+                        if matches!(
+                            prev.convention,
+                            Some(
+                                CallConvention::GoInternalAmd64 | CallConvention::GoInternalArm64
+                            )
+                        )
+                );
+                if from_go && *res_var == var {
+                    return Held::Unknown;
+                }
+                if *res_var != var || arg.written {
+                    result = Held::Set;
+                }
+            }
             _ => result = Held::Set,
         }
     }
