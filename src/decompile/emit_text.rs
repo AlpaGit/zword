@@ -5936,7 +5936,7 @@ fn emit_with(
     types: Option<&super::library_types::Typing>,
 ) -> Result<(Emitted, Option<Recorded>), EmitError> {
     let switches = switch::recover(function, jump_tables);
-    let tree = emit::build_with_options(
+    let tree = emit::build_with_layout_options(
         function,
         calls,
         summary.convention,
@@ -5945,7 +5945,8 @@ fn emit_with(
         profile.is_readable(),
         profile.has_readable_structure(),
         profile.has_readable_declarations(),
-        profile.ir_schema >= crate::ir::X86_SIMD_IR_SCHEMA_VERSION,
+        profile.ir_schema >= crate::ir::X86_SIMD_IR_SCHEMA_VERSION || profile.has_merged_exits(),
+        profile.has_merged_exits(),
     )?;
     let void_return = types
         .filter(|_| profile.has_readable_declarations())

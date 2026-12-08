@@ -6311,9 +6311,9 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_sliced_strings(profile::with_callee_arity(profile::with_field_types(
-                profile::with_return_types(profile::with_names(profile::with_cast_types(
-                    profile::with_array_types(probe)
+            profile::with_merged_exits(profile::with_sliced_strings(profile::with_callee_arity(
+                profile::with_field_types(profile::with_return_types(profile::with_names(
+                    profile::with_cast_types(profile::with_array_types(probe))
                 )))
             ))),
             pipeline::run(&graph, &pipeline::Context::current()).profile

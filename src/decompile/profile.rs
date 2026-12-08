@@ -202,8 +202,15 @@ impl PassSet {
     /// length in the adjacent ABI argument slot (such as Rust `&str` or Go
     /// `string` slices) renders those exact bytes as a C string literal when
     /// NUL-terminated detection fails or truncates a packed string pool.
-    /// Applied last, over `CALLEE_ARITY` (profile bit 39).
+    /// Applied over `CALLEE_ARITY` (profile bit 39).
     pub const SLICED_STRINGS: Self = Self(1 << 32);
+    /// Merged exit epilogues and loop-header cleanup (`structure_merge`,
+    /// `emit::build_with_layout_options`): repeated 4-to-7 line exit epilogues
+    /// (such as duplicated drop/free blocks) are merged before forward-jump
+    /// folding, intervening named labels are guarded during folding, and
+    /// `clean_loops` applies to non-SIMD functions as well. Applied last, over
+    /// `SLICED_STRINGS` (profile bit 40).
+    pub const MERGED_EXITS: Self = Self(1 << 33);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -485,6 +492,12 @@ impl SemanticProfile {
     pub const fn has_sliced_strings(&self) -> bool {
         self.passes.contains(PassSet::SLICED_STRINGS)
     }
+
+    /// Whether this profile merges repeated 4-to-7 line exit epilogues and
+    /// enables `clean_loops` across all functions (offset `1 << 40`).
+    pub const fn has_merged_exits(&self) -> bool {
+        self.passes.contains(PassSet::MERGED_EXITS)
+    }
 }
 
 /// Pruned SSA document schema stored in the manifest's `ssa` slot.
@@ -687,10 +700,14 @@ const FIELD_TYPES_PROFILE_OFFSET: ProfileId = 1 << 37;
 const CALLEE_ARITY_PROFILE_OFFSET: ProfileId = 1 << 38;
 /// The sliced-strings layer (`PassSet::SLICED_STRINGS`), from the sweep
 /// semantic key after the callee-arity key: a twin of every row, for every
-/// format, applied last, over the callee-arity layer (bit 39).
+/// format, applied over the callee-arity layer (bit 39).
 const SLICED_STRINGS_PROFILE_OFFSET: ProfileId = 1 << 39;
+/// The merged-exits layer (`PassSet::MERGED_EXITS`), from the sweep semantic
+/// key after the sliced-strings key: a twin of every row, for every format,
+/// applied last, over the sliced-strings layer (bit 40).
+const MERGED_EXITS_PROFILE_OFFSET: ProfileId = 1 << 40;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
-/// (`1 << 40`, then `1 << 41`, ...) here and its pass in `lazy_twin`.
+/// (`1 << 41`, then `1 << 42`, ...) here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
@@ -698,7 +715,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | RETURN_TYPES_PROFILE_OFFSET
     | FIELD_TYPES_PROFILE_OFFSET
     | CALLEE_ARITY_PROFILE_OFFSET
-    | SLICED_STRINGS_PROFILE_OFFSET;
+    | SLICED_STRINGS_PROFILE_OFFSET
+    | MERGED_EXITS_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1091,6 +1109,9 @@ fn lazy_twin(row: &'static SemanticProfile, lazy: ProfileId) -> &'static Semanti
         if lazy & SLICED_STRINGS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::SLICED_STRINGS);
         }
+        if lazy & MERGED_EXITS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::MERGED_EXITS);
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -1382,6 +1403,15 @@ pub(crate) fn with_sliced_strings(base: &'static SemanticProfile) -> &'static Se
 
 pub(crate) fn without_sliced_strings(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, SLICED_STRINGS_PROFILE_OFFSET)
+}
+
+/// The merged-exits twin of a native profile; any other profile as it is.
+pub(crate) fn with_merged_exits(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, MERGED_EXITS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_merged_exits(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, MERGED_EXITS_PROFILE_OFFSET)
 }
 
 /// The Objective-C message twin of a selection for a Mach-O graph, the
@@ -1773,6 +1803,12 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_merged_exits(before_merged_exits())
+}
+
+/// The dispatcher of `current()` before the merged-exits layer: the
+/// sliced-strings twin of the one before.
+pub(crate) fn before_merged_exits() -> &'static SemanticProfile {
     with_sliced_strings(before_sliced_strings())
 }
 
@@ -2175,6 +2211,13 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.has_merged_exits() {
+        return with_merged_exits(for_graph_with_callees(
+            without_merged_exits(requested),
+            graph,
+            callees,
+        ));
+    }
     if requested.has_sliced_strings() {
         return with_sliced_strings(for_graph_with_callees(
             without_sliced_strings(requested),
@@ -2571,6 +2614,9 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.has_merged_exits() {
+        return with_merged_exits(for_graph(without_merged_exits(requested), graph));
+    }
     if requested.has_sliced_strings() {
         return with_sliced_strings(for_graph(without_sliced_strings(requested), graph));
     }
@@ -2864,8 +2910,8 @@ mod tests {
         assert_eq!(probe, before_array_types());
         assert_eq!(
             super::current(),
-            with_sliced_strings(with_callee_arity(with_field_types(with_return_types(
-                with_names(with_cast_types(with_array_types(probe)))
+            with_merged_exits(with_sliced_strings(with_callee_arity(with_field_types(
+                with_return_types(with_names(with_cast_types(with_array_types(probe))))
             ))))
         );
         assert_eq!(probe.id, current.id | CALLEE_TYPES_PROFILE_OFFSET);
@@ -2902,7 +2948,7 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 40)), None);
+        assert_eq!(profile(current.id | (1 << 41)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -2911,6 +2957,7 @@ mod tests {
         assert_eq!(profile(1 << 37), None);
         assert_eq!(profile(1 << 38), None);
         assert_eq!(profile(1 << 39), None);
+        assert_eq!(profile(1 << 40), None);
     }
 
     #[test]
@@ -2920,7 +2967,9 @@ mod tests {
         assert_eq!(now, before_return_types());
         assert_eq!(
             current(),
-            with_sliced_strings(with_callee_arity(with_field_types(with_return_types(now))))
+            with_merged_exits(with_sliced_strings(with_callee_arity(with_field_types(
+                with_return_types(now)
+            ))))
         );
         assert_eq!(now.id, before.id | NAMES_PROFILE_OFFSET);
         assert_eq!(before.id, 0x7_ffff_b053);
@@ -2961,7 +3010,9 @@ mod tests {
         assert_eq!(now, before_field_types());
         assert_eq!(
             current(),
-            with_sliced_strings(with_callee_arity(with_field_types(now)))
+            with_merged_exits(with_sliced_strings(with_callee_arity(with_field_types(
+                now
+            ))))
         );
         assert_eq!(now.id, before.id | RETURN_TYPES_PROFILE_OFFSET);
         assert_eq!(before.id, 0xf_ffff_b053);
@@ -2993,7 +3044,10 @@ mod tests {
         let before = before_field_types();
         let now = with_field_types(before);
         assert_eq!(now, before_callee_arity());
-        assert_eq!(current(), with_sliced_strings(with_callee_arity(now)));
+        assert_eq!(
+            current(),
+            with_merged_exits(with_sliced_strings(with_callee_arity(now)))
+        );
         assert_eq!(now.id, before.id | FIELD_TYPES_PROFILE_OFFSET);
         assert_eq!(before.id, 0x1f_ffff_b053);
         assert_eq!(now.id, 0x3f_ffff_b053);
@@ -3019,7 +3073,7 @@ mod tests {
         let before = before_callee_arity();
         let now = with_callee_arity(before);
         assert_eq!(now, before_sliced_strings());
-        assert_eq!(current(), with_sliced_strings(now));
+        assert_eq!(current(), with_merged_exits(with_sliced_strings(now)));
         assert_eq!(now.id, before.id | CALLEE_ARITY_PROFILE_OFFSET);
         assert_eq!(before.id, 0x3f_ffff_b053);
         assert_eq!(now.id, 0x7f_ffff_b053);
@@ -3042,7 +3096,8 @@ mod tests {
     fn the_sliced_strings_layer_is_bit_39_over_callee_arity() {
         let before = before_sliced_strings();
         let now = with_sliced_strings(before);
-        assert_eq!(now, current());
+        assert_eq!(now, before_merged_exits());
+        assert_eq!(current(), with_merged_exits(now));
         assert_eq!(now.id, before.id | SLICED_STRINGS_PROFILE_OFFSET);
         assert_eq!(before.id, 0x7f_ffff_b053);
         assert_eq!(now.id, 0xff_ffff_b053);
@@ -3057,6 +3112,29 @@ mod tests {
         );
         assert!(without_callee_arity(now).has_sliced_strings());
         assert!(!without_callee_arity(now).has_callee_arity());
+        let text = serde_json::to_string(&now.id).unwrap();
+        assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
+    }
+
+    #[test]
+    fn the_merged_exits_layer_is_bit_40_over_sliced_strings() {
+        let before = before_merged_exits();
+        let now = with_merged_exits(before);
+        assert_eq!(now, current());
+        assert_eq!(now.id, before.id | MERGED_EXITS_PROFILE_OFFSET);
+        assert_eq!(before.id, 0xff_ffff_b053);
+        assert_eq!(now.id, 0x1ff_ffff_b053);
+        assert_eq!(now.passes, before.passes.union(PassSet::MERGED_EXITS));
+        assert!(now.has_merged_exits() && !before.has_merged_exits());
+        assert!(now.has_sliced_strings() && now.has_callee_arity());
+        assert_eq!(profile(now.id), Some(now));
+        assert_eq!(without_merged_exits(now), before);
+        assert_eq!(
+            without_sliced_strings(now).id,
+            before_sliced_strings().id | MERGED_EXITS_PROFILE_OFFSET
+        );
+        assert!(without_sliced_strings(now).has_merged_exits());
+        assert!(!without_sliced_strings(now).has_sliced_strings());
         let text = serde_json::to_string(&now.id).unwrap();
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
@@ -3091,8 +3169,8 @@ mod tests {
         assert_eq!(now, before_names());
         assert_eq!(
             current(),
-            with_sliced_strings(with_callee_arity(with_field_types(with_return_types(
-                with_names(now)
+            with_merged_exits(with_sliced_strings(with_callee_arity(with_field_types(
+                with_return_types(with_names(now))
             ))))
         );
         assert_eq!(now.id, before.id | CAST_TYPES_PROFILE_OFFSET);
@@ -3293,7 +3371,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b053);
         assert_eq!(
             current().id,
-            SLICED_STRINGS_PROFILE_OFFSET
+            MERGED_EXITS_PROFILE_OFFSET
+                + SLICED_STRINGS_PROFILE_OFFSET
                 + CALLEE_ARITY_PROFILE_OFFSET
                 + FIELD_TYPES_PROFILE_OFFSET
                 + RETURN_TYPES_PROFILE_OFFSET
@@ -3728,10 +3807,15 @@ mod tests {
             assert_eq!(arity, with_callee_arity(fields));
             assert!(arity.has_callee_arity() && !fields.has_callee_arity());
             assert_eq!(profile(arity.id), Some(arity));
-            // And today's: the sliced-strings twin of that.
+            // The sliced-strings twin of that.
+            let sliced = for_graph(before_merged_exits(), &graph);
+            assert_eq!(sliced, with_sliced_strings(arity));
+            assert!(sliced.has_sliced_strings() && !arity.has_sliced_strings());
+            assert_eq!(profile(sliced.id), Some(sliced));
+            // And today's: the merged-exits twin of that.
             let now = for_graph(current(), &graph);
-            assert_eq!(now, with_sliced_strings(arity));
-            assert!(now.has_sliced_strings() && !arity.has_sliced_strings());
+            assert_eq!(now, with_merged_exits(sliced));
+            assert!(now.has_merged_exits() && !sliced.has_merged_exits());
             assert_eq!(profile(now.id), Some(now));
         }
         // Legacy rows have no twin; an unknown id stays unknown.
@@ -3765,6 +3849,7 @@ mod tests {
             FIELD_TYPES_PROFILE_OFFSET,
             CALLEE_ARITY_PROFILE_OFFSET,
             SLICED_STRINGS_PROFILE_OFFSET,
+            MERGED_EXITS_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -3774,16 +3859,27 @@ mod tests {
             seen |= offset;
         }
         assert_eq!(seen, LAZY_OFFSETS);
+        // Exercise every single offset, every pair, every cumulative prefix,
+        // every leave-one-out mask, and the full union without leaking 2^N
+        // heap allocations per table row.
+        let mut combinations: Vec<ProfileId> = Vec::new();
+        let mut prefix = 0;
+        for (i, &offset) in offsets.iter().enumerate() {
+            combinations.push(offset);
+            prefix |= offset;
+            combinations.push(prefix);
+            combinations.push(LAZY_OFFSETS & !offset);
+            for &other in &offsets[i + 1..] {
+                combinations.push(offset | other);
+            }
+        }
+        combinations.sort_unstable();
+        combinations.dedup();
         for row in TWINS[0].iter().chain(TWINS[TWIN_COMBINATIONS - 1].iter()) {
             if twin_slot(row.id) != Some(row) {
                 continue;
             }
-            for lazy in 1..=(LAZY_OFFSETS >> 21) {
-                let lazy = lazy << 21;
-                // Only combinations of assigned offsets.
-                if lazy & !LAZY_OFFSETS != 0 {
-                    continue;
-                }
+            for &lazy in &combinations {
                 let twin = profile(row.id | lazy).expect("lazy twin");
                 assert_eq!(twin.id, row.id | lazy);
                 assert_eq!(base_profile_id(twin.id), base_profile_id(row.id));
@@ -3861,6 +3957,10 @@ mod tests {
                     twin.has_sliced_strings(),
                     lazy & SLICED_STRINGS_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_merged_exits(),
+                    lazy & MERGED_EXITS_PROFILE_OFFSET != 0
+                );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
@@ -3873,12 +3973,12 @@ mod tests {
         // over Objective-C messages; the ids do not depend on the order.
         assert_eq!(
             current(),
-            with_sliced_strings(with_callee_arity(with_field_types(with_return_types(
-                with_names(with_cast_types(with_array_types(with_callee_types(
-                    with_propagated_types(with_struct_types(with_exact_casts(with_named_types(
-                        with_readable_declarations(with_readable_structure(with_inferred_types(
-                            with_readable_text(with_library_types(with_constant_literals(
-                                with_objc_messages(before_objc_messages())
+            with_merged_exits(with_sliced_strings(with_callee_arity(with_field_types(
+                with_return_types(with_names(with_cast_types(with_array_types(
+                    with_callee_types(with_propagated_types(with_struct_types(with_exact_casts(
+                        with_named_types(with_readable_declarations(with_readable_structure(
+                            with_inferred_types(with_readable_text(with_library_types(
+                                with_constant_literals(with_objc_messages(before_objc_messages()))
                             )))
                         )))
                     ))))
@@ -3892,7 +3992,7 @@ mod tests {
                         with_struct_types(with_propagated_types(with_callee_types(
                             with_array_types(with_cast_types(with_names(with_return_types(
                                 with_field_types(with_callee_arity(with_sliced_strings(
-                                    before_objc_messages()
+                                    with_merged_exits(before_objc_messages())
                                 )))
                             ))))
                         )))
@@ -3918,7 +4018,8 @@ mod tests {
         assert_eq!(before_field_types().id, 0x1f_ffff_b053);
         assert_eq!(before_callee_arity().id, 0x3f_ffff_b053);
         assert_eq!(before_sliced_strings().id, 0x7f_ffff_b053);
-        assert_eq!(current().id, 0xff_ffff_b053);
+        assert_eq!(before_merged_exits().id, 0xff_ffff_b053);
+        assert_eq!(current().id, 0x1ff_ffff_b053);
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -3973,7 +4074,11 @@ mod tests {
             without_callee_arity(before_sliced_strings()),
             before_callee_arity()
         );
-        assert_eq!(without_sliced_strings(current()), before_sliced_strings());
+        assert_eq!(
+            without_sliced_strings(before_merged_exits()),
+            before_sliced_strings()
+        );
+        assert_eq!(without_merged_exits(current()), before_merged_exits());
     }
 
     #[test]

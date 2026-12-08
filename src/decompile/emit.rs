@@ -4527,6 +4527,36 @@ pub fn build_with_options(
     declared: bool,
     clean_loops: bool,
 ) -> Result<Tree, EmitError> {
+    build_with_layout_options(
+        function,
+        calls,
+        convention,
+        switches,
+        budget,
+        readable,
+        structured,
+        declared,
+        clean_loops,
+        false,
+    )
+}
+
+/// As `build_with_options`; `merged_exits` (`PassSet::MERGED_EXITS`) also
+/// merges repeated 4-to-7 line exit epilogues and guards intervening named
+/// labels when folding forward jumps.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_layout_options(
+    function: &Function,
+    calls: &CallTable,
+    convention: Option<CallConvention>,
+    switches: &Switches,
+    budget: Budget,
+    readable: bool,
+    structured: bool,
+    declared: bool,
+    clean_loops: bool,
+    merged_exits: bool,
+) -> Result<Tree, EmitError> {
     let structured = structured && readable;
     if !readable {
         return build_inner(
@@ -4540,6 +4570,7 @@ pub fn build_with_options(
             false,
             declared,
             clean_loops,
+            merged_exits,
         );
     }
     if structured {
@@ -4556,6 +4587,7 @@ pub fn build_with_options(
             true,
             declared,
             clean_loops,
+            merged_exits,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -4576,6 +4608,7 @@ pub fn build_with_options(
         false,
         declared,
         clean_loops,
+        merged_exits,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -4591,6 +4624,7 @@ pub fn build_with_options(
         false,
         declared,
         clean_loops,
+        merged_exits,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -4606,6 +4640,7 @@ pub fn build_with_options(
         false,
         declared,
         clean_loops,
+        merged_exits,
     )
 }
 
@@ -4621,6 +4656,7 @@ fn build_inner(
     structured: bool,
     declared: bool,
     clean_loops: bool,
+    merged_exits: bool,
 ) -> Result<Tree, EmitError> {
     let mut budget = budget;
     budget.enter(Stage::Emit);
@@ -4799,11 +4835,12 @@ fn build_inner(
     let mut stats = builder.stats;
     let mut goto_causes = builder.goto_causes;
     if structured {
-        let merged = super::structure_merge::merge_tails(
+        let merged = super::structure_merge::merge_tails_with_options(
             &mut nodes,
             &mut label_used,
             &builder.tail,
             &builder.copied,
+            merged_exits,
         );
         goto_causes.extend(std::iter::repeat_n(GotoCause::SharedTail, merged as usize));
         // A label an indirect jump may reach stays named.
@@ -4815,7 +4852,12 @@ fn build_inner(
                 }
             }
         }
-        let folded = super::structure_merge::fold_forward_jumps(&mut nodes, &mut label_used, &kept);
+        let folded = super::structure_merge::fold_forward_jumps_with_options(
+            &mut nodes,
+            &mut label_used,
+            &kept,
+            merged_exits,
+        );
         stats.gotos = (stats.gotos + merged).saturating_sub(folded);
         stats.merged_tails += merged;
     }
