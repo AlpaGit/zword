@@ -1561,7 +1561,7 @@ fn read_windows_pack_hint(root: Option<&Path>, path: &Path) -> Result<Option<Str
     // checks its manifest, requested profile, and payload as for a regular hint.
     let (_, bytes) = semantic_pack::read_manifest(&mut file, MAX_MANIFEST_BYTES as u64)
         .with_context(|| format!("reading {}", path.display()))?;
-    let artifact_id = sha256_hex(bytes);
+    let artifact_id = sha256_hex(&bytes);
     let directory = path.parent().context("missing pack hint directory")?;
     let canonical = pack_path(directory, &artifact_id);
     // Keep the established fallback to a loose manifest at the same ID.
