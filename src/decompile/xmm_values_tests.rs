@@ -1,5 +1,6 @@
-//! Floating-point arguments and return values of Microsoft x64 functions
-//! in the pseudocode (semantic row 74).
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
+//! Floating-point arguments and return values of Microsoft x64 and System V
+//! AMD64 functions in the pseudocode (semantic row 74 and extended ABI arity).
 //!
 //! Each case is a function given by its instruction bytes. The expected
 //! text is worked out from the listing beside the case and the Microsoft
@@ -1248,4 +1249,96 @@ mod native {
             &[(0, FloatLane::Double), (1, FloatLane::Double)],
         );
     }
+}
+
+#[test]
+fn win64_variadic_float_duplicate_and_tail_call_xmm_forward_discharge_cleanly() {
+    // Case 1: Microsoft x64 variadic float duplicate (e.g. snprintf(..., double)):
+    //   cvtsi2sd xmm1, rdx; movq r9, xmm1; movq xmm3, r9; mov ecx, 0x5f; call; ret
+    // R9 and XMM3 carry identical bits, so rendering R9 discharges XMM3.
+    let variadic_graph = block(&[
+        &[0x66, 0x0f, 0xef, 0xc9],       // pxor xmm1, xmm1
+        &[0xf2, 0x48, 0x0f, 0x2a, 0xca], // cvtsi2sd xmm1, rdx
+        &[0x66, 0x49, 0x0f, 0x7e, 0xc9], // movq r9, xmm1
+        &[0x66, 0x49, 0x0f, 0x6e, 0xd9], // movq xmm3, r9
+        &[0xb9, 0x5f, 0x00, 0x00, 0x00], // mov ecx, 0x5f
+        &[0x45, 0x31, 0xc0],             // xor r8d, r8d
+        CALL,
+        RET,
+    ]);
+    let variadic = run_with(&variadic_graph, profile::current());
+    assert_eq!(
+        variadic.status(),
+        DecompilationStatus::Complete,
+        "expected Win64 variadic float duplicate to discharge cleanly, issues={:?}\n{}",
+        variadic.float_issues(),
+        variadic.text()
+    );
+    assert!(variadic.float_issues().is_empty(), "{}", variadic.text());
+
+    // Case 2: Microsoft x64 tail call forwarding a callee's XMM0 return via
+    // `movupd xmm1, xmm0; jmp target` (exact pattern from MinGW sqlite3-pe).
+    let mut tail_graph = block(&[
+        CALL,                            // returns double in xmm0
+        &[0x48, 0x89, 0xd9],             // mov rcx, rbx
+        &[0x66, 0x0f, 0x10, 0xc8],       // movupd xmm1, xmm0
+        &[0xe9, 0x00, 0x20, 0x00, 0x00], // jmp ENTRY + 0x200d (tail call)
+    ]);
+    let tail_addr = tail_graph.blocks[0].instructions[3].address;
+    tail_graph.warnings.push(format!(
+        "{}jump at 0x{tail_addr:x} to 0x{:x}",
+        crate::analysis::TAIL_JUMP_WARNING_PREFIX,
+        tail_addr + 5 + 0x2000
+    ));
+    let tail = run_with(&tail_graph, profile::current());
+    assert_eq!(
+        tail.status(),
+        DecompilationStatus::Complete,
+        "expected Win64 movupd xmm1, xmm0 tail call to be complete, issues={:?}\n{}",
+        tail.float_issues(),
+        tail.text()
+    );
+    assert!(tail.float_issues().is_empty(), "{}", tail.text());
+    assert!(
+        tail.text().contains("__result_xmm0()"),
+        "expected forwarded xmm0 call result in tail call, got:\n{}",
+        tail.text()
+    );
+}
+
+#[test]
+fn sysv_amd64_renders_floating_point_call_arguments_and_xmm0_return() {
+    // System V AMD64 function:
+    //   cvtsi2sd xmm0, edi; cvtsi2sd xmm1, esi; mov edi, 7; call callee;
+    //   addsd xmm0, xmm0; ret
+    // Passes integer arg in rdi AND floating-point args in xmm0, xmm1, then
+    // returns a double in xmm0.
+    let mut sysv_graph = block(&[
+        &[0x66, 0x0f, 0xef, 0xc0],       // pxor xmm0, xmm0
+        &[0xf2, 0x0f, 0x2a, 0xc7],       // cvtsi2sd xmm0, edi
+        &[0x66, 0x0f, 0xef, 0xc9],       // pxor xmm1, xmm1
+        &[0xf2, 0x0f, 0x2a, 0xce],       // cvtsi2sd xmm1, esi
+        &[0xbf, 0x07, 0x00, 0x00, 0x00], // mov edi, 7
+        CALL,
+        &[0xf2, 0x0f, 0x58, 0xc0],       // addsd xmm0, xmm0
+        RET,
+    ]);
+    sysv_graph.format = "elf".to_owned();
+    let res = run_with(&sysv_graph, profile::current());
+    assert_eq!(
+        res.status(),
+        DecompilationStatus::Complete,
+        "expected SysV AMD64 FP call+return to be complete, issues={:?}\n{}",
+        res.float_issues(),
+        res.text()
+    );
+    let txt = res.text();
+    assert!(
+        txt.contains("(7,") && txt.contains("return "),
+        "expected SysV integer + FP call args and XMM0 return, got:\n{txt}"
+    );
+    assert!(
+        txt.contains("__result_xmm0()") || txt.contains("__x86_float_bits64_add"),
+        "expected XMM0 return computation in SysV output, got:\n{txt}"
+    );
 }

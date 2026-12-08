@@ -221,6 +221,23 @@ pub(super) fn name_extra_results_with_objc_arc(
             }
         }
     }
+    for block in &mut function.blocks {
+        match &mut block.term {
+            Terminator::TailCall { site, .. } => {
+                let before = site.args.len();
+                site.args.retain(|arg| !still_unknown[arg.value as usize]);
+                dropped_args |= site.args.len() != before;
+            }
+            Terminator::IndirectJump { values, .. } | Terminator::Unrecovered { values, .. } => {
+                let before = values.len();
+                values.retain(|(loc, value)| {
+                    !matches!(loc, RetLoc::Live(_)) || !still_unknown[*value as usize]
+                });
+                dropped_args |= values.len() != before;
+            }
+            _ => {}
+        }
+    }
     if count > 0 || dropped_args {
         function.recount();
     }
@@ -239,86 +256,85 @@ fn really_read(function: &Function, callees: &dyn CalleeSource) -> Vec<bool> {
             *slot = true;
         }
     };
+    let mark_site = |site: &super::hir::CallSite, read: &mut Vec<bool>| {
+        if let Target::Indirect { value } = site.target {
+            mark(value, read);
+        }
+        mark(site.mem, read);
+        // An argument register the function explicitly wrote since the
+        // previous call (e.g. `mov rsi, rdx` forwarding a 2-register
+        // SysV return, `movupd xmm1, xmm0` before a tail call, or `mov x2, x1`
+        // on AArch64) reads its source.
+        let mut has_unwritten_unknown_or_phi = false;
+        for arg in &site.args {
+            if arg.written {
+                mark(arg.value, read);
+            } else if matches!(
+                function.values.get(arg.value as usize).map(|v| &v.op),
+                Some(Op::Unknown { .. } | Op::Phi { .. })
+            ) {
+                has_unwritten_unknown_or_phi = true;
+            }
+        }
+        // A direct call whose known prototype or exact callee arity
+        // consumes argument position `i` (e.g. `bl get_slice; bl use_slice`
+        // forwarding `(x0, x1)` without moving `x1`) genuinely reads that
+        // register.
+        if has_unwritten_unknown_or_phi
+            && let (Target::Direct { address }, Some(convention)) = (site.target, site.convention)
+        {
+            let arg_regs = argument_registers(convention);
+            if !arg_regs.is_empty() {
+                let known_mask = callees
+                    .prototype(&Callee::Address(address))
+                    .filter(|proto| !proto.variadic && proto.parameters > 0)
+                    .map(|proto| {
+                        let count = usize::from(proto.parameters).min(arg_regs.len());
+                        if count >= 32 {
+                            u32::MAX
+                        } else {
+                            (1u32 << count) - 1
+                        }
+                    })
+                    .or_else(|| {
+                        callees
+                            .callee_arity(address, convention)
+                            .filter(|arity| arity.exact || arity.exact_extended)
+                            .map(|arity| arity.reads)
+                    });
+                if let Some(mask) = known_mask
+                    && mask != 0
+                {
+                    for arg in &site.args {
+                        if arg.written {
+                            continue;
+                        }
+                        let ArgLoc::Register(var) = arg.loc;
+                        let reg_name = function.var_name(var);
+                        if let Some(pos) = arg_regs.iter().position(|&r| r == reg_name)
+                            && pos < 32
+                            && (mask & (1u32 << pos)) != 0
+                        {
+                            mark(arg.value, read);
+                        }
+                    }
+                }
+            }
+        }
+    };
     for (id, value) in function.values.iter().enumerate() {
         match &value.op {
             Op::Phi { inputs, .. } => {
                 phi_inputs.extend(inputs.iter().map(|&(_, input)| (id as ValueId, input)));
             }
-            Op::Call(site) => {
-                if let Target::Indirect { value } = site.target {
-                    mark(value, &mut read);
-                }
-                mark(site.mem, &mut read);
-                // An argument register the function explicitly wrote since the
-                // previous call (e.g. `mov rsi, rdx` forwarding a 2-register
-                // SysV return or `mov x2, x1` on AArch64) reads its source.
-                let mut has_unwritten_unknown_or_phi = false;
-                for arg in &site.args {
-                    if arg.written {
-                        mark(arg.value, &mut read);
-                    } else if matches!(
-                        function.values.get(arg.value as usize).map(|v| &v.op),
-                        Some(Op::Unknown { .. } | Op::Phi { .. })
-                    ) {
-                        has_unwritten_unknown_or_phi = true;
-                    }
-                }
-                // A direct call whose known prototype or exact callee arity
-                // consumes argument position `i` (e.g. `bl get_slice; bl use_slice`
-                // forwarding `(x0, x1)` without moving `x1`) genuinely reads that
-                // register.
-                if has_unwritten_unknown_or_phi
-                    && let (Target::Direct { address }, Some(convention)) =
-                        (site.target, site.convention)
-                {
-                    let arg_regs = argument_registers(convention);
-                    if !arg_regs.is_empty() {
-                        let known_mask = callees
-                            .prototype(&Callee::Address(address))
-                            .filter(|proto| !proto.variadic && proto.parameters > 0)
-                            .map(|proto| {
-                                let count = usize::from(proto.parameters).min(arg_regs.len());
-                                if count >= 32 {
-                                    u32::MAX
-                                } else {
-                                    (1u32 << count) - 1
-                                }
-                            })
-                            .or_else(|| {
-                                callees
-                                    .callee_arity(address, convention)
-                                    .filter(|arity| arity.exact || arity.exact_extended)
-                                    .map(|arity| arity.reads)
-                            });
-                        if let Some(mask) = known_mask
-                            && mask != 0
-                        {
-                            for arg in &site.args {
-                                if arg.written {
-                                    continue;
-                                }
-                                let ArgLoc::Register(var) = arg.loc;
-                                let reg_name = function.var_name(var);
-                                if let Some(pos) = arg_regs.iter().position(|&r| r == reg_name)
-                                    && pos < 32
-                                    && (mask & (1u32 << pos)) != 0
-                                {
-                                    mark(arg.value, &mut read);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            Op::Call(site) => mark_site(site, &mut read),
             op => op.for_each_operand(|operand| mark(operand, &mut read)),
         }
     }
     for block in &function.blocks {
         match &block.term {
             Terminator::TailCall { site, values } => {
-                if let Target::Indirect { value } = site.target {
-                    mark(value, &mut read);
-                }
+                mark_site(site, &mut read);
                 for &(_, value) in values {
                     mark(value, &mut read);
                 }

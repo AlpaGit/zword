@@ -1280,6 +1280,89 @@ fn float_held(function: &Function, arg: &Arg) -> Held {
     result
 }
 
+/// Whether `float_val` (128-bit XMM register) holds the exact same bit pattern
+/// as `int_val` (32- or 64-bit integer register) per the Microsoft x64 variadic
+/// calling convention (`movq xmmN, reg`, `movq reg, xmmN`, or both zeroed).
+fn same_variadic_float_bits(
+    function: &Function,
+    float_val: ValueId,
+    int_val: ValueId,
+    depth: u8,
+) -> bool {
+    if float_val == int_val {
+        return true;
+    }
+    if depth >= 4 {
+        return false;
+    }
+    match (&function.value(float_val).op, &function.value(int_val).op) {
+        (Op::Ext { signed: false, v }, _) => {
+            same_variadic_float_bits(function, *v, int_val, depth + 1)
+        }
+        (_, Op::Extract { lo: 0, v }) => {
+            same_variadic_float_bits(function, float_val, *v, depth + 1)
+        }
+        (_, Op::Ext { signed: false, v }) => {
+            same_variadic_float_bits(function, float_val, *v, depth + 1)
+        }
+        (Op::Const(a), Op::Const(b)) => a.get() == b.get(),
+        (Op::Phi { inputs: fa, .. }, Op::Phi { inputs: ia, .. })
+            if fa.len() == ia.len() && fa.len() <= 8 =>
+        {
+            fa.iter().zip(ia.iter()).all(|(&(bf, vf), &(bi, vi))| {
+                bf == bi && same_variadic_float_bits(function, vf, vi, depth + 1)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// XMM argument registers (bit N for XMM N, N below 4) at a Microsoft x64 call
+/// whose bit pattern is an exact duplicate of the displayed integer argument
+/// at the same position (Microsoft x64 variadic float ABI: `movq xmmN, reg`).
+/// The displayed integer argument already renders the value.
+pub(super) fn variadic_float_duplicates(
+    function: &Function,
+    site: &CallSite,
+    args: &[RecoveredArg],
+) -> u8 {
+    if site.convention != Some(CallConvention::MicrosoftX64) {
+        return 0;
+    }
+    let integers = argument_registers(CallConvention::MicrosoftX64);
+    let mut mask = 0u8;
+    for (index, root) in super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
+        .iter()
+        .enumerate()
+    {
+        let Some(integer_root) = integers.get(index) else {
+            continue;
+        };
+        let Some(shown) = args.get(index) else {
+            continue;
+        };
+        if shown.float.is_some()
+            || !matches!(shown.place, ArgPlace::Register(var) if function.var_name(var) == *integer_root)
+        {
+            continue;
+        }
+        let Some(xmm_var) = register(function, root) else {
+            continue;
+        };
+        let Some(xmm_arg) = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(xmm_var))
+        else {
+            continue;
+        };
+        if same_variadic_float_bits(function, xmm_arg.value, shown.value, 0) {
+            mask |= 1 << index;
+        }
+    }
+    mask
+}
+
 /// The XMM argument registers of a Microsoft x64 call (bit N for XMM N)
 /// whose position is ambiguous: the recovered argument list `args` shows
 /// the integer register of that position, which holds what the function
@@ -1501,6 +1584,11 @@ pub struct RecoveredCall {
     /// function keeps its floating-point issue (`xmm_results::discharge`).
     #[serde(skip)]
     pub(super) float_withheld: u8,
+    /// XMM argument registers (bit N for XMM N) at a Microsoft x64 variadic
+    /// call that duplicate the displayed integer argument at the same position
+    /// ([`variadic_float_duplicates`]). Already rendered by that integer arg.
+    #[serde(skip)]
+    pub(super) float_duplicated: u8,
     #[serde(skip)]
     pub(super) hide_arguments: bool,
     /// The selector stub does not prove the method's full arity, but x0 is
@@ -1904,15 +1992,17 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
         // The XMM registers that reach the jump with a floating-point
         // value nothing else shows (semantic row 74, `xmm_results`).
         let mut spare: Vec<VarId> = Vec::new();
-        if convention == CallConvention::MicrosoftX64
+        let float_regs: &[&str] = match convention {
+            CallConvention::MicrosoftX64 => &super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS,
+            CallConvention::SysvAmd64 => &super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS,
+            _ => &[],
+        };
+        if !float_regs.is_empty()
             && let Some(sites) = side.map(|side| &side.float_sites)
         {
             let mask = sites.shown(address);
             let read = sites.spare.get(&address).copied().unwrap_or(0);
-            for (position, root) in super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
-                .iter()
-                .enumerate()
-            {
+            for (position, root) in float_regs.iter().enumerate() {
                 if mask & (1 << position) != 0
                     && let Some(var) = register(function, root)
                     && !inputs.contains(&var)
@@ -2913,6 +3003,48 @@ fn passed_through<'a>(
         .then_some(arg)
 }
 
+/// Append scalar floating-point arguments from System V AMD64's independent
+/// XMM0..XMM7 register bank (observed via `xmm_results::sites_for`).
+fn append_sysv_float_arguments(
+    args: &mut Vec<RecoveredArg>,
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    extended_abi_arity: bool,
+) {
+    if !extended_abi_arity || convention != CallConvention::SysvAmd64 {
+        return;
+    }
+    let mut fp_entries: Vec<Option<(VarId, ValueId, FloatLane)>> = Vec::with_capacity(8);
+    for root in super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS {
+        let entry = register(function, root).and_then(|var| {
+            let arg = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))?;
+            if arg.spare || float_held(function, arg) != Held::Set {
+                return None;
+            }
+            let (value, lane) = float_lane(function, arg.value)?;
+            Some((var, value, lane))
+        });
+        fp_entries.push(entry);
+    }
+    let fp_count = fp_entries
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |last| last + 1);
+    for entry in fp_entries.into_iter().take(fp_count).flatten() {
+        let (var, value, lane) = entry;
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value,
+            confidence: Confidence::Medium,
+            float: Some(lane),
+        });
+    }
+}
+
 /// `further` is how many argument positions the further results the
 /// function reads after a Go call reach (`further_positions`); `calls_at`
 /// as for `narrow_argument`.
@@ -3021,6 +3153,13 @@ fn arguments(
                 });
             }
             if all_known {
+                append_sysv_float_arguments(
+                    &mut exact_args,
+                    function,
+                    site,
+                    convention,
+                    extended_abi_arity,
+                );
                 return (exact_args, Source::Summary);
             }
         } else if mask_count > count
@@ -3175,6 +3314,7 @@ fn arguments(
     }
     // Stack arguments exist only past a full set of register arguments.
     if args.len() < registers.len() || count < registers.len() {
+        append_sysv_float_arguments(&mut args, function, site, convention, extended_abi_arity);
         return (args, source);
     }
     let wanted = match source {
@@ -3182,6 +3322,7 @@ fn arguments(
         _ => MAX_STACK_ARGUMENTS,
     };
     let (Some(frame), Some(base)) = (frame, outgoing_stack_base(convention)) else {
+        append_sysv_float_arguments(&mut args, function, site, convention, extended_abi_arity);
         return (args, source);
     };
     let Some(sp_at_call) = site
@@ -3190,6 +3331,7 @@ fn arguments(
         .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
         .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))
     else {
+        append_sysv_float_arguments(&mut args, function, site, convention, extended_abi_arity);
         return (args, source);
     };
     // Walk the stores that lead to the call's memory state. The walk ends
@@ -3246,6 +3388,7 @@ fn arguments(
             },
         });
     }
+    append_sysv_float_arguments(&mut args, function, site, convention, extended_abi_arity);
     (args, source)
 }
 
@@ -3611,9 +3754,11 @@ fn describe(
         arity = Source::Summary;
     }
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
-    let float_withheld = ambiguous_floats(function, site, &args);
+    let float_duplicated = variadic_float_duplicates(function, site, &args);
+    let float_withheld = ambiguous_floats(function, site, &args) & !float_duplicated;
     RecoveredCall {
         float_withheld,
+        float_duplicated,
         instruction,
         kind,
         name,

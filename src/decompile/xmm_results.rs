@@ -1,5 +1,5 @@
-//! Floating-point results the pseudocode of a Microsoft x64 function does
-//! not show.
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
+//! Floating-point results the pseudocode of an x86-64 function does not show.
 //!
 //! The native pipeline observes the integer return register at a return and
 //! the integer argument registers at a call. It observes no XMM register
@@ -50,15 +50,45 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::calls::{ArgPlace, CallTable};
 use super::hir::{Function, Issue, IssueKind, MAX_ISSUES, Terminator};
-use crate::ir::{ControlTarget, Effect, FunctionIr, InstructionIr};
+use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr};
 use crate::ssa::{Variable, effect_variables};
 
-/// XMM0 to XMM3: the floating-point argument registers. XMM0 also returns.
-const ARGUMENTS: usize = 4;
-/// XMM0 to XMM5 are volatile across a call.
-const VOLATILE: u16 = 0x3f;
+/// Microsoft x64: XMM0 to XMM3 are floating-point arguments; XMM0 to XMM5 are
+/// volatile across a call.
+const MICROSOFT_ARGUMENTS: usize = 4;
+const MICROSOFT_VOLATILE: u16 = 0x3f;
+/// System V AMD64: XMM0 to XMM7 are floating-point arguments; all XMM0 to
+/// XMM15 are volatile across a call.
+const SYSV_ARGUMENTS: usize = 8;
+const SYSV_VOLATILE: u16 = 0xffff;
+const MAX_ARGUMENTS: usize = 8;
 /// Passes over the blocks before a fixed point is given up.
 const MAX_PASSES: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FloatAbi {
+    arguments: usize,
+    volatile: u16,
+}
+
+impl FloatAbi {
+    const MICROSOFT: Self = Self {
+        arguments: MICROSOFT_ARGUMENTS,
+        volatile: MICROSOFT_VOLATILE,
+    };
+    const SYSV: Self = Self {
+        arguments: SYSV_ARGUMENTS,
+        volatile: SYSV_VOLATILE,
+    };
+
+    fn for_convention(convention: CallConvention) -> Option<Self> {
+        match convention {
+            CallConvention::MicrosoftX64 => Some(Self::MICROSOFT),
+            CallConvention::SysvAmd64 => Some(Self::SYSV),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -136,7 +166,7 @@ fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites) -> S
 
 /// The registers whose current value something the text shows will read,
 /// before the instruction, given those after it.
-fn live_before(step: Step, after: u16) -> u16 {
+fn live_before(step: Step, after: u16, volatile: u16) -> u16 {
     match step {
         Step::Plain {
             reads,
@@ -146,7 +176,7 @@ fn live_before(step: Step, after: u16) -> u16 {
             let result_shown = shown || writes & after != 0;
             (after & !writes) | if result_shown { reads } else { 0 }
         }
-        Step::Call { shown } => (after & !VOLATILE) | shown,
+        Step::Call { shown } => (after & !volatile) | shown,
         Step::Unknown => after,
     }
 }
@@ -211,11 +241,19 @@ impl Sites {
     }
 }
 
-/// [`hidden`] by place. A register that some path brings to a call unread
-/// and another read is listed as read.
+/// [`hidden`] by place for Microsoft x64. A register that some path brings to
+/// a call unread and another read is listed as read.
 pub(crate) fn sites(ir: &FunctionIr) -> Sites {
+    sites_for(ir, CallConvention::MicrosoftX64)
+}
+
+/// [`hidden`] by place for `convention` (Microsoft x64 or System V AMD64).
+pub(crate) fn sites_for(ir: &FunctionIr, convention: CallConvention) -> Sites {
+    let Some(abi) = FloatAbi::for_convention(convention) else {
+        return Sites::default();
+    };
     let mut sites = Sites::default();
-    for entry in hidden(ir, &Sites::NONE) {
+    for entry in hidden_with_abi(ir, &Sites::NONE, abi) {
         sites.insert(&entry);
     }
     for (address, read) in &sites.spare {
@@ -227,21 +265,31 @@ pub(crate) fn sites(ir: &FunctionIr) -> Sites {
     sites
 }
 
-/// The number of XMM0 to XMM3 a register name gives.
+/// The number of XMM0 to XMM3 a register name gives (Microsoft x64).
 pub(crate) fn argument_register(name: &str) -> Option<u8> {
     let index: u8 = name.strip_prefix("xmm")?.parse().ok()?;
-    (usize::from(index) < ARGUMENTS).then_some(index)
+    (usize::from(index) < MICROSOFT_ARGUMENTS).then_some(index)
+}
+
+/// The number of XMM0 to XMM7 a register name gives (System V AMD64).
+pub(crate) fn sysv_argument_register(name: &str) -> Option<u8> {
+    let index: u8 = name.strip_prefix("xmm")?.parse().ok()?;
+    (usize::from(index) < SYSV_ARGUMENTS).then_some(index)
 }
 
 /// The places whose value the text of a recovered function shows: an XMM
-/// register among the displayed arguments of a call, and XMM0 as the value
-/// a return statement shows.
+/// register among the displayed arguments of a call, a Microsoft x64 variadic
+/// duplicate already rendered through the matching integer argument, and XMM0
+/// as the value a return statement shows.
 pub(crate) fn rendered(function: &Function, calls: &CallTable) -> Sites {
     let mut sites = Sites::default();
     for call in &calls.calls {
         let Some(insn) = function.insns.get(call.instruction as usize) else {
             continue;
         };
+        if call.float_duplicated != 0 {
+            *sites.arguments.entry(insn.address).or_default() |= call.float_duplicated;
+        }
         for arg in call.displayed_arguments() {
             if let ArgPlace::Register(var) = arg.place
                 && arg.float.is_some()
@@ -296,7 +344,7 @@ pub(crate) fn discharge(ir: &FunctionIr, function: &mut Function, calls: &CallTa
         .iter()
         .filter_map(|call| Some((function.insns.get(call.instruction as usize)?, call)))
         .flat_map(|(insn, call)| {
-            (0..ARGUMENTS as u8)
+            (0..MICROSOFT_ARGUMENTS as u8)
                 .filter(move |register| call.float_withheld & (1 << register) != 0)
                 .map(move |register| (insn.address, register))
         })
@@ -350,6 +398,10 @@ fn unrendered_with(ir: &FunctionIr, rendered: &Sites) -> Vec<Issue> {
 /// shows the XMM registers of `rendered` at its calls and jumps and XMM0
 /// at its returns.
 pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
+    hidden_with_abi(ir, rendered, FloatAbi::MICROSOFT)
+}
+
+fn hidden_with_abi(ir: &FunctionIr, rendered: &Sites, abi: FloatAbi) -> Vec<Hidden> {
     let index: BTreeMap<u64, usize> = ir
         .blocks
         .iter()
@@ -435,7 +487,7 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
         for block in (0..ir.blocks.len()).rev() {
             let mut live = live_out(&live_in, block);
             for &step in steps[block].iter().rev() {
-                live = live_before(step, live);
+                live = live_before(step, live, abi.volatile);
             }
             if live != live_in[block] {
                 live_in[block] = live;
@@ -447,13 +499,14 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
         }
     }
 
-    // Forward: for XMM0 to XMM3, the instruction that left a value the
-    // text does not show, at the start of each block.
+    // Forward: for XMM0 to XMM(arguments-1), the instruction that left a value
+    // the text does not show, at the start of each block.
     // With the instruction: whether another has read the register since.
-    type Held = [Option<(u64, bool)>; ARGUMENTS];
+    type Held = [Option<(u64, bool)>; MAX_ARGUMENTS];
+    let arg_count = abi.arguments;
     let arguments = |held: &Held, site: u64| {
         let held = *held;
-        (0..ARGUMENTS).filter_map(move |register| {
+        (0..arg_count).filter_map(move |register| {
             held[register].map(|(definition, read)| Hidden {
                 kind: IssueKind::FloatCallArgumentNotRendered,
                 definition,
@@ -465,7 +518,7 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
     };
     let merge = |into: &mut Held, from: &Held| {
         let mut changed = false;
-        for (slot, value) in into.iter_mut().zip(from) {
+        for (slot, value) in into[..arg_count].iter_mut().zip(&from[..arg_count]) {
             let merged = match (*slot, *value) {
                 (Some((a, read_a)), Some((b, read_b))) => Some((a.min(b), read_a || read_b)),
                 (a, b) => a.or(b),
@@ -475,7 +528,7 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
         }
         changed
     };
-    let mut hidden_in = vec![[None; ARGUMENTS]; ir.blocks.len()];
+    let mut hidden_in = vec![[None; MAX_ARGUMENTS]; ir.blocks.len()];
     let mut issues = Vec::new();
     // The last pass runs once more after the fixed point and reports.
     let mut settled = false;
@@ -489,13 +542,13 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
             let mut live = live_out(&live_in, block);
             for (position, &step) in steps[block].iter().enumerate().rev() {
                 after[position] = live;
-                live = live_before(step, live);
+                live = live_before(step, live, abi.volatile);
             }
             let mut hidden = hidden_in[block];
             for (position, instruction) in ir.blocks[block].instructions.iter().enumerate() {
                 match steps[block][position] {
                     Step::Plain { reads, writes, .. } => {
-                        for (register, slot) in hidden.iter_mut().enumerate() {
+                        for (register, slot) in hidden[..arg_count].iter_mut().enumerate() {
                             if reads & (1 << register) != 0
                                 && let Some((_, read)) = slot
                             {
@@ -511,9 +564,9 @@ pub(crate) fn hidden(ir: &FunctionIr, rendered: &Sites) -> Vec<Hidden> {
                         if report {
                             issues.extend(arguments(&hidden, instruction.address));
                         }
-                        hidden = [None; ARGUMENTS];
+                        hidden = [None; MAX_ARGUMENTS];
                     }
-                    Step::Unknown => hidden = [None; ARGUMENTS],
+                    Step::Unknown => hidden = [None; MAX_ARGUMENTS],
                 }
             }
             if report && let Some(last) = ir.blocks[block].instructions.last() {

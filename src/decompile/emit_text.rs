@@ -5475,9 +5475,16 @@ impl Printer<'_> {
             }
             // A parameter in an XMM register is the whole register, as
             // the text reads it; a library type never replaces that.
-            let float = self.summary.convention == Some(crate::ir::CallConvention::MicrosoftX64)
-                && matches!(param.place, ParamPlace::Register(_))
-                && super::xmm_results::argument_register(&param.name).is_some();
+            let float = matches!(param.place, ParamPlace::Register(_))
+                && match self.summary.convention {
+                    Some(crate::ir::CallConvention::MicrosoftX64) => {
+                        super::xmm_results::argument_register(&param.name).is_some()
+                    }
+                    Some(crate::ir::CallConvention::SysvAmd64) => {
+                        super::xmm_results::sysv_argument_register(&param.name).is_some()
+                    }
+                    _ => false,
+                };
             let (typed, renamed) = match (self.types, param.place) {
                 (Some(types), ParamPlace::Register(var)) if !float => {
                     (types.param_type(var), types.param_name(var))
@@ -6203,8 +6210,15 @@ fn emit_with(
             |register| {
                 let header = summary.params.iter().any(|param| {
                     param.place == ParamPlace::Register(register)
-                        && !(summary.convention == Some(crate::ir::CallConvention::MicrosoftX64)
-                            && super::xmm_results::argument_register(&param.name).is_some())
+                        && !match summary.convention {
+                            Some(crate::ir::CallConvention::MicrosoftX64) => {
+                                super::xmm_results::argument_register(&param.name).is_some()
+                            }
+                            Some(crate::ir::CallConvention::SysvAmd64) => {
+                                super::xmm_results::sysv_argument_register(&param.name).is_some()
+                            }
+                            _ => false,
+                        }
                 });
                 !header
                     || rendered.as_ref().is_some_and(|rendered| {

@@ -180,6 +180,10 @@ static NO_FLOAT_SITES: FloatSites = FloatSites::NONE;
 /// XMM0 to XMM3, the floating-point argument registers of the Microsoft
 /// x64 convention, by argument position.
 pub(crate) const MICROSOFT_X64_FLOAT_ARGUMENTS: [&str; 4] = ["xmm0", "xmm1", "xmm2", "xmm3"];
+/// XMM0 to XMM7, the floating-point argument registers of System V AMD64.
+pub(crate) const SYSV_AMD64_FLOAT_ARGUMENTS: [&str; 8] = [
+    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+];
 
 /// [`build_with_call_contracts`] that also observes the floating-point
 /// values of `float_sites` (semantic row 74, `xmm_results`): the listed
@@ -3829,12 +3833,15 @@ impl Sink for Recorder<'_> {
                     self.read(var)?;
                 }
             }
-            if convention == CallConvention::MicrosoftX64 {
-                for (index, root) in MICROSOFT_X64_FLOAT_ARGUMENTS.iter().enumerate() {
-                    if self.float_arguments & (1 << index) != 0 {
-                        let var = self.register(root)?;
-                        self.read(var)?;
-                    }
+            let float_regs: &[&str] = match convention {
+                CallConvention::MicrosoftX64 => &MICROSOFT_X64_FLOAT_ARGUMENTS,
+                CallConvention::SysvAmd64 => &SYSV_AMD64_FLOAT_ARGUMENTS,
+                _ => &[],
+            };
+            for (index, root) in float_regs.iter().enumerate() {
+                if self.float_arguments & (1 << index) != 0 {
+                    let var = self.register(root)?;
+                    self.read(var)?;
                 }
             }
         }
@@ -4785,15 +4792,37 @@ impl<'a> Builder<'a> {
     fn observed(&mut self, block: usize) -> Result<Vec<(RetLoc, ValueId)>, Stop> {
         let mut values = Vec::new();
         for (loc, var) in self.exit_observations(block) {
-            let lazy = matches!(
-                self.stacks[usize::from(var)].last(),
-                Some(Reach::Lazy { .. })
+            let top = self.stacks[usize::from(var)].last().copied();
+            let copied_extra_result = matches!(
+                top,
+                Some(Reach::Lazy { cause, var: src_var })
+                    if self.options.call_results
+                        && src_var != var
+                        && self
+                            .plans
+                            .get(cause as usize)
+                            .and_then(|plan| plan.unknowns)
+                            .is_some_and(|u| match u {
+                                Unknowns::Call(cause_conv) => matches!(
+                                    &self.vars.list[usize::from(src_var)].variable,
+                                    Variable::Register { root }
+                                        if super::call_results::extra_result_registers(cause_conv)
+                                            .contains(&root.as_str())
+                                ),
+                                _ => false,
+                            })
             );
+            let lazy = matches!(top, Some(Reach::Lazy { .. }));
             // Candidate state left unknown by a call or an unmodeled
-            // instruction is not created just to be listed.
-            if lazy && matches!(loc, RetLoc::Live(_)) && !self.options.observe_all_exits {
-                if let Some(reach @ Reach::Lazy { .. }) =
-                    self.stacks[usize::from(var)].last().copied()
+            // instruction is not created just to be listed, unless it is an
+            // extra call result explicitly copied into another register for a
+            // tail call (e.g. `movupd xmm1, xmm0; jmp callee` or `mov rsi, rdx; jmp callee`).
+            if lazy
+                && !copied_extra_result
+                && matches!(loc, RetLoc::Live(_))
+                && !self.options.observe_all_exits
+            {
+                if let Some(reach @ Reach::Lazy { .. }) = top
                     && let Some(bindings) = &mut self.bindings
                 {
                     bindings.exit_reads.push((self.current, var, reach));
@@ -5323,8 +5352,23 @@ impl<'a> Builder<'a> {
             | Terminator::IndirectJump { values, .. }
             | Terminator::Unrecovered { values, .. } = &mut block.term
             {
-                values.retain(|(loc, value)| {
-                    keep_all || !matches!(loc, RetLoc::Live(_)) || !unknown[*value as usize]
+                values.retain(|&(loc, value)| {
+                    if keep_all || !matches!(loc, RetLoc::Live(_)) || !unknown[value as usize] {
+                        return true;
+                    }
+                    // Keep copied extra call results (`src_var != live_var`) so
+                    // `calls::prepare` + `call_results` can promote them on tail calls.
+                    let RetLoc::Live(live_var) = loc else {
+                        return false;
+                    };
+                    extra_result_unknown
+                        .get(value as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        && matches!(
+                            self.function.values[value as usize].op,
+                            Op::Unknown { var: src_var, .. } if src_var != live_var
+                        )
                 });
             }
         }
@@ -5693,9 +5737,14 @@ impl Sink for Builder<'_> {
                 && !convention.input_registers().contains(root)
         });
         // The XMM registers that hold a floating-point argument nothing
-        // else shows, at a Microsoft x64 call (`FloatSites`).
+        // else shows, at a Microsoft x64 or System V AMD64 call (`FloatSites`).
+        let float_regs: &[&str] = match convention {
+            CallConvention::MicrosoftX64 => &MICROSOFT_X64_FLOAT_ARGUMENTS,
+            CallConvention::SysvAmd64 => &SYSV_AMD64_FLOAT_ARGUMENTS,
+            _ => &[],
+        };
         let (float_arguments, float_spare) = match self.insns.get(self.current as usize) {
-            Some(insn) if convention == CallConvention::MicrosoftX64 => (
+            Some(insn) if !float_regs.is_empty() => (
                 self.float_sites.shown(insn.address),
                 self.float_sites
                     .spare
@@ -5705,7 +5754,7 @@ impl Sink for Builder<'_> {
             ),
             _ => (0, 0),
         };
-        let float = MICROSOFT_X64_FLOAT_ARGUMENTS
+        let float = float_regs
             .iter()
             .enumerate()
             .filter(|(index, _)| float_arguments & (1 << index) != 0)
@@ -5745,7 +5794,7 @@ impl Sink for Builder<'_> {
                 Some(Reach::Lazy { var: src_var, .. }) => src_var != var,
                 Some(_) => true,
             };
-            let spare = MICROSOFT_X64_FLOAT_ARGUMENTS
+            let spare = float_regs
                 .iter()
                 .position(|name| name == root)
                 .is_some_and(|index| float_spare & (1 << index) != 0);

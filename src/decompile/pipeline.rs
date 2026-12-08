@@ -1101,14 +1101,23 @@ pub(crate) fn native(
     // the builder observes the value there, so that it can be rendered.
     let pe_format = side.as_ref().is_none_or(|side| side.format == "pe");
     let renders_xmm_values = profile.renders_xmm_values() && pe_format;
-    let float_sites = |ir: &FunctionIr| {
+    let renders_sysv_xmm = profile.renders_xmm_values()
+        && profile.has_extended_abi_arity()
+        && side.as_ref().is_some_and(|side| {
+            matches!(side.format.as_str(), "elf" | "macho") && side.architecture == "x86_64"
+        });
+    let float_sites = |ir: &FunctionIr, side: Option<&GraphSideInfo>| {
         if renders_xmm_values {
             super::xmm_results::sites(ir)
+        } else if renders_sysv_xmm
+            && calls::function_convention(ir, side) == Some(CallConvention::SysvAmd64)
+        {
+            super::xmm_results::sites_for(ir, CallConvention::SysvAmd64)
         } else {
             super::xmm_results::Sites::default()
         }
     };
-    let sites = float_sites(&ir);
+    let sites = float_sites(&ir, side.as_ref());
     if let Some(side) = side.as_mut() {
         side.float_sites = sites.clone();
     }
@@ -1192,7 +1201,7 @@ pub(crate) fn native(
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
                 };
-                let retry_sites = float_sites(&again);
+                let retry_sites = float_sites(&again, Some(&trimmed_side));
                 trimmed_side.float_sites = retry_sites.clone();
                 let Ok(mut retried) = ssa_build::build_with_float_sites(
                     &again,

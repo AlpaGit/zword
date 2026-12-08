@@ -252,9 +252,14 @@ pub(super) fn summarize_with_go_floats(
             });
         }
         // Independent floating-point parameter register bank (Go internal ABI:
-        // `xmm0` to `xmm14` on amd64, `v0` to `v15` on arm64).
+        // `xmm0` to `xmm14` on amd64, `v0` to `v15` on arm64; System V AMD64:
+        // `xmm0` to `xmm7`).
         if go_float_parameters {
-            let fp_regs = float_argument_registers(convention);
+            let fp_regs = if convention == CallConvention::SysvAmd64 {
+                &super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS[..]
+            } else {
+                float_argument_registers(convention)
+            };
             if !fp_regs.is_empty() {
                 let fp_read: Vec<Option<(VarId, bool)>> = fp_regs
                     .iter()
