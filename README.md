@@ -29,6 +29,12 @@ Zword reads executables, libraries, firmware and app packages. It finds their fu
 
 It ships as two binaries with no runtime to install: `zword` for the terminal and scripts, and `zword-mcp`, an MCP server that many agents can share at once.
 
+## About this fork
+
+This repository is a fork of [sai2fast/zword](https://github.com/sai2fast/zword), taken at commit `13399e6` and distributed under the same Apache License 2.0. Files changed here say so in their first lines. Every change comes with the test that reproduces what it fixes, and with its numbers in the commit message. What differs from upstream:
+
+- **Large PE images keep their exception directory.** The `.pdata` table, the handler index and the loader write ranges are read whole instead of being dropped once a table passes 65,536 rows or a section passes one 8 MiB metadata read. On a 68 MB Rust PE, the functions found go from 39,025 (all partial) to 177,782 (156,738 complete), in 55 s instead of 19 s on 8 cores.
+
 ## Why Zword
 
 **⚡ Whole-binary speed.** Zword decompiles every function in a 12,000-function binary in under 7 seconds. Across five real-world binaries it turned 34,063 functions into pseudocode in 18 seconds, and not one failed.

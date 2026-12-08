@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! PE x64 exception handlers and continuations backed by original image data.
 
 use std::{
@@ -32,7 +33,9 @@ mod sparse_tests;
 pub(crate) use fh3::Fh3Data;
 pub(crate) use kinds::{KindIndex, OwnerEvidence};
 
-const MAX_RUNTIME_ROWS: usize = 64 * 1024;
+/// One row per function (12 MiB of table): a large linked image declares far
+/// more than 65,536 functions, and every row is needed to index its handlers.
+const MAX_RUNTIME_ROWS: usize = 1 << 20;
 const MAX_SCOPE_ROWS: usize = 256;
 const MAX_OWNER_TARGETS: usize = 128;
 const MAX_IMAGE_TARGETS: usize = 8192;

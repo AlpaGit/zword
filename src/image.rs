@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -3166,7 +3167,9 @@ impl Image {
     /// truncated tables and malformed unwind rows cannot authorize larger
     /// per-function analysis limits.
     pub(crate) fn pe_x64_unwind_owner_extent(&self, address: u64) -> Option<Range<u64>> {
-        const MAX_OWNER_ROWS: usize = 64 * 1024;
+        // One row per function: a large linked image declares far more than
+        // 65,536. The table itself is bounded by MAX_RUNTIME_ROWS of pe_eh.
+        const MAX_OWNER_ROWS: usize = 1 << 20;
         if self.info.format != "pe" || self.info.architecture != "x86_64" {
             return None;
         }
@@ -4856,6 +4859,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
 ) -> Result<Vec<Range<u64>>> {
     const MAX_LOADER_WRITES: usize = 1 << 20;
     const MAX_THUNKS: usize = 1 << 16;
+    const MAX_IMPORT_DESCRIPTORS: u32 = 1 << 16;
     let endian = object::LittleEndian;
     let optional = &image.nt_headers().optional_header;
     let image_base = optional.image_base.get(endian);
@@ -4926,10 +4930,25 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
         }
         Ok(slots)
     };
-    if let Some(imports) = image.import_table()? {
-        let mut descriptors = imports.descriptors()?;
-        while let Some(descriptor) = descriptors.next()? {
-            let first = u64::from(descriptor.first_thunk.get(endian));
+    // Each import descriptor is read on its own, like the delay-load ones
+    // below: the object crate's import table reads the rest of the section
+    // from the directory, more than one metadata read in a large image.
+    let imports = directories
+        .get(pe::IMAGE_DIRECTORY_ENTRY_IMPORT)
+        .map(|directory| directory.virtual_address.get(endian))
+        .filter(|&start| start != 0);
+    if let Some(start) = imports {
+        for index in 0..MAX_IMPORT_DESCRIPTORS {
+            let fields = start
+                .checked_add(index * 20)
+                .and_then(|descriptor| read(descriptor, 20))
+                .context("PE import descriptor is outside section data")?;
+            if fields.iter().all(|&byte| byte == 0) {
+                break;
+            }
+            let first = u64::from(u32::from_le_bytes(
+                fields[16..20].try_into().expect("four bytes"),
+            ));
             if first != 0 {
                 for slot in pointer_slots(first)? {
                     push(&mut writes, slot, 8)?;
@@ -7498,6 +7517,15 @@ fn pe_function_starts<'data>(
         entries: Vec::with_capacity((read_size / stride) as usize),
         truncated: row_count > limit as u64,
     };
+    // One small read per row spends the reader's operation budget on a large
+    // image (one row per function), so the fragment check and the owner check
+    // read the span that holds every unwind header once, in reads no larger
+    // than one metadata read.
+    let unwind_span = if stride == 12 && read != RuntimeUnwindRead::Ranges {
+        pe_unwind_header_span(data, segments, image_base, rows)
+    } else {
+        None
+    };
     let mut previous = None;
     let mut previous_end = 0;
     for row in rows.chunks_exact(stride as usize) {
@@ -7526,7 +7554,11 @@ fn pe_function_starts<'data>(
                     if unwind_rva == 0 {
                         bail!("invalid PE unwind record RVA");
                     }
-                    read_unwind(unwind_rva)?[0] & (4 << 3) != 0
+                    let flags = match unwind_span.as_ref().and_then(|s| s.first_byte(unwind_rva)) {
+                        Some(flags) => flags,
+                        None => read_unwind(unwind_rva)?[0],
+                    };
+                    flags & (4 << 3) != 0
                 }
             };
             if strict {
@@ -7537,6 +7569,9 @@ fn pe_function_starts<'data>(
                 let read = |rva: u64, length: u64| {
                     if ranges_overlap(rva..rva.checked_add(length)?, directory_rva, size) {
                         return None;
+                    }
+                    if let Some(bytes) = unwind_span.as_ref().and_then(|s| s.bytes(rva, length)) {
+                        return Some(bytes);
                     }
                     let offset = mapped_file_offset(segments, address(rva).ok()?, length, false)?;
                     data.read_bytes_at(offset, length).ok()
@@ -7578,6 +7613,78 @@ fn pe_function_starts<'data>(
         });
     }
     Ok(Some(result))
+}
+
+/// Size of each read of [`pe_unwind_header_span`]: one metadata read.
+const PE_UNWIND_SPAN_CHUNK: u64 = BoundedObjectRead::MAX_SINGLE_READ;
+/// Largest unwind header span read at once; a larger one falls back to a read
+/// per row, which the operation budget bounds.
+const PE_UNWIND_SPAN_MAX: u64 = 32 * 1024 * 1024;
+
+/// The file bytes from the lowest to the highest unwind header that the rows
+/// of an AMD64 exception directory name, as borrowed chunks of the read cache.
+struct PeUnwindSpan<'data> {
+    start_rva: u64,
+    chunks: Vec<&'data [u8]>,
+}
+
+impl<'data> PeUnwindSpan<'data> {
+    /// `None` outside the span or across a chunk boundary: the caller reads
+    /// those bytes on its own.
+    fn bytes(&self, rva: u64, length: u64) -> Option<&'data [u8]> {
+        let at = rva.checked_sub(self.start_rva)?;
+        let chunk = self
+            .chunks
+            .get(usize::try_from(at / PE_UNWIND_SPAN_CHUNK).ok()?)?;
+        let from = usize::try_from(at % PE_UNWIND_SPAN_CHUNK).ok()?;
+        chunk.get(from..from.checked_add(usize::try_from(length).ok()?)?)
+    }
+
+    fn first_byte(&self, rva: u64) -> Option<u8> {
+        self.bytes(rva, 1).map(|bytes| bytes[0])
+    }
+}
+
+/// `None` when no row names an unwind header, when the span is larger than
+/// [`PE_UNWIND_SPAN_MAX`], when it is not one file-backed mapping, or when the
+/// reader refuses it; the caller then reads each header on its own.
+fn pe_unwind_header_span<'data>(
+    data: impl ReadRef<'data>,
+    segments: &[Segment],
+    image_base: u64,
+    rows: &[u8],
+) -> Option<PeUnwindSpan<'data>> {
+    let (mut low, mut high) = (u64::MAX, 0);
+    for row in rows.as_chunks::<12>().0 {
+        let rva = u64::from(u32::from_le_bytes([row[8], row[9], row[10], row[11]]));
+        // An odd RVA is an indirect row and names no header.
+        if rva != 0 && rva & 1 == 0 {
+            low = low.min(rva);
+            high = high.max(rva);
+        }
+    }
+    if low > high {
+        return None;
+    }
+    // The four bytes of the last header; longer reads past it go one by one.
+    let length = high - low + 4;
+    if length > PE_UNWIND_SPAN_MAX {
+        return None;
+    }
+    let offset = mapped_file_offset(segments, image_base.checked_add(low)?, length, false)?;
+    // Allocated once per table: at most four chunk references.
+    let mut chunks =
+        Vec::with_capacity(usize::try_from(length.div_ceil(PE_UNWIND_SPAN_CHUNK)).ok()?);
+    let mut done = 0;
+    while done < length {
+        let size = (length - done).min(PE_UNWIND_SPAN_CHUNK);
+        chunks.push(data.read_bytes_at(offset + done, size).ok()?);
+        done += size;
+    }
+    Some(PeUnwindSpan {
+        start_rva: low,
+        chunks,
+    })
 }
 
 /// The stricter budget policy deliberately ignores synthetic or aliased raw
@@ -9687,6 +9794,156 @@ mod tests {
         })();
         std::fs::remove_file(&path)?;
         result
+    }
+
+    /// A table with more rows than the reader allows reads (65,536) is read
+    /// whole, chained fragments told apart, instead of being skipped.
+    #[test]
+    fn pe_exception_table_larger_than_the_read_budget_is_read_whole() -> Result<()> {
+        const ROWS: u32 = 70_000;
+        const OPTIONAL: usize = 0x98;
+        const DIRECTORIES: usize = OPTIONAL + 112;
+        const SECTIONS: usize = DIRECTORIES + 16 * 8;
+        let align = |value: u32, to: u32| value.div_ceil(to) * to;
+        let text_size = align(ROWS * 2, 0x200);
+        let rdata_rva = align(0x1000 + text_size, 0x1000);
+        let unwind = ROWS * 12;
+        let rdata_size = align(unwind + 8, 0x200);
+        let rdata_raw = 0x400 + text_size;
+        let mut bytes = vec![0_u8; (rdata_raw + rdata_size) as usize];
+        let put16 = |buffer: &mut [u8], offset: usize, value: u16| {
+            buffer[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        };
+        let put32 = |buffer: &mut [u8], offset: usize, value: u32| {
+            buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        bytes[..2].copy_from_slice(b"MZ");
+        put32(&mut bytes, 0x3c, 0x80);
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut bytes, 0x84, pe::IMAGE_FILE_MACHINE_AMD64.0);
+        put16(&mut bytes, 0x86, 2);
+        put16(&mut bytes, 0x94, 240);
+        put16(&mut bytes, 0x96, pe::IMAGE_FILE_EXECUTABLE_IMAGE.0);
+        put16(&mut bytes, OPTIONAL, pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        bytes[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&0x1_4000_0000_u64.to_le_bytes());
+        put32(&mut bytes, OPTIONAL + 32, 0x1000);
+        put32(&mut bytes, OPTIONAL + 36, 0x200);
+        put32(
+            &mut bytes,
+            OPTIONAL + 56,
+            rdata_rva + align(rdata_size, 0x1000),
+        );
+        put32(&mut bytes, OPTIONAL + 60, 0x400);
+        put32(&mut bytes, OPTIONAL + 108, 16);
+        let exception = DIRECTORIES + 8 * pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION;
+        put32(&mut bytes, exception, rdata_rva);
+        put32(&mut bytes, exception + 4, ROWS * 12);
+        let code = pe::IMAGE_SCN_CNT_CODE | pe::IMAGE_SCN_MEM_READ | pe::IMAGE_SCN_MEM_EXECUTE;
+        let data = pe::IMAGE_SCN_CNT_INITIALIZED_DATA | pe::IMAGE_SCN_MEM_READ;
+        for (header, rva, size, raw, flags) in [
+            (SECTIONS, 0x1000, text_size, 0x400, code),
+            (SECTIONS + 40, rdata_rva, rdata_size, rdata_raw, data),
+        ] {
+            put32(&mut bytes, header + 8, size);
+            put32(&mut bytes, header + 12, rva);
+            put32(&mut bytes, header + 16, size);
+            put32(&mut bytes, header + 20, raw);
+            put32(&mut bytes, header + 36, flags.0);
+        }
+        // Each function is `ret; int3`. Every seventh row names the chained
+        // unwind header (V1 CHAININFO), the others a plain V1 header.
+        for row in 0..ROWS {
+            let begin = 0x1000 + row * 2;
+            bytes[(0x400 + row * 2) as usize] = 0xc3;
+            bytes[(0x401 + row * 2) as usize] = 0xcc;
+            let at = (rdata_raw + row * 12) as usize;
+            put32(&mut bytes, at, begin);
+            put32(&mut bytes, at + 4, begin + 1);
+            put32(
+                &mut bytes,
+                at + 8,
+                rdata_rva + unwind + 4 * u32::from(row % 7 == 0),
+            );
+        }
+        bytes[(rdata_raw + unwind) as usize] = 0x01;
+        bytes[(rdata_raw + unwind + 4) as usize] = 0x21;
+        let path =
+            std::env::temp_dir().join(format!("zword-pe-large-pdata-{}", std::process::id()));
+        std::fs::write(&path, &bytes)?;
+        let result = (|| -> Result<()> {
+            let image = Image::open(&path)?;
+            let starts = image
+                .runtime_function_starts(1 << 20)?
+                .context("missing exception directory")?;
+            assert!(!starts.truncated);
+            assert_eq!(starts.entries.len(), ROWS as usize);
+            let fragments = starts.entries.iter().filter(|entry| entry.fragment).count();
+            assert_eq!(fragments, ROWS.div_ceil(7) as usize);
+            assert_eq!(starts.entries[1].address, 0x1_4000_1002);
+            assert!(!starts.entries[1].fragment && starts.entries[7].fragment);
+            Ok(())
+        })();
+        std::fs::remove_file(&path)?;
+        result
+    }
+
+    /// The import descriptors sit at the start of a section larger than one
+    /// metadata read: the loader writes are still read, not refused.
+    #[test]
+    fn pe_loader_writes_read_imports_in_a_section_larger_than_one_read() -> Result<()> {
+        const OPTIONAL: usize = 0x98;
+        const DIRECTORIES: usize = OPTIONAL + 112;
+        const SECTIONS: usize = DIRECTORIES + 16 * 8;
+        const RDATA: u32 = 0x90_0000;
+        let mut bytes = vec![0_u8; 0x600 + RDATA as usize];
+        let put16 = |buffer: &mut [u8], offset: usize, value: u16| {
+            buffer[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        };
+        let put32 = |buffer: &mut [u8], offset: usize, value: u32| {
+            buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        bytes[..2].copy_from_slice(b"MZ");
+        put32(&mut bytes, 0x3c, 0x80);
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut bytes, 0x84, pe::IMAGE_FILE_MACHINE_AMD64.0);
+        put16(&mut bytes, 0x86, 2);
+        put16(&mut bytes, 0x94, 240);
+        put16(&mut bytes, 0x96, pe::IMAGE_FILE_EXECUTABLE_IMAGE.0);
+        put16(&mut bytes, OPTIONAL, pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        bytes[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&0x1_4000_0000_u64.to_le_bytes());
+        put32(&mut bytes, OPTIONAL + 32, 0x1000);
+        put32(&mut bytes, OPTIONAL + 36, 0x200);
+        put32(&mut bytes, OPTIONAL + 56, 0x2000 + RDATA);
+        put32(&mut bytes, OPTIONAL + 60, 0x400);
+        put32(&mut bytes, OPTIONAL + 108, 16);
+        let imports = DIRECTORIES + 8 * pe::IMAGE_DIRECTORY_ENTRY_IMPORT;
+        put32(&mut bytes, imports, 0x2000);
+        put32(&mut bytes, imports + 4, 40);
+        let code = pe::IMAGE_SCN_CNT_CODE | pe::IMAGE_SCN_MEM_READ | pe::IMAGE_SCN_MEM_EXECUTE;
+        let data = pe::IMAGE_SCN_CNT_INITIALIZED_DATA | pe::IMAGE_SCN_MEM_READ;
+        for (header, rva, size, raw, flags) in [
+            (SECTIONS, 0x1000, 0x200, 0x400, code),
+            (SECTIONS + 40, 0x2000, RDATA, 0x600, data),
+        ] {
+            put32(&mut bytes, header + 8, size);
+            put32(&mut bytes, header + 12, rva);
+            put32(&mut bytes, header + 16, size);
+            put32(&mut bytes, header + 20, raw);
+            put32(&mut bytes, header + 36, flags.0);
+        }
+        // One descriptor (name at 0x2100, address table at 0x2080), then the
+        // null descriptor; the table holds one by-name slot and its end.
+        put32(&mut bytes, 0x600 + 12, 0x2100);
+        put32(&mut bytes, 0x600 + 16, 0x2080);
+        put32(&mut bytes, 0x680, 0x2200);
+        let cache = object::read::ReadCache::new(ImageInput::from_bytes(bytes.into()));
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let parsed = object::read::pe::PeFile64::parse(&bounded)?;
+        let writes = pe_loader_writes(&parsed, &bounded)?;
+        assert!(writes.contains(&(0x2080..0x2088)));
+        assert!(writes.contains(&(0x2088..0x2090)));
+        assert!(!bounded.budget_refused());
+        Ok(())
     }
 
     #[test]
