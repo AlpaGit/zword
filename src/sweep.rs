@@ -350,6 +350,19 @@ const PE_X64_SIMD_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+ima
 /// with v98's graphs and the readable twin of semantic row 83 (IR schema 50,
 /// x86 SIMD and AVX intrinsics). v98 sweeps keep theirs.
 const ELF_X64_SIMD_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v127");
+/// From v128: new sweeps of little-endian AArch64 ELF inputs (v106 before),
+/// with `AnalysisProfile::Current` (AArch64 tail jumps and 512-entry jump
+/// tables) and the readable twin of semantic row 80 (IR schema 60, NEON
+/// interleaved and single-lane structure transfers). v106 sweeps keep theirs.
+const ELF_AARCH64_NEON_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v128");
+/// From v129: new sweeps of little-endian x86-64 ELF inputs (v127 before),
+/// with `AnalysisProfile::Current` (unguarded signed 32-bit RIP-relative
+/// jump tables within verified ELF function extents) and the readable twin
+/// of semantic row 83 (IR schema 50, x86 SIMD and AVX intrinsics). v127
+/// sweeps keep theirs.
+const ELF_X64_JUMP_TABLE_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v129");
 /// Little-endian RISC-V ELF images (RV64 and RV32), whose sweeps under
 /// v70 were sealed `unsupported`. A separate profile keeps those plans and
 /// their sweep ids as they were.
@@ -396,6 +409,8 @@ fn is_sealed_profile(name: &str) -> bool {
             | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
             | PE_X64_SIMD_SWEEP_PROFILE
             | ELF_X64_SIMD_SWEEP_PROFILE
+            | ELF_AARCH64_NEON_SWEEP_PROFILE
+            | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
             | READABLE_SWEEP_PROFILE
             | MACHO_READABLE_SWEEP_PROFILE
             | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -670,6 +685,8 @@ impl Manifest {
                     | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
                     | PE_X64_SIMD_SWEEP_PROFILE
                     | ELF_X64_SIMD_SWEEP_PROFILE
+                    | ELF_AARCH64_NEON_SWEEP_PROFILE
+                    | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
                     | READABLE_SWEEP_PROFILE
                     | MACHO_READABLE_SWEEP_PROFILE
                     | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -876,6 +893,7 @@ fn with_stub_padding_discovery(mut key: ProfileKey) -> ProfileKey {
             | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
             | PE_X64_SIMD_SWEEP_PROFILE
             | ELF_X64_SIMD_SWEEP_PROFILE
+            | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
     ) {
         key.discovery = Some(STUB_PADDING_DISCOVERY.to_owned());
     }
@@ -903,6 +921,7 @@ fn with_aarch64_signed_add(mut key: ProfileKey) -> ProfileKey {
             | THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE
             | MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE
             | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
+            | ELF_AARCH64_NEON_SWEEP_PROFILE
             | PE_AARCH64_SWEEP_PROFILE
     ) {
         let semantic = semantic_profile_of(Some(&key));
@@ -1499,10 +1518,12 @@ fn profile(name: &str) -> ProfileKey {
         | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
         | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
         | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE => crate::ir::X86_PACKED_CONVERT_IR_SCHEMA_VERSION,
-        PE_X64_SIMD_SWEEP_PROFILE | ELF_X64_SIMD_SWEEP_PROFILE => {
-            crate::ir::X86_SIMD_IR_SCHEMA_VERSION
+        PE_X64_SIMD_SWEEP_PROFILE
+        | ELF_X64_SIMD_SWEEP_PROFILE
+        | ELF_X64_JUMP_TABLE_SWEEP_PROFILE => crate::ir::X86_SIMD_IR_SCHEMA_VERSION,
+        PE_AARCH64_SWEEP_PROFILE | ELF_AARCH64_NEON_SWEEP_PROFILE => {
+            crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
         }
-        PE_AARCH64_SWEEP_PROFILE => crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
         PE_I386_ABI_SWEEP_PROFILE => crate::ir::I386_ABI_IR_SCHEMA_VERSION,
         MACHO_READABLE_SWEEP_PROFILE => crate::ir::AARCH64_AES_IR_SCHEMA_VERSION,
         PPU_SWEEP_PROFILE => crate::ir::PPU_CONDITION_IR_SCHEMA_VERSION,
@@ -1613,7 +1634,7 @@ fn profile(name: &str) -> ProfileKey {
         PE_X64_CARRIED_LOAD_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::x86_carried_load())
         }
-        PE_AARCH64_SWEEP_PROFILE => {
+        PE_AARCH64_SWEEP_PROFILE | ELF_AARCH64_NEON_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::aarch64_pe_gaps())
         }
         PE_I386_ABI_SWEEP_PROFILE => {
@@ -1625,7 +1646,9 @@ fn profile(name: &str) -> ProfileKey {
         PE_X64_RESOURCE_CALLS_SWEEP_PROFILE | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::pe_resource_calls())
         }
-        PE_X64_SIMD_SWEEP_PROFILE | ELF_X64_SIMD_SWEEP_PROFILE => {
+        PE_X64_SIMD_SWEEP_PROFILE
+        | ELF_X64_SIMD_SWEEP_PROFILE
+        | ELF_X64_JUMP_TABLE_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::x86_simd())
         }
         MACHO_READABLE_SWEEP_PROFILE => {
@@ -1727,6 +1750,8 @@ fn profile(name: &str) -> ProfileKey {
                 | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
                 | PE_X64_SIMD_SWEEP_PROFILE
                 | ELF_X64_SIMD_SWEEP_PROFILE
+                | ELF_AARCH64_NEON_SWEEP_PROFILE
+                | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
                 | READABLE_SWEEP_PROFILE
                 | MACHO_READABLE_SWEEP_PROFILE
                 | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -2154,6 +2179,8 @@ fn prepare_earlier_sweep_without_snapshot(
         // Prefer the newest plan in stores that hold more than one version.
         profile(PE_X64_SIMD_SWEEP_PROFILE),
         profile(ELF_X64_SIMD_SWEEP_PROFILE),
+        profile(ELF_AARCH64_NEON_SWEEP_PROFILE),
+        profile(ELF_X64_JUMP_TABLE_SWEEP_PROFILE),
         profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE),
         profile(PE_X64_RESOURCE_CALLS_SWEEP_PROFILE),
         profile(PE_X64_GUARD_DISPATCH_SWEEP_PROFILE),
@@ -2472,7 +2499,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (XTENSA_SWEEP_PROFILE, false);
         }
         match (header[4], header[5], header[6], &header[18..20]) {
-            (2, 1, 1, [183, 0]) => return (ELF_AARCH64_SYSTEM_SWEEP_PROFILE, false),
+            (2, 1, 1, [183, 0]) => return (ELF_AARCH64_NEON_SWEEP_PROFILE, false),
             (2, 2, 1, [0, 183]) => return (AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE, false),
             _ => {}
         }
@@ -2483,7 +2510,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (ORBIS_SWEEP_PROFILE, false);
         }
         if header[4..7] == [2, 1, 1] && header[18..20] == [62, 0] {
-            return (ELF_X64_SIMD_SWEEP_PROFILE, false);
+            return (ELF_X64_JUMP_TABLE_SWEEP_PROFILE, false);
         }
     }
     let thin_intel_executable = header[..4] == MH_MAGIC_64.to_le_bytes()
@@ -3565,6 +3592,8 @@ impl SweepRunner {
         let writable = manifest.profile.as_ref() == Some(&current_profile())
             || manifest.profile.as_ref() == Some(&profile(PE_X64_SIMD_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_SIMD_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_NEON_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_JUMP_TABLE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_RESOURCE_CALLS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_GUARD_DISPATCH_SWEEP_PROFILE))
@@ -3758,7 +3787,9 @@ impl SweepRunner {
                 | SPU_SWEEP_PROFILE
                 | LEGACY_V71_SWEEP_PROFILE
                 | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
-                | PE_X64_SIMD_SWEEP_PROFILE,
+                | PE_X64_SIMD_SWEEP_PROFILE
+                | ELF_AARCH64_NEON_SWEEP_PROFILE
+                | ELF_X64_JUMP_TABLE_SWEEP_PROFILE,
             ) => AnalysisProfile::Current,
             // `Current` before PE x64 unwind records were read from
             // read-only code (v124). v121 is here for the x64 ranges of an
@@ -3780,8 +3811,8 @@ impl SweepRunner {
             Some(
                 SWEEP_PROFILE
                 | READABLE_SWEEP_PROFILE
-                | ELF_X64_SIMD_SWEEP_PROFILE
                 | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
+                | ELF_X64_SIMD_SWEEP_PROFILE
                 | PE_X64_VEX_EXTRACT_SWEEP_PROFILE
                 | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
                 | MACHO_ARC_SWEEP_PROFILE
@@ -7315,16 +7346,22 @@ mod tests {
             default.sweep_id,
             profile_id_for(
                 limits,
-                &latest_semantic_key(profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE))
+                &latest_semantic_key(profile(ELF_AARCH64_NEON_SWEEP_PROFILE))
             )?
         );
+        assert!(ELF_AARCH64_NEON_SWEEP_PROFILE.ends_with("+image-sweep-v128"));
         assert!(ELF_AARCH64_SYSTEM_SWEEP_PROFILE.ends_with("+image-sweep-v106"));
         let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &default.sweep_id)?;
         assert!(runner.writable);
         assert!(matches!(
             runner.context.analysis_profile,
-            AnalysisProfile::PreXbeKernelImports
+            AnalysisProfile::Current
         ));
+        let v128 = profile(ELF_AARCH64_NEON_SWEEP_PROFILE);
+        assert_eq!(
+            v128.ir_schema_version,
+            crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+        );
         let v106 = profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE);
         let semantic = semantic_profiles::profile(v106.semantic_profile).unwrap();
         assert!(semantic.is_readable());
@@ -8946,17 +8983,21 @@ mod tests {
         let fixture = Fixture::build(62);
         let limits = DiscoveryLimits::default();
         let default = fixture.prepare();
-        // New plans carry the v125 discovery marker over v127's latest key
-        // (IR schema 50, x86 SIMD intrinsics); v98 keeps its key.
+        // New plans carry the v125 discovery marker over v129's latest key
+        // (IR schema 50, x86 SIMD intrinsics, Current unguarded jump tables);
+        // v98 keeps its key.
         assert_eq!(
             default.sweep_id,
-            profile_id_for(limits, &newest_key(profile(ELF_X64_SIMD_SWEEP_PROFILE)))?
+            profile_id_for(
+                limits,
+                &newest_key(profile(ELF_X64_JUMP_TABLE_SWEEP_PROFILE))
+            )?
         );
         assert_ne!(
             default.sweep_id,
             profile_id_for(
                 limits,
-                &latest_semantic_key(profile(ELF_X64_SIMD_SWEEP_PROFILE))
+                &latest_semantic_key(profile(ELF_X64_JUMP_TABLE_SWEEP_PROFILE))
             )?
         );
         assert_ne!(
@@ -8970,7 +9011,7 @@ mod tests {
         assert!(runner.writable && runner.batched);
         assert!(matches!(
             runner.context.analysis_profile,
-            AnalysisProfile::PreXbeKernelImports
+            AnalysisProfile::Current
         ));
         // v98 is v91's key with the readable twin of v91's dispatcher.
         let v91 = profile(PE_X64_VEX_EXTRACT_SWEEP_PROFILE);

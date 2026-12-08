@@ -9057,7 +9057,7 @@ impl<'a> BoundedObjectRead<'a> {
     }
 
     fn charge_with_limit(&self, bytes: u64, max_single_read: u64) -> Result<(), ()> {
-        const MAX_TOTAL_READS: u64 = 64 * 1024 * 1024;
+        const MAX_TOTAL_READS: u64 = 256 * 1024 * 1024;
         const MAX_OPERATIONS: u32 = 65_536;
         if bytes > max_single_read {
             return Err(());

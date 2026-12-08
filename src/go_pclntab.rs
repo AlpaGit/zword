@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Function entries from modern Go runtime tables.
 //!
 //! The Go linker writes one PC/record-offset pair per function, then a
@@ -8,7 +9,7 @@ use std::ops::Range;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MAX_TABLE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_TABLE_BYTES: usize = 128 * 1024 * 1024;
 const HEADER_PREFIX_BYTES: usize = 8;
 const ROW_BYTES: usize = 8;
 const MAX_NAME_BYTES: usize = 512;
@@ -601,6 +602,18 @@ mod tests {
                     .is_none()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_go120_pclntab_larger_than_16_mib() -> Result<()> {
+        let (mut bytes, _) = fixture(GoPclnLayout::Go120, 0, 8);
+        // Pad past the old 16 MiB cap (17 MiB) while keeping header offsets intact.
+        bytes.resize(17 * 1024 * 1024, 0);
+        let table = parse(&bytes, 0x1000..0x1030, 2)?;
+        assert_eq!(table.entries.len(), 2);
+        assert_eq!(table.entries[0].address, 0x1000);
+        assert_eq!(table.entries[1].address, 0x1010);
         Ok(())
     }
 }

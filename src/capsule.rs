@@ -3096,6 +3096,7 @@ mod run_and_private_bulk_tests {
             all_rows.push((ordinal, row));
             Ok(())
         })?;
+        all_rows.sort_by_key(|(ordinal, _)| *ordinal);
         assert_eq!(all_rows.len(), 160);
         for entry in fs::read_dir(&results_dir)? {
             fs::remove_file(entry?.path())?;

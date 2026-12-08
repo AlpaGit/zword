@@ -2999,7 +2999,7 @@ fn refine(
         tables.clear();
         graph = analyze(&tables, &noreturn)?;
     }
-    let tail = tail_jumps(image, &graph, isa);
+    let tail = tail_jumps(image, &graph, isa, profile);
     if !tail.is_empty() {
         noreturn.extend(tail);
         graph = analyze(&tables, &noreturn)?;
@@ -3121,8 +3121,18 @@ fn fragment_exits(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> 
 /// separated cold part of this function is entered that way. Whether the
 /// jump is a tail call, with the stack as at entry, is for the decompiler
 /// to show; it leaves the jump unrecovered otherwise.
-fn tail_jumps(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> Vec<(u64, String)> {
-    if isa != InstructionSet::X86 {
+fn tail_jumps(
+    image: &Image,
+    graph: &FunctionGraph,
+    isa: InstructionSet,
+    profile: AnalysisProfile,
+) -> Vec<(u64, String)> {
+    let enabled = match isa {
+        InstructionSet::X86 => true,
+        InstructionSet::Aarch64 => matches!(profile, AnalysisProfile::Current),
+        _ => false,
+    };
+    if !enabled {
         return Vec::new();
     }
     select_tail_jumps(
@@ -3188,9 +3198,15 @@ fn select_tail_jumps(
         if record.flow != "branch"
             || target == graph.entry
             || own.contains(&target)
-            || !(declared || thunk || (pe_leaf && padded_start(target)))
+            || !(declared
+                || thunk
+                || (isa == InstructionSet::X86 && pe_leaf && padded_start(target)))
             || offsets
-                .get_or_insert_with(|| x86_stack_offsets(graph))
+                .get_or_insert_with(|| match isa {
+                    InstructionSet::X86 => x86_stack_offsets(graph),
+                    InstructionSet::Aarch64 => aarch64_stack_offsets(graph),
+                    _ => BTreeMap::new(),
+                })
                 .get(&record.address)
                 != Some(&0)
             || direct_record_target(isa, record) != Some(target)
@@ -3354,6 +3370,191 @@ fn x86_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
                     state[SP] = before[SP].and_then(|sp| sp.checked_add(increment));
                 }
                 _ => {}
+            }
+        }
+        for successor in &graph.blocks[at].successors {
+            let Some(&next) = index.get(successor) else {
+                continue;
+            };
+            let merged = match entry_state[next] {
+                None => state,
+                Some(old) => {
+                    std::array::from_fn(|at| (old[at] == state[at]).then_some(old[at]).flatten())
+                }
+            };
+            if entry_state[next] != Some(merged) {
+                entry_state[next] = Some(merged);
+                queue.push_back(next);
+            }
+        }
+    }
+    offsets
+}
+
+/// The AArch64 stack pointer offset before each instruction of `graph` that
+/// every path reaches with one known value relative to entry `sp`.
+fn aarch64_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
+    type State = [Option<i64>; 32];
+    const SP: usize = 31;
+    let index: BTreeMap<u64, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(at, block)| (block.start, at))
+        .collect();
+    let Some(&first) = index.get(&graph.entry) else {
+        return BTreeMap::new();
+    };
+    let mut entry_state: Vec<Option<State>> = vec![None; graph.blocks.len()];
+    let mut start = [None; 32];
+    start[SP] = Some(0);
+    entry_state[first] = Some(start);
+    let mut offsets = BTreeMap::new();
+    let mut queue = VecDeque::from([first]);
+    let budget = graph
+        .blocks
+        .len()
+        .saturating_mul(MAX_STACK_REVISITS + 1)
+        .saturating_add(1);
+    let mut visits = 0usize;
+    while let Some(at) = queue.pop_front() {
+        visits += 1;
+        if visits > budget {
+            return BTreeMap::new();
+        }
+        let Some(mut state) = entry_state[at] else {
+            continue;
+        };
+        for record in &graph.blocks[at].instructions {
+            match state[SP] {
+                Some(offset) => offsets.insert(record.address, offset),
+                None => offsets.remove(&record.address),
+            };
+            let mut buffer = [0; 15];
+            let Some(bytes) = record_bytes(record, &mut buffer) else {
+                state = [None; 32];
+                continue;
+            };
+            let Ok(word_bytes): std::result::Result<[u8; 4], _> = bytes.try_into() else {
+                state = [None; 32];
+                continue;
+            };
+            let word = u32::from_le_bytes(word_bytes);
+            let before = state;
+            if matches!(record.flow.as_str(), "call" | "indirect_call") {
+                state = [None; 32];
+                state[SP] = before[SP];
+                for reg in 19..=29 {
+                    state[reg] = before[reg];
+                }
+                continue;
+            }
+            // Pure control transfers and hint instructions write no GPR or SP.
+            if matches!(
+                record.flow.as_str(),
+                "branch" | "conditional_branch" | "return" | "indirect_branch"
+            ) || (word & 0xffff_f000 == 0xd503_2000)
+            {
+                continue;
+            }
+            // ADD/SUB (immediate) 64-bit, S=0 (including `mov x29, sp` / `mov sp, x29`).
+            if word & 0xff80_0000 == 0x9100_0000 || word & 0xff80_0000 == 0xd100_0000 {
+                let rd = (word & 31) as usize;
+                let rn = ((word >> 5) & 31) as usize;
+                let imm12 = i64::from((word >> 10) & 0xfff);
+                let imm = if (word >> 22) & 1 != 0 {
+                    imm12 << 12
+                } else {
+                    imm12
+                };
+                state[rd] = if word & 0x4000_0000 != 0 {
+                    before[rn].and_then(|v| v.checked_sub(imm))
+                } else {
+                    before[rn].and_then(|v| v.checked_add(imm))
+                };
+                continue;
+            }
+            // MOV Xd, Xm (`orr Xd, XZR, Xm`).
+            if word & 0xffe0_ffe0 == 0xaa00_03e0 {
+                let rd = (word & 31) as usize;
+                let rm = ((word >> 16) & 31) as usize;
+                if rd < SP {
+                    state[rd] = if rm == SP { None } else { before[rm] };
+                }
+                continue;
+            }
+            // LDP/STP (integer V=0 and SIMD/FP V=1), all modes (non-temporal, post, signed, pre).
+            if word & 0x3a00_0000 == 0x2800_0000 {
+                let is_simd = word & (1 << 26) != 0;
+                let load = word & (1 << 22) != 0;
+                let mode = (word >> 23) & 3;
+                let rn = ((word >> 5) & 31) as usize;
+                let rt = (word & 31) as usize;
+                let rt2 = ((word >> 10) & 31) as usize;
+                if !is_simd && load {
+                    if rt < SP {
+                        state[rt] = None;
+                    }
+                    if rt2 < SP {
+                        state[rt2] = None;
+                    }
+                }
+                if mode == 1 || mode == 3 {
+                    let opc = word >> 30;
+                    let scale = if is_simd { 2 + opc } else { 2 + (opc >> 1) };
+                    if scale <= 4 {
+                        let imm7 = ((((word >> 15) & 0x7f) as i32) << 25) >> 25;
+                        let delta = i64::from(imm7) << scale;
+                        state[rn] = before[rn].and_then(|v| v.checked_add(delta));
+                    } else {
+                        state[rn] = None;
+                    }
+                }
+                continue;
+            }
+            // LDR/STR immediate pre-index / post-index (integer V=0 and SIMD V=1).
+            if word & 0x3b20_0400 == 0x3800_0400 {
+                let is_simd = word & (1 << 26) != 0;
+                let opc = (word >> 22) & 3;
+                let rn = ((word >> 5) & 31) as usize;
+                let rt = (word & 31) as usize;
+                if !is_simd && opc != 0 && rt < SP {
+                    state[rt] = None;
+                }
+                let imm9 = ((((word >> 12) & 0x1ff) as i32) << 23) >> 23;
+                state[rn] = before[rn].and_then(|v| v.checked_add(i64::from(imm9)));
+                continue;
+            }
+            // Unsigned-offset, unscaled, or register-offset stores (no writeback): no GPR written.
+            let is_non_wb_store = (word & 0x3bc0_0000 == 0x3900_0000)
+                || (word & 0x3be0_0c00 == 0x3800_0000)
+                || (word & 0x3be0_0c00 == 0x3820_0800);
+            if is_non_wb_store {
+                continue;
+            }
+            // SIMD vector instructions with bit 26 set (except AdvSIMD post-index writeback)
+            // do not write GPRs unless UMOV/SMOV/FMOV-to-GPR. Conservatively clear Rd < SP,
+            // and clear SP only for instructions architecturally capable of writing SP.
+            let rd = (word & 31) as usize;
+            if rd < SP {
+                state[rd] = None;
+            } else {
+                let writes_sp = matches!(word & 0x7fe0_0000, 0x0b20_0000 | 0x4b20_0000)
+                    || matches!(word & 0x7f80_0000, 0x1200_0000 | 0x3200_0000 | 0x5200_0000);
+                if writes_sp {
+                    state[SP] = None;
+                }
+            }
+            if word & 0x3f00_0000 == 0x0800_0000 {
+                let rt2 = ((word >> 10) & 31) as usize;
+                if rt2 < SP {
+                    state[rt2] = None;
+                }
+            }
+            if (word & 0xbfa0_0000 == 0x0c80_0000 || word & 0xbfa0_0000 == 0x0d80_0000)
+                && ((word >> 5) & 31) as usize == SP
+            {
+                state[SP] = None;
             }
         }
         for successor in &graph.blocks[at].successors {
@@ -5927,6 +6128,83 @@ mod tests {
         assert!(
             select_tail_jumps(&leaf, &BTreeMap::new(), false, read, InstructionSet::X86).is_empty()
         );
+    }
+
+    #[test]
+    fn aarch64_tail_jump_requires_restored_stack_and_cuts_declared_callee() {
+        // 0x1000: stp x29, x30, [sp, #-16]!  (0xa9bf7bfd)
+        // 0x1004: mov x29, sp                (0x910003fd)
+        // 0x1008: ldp x29, x30, [sp], #16    (0xa8c17bfd)
+        // 0x100c: b 0x1020                   (0x14000005)
+        // 0x1010: stp x29, x30, [sp, #-16]!  (0xa9bf7bfd) -- stack NOT restored before jump
+        // 0x1014: b 0x1020                   (0x14000003)
+        // 0x1018: nop; nop
+        // 0x1020: ret                        (0xd65f03c0)
+        let words: [u32; 9] = [
+            0xa9bf_7bfd,
+            0x9100_03fd,
+            0xa8c1_7bfd,
+            0x1400_0005,
+            0xa9bf_7bfd,
+            0x1400_0003,
+            0xd503_201f,
+            0xd503_201f,
+            0xd65f_03c0,
+        ];
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let code = TestCode(bytes);
+        let declared = BTreeMap::from([
+            (0x1000, Some(0x1010)),
+            (0x1010, Some(0x1020)),
+            (0x1020, Some(0x1024)),
+        ]);
+        let limits = Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        let restored = analyze_seeded(
+            &code,
+            0x1000,
+            &[],
+            limits,
+            InstructionSet::Aarch64,
+            &[],
+            &BTreeMap::new(),
+            None,
+            AnalysisProfile::Current,
+        )
+        .expect("analyzes restored AArch64 tail jump");
+        let found = select_tail_jumps(
+            &restored,
+            &declared,
+            false,
+            |_| None,
+            InstructionSet::Aarch64,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, 0x100c);
+        assert!(found[0].1.starts_with(TAIL_JUMP_WARNING_PREFIX));
+
+        let unpopped = analyze_seeded(
+            &code,
+            0x1010,
+            &[],
+            limits,
+            InstructionSet::Aarch64,
+            &[],
+            &BTreeMap::new(),
+            None,
+            AnalysisProfile::Current,
+        )
+        .expect("analyzes unpopped AArch64 jump");
+        let none = select_tail_jumps(
+            &unpopped,
+            &declared,
+            false,
+            |_| None,
+            InstructionSet::Aarch64,
+        );
+        assert!(none.is_empty());
     }
 
     #[test]

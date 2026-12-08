@@ -18,6 +18,7 @@
 //! assumptions, and has no default destination.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register};
 
@@ -56,7 +57,7 @@ pub(super) fn infer(
     if jump.code() != Code::Jmp_rm64 || jump.op0_kind() != OpKind::Register {
         return None;
     }
-    let extent = image.pe_x64_unwind_owner_extent(graph.entry)?;
+    let (extent, extent_source) = verified_function_extent(image, graph.entry)?;
     if !extent.contains(&jump.ip()) {
         return None;
     }
@@ -178,14 +179,48 @@ pub(super) fn infer(
             index_remap: None,
             selector_proof: None,
             entries,
-            assumptions: vec![
+            assumptions: vec![format!(
                 "no guard bounds the selector: rows are read while their destinations stay \
-                 inside the function extent the exception directory declares, up to another \
+                 inside the function extent {extent_source} declares, up to another \
                  table the function addresses"
-                    .to_owned(),
-            ],
+            )],
         },
     })
+}
+
+fn verified_function_extent(image: &Image, entry: u64) -> Option<(Range<u64>, &'static str)> {
+    const MAX_ELF_UNGUARDED_EXTENT: u64 = 256 * 1024;
+    if image.info.format == "pe" {
+        return image
+            .pe_x64_unwind_owner_extent(entry)
+            .map(|extent| (extent, "the exception directory"));
+    }
+    if image.info.format == "elf" && image.info.architecture == "x86_64" {
+        let extents = image.function_extents();
+        let explicit_end = *extents.get(&entry)?;
+        let segment_end = image
+            .info
+            .segments
+            .iter()
+            .filter(|seg| seg.executable)
+            .find_map(|seg| {
+                let end = seg.address.checked_add(seg.memory_size)?;
+                (entry >= seg.address && entry < end).then_some(end)
+            })?;
+        let end = explicit_end
+            .or_else(|| {
+                extents
+                    .range(entry.saturating_add(1)..)
+                    .next()
+                    .map(|(&next, _)| next)
+            })
+            .unwrap_or(segment_end)
+            .min(segment_end);
+        if end > entry && end - entry <= MAX_ELF_UNGUARDED_EXTENT {
+            return Some((entry..end, "the ELF function table"));
+        }
+    }
+    None
 }
 
 fn is_add(instruction: &Instruction, destination: Register) -> bool {
@@ -395,6 +430,182 @@ mod tests {
             let targets: Vec<u64> = table.entries.iter().map(|row| row.target_address).collect();
             assert_eq!(targets, [BASE + 0x101c, BASE + 0x1022]);
             assert_eq!(table.default_address, Some(BASE + 0x1016));
+            Ok(())
+        })();
+        std::fs::remove_file(&path)?;
+        result
+    }
+
+    #[test]
+    fn recovers_unguarded_signed_i32_table_in_elf_x64() -> anyhow::Result<()> {
+        const TEXT_VA: u64 = 0x40_1000;
+        const RODATA_VA: u64 = 0x40_2000;
+        const TABLE_VA: u64 = RODATA_VA;
+        // Function at 0x401000:
+        //   0x401000: lea rcx, [rip + 0xff9]  (0x401007 + 0xff9 = 0x402000)
+        //   0x401007: movsxd rdx, dword ptr [rcx + rax*4]
+        //   0x40100b: add rdx, rcx
+        //   0x40100e: jmp rdx
+        //   0x401010: mov eax, 1; ret
+        //   0x401016: mov eax, 2; ret
+        //   0x40101c: mov eax, 3; ret
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x48, 0x8d, 0x0d, 0xf9, 0x0f, 0x00, 0x00,
+            0x48, 0x63, 0x14, 0x81,
+            0x48, 0x01, 0xca,
+            0xff, 0xe2,
+            0xb8, 1, 0, 0, 0, 0xc3,
+            0xb8, 2, 0, 0, 0, 0xc3,
+            0xb8, 3, 0, 0, 0, 0xc3,
+        ];
+        let fn_len = code.len() as u64;
+        // Signed 32-bit offsets from TABLE_VA (0x402000) back into .text (0x401010..0x40101c)
+        // followed by a sentinel outside the function extent.
+        let mut rodata = Vec::new();
+        for target in [
+            TEXT_VA + 0x10,
+            TEXT_VA + 0x16,
+            TEXT_VA + 0x1c,
+            TEXT_VA + 0x200,
+        ] {
+            let disp = (target as i64 - TABLE_VA as i64) as i32;
+            rodata.extend_from_slice(&disp.to_le_bytes());
+        }
+        let strtab = b"\0switch_fn\0";
+        let mut symtab = vec![0u8; 48];
+        symtab[24..28].copy_from_slice(&1u32.to_le_bytes());
+        symtab[28] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+        symtab[30..32].copy_from_slice(&1u16.to_le_bytes());
+        symtab[32..40].copy_from_slice(&TEXT_VA.to_le_bytes());
+        symtab[40..48].copy_from_slice(&fn_len.to_le_bytes());
+        let shstrtab = b"\0.text\0.rodata\0.symtab\0.strtab\0.shstrtab\0";
+
+        let text_off = 0x1000usize;
+        let rodata_off = 0x2000usize;
+        let symtab_off = 0x2100usize;
+        let strtab_off = 0x2140usize;
+        let shstrtab_off = 0x2160usize;
+        let shdr_off = 0x2200usize;
+        let mut elf = vec![0u8; shdr_off + 6 * 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&TEXT_VA.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[40..48].copy_from_slice(&(shdr_off as u64).to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&6u16.to_le_bytes()); // e_shnum
+        elf[62..64].copy_from_slice(&5u16.to_le_bytes()); // e_shstrndx
+        // PT_LOAD .text (r-x)
+        let ph0 = &mut elf[64..120];
+        ph0[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ph0[4..8].copy_from_slice(&5u32.to_le_bytes());
+        ph0[8..16].copy_from_slice(&(text_off as u64).to_le_bytes());
+        ph0[16..24].copy_from_slice(&TEXT_VA.to_le_bytes());
+        ph0[24..32].copy_from_slice(&TEXT_VA.to_le_bytes());
+        ph0[32..40].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        ph0[40..48].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        ph0[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+        // PT_LOAD .rodata (r--)
+        let ph1 = &mut elf[120..176];
+        ph1[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ph1[4..8].copy_from_slice(&4u32.to_le_bytes());
+        ph1[8..16].copy_from_slice(&(rodata_off as u64).to_le_bytes());
+        ph1[16..24].copy_from_slice(&RODATA_VA.to_le_bytes());
+        ph1[24..32].copy_from_slice(&RODATA_VA.to_le_bytes());
+        ph1[32..40].copy_from_slice(&(rodata.len() as u64).to_le_bytes());
+        ph1[40..48].copy_from_slice(&(rodata.len() as u64).to_le_bytes());
+        ph1[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        elf[text_off..text_off + code.len()].copy_from_slice(&code);
+        elf[rodata_off..rodata_off + rodata.len()].copy_from_slice(&rodata);
+        elf[symtab_off..symtab_off + symtab.len()].copy_from_slice(&symtab);
+        elf[strtab_off..strtab_off + strtab.len()].copy_from_slice(strtab);
+        elf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+
+        let write_sh = |buf: &mut [u8],
+                        idx: usize,
+                        name: u32,
+                        ty: u32,
+                        flags: u64,
+                        va: u64,
+                        off: usize,
+                        sz: usize,
+                        link: u32,
+                        info: u32,
+                        ent: u64| {
+            let s = &mut buf[shdr_off + idx * 64..shdr_off + (idx + 1) * 64];
+            s[0..4].copy_from_slice(&name.to_le_bytes());
+            s[4..8].copy_from_slice(&ty.to_le_bytes());
+            s[8..16].copy_from_slice(&flags.to_le_bytes());
+            s[16..24].copy_from_slice(&va.to_le_bytes());
+            s[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+            s[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            s[40..44].copy_from_slice(&link.to_le_bytes());
+            s[44..48].copy_from_slice(&info.to_le_bytes());
+            s[48..56].copy_from_slice(&8u64.to_le_bytes());
+            s[56..64].copy_from_slice(&ent.to_le_bytes());
+        };
+        write_sh(&mut elf, 1, 1, 1, 6, TEXT_VA, text_off, code.len(), 0, 0, 0);
+        write_sh(
+            &mut elf,
+            2,
+            7,
+            1,
+            2,
+            RODATA_VA,
+            rodata_off,
+            rodata.len(),
+            0,
+            0,
+            0,
+        );
+        write_sh(&mut elf, 3, 15, 2, 0, 0, symtab_off, symtab.len(), 4, 1, 24);
+        write_sh(&mut elf, 4, 23, 3, 0, 0, strtab_off, strtab.len(), 0, 0, 0);
+        write_sh(
+            &mut elf,
+            5,
+            31,
+            3,
+            0,
+            0,
+            shstrtab_off,
+            shstrtab.len(),
+            0,
+            0,
+            0,
+        );
+
+        let path =
+            std::env::temp_dir().join(format!("zword-elf-unguarded-jt-{}", std::process::id()));
+        std::fs::write(&path, elf)?;
+        let result = (|| -> anyhow::Result<()> {
+            let image = Image::open(&path)?;
+            let graph = analyze_function(
+                &image,
+                TEXT_VA,
+                Limits {
+                    max_instructions: 256,
+                    max_blocks: 64,
+                },
+            )?;
+            let jump = graph
+                .blocks
+                .iter()
+                .filter_map(|block| block.instructions.last())
+                .find(|record| record.address == TEXT_VA + 0x0e)
+                .expect("the dispatch jump");
+            let table = jump.jump_table.as_ref().expect("recovered ELF table");
+            let targets: Vec<u64> = table.entries.iter().map(|row| row.target_address).collect();
+            assert_eq!(targets, [TEXT_VA + 0x10, TEXT_VA + 0x16, TEXT_VA + 0x1c]);
             Ok(())
         })();
         std::fs::remove_file(&path)?;

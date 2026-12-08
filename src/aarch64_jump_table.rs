@@ -6,7 +6,8 @@ use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::image::Image;
 use crate::jump_table::{Dispatch, JumpTableEntry, JumpTableEvidence};
 
-const MAX_ENTRIES: u32 = 128;
+const MAX_ENTRIES: u32 = 512;
+const MAX_BOUNDED_ABSOLUTE_ENTRIES: u32 = 128;
 const ABSOLUTE_ROW_BYTES: usize = 8;
 const NOP: u32 = 0xd503_201f;
 
@@ -250,7 +251,7 @@ fn bounded_absolute_suffix(
         _ => return None,
     };
     let count = 1u32.checked_shl(bits)?;
-    if count > MAX_ENTRIES {
+    if count > MAX_BOUNDED_ABSOLUTE_ENTRIES {
         return None;
     }
     let selector = register(bound)?;

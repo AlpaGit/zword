@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Recover Go runtime metadata from linked Windows PE32 and PE32+ images.
 
 use std::ops::Range;
@@ -19,7 +20,7 @@ use crate::{
 const BUILD_INFO_MAGIC: &[u8] = b"\xff Go buildinf:";
 const MAX_BUILD_INFO_PROBE: u64 = 64 * 1024;
 const MAX_MODULE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_TABLE_BYTES_READ: u64 = 32 * 1024 * 1024;
+const MAX_TABLE_BYTES_READ: u64 = 128 * 1024 * 1024;
 const MAX_MODULE_CANDIDATES: usize = 16;
 const MODULE_PREFIX_WORDS: usize = 24;
 const PC_HEADER_PREFIX_BYTES: usize = 8;

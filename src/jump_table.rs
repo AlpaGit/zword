@@ -188,6 +188,7 @@ pub(crate) fn infer_all(
         return Vec::new();
     }
     let prospero = allow_prospero && image.is_sectionless_prospero_elf();
+    let allow_unguarded = pe_profile == PeSwitchProfile::Bounds;
     let pe_profile = if image.info.format == "pe" {
         pe_profile
     } else {
@@ -229,7 +230,7 @@ pub(crate) fn infer_all(
             })
         })
         .collect();
-    if pe_profile == PeSwitchProfile::Bounds {
+    if allow_unguarded {
         // Run unguarded recovery only for indirect jumps that no guarded
         // switch already claimed, so a guarded table always keeps its proved
         // row count and default destination.
