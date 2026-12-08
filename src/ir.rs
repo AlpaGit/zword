@@ -591,6 +591,8 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     }
     if root.starts_with("xmm")
         || root.starts_with("ymmh")
+        || root.starts_with("zmm2_")
+        || root.starts_with("zmm3_")
         || root.starts_with("r5900_r")
         || aarch64_vector_index(root).is_some()
     {

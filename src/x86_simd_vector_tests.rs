@@ -268,3 +268,31 @@ fn decompiles_avx2_fma_and_256bit_store_without_conflicting_writes() {
     assert!(text.contains("_mm_fmadd_ps("), "{text}");
     assert!(text.contains("+ 0x10"), "{text}");
 }
+
+#[test]
+fn decompiles_avx512_evex_parse_string_sequence_without_opaque() {
+    // Exact AVX-512 sequence from simdjson icelake::stringparsing::parse_string:
+    // vmovdqu64 zmm0, [rax]
+    // vpbroadcastb zmm2, edi
+    // vmovdqu64 [rdx], zmm0
+    // vpcmpeqb k3, zmm0, zmm2  (vpcmpub k3, zmm0, zmm2, 0)
+    // kmovq rdi, k3
+    // vzeroupper; mov rax, rdi; ret
+    let insns: &[(&[u8], &str)] = &[
+        (&[0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x00], "next"),
+        (&[0x62, 0xf2, 0x7d, 0x48, 0x7a, 0xd7], "next"),
+        (&[0x62, 0xf1, 0xfe, 0x48, 0x7f, 0x02], "next"),
+        (&[0x62, 0xf3, 0x7d, 0x48, 0x3f, 0xda, 0x00], "next"),
+        (&[0xc4, 0xe1, 0xfb, 0x93, 0xfb], "next"),
+        (&[0xc5, 0xf8, 0x77], "next"),
+        (&[0x48, 0x89, 0xf8], "next"),
+        (&[0xc3], "return"),
+    ];
+    let graph = graph_from_insns("elf", insns);
+    let output = pipeline::run(&graph, &pipeline::Context::current());
+    let text = output.decompilation.text();
+    assert!(!text.contains("__opaque"), "{text}");
+    assert!(text.contains("_mm_set1_epi8("), "{text}");
+    assert!(text.contains("_mm_cmpeq_epi8("), "{text}");
+    assert!(text.contains("_mm_movemask_epi8("), "{text}");
+}

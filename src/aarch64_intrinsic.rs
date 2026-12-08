@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Exact A64 operations without a first-class IR value, from IR schema 47:
 //! CRC32, the FEAT_CSSC integer operations and Advanced SIMD lane operations
 //! (compares, table lookups, extracts, reductions, shifts, permutes,
@@ -332,10 +333,10 @@ impl Aarch64IntrinsicOp {
             | Self::CountOnes { bits }
             | Self::CountTrailingZeros { bits } => scalar(bits),
             Self::VectorCompare { bits, lane, .. }
-            | Self::Permute { bits, lane, .. }
-            | Self::ShiftByRegister { bits, lane, .. }
+            | Self::Permute { bits, lane, .. } => vector_shape(bits, lane) && lane < bits,
+            Self::ShiftByRegister { bits, lane, .. }
             | Self::Negate { bits, lane }
-            | Self::LaneAbsolute { bits, lane } => vector_shape(bits, lane) && lane < bits,
+            | Self::LaneAbsolute { bits, lane } => vector_shape(bits, lane) && lane <= bits,
             Self::TableLookup {
                 registers, bits, ..
             } => (1..=4).contains(&registers) && matches!(bits, 64 | 128),
@@ -1125,6 +1126,18 @@ mod tests {
         assert_eq!(
             ushl(&[0x8000_0000_0000_0010, 0xff_0000_0002]),
             0x4000_0000_0000_0040
+        );
+        // Scalar 64-bit AdvSIMD NEG Dd, Dn and USHL Dd, Dn, Dm (1d arrangement).
+        let neg_1d = op(Aarch64IntrinsicOp::Negate { bits: 64, lane: 64 });
+        assert_eq!(neg_1d(&[0x0000_0000_0000_0005]), 0xffff_ffff_ffff_fffb);
+        let ushl_1d = op(Aarch64IntrinsicOp::ShiftByRegister {
+            signed: false,
+            bits: 64,
+            lane: 64,
+        });
+        assert_eq!(
+            ushl_1d(&[0x8000_0000_0000_0000, 0xffff_ffff_ffff_fffc]),
+            0x0800_0000_0000_0000
         );
         // Malformed shapes evaluate to nothing.
         assert!(evaluate(Aarch64IntrinsicOp::Extract { bits: 64, byte: 8 }, &[0, 0]).is_none());

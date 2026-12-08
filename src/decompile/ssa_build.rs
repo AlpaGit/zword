@@ -2826,7 +2826,10 @@ pub(crate) fn x86_float_valid(
     } else {
         slice.low_bit == 0
             && slice.bits == 128
-            && (slice.root.starts_with("xmm") || slice.root.starts_with("ymmh"))
+            && (slice.root.starts_with("xmm")
+                || slice.root.starts_with("ymmh")
+                || slice.root.starts_with("zmm2_")
+                || slice.root.starts_with("zmm3_"))
     };
     widths && integer && register
 }
