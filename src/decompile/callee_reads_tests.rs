@@ -330,7 +330,7 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
     reads.use_owned_snapshot(handle.owned_snapshot().expect("a verified capture"));
     let convention = CallConvention::SysvAmd64;
     let key = (0x1000_u64, std::mem::discriminant(&convention));
-    let remembered = |reads: &StoredReads| reads.bodies.lock().unwrap().contains_key(&key);
+    let remembered = |reads: &StoredReads| reads.bodies.read().unwrap().contains_key(&key);
     // The reader's own handle opens while the capture reads well.
     assert!(reads.image().is_some());
     assert_eq!(handle.capture_failure(), None);
@@ -446,6 +446,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact_extended: true,
             arg0_killed: false,
             noreturn_or_trap: false,
+            has_return: true,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -456,6 +457,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact_extended: true,
             arg0_killed: false,
             noreturn_or_trap: false,
+            has_return: true,
         }),
         _ => None,
     });
@@ -480,6 +482,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact_extended: true,
             arg0_killed: false,
             noreturn_or_trap: false,
+            has_return: true,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -490,6 +493,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact_extended: false,
             arg0_killed: false,
             noreturn_or_trap: false,
+            has_return: true,
         }),
         _ => None,
     });
@@ -558,6 +562,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             exact_extended: true,
             arg0_killed: false,
             noreturn_or_trap: false,
+            has_return: true,
         }),
         _ => None,
     });
@@ -583,6 +588,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             exact_extended: true,
             arg0_killed: true,
             noreturn_or_trap: false,
+            has_return: true,
         }),
         _ => None,
     });
@@ -592,6 +598,43 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             reads: 0,
             exact: false,
             exact_extended: false,
+        })
+    );
+
+    // A nested throw wrapper that overwrites arg 0, has no normal return, and
+    // tail-calls or calls an inner noreturn/trap helper inherits noreturn_or_trap
+    // and resolves to an exact 0-argument signature under EXTENDED_ABI_ARITY.
+    let nested_noreturn = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x2000, 0b1110)],
+            },
+            exact: true,
+            exact_extended: true,
+            arg0_killed: true,
+            noreturn_or_trap: false,
+            has_return: false,
+        }),
+        0x2000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x9000, 0b1110)],
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: true,
+            noreturn_or_trap: true,
+            has_return: false,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        nested_noreturn,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: true,
         })
     );
 }

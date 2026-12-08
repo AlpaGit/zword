@@ -300,6 +300,13 @@ pub trait CalleeSource {
         None
     }
 
+    /// When `address` is an ELF PLT stub targeting a symbol uniquely defined
+    /// as an executable function in the same image (for example `-rdynamic` or
+    /// shared-library self-calls), return that local function's entry address.
+    fn local_plt_target(&self, _address: u64) -> Option<u64> {
+        None
+    }
+
     /// The signature the text of the function of the image at `address`
     /// gives itself when it is decompiled on its own under `profile`: the
     /// library types of its parameters and result, and whether it is

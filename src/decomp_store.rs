@@ -85,6 +85,9 @@ pub(crate) const fn semantic_profile_for_ir(ir_version: u32) -> ProfileId {
 const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_DECOMPILATION_PAGE_LINES: usize = 128;
 const MAX_CHUNK_BYTES: usize = 256 * 1024;
+/// Upper bound for a single oversized pseudocode line (stored in its own
+/// one-line chunk so large generated functions do not fail the whole sweep).
+const MAX_SINGLE_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 static PACK_MANIFESTS: semantic_pack::ManifestCache<Manifest> =
     semantic_pack::ManifestCache::new(MAX_MANIFEST_BYTES);
@@ -1071,21 +1074,23 @@ fn encode_decompilation<S: Serialize + ?Sized>(
         };
         for line in &decomp.lines {
             let line_len = if derive {
-                let mut counter = LimitedWriter::new(io::sink(), (MAX_CHUNK_BYTES - 2) as u64);
+                let mut counter =
+                    LimitedWriter::new(io::sink(), (MAX_SINGLE_LINE_BYTES - 2) as u64);
                 serde_json::to_writer(&mut counter, line)
                     .context("encoding pseudocode line within storage limit")?;
                 counter.bytes as usize
             } else {
                 line_bytes.clear();
                 serde_json::to_writer(
-                    LimitedWriter::new(&mut line_bytes, (MAX_CHUNK_BYTES - 2) as u64),
+                    LimitedWriter::new(&mut line_bytes, (MAX_SINGLE_LINE_BYTES - 2) as u64),
                     line,
                 )
                 .context("encoding pseudocode line within storage limit")?;
                 line_bytes.len()
             };
-            if encoded_len + line_len + 2 > MAX_CHUNK_BYTES
-                || line_count == MAX_DECOMPILATION_PAGE_LINES
+            if line_count > 0
+                && (encoded_len + line_len + 2 > MAX_CHUNK_BYTES
+                    || line_count == MAX_DECOMPILATION_PAGE_LINES)
             {
                 save(&mut pack, &mut encoded, offset, line_count)?;
                 offset += line_count;
@@ -1690,7 +1695,7 @@ pub fn read_decompilation_page_with_tokens(
                 break 'chunks;
             }
             let line_bytes = line.encoded_bytes()? + usize::from(!lines.is_empty());
-            if encoded_bytes + line_bytes > MAX_CHUNK_BYTES {
+            if !lines.is_empty() && encoded_bytes + line_bytes > MAX_CHUNK_BYTES {
                 break 'chunks;
             }
             encoded_bytes += line_bytes;
@@ -2132,10 +2137,15 @@ fn decode_manifest(
     let mut line_count = 0;
     for chunk in &manifest.chunks {
         validate_digest(&chunk.blob.sha256)?;
+        let max_bytes = if chunk.line_count == 1 {
+            MAX_SINGLE_LINE_BYTES as u64
+        } else {
+            MAX_CHUNK_BYTES as u64
+        };
         ensure!(
             chunk.offset == line_count
                 && (1..=MAX_DECOMPILATION_PAGE_LINES).contains(&chunk.line_count)
-                && (1..=MAX_CHUNK_BYTES as u64).contains(&chunk.blob.bytes),
+                && (1..=max_bytes).contains(&chunk.blob.bytes),
             "invalid pseudocode chunk index"
         );
         line_count += chunk.line_count;
@@ -2752,8 +2762,13 @@ fn save_chunk(
     line_count: usize,
 ) -> Result<()> {
     bytes.push(b']');
+    let max_bytes = if line_count == 1 {
+        MAX_SINGLE_LINE_BYTES
+    } else {
+        MAX_CHUNK_BYTES
+    };
     ensure!(
-        bytes.len() <= MAX_CHUNK_BYTES,
+        bytes.len() <= max_bytes,
         "serialized artifact exceeds storage limit"
     );
     pack.write_all(bytes)?;
@@ -2900,8 +2915,13 @@ fn save_compact_chunk(
         bytes += part.len() as u64;
         pack.write_owned_column(column, part)?;
     }
+    let max_bytes = if lines.len() == 1 {
+        MAX_SINGLE_LINE_BYTES as u64
+    } else {
+        MAX_CHUNK_BYTES as u64
+    };
     ensure!(
-        bytes <= MAX_CHUNK_BYTES as u64,
+        bytes <= max_bytes,
         "serialized artifact exceeds storage limit"
     );
     chunks.push(LineChunk {
@@ -3127,6 +3147,7 @@ mod callee_log {
 
     use anyhow::{Context, Result, bail, ensure};
 
+    use crate::decompile::callee_reads::CalleeArity;
     use crate::decompile::calls::{Callee, CalleeSource, ObjcArcRegister, Prototype, Start};
     use crate::decompile::library_types::BodySignature;
     use crate::decompile::return_uses::UnreadResult;
@@ -3209,6 +3230,11 @@ mod callee_log {
         /// by function entry, as JSON. Encoded after the callee signatures,
         /// which are then written even when empty, only when there is one.
         unread_results: BTreeMap<u64, String>,
+        /// `CalleeSource::callee_arity` answers (`PassSet::CALLEE_ARITY` and
+        /// `PassSet::EXTENDED_ABI_ARITY`), by callee address. Encoded after
+        /// unread results, which are then written even when empty, only when
+        /// there is one.
+        callee_arities: BTreeMap<u64, CalleeArity>,
     }
 
     impl Extension {
@@ -3223,6 +3249,7 @@ mod callee_log {
                 && self.resource_notes.is_empty()
                 && self.body_signatures.is_empty()
                 && self.unread_results.is_empty()
+                && self.callee_arities.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3245,7 +3272,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let later = !self.unread_results.is_empty();
+            let has_arities = !self.callee_arities.is_empty();
+            let later = !self.unread_results.is_empty() || has_arities;
             if !self.objc_arc_registers.is_empty()
                 || !self.guard_dispatch.is_empty()
                 || !self.resource_notes.is_empty()
@@ -3281,6 +3309,17 @@ mod callee_log {
             }
             if later {
                 push_names(out, &self.unread_results, entry);
+            }
+            if has_arities {
+                push_varint(out, self.callee_arities.len() as u64);
+                let mut previous = entry;
+                for (&address, &arity) in &self.callee_arities {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    let flags = u8::from(arity.exact) | (u8::from(arity.exact_extended) << 1);
+                    out.push(flags);
+                    push_varint(out, u64::from(arity.reads));
+                    previous = address;
+                }
             }
         }
 
@@ -3374,8 +3413,28 @@ mod callee_log {
                     Ok(json)
                 })?;
                 ensure!(
-                    !answers.is_empty(),
+                    !answers.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty unread result section"
+                );
+                answers
+            };
+            let callee_arities = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    let flags = input.byte()?;
+                    ensure!(flags <= 0b11, "callee answer has invalid arity flags");
+                    let reads =
+                        u32::try_from(input.varint()?).context("callee arity mask is too large")?;
+                    Ok(CalleeArity {
+                        reads,
+                        exact: flags & 1 != 0,
+                        exact_extended: flags & 2 != 0,
+                    })
+                })?;
+                ensure!(
+                    !answers.is_empty(),
+                    "callee answers have an empty callee arity section"
                 );
                 answers
             };
@@ -3390,6 +3449,7 @@ mod callee_log {
                 resource_notes,
                 body_signatures,
                 unread_results,
+                callee_arities,
             };
             ensure!(
                 !extension.is_empty(),
@@ -3792,6 +3852,10 @@ mod callee_log {
             self.argument_reads.get(&address).copied()
         }
 
+        fn callee_arity(&self, address: u64, _convention: CallConvention) -> Option<CalleeArity> {
+            self.extension.callee_arities.get(&address).copied()
+        }
+
         fn resource_note(&self, query: u64) -> Option<String> {
             self.extension.resource_notes.get(&query).cloned()
         }
@@ -4041,6 +4105,18 @@ mod callee_log {
             let answer = self.inner.argument_reads(address, convention);
             if let Some(mask) = answer {
                 self.log.borrow_mut().argument_reads.insert(address, mask);
+            }
+            answer
+        }
+
+        fn callee_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
+            let answer = self.inner.callee_arity(address, convention);
+            if let Some(arity) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .callee_arities
+                    .insert(address, arity);
             }
             answer
         }
@@ -5530,6 +5606,108 @@ mod tests {
         assert_eq!(second.lines.len(), 1);
         assert_eq!(second.next_offset, None);
         assert_eq!(second.lines[0].text, result.lines[1].text);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_single_pseudocode_line_saves_and_pages_in_isolation() -> Result<()> {
+        let root = TestStore::new()?;
+        let (ir, ssa, mut result) = semantic_fixture();
+        result.lines.truncate(3);
+        result.lines[0].text = "short prefix".to_owned();
+        result.lines[1].text = "y".repeat(MAX_CHUNK_BYTES + 32_768);
+        result.lines[2].text = "short suffix".to_owned();
+        let saved = save_decompilation(&root.0, BINARY_ID, GRAPH_ID, &ir, &ssa, &result)?;
+        let p0 = read_decompilation_page(&root.0, BINARY_ID, ENTRY, &saved.artifact_id, 0, 10)?;
+        assert_eq!(p0.lines.len(), 1);
+        assert_eq!(p0.lines[0].text, "short prefix");
+        assert_eq!(p0.next_offset, Some(1));
+        let p1 = read_decompilation_page(&root.0, BINARY_ID, ENTRY, &saved.artifact_id, 1, 10)?;
+        assert_eq!(p1.lines.len(), 1);
+        assert_eq!(p1.lines[0].text.len(), MAX_CHUNK_BYTES + 32_768);
+        assert_eq!(p1.next_offset, Some(2));
+        let p2 = read_decompilation_page(&root.0, BINARY_ID, ENTRY, &saved.artifact_id, 2, 10)?;
+        assert_eq!(p2.lines.len(), 1);
+        assert_eq!(p2.lines[0].text, "short suffix");
+        assert_eq!(p2.next_offset, None);
+        Ok(())
+    }
+
+    #[test]
+    fn callee_log_records_and_replays_callee_arity() -> Result<()> {
+        use crate::decompile::callee_reads::CalleeArity;
+        use crate::decompile::calls::CalleeSource;
+        use crate::ir::CallConvention;
+
+        struct AritySource;
+        impl CalleeSource for AritySource {
+            fn callee_arity(
+                &self,
+                address: u64,
+                _convention: CallConvention,
+            ) -> Option<CalleeArity> {
+                match address {
+                    0x2000 => Some(CalleeArity {
+                        reads: 0,
+                        exact: false,
+                        exact_extended: true,
+                    }),
+                    0x3000 => Some(CalleeArity {
+                        reads: 0b11,
+                        exact: true,
+                        exact_extended: true,
+                    }),
+                    _ => None,
+                }
+            }
+        }
+
+        let recording = Recording::new(&AritySource);
+        assert_eq!(
+            recording.callee_arity(0x2000, CallConvention::SysvAmd64),
+            Some(CalleeArity {
+                reads: 0,
+                exact: false,
+                exact_extended: true,
+            })
+        );
+        assert_eq!(
+            recording.callee_arity(0x3000, CallConvention::SysvAmd64),
+            Some(CalleeArity {
+                reads: 0b11,
+                exact: true,
+                exact_extended: true,
+            })
+        );
+        assert_eq!(
+            recording.callee_arity(0x4000, CallConvention::SysvAmd64),
+            None
+        );
+
+        let log = recording.into_log();
+        let encoded = log.encode(ENTRY)?;
+        let decoded = CalleeLog::decode(&encoded, ENTRY)?;
+        assert_eq!(decoded, log);
+        assert_eq!(
+            decoded.callee_arity(0x2000, CallConvention::SysvAmd64),
+            Some(CalleeArity {
+                reads: 0,
+                exact: false,
+                exact_extended: true,
+            })
+        );
+        assert_eq!(
+            decoded.callee_arity(0x3000, CallConvention::SysvAmd64),
+            Some(CalleeArity {
+                reads: 0b11,
+                exact: true,
+                exact_extended: true,
+            })
+        );
+        assert_eq!(
+            decoded.callee_arity(0x4000, CallConvention::SysvAmd64),
+            None
+        );
         Ok(())
     }
 

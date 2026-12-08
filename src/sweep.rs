@@ -9100,7 +9100,11 @@ mod tests {
         assert_eq!(before.0, after.0);
         assert_ne!(before.1, after.1);
         assert!(before.2.contains("sub_1007()"), "{}", before.2);
-        assert!(after.2.contains("sub_1007(?)"), "{}", after.2);
+        // Under the current profile (`CALLEE_ARITY`), closed 0-argument
+        // callees are proved exact through `Recording::callee_arity` and no
+        // longer fall back to `sub_1007(?)`.
+        assert!(after.2.contains("sub_1007()"), "{}", after.2);
+        assert!(!after.2.contains("sub_1007(?)"), "{}", after.2);
         assert_eq!(read(&archived.sweep_id)?, before);
         assert_eq!(fixture.prepare().sweep_id, current.sweep_id);
         Ok(())

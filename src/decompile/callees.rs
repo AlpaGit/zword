@@ -495,6 +495,9 @@ pub struct CalleeNames {
     /// What the image holds at an address, for the names layer
     /// (`CalleeSource::address_name`).
     address_book: super::names::AddressBook,
+    /// ELF PLT stub address to uniquely defined local executable function
+    /// address in the same image (for `-rdynamic` and shared-library self-calls).
+    local_plt_targets: crate::fast_hash::FastHashMap<u64, u64>,
 }
 
 /// Rows of the image's runtime function tables read for
@@ -1537,6 +1540,10 @@ impl CalleeSource for CalleeNames {
         convention: crate::ir::CallConvention,
     ) -> Option<super::callee_reads::CalleeArity> {
         self.reads.as_ref()?.callee_arity(address, convention, self)
+    }
+
+    fn local_plt_target(&self, address: u64) -> Option<u64> {
+        self.local_plt_targets.get(&address).copied()
     }
 
     fn body_signature(
@@ -3514,11 +3521,18 @@ impl Builder {
             library: library.map(String::into_boxed_str),
             source,
         };
-        let functions = self
+        let functions: HashMap<u64, Entry> = self
             .candidates
             .into_iter()
             .map(|(address, source, raw, library)| (address, entry(raw, library, source)))
             .collect();
+        let local_plt_targets = if image.info.format == "elf" {
+            collect_elf_local_plt_targets(&functions, |address| {
+                image.is_executable_address(address)
+            })
+        } else {
+            crate::fast_hash::FastHashMap::default()
+        };
         let slots = self
             .slots
             .into_iter()
@@ -3568,6 +3582,7 @@ impl Builder {
             resource_index: OnceLock::new(),
             runtime_starts: Vec::new(),
             address_book: super::names::AddressBook::default(),
+            local_plt_targets,
         }
     }
 }
@@ -3785,4 +3800,57 @@ fn auth_stub_keeps_archived_name_and_rejects_conflicting_slot_binding() {
         authenticated_stub_contract("_objc_release", slot, &named),
         Some(("_objc_release".to_owned(), None))
     );
+}
+
+fn collect_elf_local_plt_targets(
+    functions: &HashMap<u64, Entry>,
+    is_executable: impl Fn(u64) -> bool,
+) -> crate::fast_hash::FastHashMap<u64, u64> {
+    let mut defined_by_name: crate::fast_hash::FastHashMap<&str, Option<u64>> =
+        crate::fast_hash::FastHashMap::default();
+    for (&address, entry) in functions {
+        if entry.source == NameSource::Symbol && is_executable(address) {
+            defined_by_name
+                .entry(entry.raw.as_ref())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(address));
+        }
+    }
+    let mut targets = crate::fast_hash::FastHashMap::default();
+    for (&address, entry) in functions {
+        if entry.source == NameSource::ImportStub
+            && entry.library.is_none()
+            && let Some(Some(target)) = defined_by_name.get(entry.raw.as_ref())
+            && *target != address
+        {
+            targets.insert(address, *target);
+        }
+    }
+    targets
+}
+
+#[cfg(test)]
+#[test]
+fn elf_local_plt_targets_map_unique_local_symbols_and_skip_ambiguous_or_external() {
+    let entry = |name: &str, source: NameSource| Entry {
+        name: name.to_owned().into_boxed_str(),
+        raw: name.to_owned().into_boxed_str(),
+        library: None,
+        source,
+    };
+    let functions = HashMap::from([
+        (0x1010, entry("helper_zero", NameSource::ImportStub)),
+        (0x4000, entry("helper_zero", NameSource::Symbol)),
+        (0x1020, entry("external_only", NameSource::ImportStub)),
+        (0x1030, entry("dup_sym", NameSource::ImportStub)),
+        (0x5000, entry("dup_sym", NameSource::Symbol)),
+        (0x5100, entry("dup_sym", NameSource::Symbol)),
+        (0x1040, entry("data_sym", NameSource::ImportStub)),
+        (0x9000, entry("data_sym", NameSource::Symbol)),
+    ]);
+    let targets = collect_elf_local_plt_targets(&functions, |addr| addr < 0x8000);
+    assert_eq!(targets.get(&0x1010), Some(&0x4000));
+    assert_eq!(targets.get(&0x1020), None);
+    assert_eq!(targets.get(&0x1030), None);
+    assert_eq!(targets.get(&0x1040), None);
 }

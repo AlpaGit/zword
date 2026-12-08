@@ -27,7 +27,7 @@ use crate::fast_hash::FastHashMap;
 use std::fmt;
 use std::mem::Discriminant;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::analysis::{AnalysisStatus, Limits};
 use crate::image::{Image, OwnedSnapshot};
@@ -102,6 +102,8 @@ pub struct BodyArity {
     /// True when every closed exit of the body is a `NoReturn` or trap/breakpoint
     /// exit with no normal `Return` path.
     pub noreturn_or_trap: bool,
+    /// True when the body contains at least one normal `Terminator::Return`.
+    pub has_return: bool,
 }
 
 impl BodyReads {
@@ -807,6 +809,7 @@ fn body_arity_with(
         exact_extended,
         arg0_killed,
         noreturn_or_trap,
+        has_return,
     }
 }
 
@@ -870,6 +873,7 @@ fn prototype_integer_arity(
         exact_extended: true,
         arg0_killed: count == 0,
         noreturn_or_trap: false,
+        has_return: true,
     })
 }
 
@@ -889,10 +893,11 @@ pub fn resolve_arity(
         entry: u64,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<BodyArity>,
-    ) -> Option<(CalleeArity, u32)> {
+    ) -> Option<(CalleeArity, u32, bool)> {
         let info = body(entry)?;
         let mut mask = info.reads.direct;
         let mut exact = info.exact;
+        let mut noreturn_or_trap = info.noreturn_or_trap;
         let mut uncertain = if info.exact_extended {
             0
         } else if info.arg0_killed {
@@ -912,7 +917,7 @@ pub fn resolve_arity(
                 }
             }
             let exact_extended = info.exact_extended
-                && (uncertain == 0 || (info.noreturn_or_trap && mask == 0 && uncertain & 1 == 0));
+                && (uncertain == 0 || (noreturn_or_trap && mask == 0 && uncertain & 1 == 0));
             return Some((
                 CalleeArity {
                     reads: mask,
@@ -920,37 +925,48 @@ pub fn resolve_arity(
                     exact_extended,
                 },
                 uncertain,
+                noreturn_or_trap,
             ));
         }
         chain.push(entry);
         for &(destination, handed) in &info.reads.forwarded {
             let needed = handed & !mask;
-            if needed == 0 {
+            let check_noreturn = !info.has_return && !noreturn_or_trap;
+            if needed == 0 && !check_noreturn {
                 continue;
             }
             if chain.contains(&destination) {
-                exact = false;
-                uncertain |= needed;
+                if needed != 0 {
+                    exact = false;
+                    uncertain |= needed;
+                }
                 continue;
             }
             match visit(destination, chain, body) {
-                Some((child, child_uncertain)) => {
-                    mask |= handed & child.reads;
-                    if !child.exact && (handed & !mask) != 0 {
-                        exact = false;
+                Some((child, child_uncertain, child_noreturn)) => {
+                    if !info.has_return && child_noreturn {
+                        noreturn_or_trap = true;
                     }
-                    uncertain |= handed & child_uncertain & !mask;
+                    if needed != 0 {
+                        mask |= handed & child.reads;
+                        if !child.exact && (handed & !mask) != 0 {
+                            exact = false;
+                        }
+                        uncertain |= handed & child_uncertain & !mask;
+                    }
                 }
                 None => {
-                    exact = false;
-                    uncertain |= needed;
+                    if needed != 0 {
+                        exact = false;
+                        uncertain |= needed;
+                    }
                 }
             }
         }
         chain.pop();
         uncertain &= !mask;
         let exact_extended = info.exact_extended
-            && (uncertain == 0 || (info.noreturn_or_trap && mask == 0 && uncertain & 1 == 0));
+            && (uncertain == 0 || (noreturn_or_trap && mask == 0 && uncertain & 1 == 0));
         Some((
             CalleeArity {
                 reads: mask,
@@ -958,9 +974,10 @@ pub fn resolve_arity(
                 exact_extended,
             },
             uncertain,
+            noreturn_or_trap,
         ))
     }
-    visit(entry, &mut Vec::new(), &mut limited).map(|(arity, _)| arity)
+    visit(entry, &mut Vec::new(), &mut limited).map(|(arity, _, _)| arity)
 }
 
 type BodyArityMap = FastHashMap<(u64, Discriminant<CallConvention>), Option<BodyArity>>;
@@ -972,16 +989,16 @@ pub struct StoredReads {
     binary_id: String,
     snapshot: Option<OwnedSnapshot>,
     image: OnceLock<Option<Box<Image>>>,
-    bodies: Mutex<FastHashMap<(u64, Discriminant<CallConvention>), Option<BodyReads>>>,
+    bodies: RwLock<FastHashMap<(u64, Discriminant<CallConvention>), Option<BodyReads>>>,
     /// Per-body arity facts (the callee-arity layer), by entry and convention.
-    arities: Mutex<BodyArityMap>,
+    arities: RwLock<BodyArityMap>,
     /// Callee signatures (the callee-types layer), by entry and profile.
-    signatures: Mutex<FastHashMap<(u64, ProfileId), Option<Arc<BodySignature>>>>,
+    signatures: RwLock<FastHashMap<(u64, ProfileId), Option<Arc<BodySignature>>>>,
     /// The image's caller index (the return-types layer), built on first
     /// use; `Some(None)` when the image has none.
     callers: Mutex<Option<Option<Arc<CallerIndex>>>>,
     /// Unread-result answers (the return-types layer), by entry.
-    unread: Mutex<FastHashMap<u64, Option<Arc<UnreadResult>>>>,
+    unread: RwLock<FastHashMap<u64, Option<Arc<UnreadResult>>>>,
 }
 
 impl fmt::Debug for StoredReads {
@@ -999,11 +1016,11 @@ impl StoredReads {
             binary_id,
             snapshot: None,
             image: OnceLock::new(),
-            bodies: Mutex::new(FastHashMap::default()),
-            arities: Mutex::new(FastHashMap::default()),
-            signatures: Mutex::new(FastHashMap::default()),
+            bodies: RwLock::new(FastHashMap::default()),
+            arities: RwLock::new(FastHashMap::default()),
+            signatures: RwLock::new(FastHashMap::default()),
             callers: Mutex::new(None),
-            unread: Mutex::new(FastHashMap::default()),
+            unread: RwLock::new(FastHashMap::default()),
         }
     }
 
@@ -1030,7 +1047,7 @@ impl StoredReads {
         let key = (entry, std::mem::discriminant(&convention));
         if let Some(known) = self
             .bodies
-            .lock()
+            .read()
             .unwrap_or_else(|error| error.into_inner())
             .get(&key)
         {
@@ -1046,7 +1063,7 @@ impl StoredReads {
         }
         let mut bodies = self
             .bodies
-            .lock()
+            .write()
             .unwrap_or_else(|error| error.into_inner());
         if bodies.len() < MAX_CACHED {
             bodies.insert(key, found.clone());
@@ -1066,7 +1083,7 @@ impl StoredReads {
         let key = (entry, profile.id);
         if let Some(known) = self
             .signatures
-            .lock()
+            .read()
             .unwrap_or_else(|error| error.into_inner())
             .get(&key)
         {
@@ -1084,7 +1101,7 @@ impl StoredReads {
         }
         let mut signatures = self
             .signatures
-            .lock()
+            .write()
             .unwrap_or_else(|error| error.into_inner());
         if signatures.len() < MAX_CACHED {
             signatures.insert(key, found.clone());
@@ -1098,7 +1115,7 @@ impl StoredReads {
     pub fn unread_result(&self, entry: u64) -> Option<Arc<UnreadResult>> {
         if let Some(known) = self
             .unread
-            .lock()
+            .read()
             .unwrap_or_else(|error| error.into_inner())
             .get(&entry)
         {
@@ -1108,7 +1125,7 @@ impl StoredReads {
         let found = index.unread_result(entry).map(Arc::new);
         let mut unread = self
             .unread
-            .lock()
+            .write()
             .unwrap_or_else(|error| error.into_inner());
         if unread.len() < MAX_CACHED {
             unread.insert(entry, found.clone());
@@ -1146,7 +1163,7 @@ impl StoredReads {
         let key = (entry, std::mem::discriminant(&convention));
         if let Some(known) = self
             .arities
-            .lock()
+            .read()
             .unwrap_or_else(|error| error.into_inner())
             .get(&key)
         {
@@ -1159,7 +1176,7 @@ impl StoredReads {
         }
         let mut arities = self
             .arities
-            .lock()
+            .write()
             .unwrap_or_else(|error| error.into_inner());
         if arities.len() < MAX_CACHED {
             arities.insert(key, found.clone());
@@ -1174,8 +1191,9 @@ impl StoredReads {
         callees: &dyn CalleeSource,
     ) -> Option<CalleeArity> {
         resolve_arity(entry, |address| {
-            prototype_integer_arity(callees, address, convention)
-                .or_else(|| self.arity_body(address, convention))
+            let resolved = callees.local_plt_target(address).unwrap_or(address);
+            prototype_integer_arity(callees, resolved, convention)
+                .or_else(|| self.arity_body(resolved, convention))
         })
     }
 }
