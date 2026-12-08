@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Simplification of HIR: copy and constant propagation, algebraic folds,
 //! value numbering, branch-condition recovery and dead-code elimination.
 //!
@@ -23,8 +24,10 @@
 //! changing the operand; if nothing else cites its instruction, the
 //! instruction is recorded as eliminated with the reason.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::OnceLock;
+
+use crate::fast_hash::{FastHashMap as HashMap, FastHashSet as HashSet};
 
 use crate::ir::{BinaryOp, FlagRule};
 use crate::ssa::Variable;
@@ -366,14 +369,14 @@ impl<'a> Cx<'a> {
             dom_leave,
             user_offsets,
             users,
-            extra_users: HashMap::new(),
+            extra_users: HashMap::default(),
             queue: VecDeque::new(),
             queued: vec![false; count],
             rewrites: vec![0; count],
-            table: HashMap::new(),
+            table: HashMap::default(),
             spilled: Vec::new(),
-            arg_lists: HashMap::new(),
-            constants: HashMap::new(),
+            arg_lists: HashMap::default(),
+            constants: HashMap::default(),
             by_kind: rule_buckets(options.conditions, options.aarch64_signed_add),
             current: 0,
             consumed: Vec::new(),
@@ -1160,7 +1163,7 @@ impl<'a> Cx<'a> {
 
     fn collapse_group(&mut self, members: &[ValueId]) {
         let mut outside = None;
-        let group: std::collections::HashSet<ValueId> = members.iter().copied().collect();
+        let group: HashSet<ValueId> = members.iter().copied().collect();
         for &member in members {
             let Some(inputs) = self.phi_inputs(member) else {
                 return;

@@ -86,6 +86,7 @@ pub mod dyld_symbols;
 pub mod dyld_view;
 mod dyld_warm;
 pub mod elf_rel;
+pub mod fast_hash;
 pub mod fileset_view;
 pub mod function_index;
 mod go_moduledata;

@@ -41,7 +41,9 @@
 //! from the accesses of one function; it says nothing about the bytes no
 //! access reads, and two functions' structures are never merged.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+
+use crate::fast_hash::{FastHashMap as HashMap, FastHashSet as HashSet};
 
 use super::{
     Decl, GlobalStructArray, Inferred, MIN_GLOBAL, Owner, Pass, Place, Step, Stepped,
@@ -729,7 +731,7 @@ impl Pass<'_> {
     ) -> Vec<(Owner, Decl)> {
         let function = self.function;
         let dead_homes = self.dead_home_stores(sp);
-        let mut node_of: HashMap<ValueId, usize> = HashMap::new();
+        let mut node_of: HashMap<ValueId, usize> = HashMap::default();
         for (index, (_, values)) in nodes.iter().enumerate() {
             for &value in values {
                 node_of.insert(value, index);
@@ -754,8 +756,8 @@ impl Pass<'_> {
         }
         // Groups in the order of their first node.
         let mut roots: Vec<usize> = Vec::new();
-        let mut groups: HashMap<usize, Evidence> = HashMap::new();
-        let mut group_refined: HashMap<usize, bool> = HashMap::new();
+        let mut groups: HashMap<usize, Evidence> = HashMap::default();
+        let mut group_refined: HashMap<usize, bool> = HashMap::default();
         for (index, ev) in evidence.into_iter().enumerate() {
             let root = find(&mut parent, index);
             if !roots.contains(&root) {
@@ -854,7 +856,7 @@ impl Pass<'_> {
             candidate_of.get(&find(parent, node)).copied()
         };
         // The candidate and offset of every field address.
-        let mut field_of: HashMap<ValueId, (usize, i64)> = HashMap::new();
+        let mut field_of: HashMap<ValueId, (usize, i64)> = HashMap::default();
         for (index, candidate) in candidates.iter().enumerate() {
             for access in &candidate.evidence.accesses {
                 field_of.insert(access.address, (index, access.offset));
@@ -864,7 +866,7 @@ impl Pass<'_> {
         // point to one: each pointer field may save a candidate the casts
         // of its loads and stores.
         let mut alive = vec![true; candidates.len()];
-        let mut pointees: HashMap<(usize, i64), usize> = HashMap::new();
+        let mut pointees: HashMap<(usize, i64), usize> = HashMap::default();
         for _ in 0..MAX_ROUNDS {
             pointees.clear();
             for (index, candidate) in candidates.iter().enumerate() {
@@ -1016,7 +1018,7 @@ impl Pass<'_> {
             }
         }
         let mut typed: Vec<(Owner, Decl)> = Vec::new();
-        let mut field_ptr_nodes: HashMap<usize, u16> = HashMap::new();
+        let mut field_ptr_nodes: HashMap<usize, u16> = HashMap::default();
         for (index, candidate) in candidates.iter().enumerate() {
             if number[index].is_some() {
                 for fa in &candidate.evidence.field_addrs {
@@ -1672,7 +1674,7 @@ impl Pass<'_> {
                 slot.push(id);
             }
         }
-        let empty_nodes: HashMap<ValueId, usize> = HashMap::new();
+        let empty_nodes: HashMap<ValueId, usize> = HashMap::default();
         for _ in 0..2 {
             let mut changed = false;
             let mut candidates: Vec<(usize, usize, u64)> = Vec::new();
@@ -1689,8 +1691,8 @@ impl Pass<'_> {
             }
             let cand_set: HashSet<(usize, u64)> =
                 candidates.iter().map(|&(s, _, o)| (s, o)).collect();
-            let mut loads_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::new();
-            let mut stores_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::new();
+            let mut loads_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::default();
+            let mut stores_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::default();
             for (ix, value) in function.values.iter().enumerate() {
                 let id = ix as ValueId;
                 match value.op {
@@ -1731,7 +1733,7 @@ impl Pass<'_> {
                 let mut whole_costs = 0usize;
                 let mut refused = false;
                 let mut promoted_vars: Vec<VarIx> = Vec::new();
-                let mut checked_vars: HashSet<VarIx> = HashSet::new();
+                let mut checked_vars: HashSet<VarIx> = HashSet::default();
                 let mut roots: Vec<(ValueId, Option<VarIx>)> = Vec::new();
                 for &load_id in field_loads {
                     match self.tree.var(load_id) {
@@ -1994,7 +1996,7 @@ impl Pass<'_> {
             return;
         }
         let cand_set: HashSet<(usize, u64)> = candidates.iter().map(|&(s, _, o)| (s, o)).collect();
-        let mut accesses_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::new();
+        let mut accesses_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::default();
         for (ix, value) in function.values.iter().enumerate() {
             let id = ix as ValueId;
             let (addr, bits) = match value.op {

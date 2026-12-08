@@ -20,6 +20,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::fast_hash::FastHashMap;
+
 use crate::analysis::AnalysisStatus;
 use crate::ir::{
     Aarch64Condition, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode, Aarch64VectorFloatOp,
@@ -418,7 +420,7 @@ impl Cfg {
         if ir.blocks.len() > MAX_BLOCKS {
             return Err(budget.limit().into());
         }
-        let mut starts = HashMap::with_capacity(ir.blocks.len());
+        let mut starts = FastHashMap::with_capacity_and_hasher(ir.blocks.len(), Default::default());
         let mut segments = Vec::new();
         let mut instructions = 0usize;
         let mut effects = 0usize;
@@ -3878,7 +3880,7 @@ struct Builder<'a> {
     // Renaming state.
     function: Function,
     block_phis: Vec<Vec<(VarId, ValueId)>>,
-    phi_inputs: HashMap<ValueId, Vec<(BlockId, Reach)>>,
+    phi_inputs: FastHashMap<ValueId, Vec<(BlockId, Reach)>>,
     stacks: Vec<Vec<Reach>>,
     live_in_values: Vec<Option<ValueId>>,
     symbols: HashMap<String, Symbol>,
@@ -3893,7 +3895,7 @@ struct Builder<'a> {
     body: Vec<ValueId>,
     pending: Vec<(VarId, Reach)>,
     /// Unknown values created so far, by cause and variable.
-    unknown_values: HashMap<(InsnIx, VarId), ValueId>,
+    unknown_values: FastHashMap<(InsnIx, VarId), ValueId>,
     /// Staged stores of the current instruction: address and value.
     deferred: Vec<(ValueId, ValueId)>,
     pushed: Vec<VarId>,
@@ -3952,7 +3954,7 @@ impl<'a> Builder<'a> {
                 fragment_exits: Vec::new(),
             },
             block_phis: vec![Vec::new(); blocks],
-            phi_inputs: HashMap::new(),
+            phi_inputs: FastHashMap::default(),
             stacks: Vec::new(),
             live_in_values: Vec::new(),
             symbols: HashMap::new(),
@@ -3965,7 +3967,7 @@ impl<'a> Builder<'a> {
             origin: EMPTY_ORIGIN,
             body: Vec::new(),
             pending: Vec::new(),
-            unknown_values: HashMap::new(),
+            unknown_values: FastHashMap::default(),
             deferred: Vec::new(),
             pushed: Vec::new(),
             last_call: None,
@@ -5100,7 +5102,7 @@ impl<'a> Builder<'a> {
 
     /// Whether a phi input is an unknown: uncreated, created, or a phi
     /// already found to merge only unknowns.
-    fn input_is_unknown(&self, reach: Reach, merged: &HashMap<ValueId, bool>) -> bool {
+    fn input_is_unknown(&self, reach: Reach, merged: &FastHashMap<ValueId, bool>) -> bool {
         match reach {
             Reach::Lazy { .. } | Reach::Dropped(_) => true,
             Reach::Value(id) => match &self.function.values[id as usize].op {
@@ -5123,7 +5125,7 @@ impl<'a> Builder<'a> {
             .collect();
         // Greatest fixed point: assume every phi merges only unknowns and
         // withdraw the assumption wherever another value flows in.
-        let mut merged: HashMap<ValueId, bool> = phis.iter().map(|&phi| (phi, true)).collect();
+        let mut merged: FastHashMap<ValueId, bool> = phis.iter().map(|&phi| (phi, true)).collect();
         loop {
             let mut changed = false;
             for &phi in &phis {
@@ -5313,7 +5315,7 @@ impl<'a> Builder<'a> {
         }
         if let Some(bindings) = &mut self.bindings {
             // What a binding to a removed unknown turns into.
-            let mut removed: HashMap<ValueId, Reach> = HashMap::new();
+            let mut removed: FastHashMap<ValueId, Reach> = FastHashMap::default();
             for (id, value) in self.function.values.iter().enumerate() {
                 let Op::Unknown { var, cause } = value.op else {
                     continue;

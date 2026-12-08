@@ -2252,45 +2252,58 @@ fn annotate_callee_preserves(
 
     // Only registers named by the caller can be read after a call. Flags
     // are implicit; they count even when no instruction spells their names.
-    let words = || {
-        instructions().flat_map(|record| {
-            record
-                .text
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|word| !word.is_empty())
-        })
-    };
+    // Scan ASCII identifier words directly on raw instruction bytes and track
+    // seen registers in bitmasks to avoid per-function String/BTreeSet churn.
     let (arm, x86) = match image.info.architecture.as_str() {
-        "aarch64" => (
-            words()
-                .filter_map(aarch64_callee_register)
-                .fold(0_u32, |named, register| named | (1 << register)),
-            BTreeSet::new(),
-        ),
-        "x86_64" => {
-            let candidates: Vec<_> = [
-                "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12",
-                "r13", "r14", "r15",
-            ]
-            .into_iter()
-            .map(|root| (root, crate::callee_effects::text_names(root)))
-            .collect();
-            let named = words()
-                .filter_map(|word| {
-                    candidates
-                        .iter()
-                        .find(|(_, names)| names.iter().any(|name| name == word))
-                        .map(|(root, _)| *root)
+        "aarch64" => {
+            const ALL_AARCH64: u32 = (1_u32 << 29) - 1;
+            let mut named = 0_u32;
+            'scan_arm: for record in instructions() {
+                if for_each_ascii_word(record.text.as_bytes(), |word| {
+                    if let Some(register) = aarch64_callee_register_bytes(word) {
+                        named |= 1_u32 << register;
+                        if named == ALL_AARCH64 {
+                            return std::ops::ControlFlow::Break(());
+                        }
+                    }
+                    std::ops::ControlFlow::Continue(())
                 })
-                .collect();
-            (0, named)
+                .is_break()
+                {
+                    break 'scan_arm;
+                }
+            }
+            (named, 0_u16)
+        }
+        "x86_64" => {
+            const ALL_X86: u16 = (1_u16 << 15) - 1;
+            let mut named = 0_u16;
+            'scan_x86: for record in instructions() {
+                if for_each_ascii_word(record.text.as_bytes(), |word| {
+                    if let Some(bit) = x86_callee_register_bit(word) {
+                        named |= 1_u16 << bit;
+                        if named == ALL_X86 {
+                            return std::ops::ControlFlow::Break(());
+                        }
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })
+                .is_break()
+                {
+                    break 'scan_x86;
+                }
+            }
+            (0_u32, named)
         }
         _ => return,
     };
     let named = |root: &str| {
         matches!(root, "flags" | "nzcv")
-            || x86.contains(root)
-            || (root.starts_with('x')
+            || (x86 != 0
+                && x86_callee_register_bit(root.as_bytes())
+                    .is_some_and(|bit| x86 & (1_u16 << bit) != 0))
+            || (arm != 0
+                && root.starts_with('x')
                 && aarch64_callee_register(root).is_some_and(|register| arm & (1 << register) != 0))
     };
     let mut kept = BTreeMap::new();
@@ -2353,14 +2366,65 @@ fn annotate_callee_preserves(
     }
 }
 
+/// Visit every maximal contiguous ASCII alphanumeric slice in `bytes`.
+/// Because non-ASCII UTF-8 bytes all have bit 7 set, splitting on
+/// `!b.is_ascii_alphanumeric()` yields the exact same slices as splitting the
+/// UTF-8 `&str` on `!c.is_ascii_alphanumeric()`.
+fn for_each_ascii_word(
+    bytes: &[u8],
+    mut visit: impl FnMut(&[u8]) -> std::ops::ControlFlow<()>,
+) -> std::ops::ControlFlow<()> {
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && !bytes[index].is_ascii_alphanumeric() {
+            index += 1;
+        }
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_alphanumeric() {
+            index += 1;
+        }
+        if start < index && visit(&bytes[start..index]).is_break() {
+            return std::ops::ControlFlow::Break(());
+        }
+    }
+    std::ops::ControlFlow::Continue(())
+}
+
 /// The caller's exact lowercase register spellings, with no leading zero.
 fn aarch64_callee_register(word: &str) -> Option<u32> {
-    match word.as_bytes() {
+    aarch64_callee_register_bytes(word.as_bytes())
+}
+
+fn aarch64_callee_register_bytes(word: &[u8]) -> Option<u32> {
+    match word {
         [b'x' | b'w', ones @ b'0'..=b'9'] => Some(u32::from(ones - b'0')),
         [b'x' | b'w', tens @ b'1'..=b'2', ones @ b'0'..=b'9'] => {
             let register = 10 * u32::from(tens - b'0') + u32::from(ones - b'0');
             (register < 29).then_some(register)
         }
+        _ => None,
+    }
+}
+
+/// Match the exact x86_64 register spellings returned by
+/// `callee_effects::text_names` for the 15 general-purpose roots.
+fn x86_callee_register_bit(word: &[u8]) -> Option<u8> {
+    match word {
+        b"rax" | b"raxd" | b"raxw" | b"raxb" => Some(0),
+        b"rbx" | b"rbxd" | b"rbxw" | b"rbxb" => Some(1),
+        b"rcx" | b"ecx" | b"cx" | b"cl" | b"ch" => Some(2),
+        b"rdx" | b"edx" | b"dx" | b"dl" | b"dh" => Some(3),
+        b"rsi" | b"esi" | b"si" | b"sil" => Some(4),
+        b"rdi" | b"edi" | b"di" | b"dil" => Some(5),
+        b"rbp" | b"rbpd" | b"rbpw" | b"rbpb" => Some(6),
+        b"r8" | b"r8d" | b"r8w" | b"r8b" => Some(7),
+        b"r9" | b"r9d" | b"r9w" | b"r9b" => Some(8),
+        b"r10" | b"r10d" | b"r10w" | b"r10b" => Some(9),
+        b"r11" | b"r11d" | b"r11w" | b"r11b" => Some(10),
+        b"r12" | b"r12d" | b"r12w" | b"r12b" => Some(11),
+        b"r13" | b"r13d" | b"r13w" | b"r13b" => Some(12),
+        b"r14" | b"r14d" | b"r14w" | b"r14b" => Some(13),
+        b"r15" | b"r15d" | b"r15w" | b"r15b" => Some(14),
         _ => None,
     }
 }
@@ -4279,37 +4343,108 @@ fn analyze_seeded(
     )
 }
 
-/// The ordered index answers overlap queries and controls artifact order.
-/// Keeping only slot numbers in it avoids shifting whole instruction records
-/// during tree insertions. Decoding appends records until the final Thumb
-/// pruning pass, which clears dead slots without changing surviving indexes.
-#[derive(Default)]
+/// Fast hash index over decoded instruction slots with an O(1) ascending
+/// fast path for linear functions. Keeping only slot numbers in the map avoids
+/// moving instruction records during insertions, and bounded delta probing in
+/// `covering_instruction` replaces `BTreeMap::range` on every decoded address.
 struct DecodedInstructions {
-    slots: BTreeMap<u64, usize>,
+    slots: crate::fast_hash::FastHashMap<u64, usize>,
     records: Vec<Option<InstructionRecord>>,
+    max_size: u64,
+    highest_byte: Option<u64>,
+    ascending: bool,
+    last_address: Option<u64>,
+}
+
+impl Default for DecodedInstructions {
+    fn default() -> Self {
+        Self {
+            slots: crate::fast_hash::FastHashMap::default(),
+            records: Vec::new(),
+            max_size: 0,
+            highest_byte: None,
+            ascending: true,
+            last_address: None,
+        }
+    }
+}
+
+enum SortedDecoded {
+    Ascending(std::vec::IntoIter<Option<InstructionRecord>>),
+    Ordered {
+        order: std::vec::IntoIter<(u64, usize)>,
+        records: Vec<Option<InstructionRecord>>,
+    },
+}
+
+impl Iterator for SortedDecoded {
+    type Item = (u64, InstructionRecord);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Ascending(iter) => iter.find_map(|slot| slot.map(|rec| (rec.address, rec))),
+            Self::Ordered { order, records } => order.next().map(|(address, slot)| {
+                (
+                    address,
+                    records[slot].take().expect("live instruction slot"),
+                )
+            }),
+        }
+    }
 }
 
 impl DecodedInstructions {
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn contains_key(&self, address: &u64) -> bool {
+        self.highest_byte.is_some_and(|hi| *address <= hi) && self.slots.contains_key(address)
+    }
+
     fn insert(&mut self, record: InstructionRecord) {
-        match self.slots.entry(record.address) {
-            std::collections::btree_map::Entry::Occupied(entry) => {
+        let address = record.address;
+        let size = u64::from(record.size);
+        if size > self.max_size {
+            self.max_size = size;
+        }
+        let last_byte = address.saturating_add(size.saturating_sub(1));
+        self.highest_byte = Some(self.highest_byte.map_or(last_byte, |hi| hi.max(last_byte)));
+        match self.slots.entry(address) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
                 self.records[*entry.get()] = Some(record);
             }
-            std::collections::btree_map::Entry::Vacant(entry) => {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if self.ascending {
+                    if self.last_address.is_some_and(|prev| address <= prev) {
+                        self.ascending = false;
+                    }
+                    self.last_address = Some(address);
+                }
                 entry.insert(self.records.len());
                 self.records.push(Some(record));
             }
         }
     }
 
-    fn into_sorted(self) -> impl Iterator<Item = (u64, InstructionRecord)> {
-        let Self { slots, mut records } = self;
-        slots.into_iter().map(move |(address, slot)| {
-            (
-                address,
-                records[slot].take().expect("live instruction slot"),
-            )
-        })
+    fn into_sorted(self) -> SortedDecoded {
+        let Self {
+            slots,
+            records,
+            ascending,
+            ..
+        } = self;
+        if ascending {
+            return SortedDecoded::Ascending(records.into_iter());
+        }
+        // Only out-of-order functions allocate a small `(address, slot)` table
+        // to restore deterministic ascending address order.
+        let mut order: Vec<(u64, usize)> = slots.into_iter().collect();
+        order.sort_unstable_by_key(|&(address, _)| address);
+        SortedDecoded::Ordered {
+            order: order.into_iter(),
+            records,
+        }
     }
 
     fn get(&self, address: &u64) -> Option<&InstructionRecord> {
@@ -4406,7 +4541,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
     let mut saw_thumb_it = false;
 
     'work: while let Some(start) = queue.pop_front() {
-        if decoded.slots.contains_key(&start) || source.already_decoded(start) {
+        if decoded.contains_key(&start) || source.already_decoded(start) {
             continue;
         }
         if let Some(owner) = covering_instruction(&decoded, start) {
@@ -4440,7 +4575,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
             if source.already_decoded(cursor) {
                 break;
             }
-            if decoded.slots.contains_key(&cursor) {
+            if decoded.contains_key(&cursor) {
                 if let Some(slot) = thumb_it.slot_at(cursor) {
                     mark_thumb_it_conflict(&mut decoded, &mut calls, cursor, slot, &mut warnings);
                     partial = true;
@@ -4455,7 +4590,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                 );
                 break;
             }
-            if decoded.slots.len() >= limits.max_instructions {
+            if decoded.len() >= limits.max_instructions {
                 partial = true;
                 push_warning(
                     &mut warnings,
@@ -4556,7 +4691,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                     break;
                 }
                 if current <= highest_decoded_byte {
-                    if decoded.slots.contains_key(&current) {
+                    if decoded.contains_key(&current) {
                         if let Some(slot) = thumb_it.slot_at(current) {
                             mark_thumb_it_conflict(
                                 &mut decoded,
@@ -4582,7 +4717,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                         break;
                     }
                 }
-                if decoded.slots.len() >= limits.max_instructions {
+                if decoded.len() >= limits.max_instructions {
                     partial = true;
                     push_warning(
                         &mut warnings,
@@ -4601,10 +4736,9 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                 }
                 if current < highest_decoded_byte
                     && length > 1
-                    && let Some((&owner, _)) = decoded
-                        .slots
-                        .range(current.saturating_add(1)..current.saturating_add(length as u64))
-                        .next()
+                    && let Some(owner) = (1..length as u64)
+                        .map(|delta| current.saturating_add(delta))
+                        .find(|&addr| decoded.slots.contains_key(&addr))
                 {
                     if let Some(slot) = thumb_it.slot_at(current) {
                         mark_thumb_it_conflict(
@@ -5003,8 +5137,15 @@ fn remove_illegal_it_entries(
     if slots.is_empty() {
         return false;
     }
+    // Sort slots by address so Thumb IT conflict warnings stay deterministic.
+    let mut ordered_slots: Vec<(u64, usize)> = decoded
+        .slots
+        .iter()
+        .map(|(&addr, &slot)| (addr, slot))
+        .collect();
+    ordered_slots.sort_unstable_by_key(|&(addr, _)| addr);
     let mut changed = false;
-    for &slot in decoded.slots.values() {
+    for (_, slot) in ordered_slots {
         let instruction = decoded.records[slot]
             .as_mut()
             .expect("live instruction slot");
@@ -5175,12 +5316,16 @@ fn finalize(
 }
 
 fn covering_instruction(decoded: &DecodedInstructions, address: u64) -> Option<u64> {
-    if let Some((&start, &slot)) = decoded.slots.range(..=address).next_back() {
-        let instruction = decoded.records[slot]
-            .as_ref()
-            .expect("live instruction slot");
-        if start != address && address < start.saturating_add(instruction.size as u64) {
-            return Some(start);
+    if decoded.highest_byte.is_none_or(|hi| address > hi) {
+        return None;
+    }
+    for delta in 0..decoded.max_size {
+        let Some(start) = address.checked_sub(delta) else {
+            break;
+        };
+        if let Some(instruction) = decoded.get(&start) {
+            return (delta != 0 && address < start.saturating_add(u64::from(instruction.size)))
+                .then_some(start);
         }
     }
     None
@@ -5287,6 +5432,83 @@ mod tests {
                 .map(|register| register as u32);
             assert_eq!(aarch64_callee_register(&word), prior, "{word:?}");
         }
+    }
+
+    #[test]
+    fn x86_callee_registers_match_the_existing_aliases() {
+        let roots = [
+            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12",
+            "r13", "r14", "r15",
+        ];
+        let aliases: Vec<_> = roots
+            .iter()
+            .map(|root| crate::callee_effects::text_names(root))
+            .collect();
+        let mut words: Vec<String> = [
+            "", "eax", "ax", "al", "ah", "ebx", "bx", "bl", "bh", "ebp", "bp", "bpl", "rsp", "esp",
+            "sp", "spl", "rip", "flags", "r0", "r7", "r16", "r8l", "r15q", "RAX", "ECX", "rcx1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for names in &aliases {
+            words.extend(names.iter().cloned());
+        }
+        for word in words {
+            let prior = aliases
+                .iter()
+                .position(|names| names.contains(&word))
+                .map(|bit| bit as u8);
+            assert_eq!(x86_callee_register_bit(word.as_bytes()), prior, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn decoded_instructions_track_order_overwrites_and_interior_overlap() {
+        let mk = |address: u64, size: u32| InstructionRecord {
+            address,
+            size,
+            bytes: String::new(),
+            text: String::new(),
+            flow: "fallthrough".to_owned(),
+            successors: Vec::new(),
+            thumb_it: None,
+            jump_table: None,
+            go_call: None,
+            pe_import: None,
+            xbe_kernel_import: None,
+        };
+
+        let mut linear = DecodedInstructions::default();
+        linear.insert(mk(0x1000, 4));
+        linear.insert(mk(0x1004, 3));
+        linear.insert(mk(0x1004, 5));
+        assert!(linear.ascending);
+        assert!(linear.contains_key(&0x1000));
+        assert!(!linear.contains_key(&0x1009));
+        assert_eq!(covering_instruction(&linear, 0x1000), None);
+        assert_eq!(covering_instruction(&linear, 0x1002), Some(0x1000));
+        assert_eq!(covering_instruction(&linear, 0x1004), None);
+        assert_eq!(covering_instruction(&linear, 0x1008), Some(0x1004));
+        assert_eq!(covering_instruction(&linear, 0x1009), None);
+        let linear_addrs: Vec<(u64, u32)> = linear
+            .into_sorted()
+            .map(|(addr, rec)| (addr, rec.size))
+            .collect();
+        assert_eq!(linear_addrs, vec![(0x1000, 4), (0x1004, 5)]);
+
+        let mut scrambled = DecodedInstructions::default();
+        scrambled.insert(mk(0x2008, 4));
+        scrambled.insert(mk(0x2000, 6));
+        scrambled.insert(mk(0x2006, 2));
+        assert!(!scrambled.ascending);
+        assert_eq!(covering_instruction(&scrambled, 0x2005), Some(0x2000));
+        assert_eq!(covering_instruction(&scrambled, 0x2006), None);
+        assert_eq!(covering_instruction(&scrambled, 0x2007), Some(0x2006));
+        assert_eq!(covering_instruction(&scrambled, 0x200b), Some(0x2008));
+        assert_eq!(covering_instruction(&scrambled, 0x200c), None);
+        let scrambled_addrs: Vec<u64> = scrambled.into_sorted().map(|(addr, _)| addr).collect();
+        assert_eq!(scrambled_addrs, vec![0x2000, 0x2006, 0x2008]);
     }
 
     struct TestCode(Vec<u8>);

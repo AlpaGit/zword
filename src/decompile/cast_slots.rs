@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The typing half of the cast-types layer for named frame slots and
 //! globals (`PassSet::CAST_TYPES`): a 64-bit slot that only ever holds one
 //! inferred pointer type is declared with it, so its stores and loads need
@@ -41,7 +42,7 @@ impl Pass<'_> {
             _ => None,
         };
         let null = |id: ValueId| self.constant(id) == Some(0);
-        let mut slots: HashMap<usize, SlotUse> = HashMap::new();
+        let mut slots: HashMap<usize, SlotUse> = HashMap::default();
         for (index, value) in function.values.iter().enumerate() {
             let id = index as ValueId;
             let (address, stored) = match value.op {

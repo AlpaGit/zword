@@ -43,7 +43,9 @@
 //! metadata lists each with its evidence (`inferred_from_use`). A variable
 //! that a library type already types keeps its type.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+
+use crate::fast_hash::{FastHashMap as HashMap, FastHashSet as HashSet};
 
 use super::calls::CallTable;
 use super::emit::{self, Node, Tree, VarIx};
@@ -202,7 +204,7 @@ pub struct Inferred {
     /// widths, by address value and width, with the slot (`local_28_32`).
     pub split_at: HashMap<(ValueId, u16), usize>,
     /// Address values of slots passed to a call (`&local_20`).
-    pub taken: std::collections::HashSet<ValueId>,
+    pub taken: HashSet<ValueId>,
     /// Whether naming the frame rests on the assumption that a callee
     /// given a frame address touches only the object there.
     pub escapes_assumed: bool,
@@ -237,7 +239,7 @@ pub struct Inferred {
     /// The array-types layer: loads of a typed pointer's value from a
     /// named global only ever so loaded, which is declared that pointer
     /// (`extern uint16_t *g_6b094;`) and printed by its name.
-    pub named_pointers: std::collections::HashSet<ValueId>,
+    pub named_pointers: HashSet<ValueId>,
     /// The array-types layer: arrays at fixed addresses no symbol names,
     /// each with the width of its elements (`extern uint64_t g_78bda0[];`).
     pub global_arrays: Vec<(u64, u16)>,
@@ -461,8 +463,8 @@ pub fn infer(
     let mut pass = Pass {
         function,
         tree,
-        users: HashMap::new(),
-        printed: HashMap::new(),
+        users: HashMap::default(),
+        printed: HashMap::default(),
         exact,
         arrays,
         casts,
@@ -868,7 +870,7 @@ impl Pass<'_> {
     /// takes it as a number.
     fn boolean(&self, var: VarIx, values: &[ValueId]) -> bool {
         let mut steps = 0;
-        let mut memo = HashMap::new();
+        let mut memo = HashMap::default();
         for &member in values {
             let value = self.function.value(member);
             let defined = match &value.op {
@@ -1296,7 +1298,7 @@ impl Pass<'_> {
     /// `*(uintN_t **)` they would need otherwise. A global any store
     /// writes, or loaded as pointers of two widths, is left as it is.
     fn pointer_globals(&self, inferred: &mut Inferred) {
-        let mut loads: HashMap<usize, (Option<u16>, Vec<ValueId>)> = HashMap::new();
+        let mut loads: HashMap<usize, (Option<u16>, Vec<ValueId>)> = HashMap::default();
         for (index, value) in self.function.values.iter().enumerate() {
             let id = index as ValueId;
             let (address, load) = match value.op {
@@ -1566,7 +1568,7 @@ impl Pass<'_> {
     ) -> Vec<(Owner, u16)> {
         let _ = calls;
         let function = self.function;
-        let mut node_of: HashMap<ValueId, usize> = HashMap::new();
+        let mut node_of: HashMap<ValueId, usize> = HashMap::default();
         for (index, (_, values)) in nodes.iter().enumerate() {
             for &value in values {
                 node_of.insert(value, index);
@@ -1821,7 +1823,7 @@ impl Pass<'_> {
                 parent[x.max(y)] = x.min(y);
             }
         }
-        let mut groups: HashMap<usize, Evidence> = HashMap::new();
+        let mut groups: HashMap<usize, Evidence> = HashMap::default();
         for (index, ev) in evidence.iter().enumerate() {
             let root = find(&mut parent, index);
             let group = groups.entry(root).or_default();
@@ -1849,7 +1851,7 @@ impl Pass<'_> {
             candidate_fields.sort_unstable();
             candidate_fields.dedup();
             let candidate_set: HashSet<(usize, u64)> = candidate_fields.iter().copied().collect();
-            let mut accesses_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::new();
+            let mut accesses_by_field: HashMap<(usize, u64), Vec<ValueId>> = HashMap::default();
             for (ix, value) in function.values.iter().enumerate() {
                 let id = ix as ValueId;
                 let (addr, bits) = match value.op {
@@ -1922,7 +1924,7 @@ impl Pass<'_> {
                 }
             }
         }
-        let mut group_links: HashMap<usize, Vec<Stepped>> = HashMap::new();
+        let mut group_links: HashMap<usize, Vec<Stepped>> = HashMap::default();
         for &(a, _, stepped) in &links {
             let root = find(&mut parent, a);
             group_links.entry(root).or_default().push(stepped);
@@ -1977,7 +1979,7 @@ impl Pass<'_> {
                 }
                 best.map(|(_, width)| width)
             };
-        let mut width_of: HashMap<usize, u16> = HashMap::new();
+        let mut width_of: HashMap<usize, u16> = HashMap::default();
         for (&root, group) in &groups {
             let link_steps = group_links.get(&root).map_or(&[][..], Vec::as_slice);
             if let Some(width) = best_width(group, link_steps, 0, 0) {
@@ -2243,12 +2245,12 @@ impl Pass<'_> {
         // Frame accesses with their access ValueId (for stack struct recovery).
         let mut frame_records: Vec<(i64, u16, ValueId, ValueId)> = Vec::new();
         // Frame offsets loaded at 128 bits (for read-and-written uint128_t locals).
-        let mut loaded_128: HashSet<i64> = HashSet::new();
+        let mut loaded_128: HashSet<i64> = HashSet::default();
         let mut taken: Vec<(i64, u16, ValueId)> = Vec::new();
         // Frame addresses passed to calls: the offset and the value.
         let mut escapes: Vec<(i64, ValueId)> = Vec::new();
         let mut frame_ok = sp.is_some() && frame.is_some();
-        let mut seen: HashMap<ValueId, ()> = HashMap::new();
+        let mut seen: HashMap<ValueId, ()> = HashMap::default();
         for block in &function.blocks {
             for &id in block.phis.iter().chain(&block.body) {
                 let value = function.value(id);
