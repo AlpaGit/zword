@@ -330,7 +330,7 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
     reads.use_owned_snapshot(handle.owned_snapshot().expect("a verified capture"));
     let convention = CallConvention::SysvAmd64;
     let key = (0x1000_u64, std::mem::discriminant(&convention));
-    let remembered = |reads: &StoredReads| reads.bodies.read().unwrap().contains_key(&key);
+    let remembered = |reads: &StoredReads| reads.bodies.contains_key(key.0, &key);
     // The reader's own handle opens while the capture reads well.
     assert!(reads.image().is_some());
     assert_eq!(handle.capture_failure(), None);
@@ -631,6 +631,132 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
     });
     assert_eq!(
         nested_noreturn,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: true,
+        })
+    );
+}
+
+#[test]
+fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
+    // 1. A budget-truncated function (`exact_extended = false`, `has_return = false`)
+    //    that calls a cold panic helper must NOT become `noreturn_or_trap` and must
+    //    NOT fan out into its forwarded callees just to check noreturn.
+    let mut visited = Vec::new();
+    let truncated = resolve_arity(0x1000, |addr| {
+        visited.push(addr);
+        match addr {
+            0x1000 => Some(BodyArity {
+                reads: BodyReads {
+                    direct: 0,
+                    forwarded: vec![(0x2000, 0)],
+                },
+                exact: false,
+                exact_extended: false,
+                arg0_killed: true,
+                noreturn_or_trap: false,
+                has_return: false,
+            }),
+            0x2000 => Some(BodyArity {
+                reads: BodyReads::default(),
+                exact: false,
+                exact_extended: true,
+                arg0_killed: true,
+                noreturn_or_trap: true,
+                has_return: false,
+            }),
+            _ => None,
+        }
+    });
+    assert_eq!(
+        truncated,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: false,
+        })
+    );
+    assert_eq!(
+        visited,
+        vec![0x1000],
+        "truncated function must not fan out to check noreturn"
+    );
+
+    // 2. A complete function with a cold panic branch AND a returning tail-jump
+    //    must NOT become `noreturn_or_trap` (universal ALL semantics, never ANY).
+    let mixed_exits = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x2000, 0b1110), (0x3000, 0b1110)],
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: true,
+            noreturn_or_trap: false,
+            has_return: false,
+        }),
+        0x2000 => Some(BodyArity {
+            reads: BodyReads::default(),
+            exact: false,
+            exact_extended: true,
+            arg0_killed: true,
+            noreturn_or_trap: true,
+            has_return: false,
+        }),
+        0x3000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x9000, 0b1110)],
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: false,
+            noreturn_or_trap: false,
+            has_return: true,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        mixed_exits,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: false,
+        })
+    );
+
+    // 3. A complete function whose ONLY two exits are BOTH proved noreturn_or_trap
+    //    still propagates noreturn_or_trap and resolves to exact_extended = true.
+    let all_noreturn = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x2000, 0b1110), (0x3000, 0b1110)],
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: true,
+            noreturn_or_trap: false,
+            has_return: false,
+        }),
+        0x2000 | 0x3000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x9000, 0b1110)],
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: true,
+            noreturn_or_trap: true,
+            has_return: false,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        all_noreturn,
         Some(CalleeArity {
             reads: 0,
             exact: false,

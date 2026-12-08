@@ -3229,13 +3229,24 @@ mod callee_log {
     // Logs that actually answer the new query use version 5. Historical
     // logs retain version 4 and their exact byte representation.
     const DARWIN_STACK_CHECK_VERSION: u8 = 5;
+    // Logs that record `CalleeSource::callee_arity` answers use version 6
+    // (or 7 when paired with Darwin stack-check answers), so older builds
+    // report `other_version` / stale instead of failing on trailing bytes.
+    const CALLEE_ARITY_VERSION: u8 = 6;
+    const DARWIN_STACK_CHECK_ARITY_VERSION: u8 = 7;
 
     /// Whether `bytes` is a callee log of another version than this
     /// build's.
     pub(crate) fn other_version(bytes: &[u8]) -> bool {
-        bytes
-            .first()
-            .is_some_and(|&version| !matches!(version, VERSION | DARWIN_STACK_CHECK_VERSION))
+        bytes.first().is_some_and(|&version| {
+            !matches!(
+                version,
+                VERSION
+                    | DARWIN_STACK_CHECK_VERSION
+                    | CALLEE_ARITY_VERSION
+                    | DARWIN_STACK_CHECK_ARITY_VERSION
+            )
+        })
     }
     /// The longest name or library one entry may hold.
     const MAX_STRING_BYTES: u64 = 64 * 1024;
@@ -3696,10 +3707,19 @@ mod callee_log {
 
     impl CalleeLog {
         pub(crate) fn encode(&self, entry: u64) -> Result<Vec<u8>> {
+            let has_arities = !self.extension.callee_arities.is_empty();
             let mut out = if self.darwin_stack_checks.is_empty() {
-                vec![VERSION]
+                vec![if has_arities {
+                    CALLEE_ARITY_VERSION
+                } else {
+                    VERSION
+                }]
             } else {
-                let mut answers = vec![DARWIN_STACK_CHECK_VERSION];
+                let mut answers = vec![if has_arities {
+                    DARWIN_STACK_CHECK_ARITY_VERSION
+                } else {
+                    DARWIN_STACK_CHECK_VERSION
+                }];
                 push_varint(&mut answers, self.darwin_stack_checks.len() as u64);
                 let mut previous = entry;
                 for &slot in self.darwin_stack_checks.keys() {
@@ -3756,9 +3776,10 @@ mod callee_log {
 
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
             let mut input = Reader(bytes);
-            let darwin_stack_checks = match input.byte()? {
-                VERSION => BTreeMap::new(),
-                DARWIN_STACK_CHECK_VERSION => {
+            let version = input.byte()?;
+            let darwin_stack_checks = match version {
+                VERSION | CALLEE_ARITY_VERSION => BTreeMap::new(),
+                DARWIN_STACK_CHECK_VERSION | DARWIN_STACK_CHECK_ARITY_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
                     slots
@@ -4425,6 +4446,71 @@ mod callee_log_tests {
             recording.into_log().encode(0)?,
             vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn callee_arity_answers_use_dedicated_versions_and_keep_legacy_v4_intact() -> Result<()> {
+        use crate::decompile::callee_reads::CalleeArity;
+        use crate::ir::CallConvention;
+        struct Arities {
+            darwin_check: bool,
+        }
+        impl CalleeSource for Arities {
+            fn darwin_stack_check_slot(&self, slot: u64) -> bool {
+                self.darwin_check && slot == 0x2000
+            }
+            fn callee_arity(
+                &self,
+                address: u64,
+                _convention: CallConvention,
+            ) -> Option<CalleeArity> {
+                (address == 0x3000).then_some(CalleeArity {
+                    reads: 0b11,
+                    exact: true,
+                    exact_extended: true,
+                })
+            }
+        }
+        let rec_v6 = Recording::new(&Arities {
+            darwin_check: false,
+        });
+        assert_eq!(
+            rec_v6.callee_arity(0x3000, CallConvention::SysvAmd64),
+            Some(CalleeArity {
+                reads: 0b11,
+                exact: true,
+                exact_extended: true,
+            })
+        );
+        let log_v6 = rec_v6.into_log();
+        let bytes_v6 = log_v6.encode(0x1000)?;
+        assert_eq!(bytes_v6[0], 6);
+        assert!(!callee_log::other_version(&bytes_v6));
+        let replay_v6 = CalleeLog::decode(&bytes_v6, 0x1000)?;
+        assert_eq!(replay_v6, log_v6);
+        assert_eq!(
+            replay_v6.callee_arity(0x3000, CallConvention::SysvAmd64),
+            Some(CalleeArity {
+                reads: 0b11,
+                exact: true,
+                exact_extended: true,
+            })
+        );
+
+        let rec_v7 = Recording::new(&Arities { darwin_check: true });
+        assert!(rec_v7.darwin_stack_check_slot(0x2000));
+        assert!(rec_v7.callee_arity(0x3000, CallConvention::SysvAmd64).is_some());
+        let log_v7 = rec_v7.into_log();
+        let bytes_v7 = log_v7.encode(0x1000)?;
+        assert_eq!(bytes_v7[0], 7);
+        assert!(!callee_log::other_version(&bytes_v7));
+        assert_eq!(CalleeLog::decode(&bytes_v7, 0x1000)?, log_v7);
+
+        // Legacy v4/v5 logs written by 22a33dd still decode cleanly.
+        let mut legacy_v4 = bytes_v6;
+        legacy_v4[0] = 4;
+        assert_eq!(CalleeLog::decode(&legacy_v4, 0x1000)?, log_v6);
         Ok(())
     }
 
