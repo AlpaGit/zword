@@ -202,6 +202,19 @@ struct WasmSweepRunInput {
     sweep: BytecodeSweepInput,
     #[arg(long, default_value_t = 8)]
     max_functions: usize,
+    #[arg(
+        long,
+        conflicts_with = "max_functions",
+        help = "Run until no unclaimed functions remain"
+    )]
+    all: bool,
+    #[arg(
+        long,
+        requires = "all",
+        default_value_t = 1,
+        help = "Maximum concurrent workers for a full sweep"
+    )]
+    workers: usize,
 }
 
 #[derive(Args)]
@@ -1006,7 +1019,7 @@ enum Command {
     WasmReadDecompilation(WasmPseudocodePageInput),
     /// Prepare a resumable pseudocode sweep of a core WebAssembly module.
     WasmSweepPrepare(BytecodeSweepPrepareInput),
-    /// Process a bounded slice of a prepared WebAssembly sweep.
+    /// Process a bounded slice or run a full WebAssembly sweep.
     WasmSweepRun(WasmSweepRunInput),
     /// Read durable WebAssembly sweep progress and coverage counts.
     WasmSweepProgress(BytecodeSweepInput),
@@ -3291,14 +3304,23 @@ fn run(command: Command) -> Result<()> {
             println!("{}", serde_json::to_string(&progress)?);
         }
         Command::WasmSweepRun(input) => {
+            let WasmSweepRunInput {
+                sweep,
+                max_functions,
+                all,
+                workers,
+            } = input;
             let BytecodeSweepInput {
                 binary: BytecodeSweepPrepareInput { binary_id, store },
                 sweep_id,
-            } = input.sweep;
-            let progress = wasm_sweep::Runner::open(&store, &binary_id, &sweep_id)?
-                .run_with_snapshot(input.max_functions, || {
-                    store::open_snapshot(&store, &binary_id)
-                })?;
+            } = sweep;
+            let runner = wasm_sweep::Runner::open(&store, &binary_id, &sweep_id)?;
+            let open = || store::open_snapshot(&store, &binary_id);
+            let progress = if all {
+                runner.run_to_completion_with_snapshot(workers, open)?
+            } else {
+                runner.run_with_snapshot(max_functions, open)?
+            };
             println!("{}", serde_json::to_string(&progress)?);
         }
         Command::WasmSweepProgress(BytecodeSweepInput {
@@ -5295,6 +5317,42 @@ mod dex_sweep_cli_tests {
 
                 assert!(parse(&["--workers", "4"]).is_err());
                 assert!(parse(&["--all", "--max-methods", "4"]).is_err());
+            })
+            .expect("spawn")
+            .join()
+            .expect("parse");
+    }
+
+    #[test]
+    fn full_wasm_sweep_flags_preserve_the_bounded_default() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let parse = |options: &[&str]| {
+                    Cli::try_parse_from(
+                        ["zword", "wasm-sweep-run", "binary", "sweep"]
+                            .into_iter()
+                            .chain(options.iter().copied()),
+                    )
+                };
+                let Command::WasmSweepRun(slice) = parse(&[]).expect("bounded route").command
+                else {
+                    panic!("expected Wasm sweep command");
+                };
+                assert_eq!(slice.max_functions, 8);
+                assert!(!slice.all);
+
+                let Command::WasmSweepRun(full) = parse(&["--all", "--workers", "4"])
+                    .expect("full route")
+                    .command
+                else {
+                    panic!("expected Wasm sweep command");
+                };
+                assert_eq!(full.workers, 4);
+                assert!(full.all);
+
+                assert!(parse(&["--workers", "4"]).is_err());
+                assert!(parse(&["--all", "--max-functions", "4"]).is_err());
             })
             .expect("spawn")
             .join()

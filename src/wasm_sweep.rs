@@ -1,12 +1,15 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Bounded, resumable pseudocode sweeps of the core Wasm function index space.
 
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
+use crate::fast_hash::sha256_hex;
 use crate::store::{is_redirect, object_directory, validate_binary_id};
 use crate::sweep::{SweepResultStatus, SweepStatus, publish_json, read_json_for_store};
 use crate::sweep_results::{
@@ -16,10 +19,13 @@ use crate::sweep_results::{
 use crate::wasm::WasmStatus;
 use crate::wasm_pseudocode::Profile;
 use crate::wasm_store::{
-    WasmPseudocodeArtifact, build_pseudocode_batch_with_snapshot, sweep_inventory_with_snapshot,
+    SharedWasmInput, WasmPseudocodeArtifact, build_pseudocode_batch_with_snapshot,
+    sweep_inventory_with_snapshot,
 };
 
 pub const MAX_SWEEP_SLICE_FUNCTIONS: usize = sweep_results::MAX_BATCH_ROWS;
+pub const MAX_SWEEP_WORKERS: usize = 64;
+const RUN_CHUNK_FUNCTIONS: usize = sweep_results::MAX_RUN_ROWS;
 pub const MAX_SWEEP_PAGE_ENTRIES: usize = 128;
 const MAX_SWEEP_FUNCTIONS: usize = 1_000_000;
 const MAX_PLAN_BYTES: u64 = 4096;
@@ -35,7 +41,7 @@ struct Plan {
 
 impl Plan {
     fn id(&self) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+        Ok(sha256_hex(&serde_json::to_vec(self)?))
     }
 
     fn validate(&self) -> Result<()> {
@@ -233,11 +239,171 @@ impl Runner {
             }
             processed = rows.len();
             if processed != 0 {
-                sweep_results::publish_batch(&results, &rows)?;
+                publish_result_rows(&results, &rows)?;
             }
         }
         drop(claims);
         Ok(self.summarize(&self.statuses(&results)?, Some(processed)))
+    }
+
+    /// Run a full resumable WebAssembly sweep to completion across `workers`
+    /// threads, verifying the snapshot once and publishing compact 256-function
+    /// `.wasmpack` and contiguous `.zrun` files.
+    pub fn run_to_completion_with_snapshot(
+        &self,
+        workers: usize,
+        open: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<Progress> {
+        ensure!(
+            (1..=MAX_SWEEP_WORKERS).contains(&workers),
+            "Wasm sweep workers must be 1..={MAX_SWEEP_WORKERS}"
+        );
+        let profile = Profile::from_plan(&self.plan.profile)
+            .context("unsupported Wasm sweep profile; prepare the current profile")?;
+        let results = child_directory(&self.directory, "results", true)?;
+        let claims_dir = child_directory(&self.directory, "claims", true)?;
+        let initial_statuses = self.statuses(&results)?;
+        let first_body = self.plan.imported_function_count;
+        let local_count = self.plan.function_count.saturating_sub(first_body);
+        let chunk_size = if workers <= 1 {
+            RUN_CHUNK_FUNCTIONS
+        } else {
+            local_count.div_ceil(workers).clamp(32, RUN_CHUNK_FUNCTIONS)
+        };
+        let groups: Vec<usize> = (0..local_count.div_ceil(chunk_size))
+            .filter(|&group| {
+                let start = first_body + group * chunk_size;
+                let end = (start + chunk_size).min(self.plan.function_count);
+                initial_statuses[start..end]
+                    .iter()
+                    .any(|status| status.is_none())
+            })
+            .collect();
+        if groups.is_empty() {
+            return Ok(self.summarize(&initial_statuses, Some(0)));
+        }
+        let path = open()?;
+        let shared = SharedWasmInput::open(&self.root, &self.plan.binary_id, &path)?;
+        let next_group = AtomicUsize::new(0);
+        let total_processed = AtomicUsize::new(0);
+        let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let worker_count = workers.min(groups.len()).max(1);
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    while let Some(&group) = {
+                        if first_error.lock().is_ok_and(|err| err.is_some()) {
+                            None
+                        } else {
+                            let idx = next_group.fetch_add(1, Ordering::Relaxed);
+                            groups.get(idx)
+                        }
+                    } {
+                        match self.run_group(
+                            group,
+                            chunk_size,
+                            &claims_dir,
+                            &results,
+                            &initial_statuses,
+                            &shared,
+                            &path,
+                            profile,
+                        ) {
+                            Ok(count) => {
+                                total_processed.fetch_add(count, Ordering::Relaxed);
+                            }
+                            Err(error) => {
+                                if let Ok(mut slot) = first_error.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(error);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(error) = first_error.into_inner().ok().flatten() {
+            return Err(error);
+        }
+        Ok(self.summarize(
+            &self.statuses(&results)?,
+            Some(total_processed.load(Ordering::Relaxed)),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_group(
+        &self,
+        group: usize,
+        chunk_size: usize,
+        claims_dir: &Path,
+        results: &Path,
+        initial_statuses: &[Option<SweepResultStatus>],
+        shared: &SharedWasmInput,
+        path: &Path,
+        profile: Profile,
+    ) -> Result<usize> {
+        let first_body = self.plan.imported_function_count;
+        let start = first_body + group * chunk_size;
+        let end = (start + chunk_size).min(self.plan.function_count);
+        let lock = open_checked_lock(&claims_dir.join(format!("run-{start}-{end}.lock")))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(0),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let statuses_owned;
+        let statuses = if initial_statuses[first_body..].iter().any(Option::is_some) {
+            statuses_owned = self.statuses(results)?;
+            statuses_owned.as_slice()
+        } else {
+            initial_statuses
+        };
+        let indices: Vec<usize> = (start..end)
+            .filter(|&index| statuses[index].is_none())
+            .collect();
+        if indices.is_empty() {
+            return Ok(0);
+        }
+        let fn_indices: Vec<u32> = indices.iter().map(|&index| index as u32).collect();
+        let artifacts = isolate_batch(&fn_indices, |batch| {
+            shared.build_chunk(&self.root, &self.plan.binary_id, batch, path, profile)
+        })?;
+        let failed = |diagnostic| FunctionResult {
+            status: SweepResultStatus::Failed,
+            artifact_id: None,
+            error: Some(diagnostic),
+        };
+        let mut rows = Vec::with_capacity(indices.len());
+        for (index, artifact) in indices.into_iter().zip(artifacts) {
+            let result = match artifact {
+                Isolated::Panicked(diagnostic) => failed(diagnostic),
+                Isolated::Built(Err(error)) if is_transient(&error) => {
+                    match transient_member(&lock, &error) {
+                        Some(diagnostic) => failed(diagnostic),
+                        None => continue,
+                    }
+                }
+                Isolated::Built(artifact) => self.function_result(index, artifact)?,
+            };
+            rows.push((
+                index,
+                StoredResult {
+                    sweep_id: self.sweep_id.clone(),
+                    result,
+                },
+            ));
+        }
+        let processed = rows.len();
+        if processed != 0 {
+            publish_result_rows(results, &rows)?;
+        }
+        drop(lock);
+        Ok(processed)
     }
 
     fn function_result(
@@ -424,6 +590,24 @@ pub fn read_page(
         entries,
         next_offset: (end < plan.function_count).then_some(end),
     })
+}
+
+fn publish_result_rows(results: &Path, rows: &[(usize, StoredResult)]) -> Result<()> {
+    let contiguous = rows
+        .windows(2)
+        .all(|pair| pair[0].0.checked_add(1) == Some(pair[1].0));
+    if contiguous {
+        for chunk in rows.chunks(RUN_CHUNK_FUNCTIONS) {
+            let staged = sweep_results::stage_publication_chunk(results, chunk)?;
+            staged.sync()?;
+            staged.publish()?;
+        }
+    } else {
+        for chunk in rows.chunks(sweep_results::MAX_BATCH_ROWS) {
+            sweep_results::publish_batch(results, chunk)?;
+        }
+    }
+    Ok(())
 }
 
 fn sweep_directory(root: &Path, binary_id: &str, sweep_id: &str, create: bool) -> Result<PathBuf> {
@@ -671,5 +855,153 @@ mod tests {
                 .starts_with("panic: injected panic in function 3 at ")
         );
         assert_eq!(scans, 1, "module scans for one slice with one panic");
+    }
+
+    fn write_leb_u32(out: &mut Vec<u8>, mut value: u32) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn full_parallel_wasm_sweep_uses_compact_packs_and_serves_offline_pages() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let source = root.join("synthetic-300.wasm");
+
+        let count = 300u32;
+        let mut func_sec = Vec::new();
+        write_leb_u32(&mut func_sec, count);
+        func_sec.extend(std::iter::repeat_n(0u8, count as usize));
+
+        // Each body: (i32) -> i32 doing `local.get 0; i32.const 1; i32.add; end`
+        let body = [0u8, 0x20, 0, 0x41, 1, 0x6a, 0x0b];
+        let mut code_sec = Vec::new();
+        write_leb_u32(&mut code_sec, count);
+        for _ in 0..count {
+            write_leb_u32(&mut code_sec, body.len() as u32);
+            code_sec.extend_from_slice(&body);
+        }
+
+        let mut module = vec![
+            0, 97, 115, 109, 1, 0, 0, 0, // header
+            1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f, // type 0: (i32) -> i32
+            3,
+        ];
+        write_leb_u32(&mut module, func_sec.len() as u32);
+        module.extend_from_slice(&func_sec);
+        module.push(10);
+        write_leb_u32(&mut module, code_sec.len() as u32);
+        module.extend_from_slice(&code_sec);
+
+        fs::write(&source, &module)?;
+        let snapshot = snapshot_input(&source, root, 1024 * 1024)?;
+        let binary_id = &snapshot.binary_id;
+
+        let prepared = prepare_with_snapshot(root, binary_id, &snapshot.path)?;
+        assert_eq!(prepared.function_count, 300);
+        assert_eq!(prepared.pending, 300);
+
+        let runner = Runner::open(root, binary_id, &prepared.sweep_id)?;
+        let done = runner.run_to_completion_with_snapshot(4, || Ok(snapshot.path.clone()))?;
+        assert_eq!(done.complete, 300);
+        assert_eq!(done.pending, 0);
+        assert_eq!(done.failed, 0);
+        assert_eq!(done.processed_this_call, Some(300));
+
+        // Verify compact storage: 2 `.wasmpack` files, 2 result files, 0 loose `.bin` files.
+        let obj_dir = object_directory(root, binary_id, false)?;
+        let loose_count = fs::read_dir(&obj_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("wasm-pseudocode-function-")
+            })
+            .count();
+        assert_eq!(
+            loose_count, 0,
+            "expected zero loose per-function Wasm files"
+        );
+        let packs_dir = obj_dir.join("wasm-sweep-packs");
+        let pack_files: Vec<PathBuf> = fs::read_dir(&packs_dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(
+            pack_files.len(),
+            4,
+            "300 functions across 4 workers should produce 4 .wasmpack files"
+        );
+        let results_dir =
+            sweep_directory(root, binary_id, &prepared.sweep_id, false)?.join("results");
+        assert_eq!(fs::read_dir(&results_dir)?.count(), 4);
+
+        // Remove snapshot and verify offline pinned reads, expression folding, and integrity.
+        #[cfg(windows)]
+        {
+            let mut perms = fs::metadata(&snapshot.path)?.permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(&snapshot.path, perms)?;
+        }
+        fs::remove_file(&snapshot.path)?;
+        let p0 = read_page(root, binary_id, &prepared.sweep_id, 0, 32)?;
+        let p_last = read_page(root, binary_id, &prepared.sweep_id, 299, 1)?;
+        let first_id = p0.entries[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .as_ref()
+            .unwrap();
+        let last_id = p_last.entries[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .as_ref()
+            .unwrap();
+        let doc0 = crate::wasm_store::pseudocode_page(root, binary_id, 0, first_id, 0, 16)?;
+        assert!(
+            doc0.lines
+                .iter()
+                .any(|l| l.text == "return (local[0] + 1);"),
+            "{:?}",
+            doc0.lines
+        );
+        let doc_last = crate::wasm_store::pseudocode_page(root, binary_id, 299, last_id, 0, 16)?;
+        assert!(
+            doc_last
+                .lines
+                .iter()
+                .any(|l| l.text == "return (local[0] + 1);")
+        );
+
+        let integ = read_integrity(root, binary_id, &prepared.sweep_id, 0, 64)?;
+        assert!(
+            integ
+                .entries
+                .iter()
+                .all(|e| e.integrity == sweep_results::ResultIntegrity::Verified)
+        );
+
+        // Tampering with a `.wasmpack` byte must be rejected on read.
+        let target_pack = pack_files
+            .iter()
+            .find(|p| p.file_name().unwrap().to_string_lossy().contains("pack-0-"))
+            .expect("first pack");
+        let mut bytes = fs::read(target_pack)?;
+        bytes[0] ^= 0xff;
+        fs::write(target_pack, bytes)?;
+        assert!(crate::wasm_store::pseudocode_page(root, binary_id, 0, first_id, 0, 16).is_err());
+        Ok(())
     }
 }
