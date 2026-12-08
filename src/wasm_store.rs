@@ -238,7 +238,7 @@ impl SharedWasmInput {
             }
         }
         if !pack_records.is_empty() {
-            publish_shared_pack(root, &self.snapshot.directory, &pack_records)?;
+            publish_shared_pack(root, &self.snapshot.directory, binary_id, &pack_records)?;
         }
         Ok(results)
     }
@@ -826,6 +826,102 @@ fn shared_packs(root: &Path, directory: &Path) -> Result<Vec<SharedPackRef>> {
     Ok(packs)
 }
 
+fn read_pack_index(root: &Path, pack: &SharedPackRef) -> Result<(File, SharedPackIndex)> {
+    let meta = fs::symlink_metadata(&pack.path)?;
+    ensure!(
+        !is_redirect(&meta) && meta.is_file(),
+        "WebAssembly shared pack is redirected or is not a file"
+    );
+    let mut file = File::open(&pack.path)?;
+    trust::admit_local_cached_file(root, &pack.path, &file)?;
+    let (data_bytes, encoded_index) = semantic_pack::read_manifest(&mut file, MAX_PACK_INDEX_BYTES)?;
+    ensure!(
+        digest(&encoded_index) == pack.index_id,
+        "WebAssembly shared-pack index digest mismatch"
+    );
+    let pack_index: SharedPackIndex = serde_json::from_slice(&encoded_index)?;
+    ensure!(
+        !pack_index.blocks.is_empty()
+            && pack_index.blocks.len() <= MAX_PACK_FUNCTIONS
+            && !pack_index.entries.is_empty()
+            && pack_index.entries.len() <= MAX_PACK_FUNCTIONS,
+        "invalid WebAssembly shared-pack entry count"
+    );
+    for block in &pack_index.blocks {
+        validate_binary_id(&block.compressed_sha256)?;
+        ensure!(
+            block
+                .offset
+                .checked_add(block.compressed_len)
+                .is_some_and(|end| end <= data_bytes)
+                && block.uncompressed_len <= MAX_BLOCK_UNCOMPRESSED_BYTES,
+            "invalid WebAssembly shared-pack bounds"
+        );
+    }
+    for entry in &pack_index.entries {
+        validate_binary_id(&entry.artifact_id)?;
+        let block = pack_index
+            .blocks
+            .get(entry.block)
+            .context("invalid WebAssembly shared-pack block index")?;
+        ensure!(
+            entry
+                .offset
+                .checked_add(entry.length)
+                .is_some_and(|end| end as u64 <= block.uncompressed_len),
+            "invalid WebAssembly shared-pack bounds"
+        );
+    }
+    Ok((file, pack_index))
+}
+
+fn inflate_pack_block(
+    file: &mut File,
+    pack_index: &SharedPackIndex,
+    block_index: usize,
+) -> Result<Vec<u8>> {
+    let block = pack_index
+        .blocks
+        .get(block_index)
+        .context("invalid WebAssembly shared-pack block index")?;
+    file.seek(SeekFrom::Start(block.offset))?;
+    let mut compressed = vec![0u8; block.compressed_len as usize];
+    file.read_exact(&mut compressed)?;
+    ensure!(
+        digest(&compressed) == block.compressed_sha256,
+        "WebAssembly shared-pack block digest mismatch"
+    );
+    let initial_cap = (block.compressed_len as usize).min(64 * 1024);
+    let mut inflated = Vec::with_capacity(initial_cap);
+    let mut decoder = DeflateDecoder::new(compressed.as_slice());
+    let limit = block
+        .uncompressed_len
+        .min(MAX_BLOCK_UNCOMPRESSED_BYTES)
+        .saturating_add(1);
+    decoder.by_ref().take(limit).read_to_end(&mut inflated)?;
+    ensure!(
+        inflated.len() as u64 == block.uncompressed_len,
+        "WebAssembly shared-pack inflated size mismatch"
+    );
+    Ok(inflated)
+}
+
+fn verify_shared_pack(root: &Path, pack: &SharedPackRef) -> Result<()> {
+    let (mut file, pack_index) = read_pack_index(root, pack)?;
+    for block in &pack_index.blocks {
+        file.seek(SeekFrom::Start(block.offset))?;
+        let mut reader = (&mut file).take(block.compressed_len);
+        let mut hasher = Sha256::new();
+        let read = copy_into_sha256(&mut reader, &mut hasher)?;
+        ensure!(
+            read == block.compressed_len
+                && encode_sha256_hex(&hasher.finalize()) == block.compressed_sha256,
+            "WebAssembly shared-pack block digest mismatch"
+        );
+    }
+    Ok(())
+}
+
 fn open_shared_pseudocode_artifact(
     root: &Path,
     directory: &Path,
@@ -839,27 +935,7 @@ fn open_shared_pseudocode_artifact(
         .iter()
         .filter(|pack| pack.first_index <= index && index <= pack.last_index)
     {
-        let meta = fs::symlink_metadata(&pack.path)?;
-        ensure!(
-            !is_redirect(&meta) && meta.is_file(),
-            "WebAssembly shared pack is redirected or is not a file"
-        );
-        let mut file = File::open(&pack.path)?;
-        trust::admit_local_cached_file(root, &pack.path, &file)?;
-        let (data_bytes, encoded_index) =
-            semantic_pack::read_manifest(&mut file, MAX_PACK_INDEX_BYTES)?;
-        ensure!(
-            digest(&encoded_index) == pack.index_id,
-            "WebAssembly shared-pack index digest mismatch"
-        );
-        let pack_index: SharedPackIndex = serde_json::from_slice(&encoded_index)?;
-        ensure!(
-            !pack_index.blocks.is_empty()
-                && pack_index.blocks.len() <= MAX_PACK_FUNCTIONS
-                && !pack_index.entries.is_empty()
-                && pack_index.entries.len() <= MAX_PACK_FUNCTIONS,
-            "invalid WebAssembly shared-pack entry count"
-        );
+        let (mut file, pack_index) = read_pack_index(root, pack)?;
         let Some(entry) = pack_index
             .entries
             .iter()
@@ -867,40 +943,7 @@ fn open_shared_pseudocode_artifact(
         else {
             continue;
         };
-        let block = pack_index
-            .blocks
-            .get(entry.block)
-            .context("invalid WebAssembly shared-pack block index")?;
-        validate_binary_id(&block.compressed_sha256)?;
-        ensure!(
-            block
-                .offset
-                .checked_add(block.compressed_len)
-                .is_some_and(|end| end <= data_bytes)
-                && block.uncompressed_len <= MAX_BLOCK_UNCOMPRESSED_BYTES
-                && entry
-                    .offset
-                    .checked_add(entry.length)
-                    .is_some_and(|end| end as u64 <= block.uncompressed_len),
-            "invalid WebAssembly shared-pack bounds"
-        );
-        file.seek(SeekFrom::Start(block.offset))?;
-        let mut compressed = vec![0u8; block.compressed_len as usize];
-        file.read_exact(&mut compressed)?;
-        ensure!(
-            digest(&compressed) == block.compressed_sha256,
-            "WebAssembly shared-pack block digest mismatch"
-        );
-        let mut decoder = DeflateDecoder::new(compressed.as_slice());
-        let mut inflated = Vec::with_capacity(block.uncompressed_len as usize);
-        decoder
-            .by_ref()
-            .take(block.uncompressed_len.saturating_add(1))
-            .read_to_end(&mut inflated)?;
-        ensure!(
-            inflated.len() as u64 == block.uncompressed_len,
-            "WebAssembly shared-pack inflated size mismatch"
-        );
+        let inflated = inflate_pack_block(&mut file, &pack_index, entry.block)?;
         let record = inflated[entry.offset..entry.offset + entry.length].to_vec();
         let size = record.len() as u64;
         ensure!(size >= TRAILER_BYTES, "WebAssembly artifact is truncated");
@@ -985,11 +1028,77 @@ fn encode_pseudocode_record(
     ))
 }
 
+fn publish_standalone_pseudocode_record(
+    root: &Path,
+    directory: &Path,
+    binary_id: &str,
+    index: u32,
+    artifact_id: &str,
+    record: &[u8],
+) -> Result<()> {
+    let staging = Materialization::new(root)?;
+    let temporary = staging.directory().join(format!("artifact-{index}"));
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)?;
+    output.write_all(record)?;
+    output.sync_all()?;
+    drop(output);
+    let destination = artifact_path(directory, index, artifact_id, PSEUDOCODE_FORMAT);
+    match fs::hard_link(&temporary, &destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            open_artifact(root, binary_id, index, artifact_id, PSEUDOCODE_FORMAT)
+                .context("checking concurrently published WebAssembly artifact")?;
+        }
+        Err(error) => return Err(error).context("publishing WebAssembly standalone artifact"),
+    }
+    #[cfg(unix)]
+    if let Ok(dir_handle) = File::open(directory) {
+        let _ = dir_handle.sync_all();
+    }
+    Ok(())
+}
+
 fn publish_shared_pack(
     root: &Path,
     directory: &Path,
+    binary_id: &str,
     records: &[(u32, String, Vec<u8>)],
 ) -> Result<()> {
+    publish_shared_pack_with_limit(
+        root,
+        directory,
+        binary_id,
+        records,
+        MAX_BLOCK_UNCOMPRESSED_BYTES,
+    )
+}
+
+fn publish_shared_pack_with_limit(
+    root: &Path,
+    directory: &Path,
+    binary_id: &str,
+    records: &[(u32, String, Vec<u8>)],
+    max_block_bytes: u64,
+) -> Result<()> {
+    let mut packable: Vec<&(u32, String, Vec<u8>)> = Vec::with_capacity(records.len());
+    for record in records {
+        if record.2.len() as u64 > max_block_bytes {
+            // An individual record larger than one deflate block budget falls
+            // back to a standalone `.bin` artifact instead of publishing an
+            // unreadable `.wasmpack`.
+            publish_standalone_pseudocode_record(
+                root, directory, binary_id, record.0, &record.1, &record.2,
+            )?;
+        } else {
+            packable.push(record);
+        }
+    }
+    if packable.is_empty() {
+        return Ok(());
+    }
     let Some(packs_dir) = shared_packs_dir(directory, true)? else {
         bail!("failed to create WebAssembly shared-pack directory");
     };
@@ -1002,39 +1111,77 @@ fn publish_shared_pack(
             .write(true)
             .open(&temporary)?,
     );
-    let mut blocks = Vec::with_capacity(records.len().div_ceil(PACK_BLOCK_FUNCTIONS));
-    let mut entries = Vec::with_capacity(records.len());
+    let mut blocks = Vec::with_capacity(packable.len().div_ceil(PACK_BLOCK_FUNCTIONS));
+    let mut entries = Vec::with_capacity(packable.len());
     let mut first_index = u32::MAX;
     let mut last_index = 0u32;
     let mut file_offset = 0u64;
-    for chunk in records.chunks(PACK_BLOCK_FUNCTIONS) {
-        let block_index = blocks.len();
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
-        let mut block_offset = 0usize;
-        for (index, artifact_id, uncompressed) in chunk {
-            first_index = first_index.min(*index);
-            last_index = last_index.max(*index);
-            encoder.write_all(uncompressed)?;
-            entries.push(SharedPackEntry {
-                index: *index,
-                artifact_id: artifact_id.clone(),
-                block: block_index,
-                offset: block_offset,
-                length: uncompressed.len(),
-            });
-            block_offset += uncompressed.len();
-        }
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+    let mut block_count = 0usize;
+    let mut block_offset = 0usize;
+
+    let flush_block = |encoder: DeflateEncoder<Vec<u8>>,
+                       block_offset: usize,
+                       output: &mut BufWriter<File>,
+                       blocks: &mut Vec<SharedPackBlock>,
+                       file_offset: &mut u64|
+     -> Result<()> {
         let compressed = encoder.finish()?;
         let compressed_sha256 = digest(&compressed);
         output.write_all(&compressed)?;
         blocks.push(SharedPackBlock {
-            offset: file_offset,
+            offset: *file_offset,
             compressed_len: compressed.len() as u64,
             uncompressed_len: block_offset as u64,
             compressed_sha256,
         });
-        file_offset += compressed.len() as u64;
+        *file_offset += compressed.len() as u64;
+        Ok(())
+    };
+
+    for (index, artifact_id, uncompressed) in packable {
+        if block_count > 0
+            && (block_count == PACK_BLOCK_FUNCTIONS
+                || (block_offset as u64).saturating_add(uncompressed.len() as u64) > max_block_bytes)
+        {
+            let finished = std::mem::replace(
+                &mut encoder,
+                DeflateEncoder::new(Vec::new(), Compression::fast()),
+            );
+            flush_block(
+                finished,
+                block_offset,
+                &mut output,
+                &mut blocks,
+                &mut file_offset,
+            )?;
+            block_count = 0;
+            block_offset = 0;
+        }
+        let block_index = blocks.len();
+        first_index = first_index.min(*index);
+        last_index = last_index.max(*index);
+        encoder.write_all(uncompressed)?;
+        entries.push(SharedPackEntry {
+            index: *index,
+            artifact_id: artifact_id.clone(),
+            block: block_index,
+            offset: block_offset,
+            length: uncompressed.len(),
+        });
+        block_offset += uncompressed.len();
+        block_count += 1;
     }
+    if block_count > 0 {
+        flush_block(
+            encoder,
+            block_offset,
+            &mut output,
+            &mut blocks,
+            &mut file_offset,
+        )?;
+    }
+
     let index = SharedPackIndex { blocks, entries };
     let encoded_index = serde_json::to_vec(&index)?;
     ensure!(
@@ -1052,7 +1199,16 @@ fn publish_shared_pack(
     ));
     match fs::hard_link(&temporary, &dest) {
         Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let existing = SharedPackRef {
+                first_index,
+                last_index,
+                index_id,
+                path: dest,
+            };
+            verify_shared_pack(root, &existing)
+                .context("verifying existing WebAssembly shared pack after AlreadyExists")?;
+        }
         Err(error) => return Err(error).context("publishing WebAssembly shared pack"),
     }
     if let Ok(dir_handle) = File::open(&packs_dir) {
@@ -1244,6 +1400,147 @@ mod tests {
         let last_page = pseudocode_page(root, binary_id, 0, artifact_id, 128, 100)?;
         assert_eq!(last_page.lines.len(), 23);
         assert_eq!(last_page.next_offset, None);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_pack_splits_blocks_by_byte_budget_and_falls_back_oversized_records() -> Result<()> {
+        let root = crate::store::trust::tests::scratch("wasm-pack-budget");
+        let staging = Materialization::new(&root)?;
+        let root = staging.directory();
+        let path = root.join("module.wasm");
+        fs::write(&path, module())?;
+        let snapshot = snapshot_input(&path, root, crate::store::default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+        let directory = object_directory(root, binary_id, false)?;
+
+        let make_record = |index: u32, text_len: usize| -> Result<(u32, String, Vec<u8>)> {
+            let (artifact, record) =
+                encode_pseudocode_record(binary_id, 16, index, |emit| {
+                    emit(WasmPseudocodeLine {
+                        operator_index: 0,
+                        source: wasm::WasmSpan {
+                            byte_offset: 0,
+                            byte_size: 1,
+                        },
+                        bytes: Some("01".into()),
+                        indent: 0,
+                        text: "x".repeat(text_len),
+                        modeled: true,
+                    })?;
+                    Ok(wasm::WasmPseudocodeSummary {
+                        status: WasmStatus::Complete,
+                        diagnostic: None,
+                        function_body_validated: true,
+                        function: None,
+                        total_local_groups: 0,
+                        local_groups_preview: Vec::new(),
+                        unmodeled_operator_count: 0,
+                    })
+                })?;
+            Ok((index, artifact.artifact_id, record))
+        };
+
+        let mut records = Vec::new();
+        for idx in 0..5 {
+            records.push(make_record(idx, 300)?);
+        }
+        let oversized = make_record(5, 3000)?;
+        let small_len = records[0].2.len() as u64;
+        let block_budget = small_len * 2 + 16;
+        assert!(oversized.2.len() as u64 > block_budget);
+        records.push(oversized);
+
+        publish_shared_pack_with_limit(root, &directory, binary_id, &records, block_budget)?;
+
+        let packs = shared_packs(root, &directory)?;
+        assert_eq!(packs.len(), 1);
+        let (_, pack_index) = read_pack_index(root, &packs[0])?;
+        assert_eq!(pack_index.entries.len(), 5);
+        assert!(
+            pack_index.blocks.len() >= 3,
+            "expected byte budget to split 5 records into at least 3 deflate blocks, got {}",
+            pack_index.blocks.len()
+        );
+        assert!(
+            pack_index
+                .blocks
+                .iter()
+                .all(|b| b.uncompressed_len <= block_budget)
+        );
+        assert!(artifact_path(&directory, records[5].0, &records[5].1, PSEUDOCODE_FORMAT).is_file());
+
+        for (index, artifact_id, _) in &records {
+            let p = pseudocode_page(root, binary_id, *index, artifact_id, 0, 4)?;
+            assert_eq!(p.lines.len(), 1);
+        }
+
+        // AlreadyExists on an intact pack must succeed.
+        publish_shared_pack_with_limit(root, &directory, binary_id, &records[..5], block_budget)?;
+
+        // AlreadyExists on a corrupted pack must fail verification.
+        let mut pack_bytes = fs::read(&packs[0].path)?;
+        pack_bytes[0] ^= 0xff;
+        fs::write(&packs[0].path, pack_bytes)?;
+        let err =
+            publish_shared_pack_with_limit(root, &directory, binary_id, &records[..5], block_budget)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("block digest mismatch"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_pack_rejects_forged_128mib_uncompressed_len_without_prealloc() -> Result<()> {
+        let root = crate::store::trust::tests::scratch("wasm-pack-forged");
+        let staging = Materialization::new(&root)?;
+        let root = staging.directory();
+        let path = root.join("module.wasm");
+        fs::write(&path, module())?;
+        let snapshot = snapshot_input(&path, root, crate::store::default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+        let directory = object_directory(root, binary_id, false)?;
+        let packs_dir = shared_packs_dir(&directory, true)?.expect("packs dir");
+
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(b"tinydata")?;
+        let compressed = enc.finish()?;
+        let pack_index = SharedPackIndex {
+            blocks: vec![SharedPackBlock {
+                offset: 0,
+                compressed_len: compressed.len() as u64,
+                uncompressed_len: MAX_BLOCK_UNCOMPRESSED_BYTES,
+                compressed_sha256: digest(&compressed),
+            }],
+            entries: vec![SharedPackEntry {
+                index: 0,
+                artifact_id: digest(b"fake"),
+                block: 0,
+                offset: 0,
+                length: 8,
+            }],
+        };
+        let encoded_index = serde_json::to_vec(&pack_index)?;
+        let index_id = digest(&encoded_index);
+        let mut pack_bytes = compressed.clone();
+        semantic_pack::append_manifest(&mut pack_bytes, compressed.len() as u64, &encoded_index)?;
+        let pack_path = packs_dir.join(format!("wasm-sweep-pack-0-0-{index_id}.wasmpack"));
+        fs::write(&pack_path, &pack_bytes)?;
+
+        let pack_ref = SharedPackRef {
+            first_index: 0,
+            last_index: 0,
+            index_id,
+            path: pack_path,
+        };
+        let (mut file, parsed_index) = read_pack_index(root, &pack_ref)?;
+        let err = inflate_pack_block(&mut file, &parsed_index, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("inflated size mismatch"),
+            "{err:#}"
+        );
         Ok(())
     }
 }

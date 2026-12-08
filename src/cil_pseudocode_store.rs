@@ -239,17 +239,9 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
     );
     validate_binary_id(binary_id)?;
     let directory = object_directory(root, binary_id, false)?;
-    let shared_packs = shared_packs(root, &directory, profile)?;
-    let mut cached: Vec<Option<CilPseudocodeArtifact>> = Vec::with_capacity(tokens.len());
-    let mut any_miss = false;
-    for &token in tokens {
-        let hit = try_open_cached(root, &directory, &shared_packs, binary_id, token, profile)?;
-        if hit.is_none() {
-            any_miss = true;
-        }
-        cached.push(hit);
-    }
-    if !any_miss {
+    let packs = shared_packs(root, &directory, profile)?;
+    let cached = try_open_cached_batch(root, &directory, &packs, binary_id, tokens, profile)?;
+    if cached.iter().all(Option::is_some) {
         return Ok(cached
             .into_iter()
             .map(|hit| Isolated::Built(Ok(hit.expect("all cached"))))
@@ -266,18 +258,28 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
 /// Verified CIL snapshot kept alive across worker threads during a full sweep.
 pub(crate) struct SharedCilInput {
     snapshot: VerifiedSnapshot,
+    initial_packs: Vec<SharedPackRef>,
 }
 
 impl SharedCilInput {
-    pub(crate) fn open(root: &Path, binary_id: &str, path: &Path) -> Result<Self> {
+    pub(crate) fn open(
+        root: &Path,
+        binary_id: &str,
+        path: &Path,
+        profile: Profile,
+    ) -> Result<Self> {
         validate_binary_id(binary_id)?;
         let directory = object_directory(root, binary_id, false)?;
         let snapshot = VerifiedSnapshot::read(&directory, binary_id, path, false)?;
-        Ok(Self { snapshot })
+        let initial_packs = shared_packs(root, &directory, profile)?;
+        Ok(Self {
+            snapshot,
+            initial_packs,
+        })
     }
 
-    pub(crate) fn parse_metadata(&self) -> Option<Result<PseudocodeInput<'_>>> {
-        self.snapshot.bytes.as_deref().map(PseudocodeInput::parse)
+    pub(crate) fn parse_metadata(&self) -> Isolated<Option<Result<PseudocodeInput<'_>>>> {
+        isolate_member(|| self.snapshot.bytes.as_deref().map(PseudocodeInput::parse))
     }
 
     pub(crate) fn build_chunk(
@@ -285,7 +287,7 @@ impl SharedCilInput {
         root: &Path,
         binary_id: &str,
         tokens: &[u32],
-        parsed: Option<&Result<PseudocodeInput<'_>>>,
+        parsed: &Isolated<Option<Result<PseudocodeInput<'_>>>>,
         profile: Profile,
     ) -> Result<Vec<Isolated<Result<CilPseudocodeArtifact>>>> {
         ensure!(
@@ -294,22 +296,32 @@ impl SharedCilInput {
         );
         validate_binary_id(binary_id)?;
         let directory = object_directory(root, binary_id, false)?;
-        let shared_packs = shared_packs(root, &directory, profile)?;
-        let mut cached: Vec<Option<CilPseudocodeArtifact>> = Vec::with_capacity(tokens.len());
-        let mut any_miss = false;
-        for &token in tokens {
-            let hit = try_open_cached(root, &directory, &shared_packs, binary_id, token, profile)?;
-            if hit.is_none() {
-                any_miss = true;
-            }
-            cached.push(hit);
-        }
-        if !any_miss {
+        let cached = try_open_cached_batch(
+            root,
+            &directory,
+            &self.initial_packs,
+            binary_id,
+            tokens,
+            profile,
+        )?;
+        if cached.iter().all(Option::is_some) {
             return Ok(cached
                 .into_iter()
                 .map(|hit| Isolated::Built(Ok(hit.expect("all cached"))))
                 .collect());
         }
+        let pre_parsed = match parsed {
+            Isolated::Built(parsed) => parsed.as_ref(),
+            Isolated::Panicked(diagnostic) => {
+                return Ok(cached
+                    .into_iter()
+                    .map(|hit| match hit {
+                        Some(artifact) => Isolated::Built(Ok(artifact)),
+                        None => Isolated::Panicked(diagnostic.clone()),
+                    })
+                    .collect());
+            }
+        };
         build_misses_into_pack(
             root,
             &directory,
@@ -317,7 +329,7 @@ impl SharedCilInput {
             tokens,
             cached,
             &self.snapshot,
-            parsed,
+            pre_parsed,
             profile,
         )
     }
@@ -399,7 +411,7 @@ fn build_misses_into_pack(
         }
     }
     if !pack_records.is_empty() {
-        publish_shared_pack(root, directory, profile, &pack_records)?;
+        publish_shared_pack(root, directory, binary_id, profile, &pack_records)?;
     }
     Ok(results)
 }
@@ -1114,12 +1126,15 @@ fn read_pack_index(root: &Path, pack: &SharedPackRef) -> Result<(File, SharedPac
     Ok((file, index))
 }
 
-fn inflate_pack_entry(
+fn inflate_pack_block(
     file: &mut File,
     index: &SharedPackIndex,
-    entry: &SharedPackEntry,
+    block_index: usize,
 ) -> Result<Vec<u8>> {
-    let block = &index.blocks[entry.block];
+    let block = index
+        .blocks
+        .get(block_index)
+        .context("invalid CIL shared-pack block index")?;
     file.seek(SeekFrom::Start(block.offset))?;
     let mut compressed = vec![0u8; block.compressed_len as usize];
     file.read_exact(&mut compressed)?;
@@ -1127,17 +1142,47 @@ fn inflate_pack_entry(
         digest(&compressed) == block.compressed_sha256,
         "CIL shared-pack block digest mismatch"
     );
+    let initial_cap = (block.compressed_len as usize).min(64 * 1024);
+    let mut uncompressed = Vec::with_capacity(initial_cap);
     let mut decoder = DeflateDecoder::new(compressed.as_slice());
-    let mut uncompressed = Vec::with_capacity(block.uncompressed_len as usize);
+    let limit = block
+        .uncompressed_len
+        .min(MAX_BLOCK_UNCOMPRESSED_BYTES)
+        .saturating_add(1);
     decoder
         .by_ref()
-        .take(block.uncompressed_len.saturating_add(1))
+        .take(limit)
         .read_to_end(&mut uncompressed)?;
     ensure!(
         uncompressed.len() as u64 == block.uncompressed_len,
         "CIL shared-pack inflated size mismatch"
     );
+    Ok(uncompressed)
+}
+
+fn inflate_pack_entry(
+    file: &mut File,
+    index: &SharedPackIndex,
+    entry: &SharedPackEntry,
+) -> Result<Vec<u8>> {
+    let uncompressed = inflate_pack_block(file, index, entry.block)?;
     Ok(uncompressed[entry.offset..entry.offset + entry.length].to_vec())
+}
+
+fn verify_shared_pack(root: &Path, pack: &SharedPackRef) -> Result<()> {
+    let (mut file, index) = read_pack_index(root, pack)?;
+    for block in &index.blocks {
+        file.seek(SeekFrom::Start(block.offset))?;
+        let mut reader = (&mut file).take(block.compressed_len);
+        let mut hasher = Sha256::new();
+        let read = copy_into_sha256(&mut reader, &mut hasher)?;
+        ensure!(
+            read == block.compressed_len
+                && encode_sha256_hex(&hasher.finalize()) == block.compressed_sha256,
+            "CIL shared-pack block digest mismatch"
+        );
+    }
+    Ok(())
 }
 
 fn open_shared_artifact(
@@ -1178,57 +1223,91 @@ fn open_shared_artifact(
     Ok(None)
 }
 
-fn try_open_cached(
+fn try_open_cached_batch(
     root: &Path,
     directory: &Path,
     packs: &[SharedPackRef],
     binary_id: &str,
-    token: u32,
+    tokens: &[u32],
     profile: Profile,
-) -> Result<Option<CilPseudocodeArtifact>> {
-    let lookup = directory.join(format!("{}.id", profile.stem(token)));
-    match fs::symlink_metadata(&lookup) {
-        Ok(_) => {
-            let mut bytes = Vec::new();
-            let lookup_file = checked_file(&lookup, OpenOptions::new().read(true))?;
-            trust::admit_local_cached_file(root, &lookup, &lookup_file)?;
-            lookup_file.take(65).read_to_end(&mut bytes)?;
-            let artifact_id = String::from_utf8(bytes)?;
-            let (_, manifest) =
-                open_artifact(root, directory, binary_id, token, &artifact_id, profile)?;
-            return Ok(Some(CilPseudocodeArtifact {
-                artifact_id,
-                metadata: manifest.metadata,
-            }));
+) -> Result<Vec<Option<CilPseudocodeArtifact>>> {
+    let mut hits: Vec<Option<CilPseudocodeArtifact>> = Vec::with_capacity(tokens.len());
+    let mut missing: Vec<(usize, u32)> = Vec::new();
+    for (slot, &token) in tokens.iter().enumerate() {
+        let lookup = directory.join(format!("{}.id", profile.stem(token)));
+        match fs::symlink_metadata(&lookup) {
+            Ok(_) => {
+                let mut bytes = Vec::new();
+                let lookup_file = checked_file(&lookup, OpenOptions::new().read(true))?;
+                trust::admit_local_cached_file(root, &lookup, &lookup_file)?;
+                lookup_file.take(65).read_to_end(&mut bytes)?;
+                let artifact_id = String::from_utf8(bytes)?;
+                let (_, manifest) =
+                    open_artifact(root, directory, binary_id, token, &artifact_id, profile)?;
+                hits.push(Some(CilPseudocodeArtifact {
+                    artifact_id,
+                    metadata: manifest.metadata,
+                }));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                hits.push(None);
+                missing.push((slot, token));
+            }
+            Err(error) => return Err(error).context("reading CIL pseudocode lookup"),
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("reading CIL pseudocode lookup"),
     }
+    if missing.is_empty() || packs.is_empty() {
+        return Ok(hits);
+    }
+    let min_token = missing.iter().map(|&(_, token)| token).min().unwrap_or(0);
+    let max_token = missing.iter().map(|&(_, token)| token).max().unwrap_or(0);
     for pack in packs
         .iter()
-        .filter(|pack| pack.first_token <= token && token <= pack.last_token)
+        .filter(|pack| pack.first_token <= max_token && min_token <= pack.last_token)
     {
+        if missing.is_empty() {
+            break;
+        }
         let (mut file, index) = read_pack_index(root, pack)?;
-        let Some(entry) = index.entries.iter().find(|entry| entry.token == token) else {
+        // Group matched entries by deflate block so each block inflates at most once.
+        let mut by_block: Vec<(usize, usize, usize)> = Vec::new();
+        for &(slot, token) in &missing {
+            if let Some(entry_idx) = index.entries.iter().position(|e| e.token == token) {
+                by_block.push((index.entries[entry_idx].block, slot, entry_idx));
+            }
+        }
+        if by_block.is_empty() {
             continue;
-        };
-        let uncompressed = inflate_pack_entry(&mut file, &index, entry)?;
-        let (payload_bytes, encoded) =
-            semantic_pack::read_manifest_slice(&uncompressed, MAX_MANIFEST_BYTES)?;
-        let manifest = validate_manifest(
-            encoded,
-            payload_bytes,
-            binary_id,
-            token,
-            &entry.artifact_id,
-            profile,
-        )?;
-        return Ok(Some(CilPseudocodeArtifact {
-            artifact_id: entry.artifact_id.clone(),
-            metadata: manifest.metadata,
-        }));
+        }
+        by_block.sort_unstable_by_key(|&(block_idx, _, _)| block_idx);
+        let mut idx = 0;
+        while idx < by_block.len() {
+            let block_idx = by_block[idx].0;
+            let uncompressed = inflate_pack_block(&mut file, &index, block_idx)?;
+            while idx < by_block.len() && by_block[idx].0 == block_idx {
+                let (_, slot, entry_idx) = by_block[idx];
+                let entry = &index.entries[entry_idx];
+                let record = &uncompressed[entry.offset..entry.offset + entry.length];
+                let (payload_bytes, encoded) =
+                    semantic_pack::read_manifest_slice(record, MAX_MANIFEST_BYTES)?;
+                let manifest = validate_manifest(
+                    encoded,
+                    payload_bytes,
+                    binary_id,
+                    entry.token,
+                    &entry.artifact_id,
+                    profile,
+                )?;
+                hits[slot] = Some(CilPseudocodeArtifact {
+                    artifact_id: entry.artifact_id.clone(),
+                    metadata: manifest.metadata,
+                });
+                idx += 1;
+            }
+        }
+        missing.retain(|&(slot, _)| hits[slot].is_none());
     }
-    Ok(None)
+    Ok(hits)
 }
 
 fn encode_method_record(
@@ -1304,12 +1383,94 @@ fn encode_method_record(
     ))
 }
 
+fn publish_standalone_record(
+    root: &Path,
+    directory: &Path,
+    binary_id: &str,
+    profile: Profile,
+    token: u32,
+    artifact_id: &str,
+    record: &[u8],
+) -> Result<()> {
+    let staging = Materialization::new(root)?;
+    let temporary = staging.directory().join("artifact");
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)?;
+    output.write_all(record)?;
+    output.sync_all()?;
+    drop(output);
+    let destination = artifact_path(directory, token, artifact_id, profile);
+    match fs::hard_link(&temporary, &destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            open_artifact(root, directory, binary_id, token, artifact_id, profile)
+                .context("checking existing CIL pseudocode standalone artifact")?;
+        }
+        Err(error) => return Err(error).context("publishing CIL pseudocode standalone artifact"),
+    }
+    let lookup = directory.join(format!("{}.id", profile.stem(token)));
+    let staged_id = staging.directory().join("id");
+    let mut id_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged_id)?;
+    id_file.write_all(artifact_id.as_bytes())?;
+    id_file.sync_all()?;
+    drop(id_file);
+    match fs::hard_link(&staged_id, &lookup) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error).context("publishing CIL pseudocode lookup"),
+    }
+    if let Ok(dir_handle) = File::open(directory) {
+        let _ = dir_handle.sync_all();
+    }
+    Ok(())
+}
+
 fn publish_shared_pack(
     root: &Path,
     directory: &Path,
+    binary_id: &str,
     profile: Profile,
     records: &[(u32, String, Vec<u8>)],
 ) -> Result<()> {
+    publish_shared_pack_with_limit(
+        root,
+        directory,
+        binary_id,
+        profile,
+        records,
+        MAX_BLOCK_UNCOMPRESSED_BYTES,
+    )
+}
+
+fn publish_shared_pack_with_limit(
+    root: &Path,
+    directory: &Path,
+    binary_id: &str,
+    profile: Profile,
+    records: &[(u32, String, Vec<u8>)],
+    max_block_bytes: u64,
+) -> Result<()> {
+    let mut packable: Vec<&(u32, String, Vec<u8>)> = Vec::with_capacity(records.len());
+    for record in records {
+        if record.2.len() as u64 > max_block_bytes {
+            // An individual record larger than one deflate block budget falls
+            // back to a standalone `.bin` artifact instead of publishing an
+            // unreadable `.cilpack`.
+            publish_standalone_record(
+                root, directory, binary_id, profile, record.0, &record.1, &record.2,
+            )?;
+        } else {
+            packable.push(record);
+        }
+    }
+    if packable.is_empty() {
+        return Ok(());
+    }
     let Some(packs_dir) = shared_packs_dir(directory, profile, true)? else {
         bail!("failed to create CIL shared-pack directory");
     };
@@ -1322,39 +1483,77 @@ fn publish_shared_pack(
             .write(true)
             .open(&temporary)?,
     );
-    let mut blocks = Vec::with_capacity(records.len().div_ceil(PACK_BLOCK_METHODS));
-    let mut entries = Vec::with_capacity(records.len());
+    let mut blocks = Vec::with_capacity(packable.len().div_ceil(PACK_BLOCK_METHODS));
+    let mut entries = Vec::with_capacity(packable.len());
     let mut first_token = u32::MAX;
     let mut last_token = 0u32;
     let mut file_offset = 0u64;
-    for chunk in records.chunks(PACK_BLOCK_METHODS) {
-        let block_index = blocks.len();
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-        let mut block_offset = 0usize;
-        for (token, artifact_id, uncompressed) in chunk {
-            first_token = first_token.min(*token);
-            last_token = last_token.max(*token);
-            encoder.write_all(uncompressed)?;
-            entries.push(SharedPackEntry {
-                token: *token,
-                artifact_id: artifact_id.clone(),
-                block: block_index,
-                offset: block_offset,
-                length: uncompressed.len(),
-            });
-            block_offset += uncompressed.len();
-        }
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    let mut block_count = 0usize;
+    let mut block_offset = 0usize;
+
+    let flush_block = |encoder: DeflateEncoder<Vec<u8>>,
+                       block_offset: usize,
+                       output: &mut BufWriter<File>,
+                       blocks: &mut Vec<SharedPackBlock>,
+                       file_offset: &mut u64|
+     -> Result<()> {
         let compressed = encoder.finish()?;
         let compressed_sha256 = digest(&compressed);
         output.write_all(&compressed)?;
         blocks.push(SharedPackBlock {
-            offset: file_offset,
+            offset: *file_offset,
             compressed_len: compressed.len() as u64,
             uncompressed_len: block_offset as u64,
             compressed_sha256,
         });
-        file_offset += compressed.len() as u64;
+        *file_offset += compressed.len() as u64;
+        Ok(())
+    };
+
+    for (token, artifact_id, uncompressed) in packable {
+        if block_count > 0
+            && (block_count == PACK_BLOCK_METHODS
+                || (block_offset as u64).saturating_add(uncompressed.len() as u64) > max_block_bytes)
+        {
+            let finished = std::mem::replace(
+                &mut encoder,
+                DeflateEncoder::new(Vec::new(), Compression::default()),
+            );
+            flush_block(
+                finished,
+                block_offset,
+                &mut output,
+                &mut blocks,
+                &mut file_offset,
+            )?;
+            block_count = 0;
+            block_offset = 0;
+        }
+        let block_index = blocks.len();
+        first_token = first_token.min(*token);
+        last_token = last_token.max(*token);
+        encoder.write_all(uncompressed)?;
+        entries.push(SharedPackEntry {
+            token: *token,
+            artifact_id: artifact_id.clone(),
+            block: block_index,
+            offset: block_offset,
+            length: uncompressed.len(),
+        });
+        block_offset += uncompressed.len();
+        block_count += 1;
     }
+    if block_count > 0 {
+        flush_block(
+            encoder,
+            block_offset,
+            &mut output,
+            &mut blocks,
+            &mut file_offset,
+        )?;
+    }
+
     let index = SharedPackIndex { blocks, entries };
     let encoded_index = serde_json::to_vec(&index)?;
     ensure!(
@@ -1373,7 +1572,16 @@ fn publish_shared_pack(
     ));
     match fs::hard_link(&temporary, &dest) {
         Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let existing = SharedPackRef {
+                first_token,
+                last_token,
+                index_id,
+                path: dest,
+            };
+            verify_shared_pack(root, &existing)
+                .context("verifying existing CIL shared pack after AlreadyExists")?;
+        }
         Err(error) => return Err(error).context("publishing CIL shared pack"),
     }
     if let Ok(dir_handle) = File::open(&packs_dir) {
@@ -1562,6 +1770,187 @@ mod tests {
         file.seek(SeekFrom::Start(manifest_offset))?;
         file.write_all(b"~")?;
         assert!(page(root, binary_id, token, id, count - 1, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_pack_splits_blocks_by_byte_budget_and_falls_back_oversized_records() -> Result<()> {
+        let scratch = Materialization::new(&crate::store::trust::tests::scratch("cil-pack-budget"))?;
+        let root = scratch.directory();
+        let source = root.join("source.dll");
+        fs::write(&source, b"synthetic")?;
+        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+        let directory = object_directory(root, binary_id, false)?;
+
+        let make_record = |idx: u32, text_len: usize| -> Result<(u32, String, Vec<u8>)> {
+            let token = 0x0600_0001 + idx;
+            let metadata = CilPseudocodeMetadata {
+                schema_version: Profile::V4.schema_version(),
+                semantic_format: SEMANTIC_FORMAT.into(),
+                binary_id: binary_id.clone(),
+                token,
+                input_size: 9,
+                status: "complete".into(),
+                coverage: Profile::V4.coverage().into(),
+                diagnostics: Vec::new(),
+                source: Some(CilPseudocodeSource {
+                    method_name: Some(format!("M{idx}")),
+                    method_rva: 1,
+                    method_file_offset: Some(0),
+                    body_status: "complete".into(),
+                    code_file_offset: Some(0),
+                    code_size: Some(1),
+                    max_stack: Some(0),
+                    initializes_locals: Some(false),
+                    stack_shape: None,
+                }),
+                decoded_bytes: 1,
+                line_count: 0,
+            };
+            let line = CilPseudocodeLine {
+                il_offset: 0,
+                file_offset: 0,
+                size: 1,
+                opcode: 0,
+                mnemonic: "nop".into(),
+                bytes_hex: "00".into(),
+                text: "x".repeat(text_len),
+                stack_before: Some(0),
+                stack_after: Some(0),
+            };
+            let (artifact, record) = encode_method_record(metadata, &[line])?;
+            Ok((token, artifact.artifact_id, record))
+        };
+
+        let mut records = Vec::new();
+        for idx in 0..5 {
+            records.push(make_record(idx, 400)?);
+        }
+        // Oversized record that exceeds our synthetic block byte budget.
+        let oversized = make_record(5, 3000)?;
+        let small_len = records[0].2.len() as u64;
+        let block_budget = small_len * 2 + 16;
+        assert!(oversized.2.len() as u64 > block_budget);
+        records.push(oversized);
+
+        publish_shared_pack_with_limit(
+            root,
+            &directory,
+            binary_id,
+            Profile::V4,
+            &records,
+            block_budget,
+        )?;
+
+        let packs = shared_packs(root, &directory, Profile::V4)?;
+        assert_eq!(packs.len(), 1);
+        let (_, index) = read_pack_index(root, &packs[0])?;
+        assert_eq!(index.entries.len(), 5);
+        assert!(
+            index.blocks.len() >= 3,
+            "expected byte budget to split 5 records into at least 3 deflate blocks, got {}",
+            index.blocks.len()
+        );
+        assert!(
+            index
+                .blocks
+                .iter()
+                .all(|b| b.uncompressed_len <= block_budget)
+        );
+        // Oversized record must have fallen back to a standalone `.bin` artifact.
+        assert!(artifact_path(&directory, records[5].0, &records[5].1, Profile::V4).is_file());
+
+        // All 6 records (5 in `.cilpack` + 1 standalone) must read back cleanly.
+        for (token, artifact_id, _) in &records {
+            let p = page(root, binary_id, *token, artifact_id, 0, 4)?;
+            assert_eq!(p.lines.len(), 1);
+        }
+        let tokens: Vec<u32> = records.iter().map(|r| r.0).collect();
+        let cached =
+            try_open_cached_batch(root, &directory, &packs, binary_id, &tokens, Profile::V4)?;
+        assert!(cached.iter().all(Option::is_some));
+
+        // Second identical publish hits AlreadyExists and succeeds on the intact pack.
+        publish_shared_pack_with_limit(
+            root,
+            &directory,
+            binary_id,
+            Profile::V4,
+            &records[..5],
+            block_budget,
+        )?;
+
+        // Corrupting the existing pack must cause AlreadyExists verification to fail.
+        let mut pack_bytes = fs::read(&packs[0].path)?;
+        pack_bytes[0] ^= 0xff;
+        fs::write(&packs[0].path, pack_bytes)?;
+        let err = publish_shared_pack_with_limit(
+            root,
+            &directory,
+            binary_id,
+            Profile::V4,
+            &records[..5],
+            block_budget,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("block digest mismatch"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_pack_rejects_forged_64mib_uncompressed_len_without_prealloc() -> Result<()> {
+        let scratch = Materialization::new(&crate::store::trust::tests::scratch("cil-pack-forged"))?;
+        let root = scratch.directory();
+        let source = root.join("source.dll");
+        fs::write(&source, b"synthetic")?;
+        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+        let directory = object_directory(root, binary_id, false)?;
+        let packs_dir = shared_packs_dir(&directory, Profile::V4, true)?.expect("packs dir");
+
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(b"tinydata")?;
+        let compressed = enc.finish()?;
+        let index = SharedPackIndex {
+            blocks: vec![SharedPackBlock {
+                offset: 0,
+                compressed_len: compressed.len() as u64,
+                uncompressed_len: MAX_BLOCK_UNCOMPRESSED_BYTES,
+                compressed_sha256: digest(&compressed),
+            }],
+            entries: vec![SharedPackEntry {
+                token: 0x0600_0001,
+                artifact_id: digest(b"fake"),
+                block: 0,
+                offset: 0,
+                length: 8,
+            }],
+        };
+        let encoded_index = serde_json::to_vec(&index)?;
+        let index_id = digest(&encoded_index);
+        let mut pack_bytes = compressed.clone();
+        semantic_pack::append_manifest(&mut pack_bytes, compressed.len() as u64, &encoded_index)?;
+        let pack_path = packs_dir.join(format!(
+            "cil-sweep-pack-v4-06000001-06000001-{index_id}.cilpack"
+        ));
+        fs::write(&pack_path, &pack_bytes)?;
+
+        let pack_ref = SharedPackRef {
+            first_token: 0x0600_0001,
+            last_token: 0x0600_0001,
+            index_id,
+            path: pack_path,
+        };
+        let (mut file, parsed_index) = read_pack_index(root, &pack_ref)?;
+        let err = inflate_pack_block(&mut file, &parsed_index, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("inflated size mismatch"),
+            "{err:#}"
+        );
         Ok(())
     }
 }

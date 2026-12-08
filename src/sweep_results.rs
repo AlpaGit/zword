@@ -340,6 +340,25 @@ pub(crate) fn transient_member(claim: &File, error: &anyhow::Error) -> Option<St
         .then(|| retries_exhausted_diagnostic(attempts, &format!("{error:#}")))
 }
 
+/// Record one transient error on the candidate's own `{index}.lock` file.
+/// Under a shared group claim the caller already holds that file; under an
+/// exclusive group claim the file is opened on demand so retries stay isolated
+/// per candidate rather than exhausting the whole group.
+pub(crate) fn transient_candidate_member(
+    claims_dir: &Path,
+    index: usize,
+    held_claim: Option<&File>,
+    error: &anyhow::Error,
+) -> Option<String> {
+    if let Some(claim) = held_claim {
+        return transient_member(claim, error);
+    }
+    match open_checked_lock(&claims_dir.join(format!("{index}.lock"))) {
+        Ok(claim) => transient_member(&claim, error),
+        Err(_) => None,
+    }
+}
+
 pub(crate) trait BatchRecord: Serialize + DeserializeOwned {
     fn status(&self) -> SweepResultStatus;
 
@@ -955,6 +974,169 @@ pub(crate) fn claim_batch_with_hint(
         claims.retain(|(index, _)| statuses[*index].is_none());
     }
     Ok(claims)
+}
+
+pub(crate) struct GroupedBatchClaims {
+    // Drop per-candidate exclusive locks before releasing shared group locks.
+    pub(crate) claims: Vec<(usize, File)>,
+    _group_locks: Vec<File>,
+}
+
+/// Hold per-candidate exclusive locks under shared fixed-size group locks so
+/// bounded slices and `--all` group workers cannot publish overlapping rows.
+pub(crate) fn claim_grouped_batch(
+    claims_dir: &Path,
+    first_index: usize,
+    group_size: usize,
+    max_rows: usize,
+    mut scan_statuses: impl FnMut() -> Result<Vec<Option<SweepResultStatus>>>,
+) -> Result<GroupedBatchClaims> {
+    ensure!(group_size > 0, "invalid sweep group size");
+    let mut statuses = scan_statuses()?;
+    let mut claims = Vec::with_capacity(max_rows);
+    let mut group_locks = Vec::new();
+    let mut next = first_index;
+    let mut held_group: Option<usize> = None;
+    while claims.len() < max_rows {
+        let previous = claims.len();
+        while next < statuses.len() && claims.len() < max_rows {
+            let index = next;
+            if statuses[index].is_some() {
+                next += 1;
+                continue;
+            }
+            let group = (index - first_index) / group_size;
+            let group_end = (first_index + (group + 1) * group_size).min(statuses.len());
+            if held_group != Some(group) {
+                let group_lock = open_checked_lock(&claims_dir.join(format!("run-{group}.lock")))?;
+                match io_stats::timed(Op::Lock, || group_lock.try_lock_shared()) {
+                    Ok(()) => {
+                        group_locks.push(group_lock);
+                        held_group = Some(group);
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        next = group_end;
+                        continue;
+                    }
+                    Err(TryLockError::Error(error)) => return Err(error.into()),
+                }
+            }
+            next += 1;
+            let claim = open_checked_lock(&claims_dir.join(format!("{index}.lock")))?;
+            match io_stats::timed(Op::Lock, || claim.try_lock()) {
+                Ok(()) => claims.push((index, claim)),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+        if claims.len() == previous {
+            break;
+        }
+        statuses = scan_statuses()?;
+        claims.retain(|(index, _)| statuses[*index].is_none());
+    }
+    Ok(GroupedBatchClaims {
+        claims,
+        _group_locks: group_locks,
+    })
+}
+
+pub(crate) enum GroupClaim {
+    Exclusive {
+        indices: Vec<usize>,
+        _group_lock: File,
+    },
+    Shared {
+        // Drop per-candidate exclusive locks before releasing the shared group lock.
+        claims: Vec<(usize, File)>,
+        _group_lock: File,
+    },
+}
+
+impl GroupClaim {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Exclusive { indices, .. } => indices.len(),
+            Self::Shared { claims, .. } => claims.len(),
+        }
+    }
+
+    pub(crate) fn index_at(&self, position: usize) -> usize {
+        match self {
+            Self::Exclusive { indices, .. } => indices[position],
+            Self::Shared { claims, .. } => claims[position].0,
+        }
+    }
+
+    pub(crate) fn claim_file(&self, position: usize) -> Option<&File> {
+        match self {
+            Self::Exclusive { .. } => None,
+            Self::Shared { claims, .. } => Some(&claims[position].1),
+        }
+    }
+}
+
+/// Claim pending candidates in a deterministic fixed-size group `[start, end)`.
+/// Prefers an exclusive lock on `run-{group}.lock`; if a bounded slice holds a
+/// shared lock on the same group, joins under a shared lock and claims the
+/// remaining unclaimed candidates via their individual `{index}.lock` files.
+/// Always rescans `results/` after lock acquisition.
+pub(crate) fn claim_group(
+    claims_dir: &Path,
+    group: usize,
+    start: usize,
+    end: usize,
+    mut scan_statuses: impl FnMut() -> Result<Vec<Option<SweepResultStatus>>>,
+) -> Result<Option<GroupClaim>> {
+    let lock = open_checked_lock(&claims_dir.join(format!("run-{group}.lock")))?;
+    match io_stats::timed(Op::Lock, || lock.try_lock()) {
+        Ok(()) => {
+            let statuses = scan_statuses()?;
+            let indices: Vec<usize> = (start..end)
+                .filter(|&index| statuses[index].is_none())
+                .collect();
+            if indices.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(GroupClaim::Exclusive {
+                indices,
+                _group_lock: lock,
+            }))
+        }
+        Err(TryLockError::WouldBlock) => match io_stats::timed(Op::Lock, || lock.try_lock_shared())
+        {
+            Ok(()) => {
+                let statuses = scan_statuses()?;
+                let mut claims = Vec::new();
+                for index in start..end {
+                    if statuses[index].is_some() {
+                        continue;
+                    }
+                    let claim = open_checked_lock(&claims_dir.join(format!("{index}.lock")))?;
+                    match io_stats::timed(Op::Lock, || claim.try_lock()) {
+                        Ok(()) => claims.push((index, claim)),
+                        Err(TryLockError::WouldBlock) => {}
+                        Err(TryLockError::Error(error)) => return Err(error.into()),
+                    }
+                }
+                if claims.is_empty() {
+                    return Ok(None);
+                }
+                let statuses = scan_statuses()?;
+                claims.retain(|(index, _)| statuses[*index].is_none());
+                if claims.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(GroupClaim::Shared {
+                    claims,
+                    _group_lock: lock,
+                }))
+            }
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        },
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 pub(crate) fn claim_adjacent_groups_with_hint(

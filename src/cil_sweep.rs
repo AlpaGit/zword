@@ -1,7 +1,7 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Bounded, resumable pseudocode sweeps of the managed PE MethodDef table.
 
-use std::fs::{self, TryLockError};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,13 +17,14 @@ use crate::fast_hash::sha256_hex;
 use crate::store::{is_redirect, object_directory, validate_binary_id};
 use crate::sweep::{SweepResultStatus, SweepStatus, publish_json, read_json_for_store};
 use crate::sweep_results::{
-    self, BatchRecord, Isolated, checked_directory, claim_batch, is_transient, isolate_batch,
-    open_checked_lock, transient_member,
+    self, BatchRecord, Isolated, checked_directory, claim_group, claim_grouped_batch, is_transient,
+    isolate_batch, open_checked_lock, transient_candidate_member, transient_member,
 };
 
 pub const MAX_SWEEP_SLICE_METHODS: usize = sweep_results::MAX_BATCH_ROWS;
 pub const MAX_SWEEP_WORKERS: usize = 64;
 const RUN_CHUNK_METHODS: usize = sweep_results::MAX_RUN_ROWS;
+const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SWEEP_PAGE_ENTRIES: usize = 128;
 const MAX_SWEEP_METHODS: usize = 1_000_000;
 const MAX_PLAN_BYTES: u64 = 4096;
@@ -213,11 +214,14 @@ impl Runner {
         );
         let results = checked_directory(&self.directory, "results", true)?;
         let claims_dir = checked_directory(&self.directory, "claims", true)?;
-        let claims = claim_batch(&claims_dir, 0, max_methods, || self.statuses(&results))?;
-        let mut processed = claims.len();
+        let claimed = claim_grouped_batch(&claims_dir, 0, RUN_CHUNK_METHODS, max_methods, || {
+            self.statuses(&results)
+        })?;
+        let mut processed = claimed.claims.len();
         if processed != 0 {
             let path = open()?;
-            let tokens: Vec<_> = claims
+            let tokens: Vec<_> = claimed
+                .claims
                 .iter()
                 .map(|(index, _)| method_token(*index))
                 .collect();
@@ -237,7 +241,9 @@ impl Runner {
                 error: Some(diagnostic),
             };
             let mut rows = Vec::with_capacity(processed);
-            for (((index, claim), token), artifact) in claims.iter().zip(tokens).zip(artifacts) {
+            for (((index, claim), token), artifact) in
+                claimed.claims.iter().zip(tokens).zip(artifacts)
+            {
                 let result = match artifact {
                     Isolated::Panicked(diagnostic) => failed(diagnostic),
                     // A store or I/O error may not repeat. Leave the row
@@ -264,7 +270,7 @@ impl Runner {
                 publish_result_rows(&results, &rows)?;
             }
         }
-        drop(claims);
+        drop(claimed);
         Ok(self.summarize(&self.statuses(&results)?, Some(processed)))
     }
 
@@ -297,7 +303,7 @@ impl Runner {
             return Ok(self.summarize(&initial_statuses, Some(0)));
         }
         let path = open()?;
-        let shared = SharedCilInput::open(&self.root, &self.plan.binary_id, &path)?;
+        let shared = SharedCilInput::open(&self.root, &self.plan.binary_id, &path, self.profile)?;
         let parsed = shared.parse_metadata();
         let next_group = AtomicUsize::new(0);
         let total_processed = AtomicUsize::new(0);
@@ -305,38 +311,42 @@ impl Runner {
         let worker_count = workers.min(groups.len()).max(1);
 
         std::thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| {
-                    while let Some(&group) = {
-                        if first_error.lock().is_ok_and(|err| err.is_some()) {
-                            None
-                        } else {
-                            let idx = next_group.fetch_add(1, Ordering::Relaxed);
-                            groups.get(idx)
-                        }
-                    } {
-                        match self.run_group(
-                            group,
-                            &claims_dir,
-                            &results,
-                            &initial_statuses,
-                            &shared,
-                            parsed.as_ref(),
-                        ) {
-                            Ok(count) => {
-                                total_processed.fetch_add(count, Ordering::Relaxed);
+            for worker in 0..worker_count {
+                let spawn_result = std::thread::Builder::new()
+                    .name(format!("cil-sweep-{worker}"))
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, || {
+                        while let Some(&group) = {
+                            if first_error.lock().is_ok_and(|err| err.is_some()) {
+                                None
+                            } else {
+                                let idx = next_group.fetch_add(1, Ordering::Relaxed);
+                                groups.get(idx)
                             }
-                            Err(error) => {
-                                if let Ok(mut slot) = first_error.lock()
-                                    && slot.is_none()
-                                {
-                                    *slot = Some(error);
+                        } {
+                            match self.run_group(group, &claims_dir, &results, &shared, &parsed) {
+                                Ok(count) => {
+                                    total_processed.fetch_add(count, Ordering::Relaxed);
                                 }
-                                break;
+                                Err(error) => {
+                                    if let Ok(mut slot) = first_error.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot = Some(error);
+                                    }
+                                    break;
+                                }
                             }
                         }
+                    });
+                if let Err(error) = spawn_result {
+                    if let Ok(mut slot) = first_error.lock()
+                        && slot.is_none()
+                    {
+                        *slot = Some(anyhow::Error::from(error).context("spawning CIL sweep worker"));
                     }
-                });
+                    break;
+                }
             }
         });
         if let Some(error) = first_error.into_inner().ok().flatten() {
@@ -353,33 +363,19 @@ impl Runner {
         group: usize,
         claims_dir: &Path,
         results: &Path,
-        initial_statuses: &[Option<SweepResultStatus>],
         shared: &SharedCilInput,
-        parsed: Option<&Result<crate::clr::PseudocodeInput<'_>>>,
+        parsed: &Isolated<Option<Result<crate::clr::PseudocodeInput<'_>>>>,
     ) -> Result<usize> {
         let start = group * RUN_CHUNK_METHODS;
         let end = (start + RUN_CHUNK_METHODS).min(self.plan.method_count);
-        let lock = open_checked_lock(&claims_dir.join(format!("run-{group}.lock")))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(0),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
-        // Re-check pending rows if anything already existed in the sweep.
-        let statuses_owned;
-        let statuses = if initial_statuses.iter().any(Option::is_some) {
-            statuses_owned = self.statuses(results)?;
-            statuses_owned.as_slice()
-        } else {
-            initial_statuses
-        };
-        let indices: Vec<usize> = (start..end)
-            .filter(|&index| statuses[index].is_none())
-            .collect();
-        if indices.is_empty() {
+        let Some(claimed) = claim_group(claims_dir, group, start, end, || self.statuses(results))?
+        else {
             return Ok(0);
-        }
-        let tokens: Vec<u32> = indices.iter().map(|&index| method_token(index)).collect();
+        };
+        let count = claimed.len();
+        let tokens: Vec<u32> = (0..count)
+            .map(|pos| method_token(claimed.index_at(pos)))
+            .collect();
         let artifacts = isolate_batch(&tokens, |tokens| {
             shared.build_chunk(
                 &self.root,
@@ -394,12 +390,18 @@ impl Runner {
             artifact_id: None,
             error: Some(diagnostic),
         };
-        let mut rows = Vec::with_capacity(indices.len());
-        for ((index, token), artifact) in indices.into_iter().zip(tokens).zip(artifacts) {
+        let mut rows = Vec::with_capacity(count);
+        for (pos, (token, artifact)) in tokens.into_iter().zip(artifacts).enumerate() {
+            let index = claimed.index_at(pos);
             let result = match artifact {
                 Isolated::Panicked(diagnostic) => failed(diagnostic),
                 Isolated::Built(Err(error)) if is_transient(&error) => {
-                    match transient_member(&lock, &error) {
+                    match transient_candidate_member(
+                        claims_dir,
+                        index,
+                        claimed.claim_file(pos),
+                        &error,
+                    ) {
                         Some(diagnostic) => failed(diagnostic),
                         None => continue,
                     }
@@ -419,7 +421,7 @@ impl Runner {
         if processed != 0 {
             publish_result_rows(results, &rows)?;
         }
-        drop(lock);
+        drop(claimed);
         Ok(processed)
     }
 
@@ -827,8 +829,10 @@ mod tests {
                 .run_with_snapshot(2, || bail!("snapshot temporarily unavailable"))
                 .is_err()
         );
-        let locked = claim_batch(&claims, 0, 2, || runner.statuses(&results)).unwrap();
-        assert_eq!(locked.len(), 2);
+        let locked =
+            claim_grouped_batch(&claims, 0, RUN_CHUNK_METHODS, 2, || runner.statuses(&results))
+                .unwrap();
+        assert_eq!(locked.claims.len(), 2);
         let skipped = runner
             .run_with_snapshot(2, || panic!("all pending rows are locked"))
             .unwrap();
@@ -1096,6 +1100,102 @@ mod tests {
         assert!(
             cil_pseudocode_store::page(root, binary_id, method_token(0), first_id, 0, 8).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_all_and_partial_slices_produce_zero_duplicates() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory().to_path_buf();
+        let source = root.join("synthetic-600.dll");
+        fs::write(&source, synthetic_managed_pe(600))?;
+        let snapshot = snapshot_input(&source, &root, default_max_input_bytes())?;
+        let binary_id = snapshot.binary_id.clone();
+        let snap_path = snapshot.path.clone();
+
+        let prepared = prepare_with_snapshot(&root, &binary_id, &snap_path)?;
+        assert_eq!(prepared.method_count, 600);
+        let sweep_id = prepared.sweep_id.clone();
+        let barrier = std::sync::Barrier::new(3);
+
+        std::thread::scope(|scope| -> Result<()> {
+            let h1 = scope.spawn(|| -> Result<Progress> {
+                let runner = Runner::open(&root, &binary_id, &sweep_id)?;
+                barrier.wait();
+                runner.run_to_completion_with_snapshot(4, || Ok(snap_path.clone()))
+            });
+            let h2 = scope.spawn(|| -> Result<Progress> {
+                let runner = Runner::open(&root, &binary_id, &sweep_id)?;
+                barrier.wait();
+                runner.run_to_completion_with_snapshot(2, || Ok(snap_path.clone()))
+            });
+            let h3 = scope.spawn(|| -> Result<()> {
+                let runner = Runner::open(&root, &binary_id, &sweep_id)?;
+                barrier.wait();
+                loop {
+                    let progress = runner.run_with_snapshot(16, || Ok(snap_path.clone()))?;
+                    if progress.pending == 0 || progress.processed_this_call == Some(0) {
+                        break;
+                    }
+                }
+                Ok(())
+            });
+            h1.join().expect("cil --all 4 worker thread")?;
+            h2.join().expect("cil --all 2 worker thread")?;
+            h3.join().expect("cil partial slice thread")?;
+            Ok(())
+        })?;
+
+        let runner = Runner::open(&root, &binary_id, &sweep_id)?;
+        let done = runner.run_to_completion_with_snapshot(2, || Ok(snap_path.clone()))?;
+        assert_eq!(done.complete, 600);
+        assert_eq!(done.pending, 0);
+        assert_eq!(done.failed, 0);
+
+        let mut offset = 0;
+        let mut verified = 0;
+        while offset < 600 {
+            let page = read_integrity(&root, &binary_id, &sweep_id, offset, 128)?;
+            assert!(
+                page.entries
+                    .iter()
+                    .all(|e| e.integrity == sweep_results::ResultIntegrity::Verified)
+            );
+            verified += page.entries.len();
+            match page.next_offset {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        assert_eq!(verified, 600);
+        Ok(())
+    }
+
+    #[test]
+    fn transient_retry_counters_are_isolated_per_candidate_under_exclusive_group() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let claims_dir = checked_directory(scratch.directory(), "claims", true)?;
+        let err = anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "simulated transient I/O error",
+        ));
+        // More than MAX_TRANSIENT_ATTEMPTS distinct candidates each taking one
+        // transient failure must all stay retryable.
+        for index in 0..(sweep_results::MAX_TRANSIENT_ATTEMPTS as usize + 2) {
+            assert!(
+                transient_candidate_member(&claims_dir, index, None, &err).is_none(),
+                "candidate {index} should not exhaust retries on its first attempt"
+            );
+        }
+        // Only candidate 0 reaches MAX_TRANSIENT_ATTEMPTS.
+        for _ in 2..sweep_results::MAX_TRANSIENT_ATTEMPTS {
+            assert!(transient_candidate_member(&claims_dir, 0, None, &err).is_none());
+        }
+        let exhausted = transient_candidate_member(&claims_dir, 0, None, &err)
+            .expect("candidate 0 should exhaust retries at MAX_TRANSIENT_ATTEMPTS");
+        assert!(exhausted.starts_with("retries_exhausted: "), "{exhausted}");
+        // Candidate 1 must remain unaffected by candidate 0's retries.
+        assert!(transient_candidate_member(&claims_dir, 1, None, &err).is_none());
         Ok(())
     }
 }
