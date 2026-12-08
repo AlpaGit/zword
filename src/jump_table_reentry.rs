@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Original-byte proof for a second guarded edge into an x64 PE switch.
 
 use iced_x86::{
@@ -304,6 +305,7 @@ mod tests {
                 selector: "ecx".to_owned(),
                 guard_address: PRIMARY + 3,
                 alternate_guard_address: None,
+                extra_guard_addresses: Vec::new(),
                 index_remap: None,
                 selector_proof: None,
                 default_address: Some(DEFAULT),

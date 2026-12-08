@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
@@ -175,6 +176,7 @@ pub(crate) fn infer_bounded_absolute(
                     selector: format!("x{}", proof.selector),
                     guard_address: proof.bounds_address,
                     alternate_guard_address: None,
+                    extra_guard_addresses: Vec::new(),
                     index_remap: None,
                     selector_proof: None,
                     reentry_guards: Vec::new(),
@@ -615,6 +617,7 @@ fn infer_general(
             selector: format!("{}{selector}", if wide { "x" } else { "w" }),
             guard_address,
             alternate_guard_address: None,
+            extra_guard_addresses: Vec::new(),
             index_remap: None,
             selector_proof: None,
             reentry_guards: Vec::new(),
@@ -831,6 +834,7 @@ fn infer_guarded(
             selector: format!("w{selector}"),
             guard_address,
             alternate_guard_address: None,
+            extra_guard_addresses: Vec::new(),
             index_remap: None,
             selector_proof: None,
             reentry_guards: Vec::new(),

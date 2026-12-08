@@ -169,6 +169,7 @@ pub(super) fn infer(
             selector: format!("{selector:?}").to_ascii_lowercase(),
             guard_address: load_address,
             alternate_guard_address: None,
+            extra_guard_addresses: Vec::new(),
             reentry_guards: Vec::new(),
             default_address: None,
             table_address: table,

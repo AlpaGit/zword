@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! JSON shaping shared by the MCP server and the CLI, so both print the same
 //! answer for the same question: hexadecimal address strings, paged image
 //! segments, and compact archive member rows.
@@ -64,7 +65,8 @@ pub fn encode_addresses(value: &mut Value) {
                     "successors"
                     | "call_targets"
                     | "definition_addresses"
-                    | "calculation_addresses" => {
+                    | "calculation_addresses"
+                    | "extra_guard_addresses" => {
                         if let Value::Array(addresses) = field {
                             addresses.iter_mut().for_each(encode_address);
                         }

@@ -787,6 +787,7 @@ fn a_tail_jump_keeps_the_note_of_a_table_row_outside_the_blocks() {
         selector: "rdi".to_owned(),
         guard_address: 0,
         alternate_guard_address: None,
+        extra_guard_addresses: Vec::new(),
         index_remap: None,
         selector_proof: None,
         reentry_guards: Vec::new(),

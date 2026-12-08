@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Switch statements from jump tables: recognition, layout, text and the
 //! tree evaluator. Expected values are computed by hand from the fixture.
 
@@ -62,6 +63,7 @@ pub(crate) fn evidence(targets: &[u64]) -> JumpTableEvidence {
         selector: "rcx".to_owned(),
         guard_address: 0,
         alternate_guard_address: None,
+        extra_guard_addresses: Vec::new(),
         index_remap: None,
         selector_proof: None,
         reentry_guards: Vec::new(),

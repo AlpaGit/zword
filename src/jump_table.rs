@@ -20,6 +20,10 @@ pub struct JumpTableEvidence {
     /// A second conditional guard whose in-range edge enters the same dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternate_guard_address: Option<u64>,
+    /// Further conditional guards (third and beyond) whose in-range edges enter
+    /// the same dispatch block with a proved bound <= the table's row count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_guard_addresses: Vec<u64>,
     /// Other bounds checks and the exact edges that enter the same setup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reentry_guards: Vec<ReentryGuardEvidence>,
@@ -460,6 +464,7 @@ fn infer_guarded(
             selector: format!("{selector:?}").to_ascii_lowercase(),
             guard_address: branch.ip(),
             alternate_guard_address: None,
+            extra_guard_addresses: Vec::new(),
             index_remap: None,
             selector_proof: None,
             reentry_guards: Vec::new(),

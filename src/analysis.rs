@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -3364,6 +3365,7 @@ fn same_dispatch(a: &crate::jump_table::Dispatch, b: &crate::jump_table::Dispatc
         && x.encoding == y.encoding
         && x.guard_address == y.guard_address
         && x.alternate_guard_address == y.alternate_guard_address
+        && x.extra_guard_addresses == y.extra_guard_addresses
         && x.default_address == y.default_address
         && x.table_address == y.table_address
         && x.target_base == y.target_base
@@ -4035,27 +4037,25 @@ fn verified_dispatch(
             .binary_search_by_key(&address, |block| block.start)
             .is_ok()
     };
-    let jump = graph
-        .blocks
-        .iter()
-        .filter_map(|block| block.instructions.last())
-        .find(|record| record.address == dispatch.jump_address && record.jump_table.is_some())?;
+    let (dispatch_start, jump) = graph.blocks.iter().find_map(|block| {
+        let last = block.instructions.last()?;
+        (last.address == dispatch.jump_address && last.jump_table.is_some())
+            .then_some((block.start, last))
+    })?;
     let end = jump.address.checked_add(u64::from(jump.size))?;
     let protected = dispatch.protected_start..end;
-    let alternate_entry = dispatch
-        .evidence
-        .alternate_guard_address
-        .and_then(|alternate| {
-            let primary_guard = graph
-                .blocks
-                .iter()
-                .filter_map(|block| block.instructions.last())
-                .find(|record| record.address == dispatch.evidence.guard_address)?;
-            let fallthrough = primary_guard
-                .address
-                .checked_add(u64::from(primary_guard.size))?;
-            Some((alternate, fallthrough))
-        });
+    let admitted_guard_entry = |record_address: u64, target: u64| {
+        if target != dispatch_start {
+            return false;
+        }
+        (dispatch.protected_start == dispatch_start
+            && record_address == dispatch.evidence.guard_address)
+            || dispatch.evidence.alternate_guard_address == Some(record_address)
+            || dispatch
+                .evidence
+                .extra_guard_addresses
+                .contains(&record_address)
+    };
     if graph
         .call_targets
         .iter()
@@ -4072,7 +4072,7 @@ fn verified_dispatch(
         for record in &block.instructions {
             for &target in &record.successors {
                 if !protected.contains(&target)
-                    || alternate_entry == Some((record.address, target))
+                    || admitted_guard_entry(record.address, target)
                     || ((record.address == graph.entry
                         || record.address == dispatch.compare_address
                         || protected.contains(&record.address))
@@ -6165,6 +6165,7 @@ mod tests {
                 selector: "edi".to_owned(),
                 guard_address: 0x1000,
                 alternate_guard_address: None,
+                extra_guard_addresses: Vec::new(),
                 index_remap: None,
                 selector_proof: None,
                 reentry_guards: Vec::new(),
