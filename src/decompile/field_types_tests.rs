@@ -398,3 +398,89 @@ fn a_generic_pointer_from_library_call_refines_to_struct() {
     assert!(after.contains("->field_1c = "), "{after}");
     assert!(!after.contains("*(uint"), "{after}");
 }
+
+#[test]
+fn a_byte_pointer_loop_indexes_by_variable_steps_inline_and_compares_pointers() {
+    // PE x86-64:
+    // b0 (ENTRY):      xor eax, eax; cmp rdx, 2; jb done (+0x29)
+    // b1 (ENTRY+8):    movzx eax, byte [rcx+rdx]; lea r8, [rcx+rdx]; mov r9, rcx
+    // b2 (ENTRY+0x13): movzx edx, byte [r9]; add eax, edx;
+    //                  movzx edx, byte [r9+1]; add eax, edx;
+    //                  add r9, 2; cmp r9, r8; jne b2
+    // b3 (ENTRY+0x29): ret
+    let b0: &[u8] = &[
+        0x31, 0xc0, // xor eax, eax
+        0x48, 0x83, 0xfa, 0x02, // cmp rdx, 2
+        0x72, 0x21, // jb ENTRY + 0x29
+    ];
+    let b1: &[u8] = &[
+        0x0f, 0xb6, 0x04, 0x11, // movzx eax, byte [rcx + rdx]
+        0x4c, 0x8d, 0x04, 0x11, // lea r8, [rcx + rdx]
+        0x49, 0x89, 0xc9, // mov r9, rcx
+    ];
+    let b2: &[u8] = &[
+        0x41, 0x0f, 0xb6, 0x11, // movzx edx, byte [r9]
+        0x01, 0xd0, // add eax, edx
+        0x41, 0x0f, 0xb6, 0x51, 0x01, // movzx edx, byte [r9 + 1]
+        0x01, 0xd0, // add eax, edx
+        0x49, 0x83, 0xc1, 0x02, // add r9, 2
+        0x4d, 0x39, 0xc1, // cmp r9, r8
+        0x75, 0xea, // jne ENTRY + 0x13
+    ];
+    let b3: &[u8] = &[0xc3];
+    let (before, after) = texts(&[
+        (ENTRY, b0, &[ENTRY + 8, ENTRY + 0x29]),
+        (ENTRY + 8, b1, &[ENTRY + 0x13]),
+        (ENTRY + 0x13, b2, &[ENTRY + 0x13, ENTRY + 0x29]),
+        (ENTRY + 0x29, b3, &[]),
+    ]);
+    assert!(before.contains("*(uint8_t*)"), "{before}");
+    assert!(after.contains("uint8_t *rcx"), "{after}");
+    assert!(after.contains("rcx[rdx]"), "{after}");
+    assert!(after.contains("[1]"), "{after}");
+    assert!(!after.contains("*(uint8_t*)"), "{after}");
+    assert!(!after.contains("(uint64_t)v"), "{after}");
+}
+
+#[test]
+fn a_derived_pointer_is_not_poisoned_by_a_cast_heavy_base() {
+    // PE x86-64: v1 = *rdx has 4 comparisons and a return (5 casts), while
+    // v2 = phi(v1, 0) is dereferenced 4 times as uint64_t. The combined group
+    // fails (4 - 5 <= 0), but v2 succeeds standalone (4 - 1 > 0).
+    let b0: &[u8] = &[
+        0x48, 0x8b, 0x0a, // mov rcx, [rdx]
+        0x48, 0x83, 0xf9, 0xff, // cmp rcx, -1
+        0x74, 0x32, // je +0x3b
+    ];
+    let b1: &[u8] = &[0x48, 0x83, 0xf9, 0xfe, 0x74, 0x2c]; // cmp rcx, -2; je +0x3b
+    let b2: &[u8] = &[0x48, 0x83, 0xf9, 0x10, 0x74, 0x26]; // cmp rcx, 0x10; je +0x3b
+    let b3: &[u8] = &[0x48, 0x83, 0xf9, 0x20, 0x74, 0x20]; // cmp rcx, 0x20; je +0x3b
+    let b4: &[u8] = &[0x4d, 0x85, 0xc0, 0x74, 0x05]; // test r8, r8; je +0x25
+    let b5: &[u8] = &[0x49, 0x89, 0xca, 0xeb, 0x03]; // mov r10, rcx; jmp +0x28
+    let b6: &[u8] = &[0x45, 0x31, 0xd2]; // xor r10d, r10d
+    let b7: &[u8] = &[
+        0x49, 0x8b, 0x02, // mov rax, [r10]
+        0x48, 0x83, 0xe8, 0x01, // sub rax, 1
+        0x49, 0x89, 0x02, // mov [r10], rax
+        0x4d, 0x8b, 0x0a, // mov r9, [r10]
+        0x49, 0x01, 0xc1, // add r9, rax
+        0x4d, 0x89, 0x0a, // mov [r10], r9
+    ];
+    let b8: &[u8] = &[0x48, 0x89, 0xc8, 0xc3]; // mov rax, rcx; ret
+    let (before, after) = texts(&[
+        (ENTRY, b0, &[ENTRY + 9, ENTRY + 0x3b]),
+        (ENTRY + 9, b1, &[ENTRY + 0xf, ENTRY + 0x3b]),
+        (ENTRY + 0xf, b2, &[ENTRY + 0x15, ENTRY + 0x3b]),
+        (ENTRY + 0x15, b3, &[ENTRY + 0x1b, ENTRY + 0x3b]),
+        (ENTRY + 0x1b, b4, &[ENTRY + 0x20, ENTRY + 0x25]),
+        (ENTRY + 0x20, b5, &[ENTRY + 0x28]),
+        (ENTRY + 0x25, b6, &[ENTRY + 0x28]),
+        (ENTRY + 0x28, b7, &[ENTRY + 0x3b]),
+        (ENTRY + 0x3b, b8, &[]),
+    ]);
+    assert!(before.contains("*(uint64_t*)v"), "{before}");
+    assert!(after.contains("uint64_t *v"), "{after}");
+    assert!(after.contains("(uint64_t *)v1"), "{after}");
+    assert!(after.contains("*v2"), "{after}");
+    assert!(!after.contains("*(uint64_t*)"), "{after}");
+}

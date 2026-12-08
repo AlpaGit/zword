@@ -956,16 +956,278 @@ impl Pass<'_> {
         pointer: ValueId,
         node_of: &HashMap<ValueId, usize>,
     ) -> Option<Stepped> {
+        self.step_of_with_index(reader, pointer, node_of, &[])
+    }
+
+    /// The field-types layer: whether `value` is an inline addition or
+    /// subtraction anchored on a node already identified as a pointer.
+    fn is_inline_ptr_step(
+        &self,
+        value: ValueId,
+        node_of: &HashMap<ValueId, usize>,
+        has_ptr: &[bool],
+    ) -> bool {
+        if self.tree.var(value).is_some() {
+            return false;
+        }
+        let is_ptr = |id: ValueId| {
+            node_of
+                .get(&id)
+                .is_some_and(|&node| has_ptr.get(node).copied().unwrap_or(false))
+        };
+        match self.function.value(value).op {
+            Op::Bin(BinaryOp::Add, a, b) => (is_ptr(a) && !is_ptr(b)) || (is_ptr(b) && !is_ptr(a)),
+            Op::Bin(BinaryOp::Subtract, a, b) => {
+                is_ptr(a) && self.constant(b).is_some() && !self.image_address(b)
+            }
+            _ => false,
+        }
+    }
+
+    /// The field-types layer: classify which pointer-candidate nodes behave as
+    /// pointers (rather than 64-bit integer indexes or counters) so `p + idx`
+    /// can be recognized when both `p` and `idx` are 64-bit variables.
+    fn compute_pointer_nodes(
+        &self,
+        nodes: &[(Owner, Vec<ValueId>)],
+        node_of: &HashMap<ValueId, usize>,
+    ) -> Vec<bool> {
+        if !self.fields {
+            return Vec::new();
+        }
+        let function = self.function;
+        let small_nonzero = |id: ValueId| {
+            self.constant(id)
+                .is_some_and(|c| c >= 1 && (c as u128) < MIN_GLOBAL)
+        };
+        // Pass 1: direct dereferences and constant-offset dereferences.
+        let mut direct_ptr = vec![false; nodes.len()];
+        for (index, (_, values)) in nodes.iter().enumerate() {
+            'node: for &member in values {
+                for &user in self.printed.get(&member).map_or(&[][..], Vec::as_slice) {
+                    let User::Value(reader) = user else {
+                        continue;
+                    };
+                    if self.access_width(reader, member).is_some() {
+                        direct_ptr[index] = true;
+                        break 'node;
+                    }
+                    if matches!(
+                        function.value(reader).op,
+                        Op::Bin(BinaryOp::Add | BinaryOp::Subtract, ..)
+                    ) && self.tree.var(reader).is_none()
+                        && matches!(self.step_of(reader, member, node_of), Some(Stepped::Bytes(_)))
+                        && self
+                            .printed
+                            .get(&reader)
+                            .map_or(&[][..], Vec::as_slice)
+                            .iter()
+                            .any(|&next| {
+                                matches!(
+                                    next,
+                                    User::Value(access) if self.access_width(access, reader).is_some()
+                                )
+                            })
+                    {
+                        direct_ptr[index] = true;
+                        break 'node;
+                    }
+                }
+            }
+        }
+        // Pass 2: nodes with unmistakable integer-counter / index behavior.
+        let mut clearly_int = vec![false; nodes.len()];
+        for (index, (owner, values)) in nodes.iter().enumerate() {
+            if direct_ptr[index] {
+                continue;
+            }
+            let mut is_int = false;
+            for &member in values {
+                if let Owner::Var(_) = owner {
+                    match &function.value(member).op {
+                        Op::Const(c) if c.get() >= 1 && c.get() < MIN_GLOBAL => is_int = true,
+                        Op::Ext { .. } => is_int = true,
+                        Op::Phi { inputs, .. }
+                            if inputs.iter().any(|&(_, input)| small_nonzero(input)) =>
+                        {
+                            is_int = true;
+                        }
+                        _ => {}
+                    }
+                }
+                for &user in self.printed.get(&member).map_or(&[][..], Vec::as_slice) {
+                    if let User::Value(reader) = user {
+                        match function.value(reader).op {
+                            Op::Cmp { a, b, .. } => {
+                                let other = if a == member { b } else { a };
+                                if small_nonzero(other) {
+                                    is_int = true;
+                                }
+                            }
+                            Op::Bin(
+                                BinaryOp::Multiply
+                                | BinaryOp::ShiftLeft
+                                | BinaryOp::X86ShiftLeft
+                                | BinaryOp::ShiftRight
+                                | BinaryOp::X86ShiftRight
+                                | BinaryOp::ShiftArithmeticRight
+                                | BinaryOp::X86ShiftArithmeticRight,
+                                ..,
+                            ) => is_int = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            clearly_int[index] = is_int;
+        }
+        // Pass 3: dereferenced `node + non_pointer_expr` / `node + clearly_int`.
+        let mut has_ptr = direct_ptr.clone();
+        for (index, (_, values)) in nodes.iter().enumerate() {
+            if has_ptr[index] || clearly_int[index] {
+                continue;
+            }
+            'seed: for &member in values {
+                for &user in self.printed.get(&member).map_or(&[][..], Vec::as_slice) {
+                    let User::Value(reader) = user else {
+                        continue;
+                    };
+                    let Op::Bin(BinaryOp::Add, a, b) = function.value(reader).op else {
+                        continue;
+                    };
+                    if (a == member) == (b == member) || self.tree.var(reader).is_some() {
+                        continue;
+                    }
+                    let derefed = self
+                        .printed
+                        .get(&reader)
+                        .map_or(&[][..], Vec::as_slice)
+                        .iter()
+                        .any(|&next| {
+                            matches!(
+                                next,
+                                User::Value(access) if self.access_width(access, reader).is_some()
+                            )
+                        });
+                    if !derefed {
+                        continue;
+                    }
+                    let other = if a == member { b } else { a };
+                    if self.image_address(other) {
+                        continue;
+                    }
+                    let index_like = match node_of.get(&other) {
+                        Some(&other_node) => clearly_int[other_node],
+                        None => !self.is_inline_ptr_step(other, node_of, &direct_ptr),
+                    };
+                    if index_like {
+                        has_ptr[index] = true;
+                        break 'seed;
+                    }
+                }
+            }
+        }
+        // Pass 4: propagate pointer classification across phis and `ptr + non_ptr`.
+        for _ in 0..8 {
+            let mut changed = false;
+            for (index, (owner, values)) in nodes.iter().enumerate() {
+                if !matches!(owner, Owner::Var(_)) {
+                    continue;
+                }
+                for &member in values {
+                    match &function.value(member).op {
+                        Op::Phi { inputs, .. } => {
+                            if !has_ptr[index] && !clearly_int[index] {
+                                let from_ptr = inputs.iter().any(|&(_, input)| {
+                                    node_of.get(&input).is_some_and(|&other| has_ptr[other])
+                                        || self.is_inline_ptr_step(input, node_of, &has_ptr)
+                                });
+                                if from_ptr {
+                                    has_ptr[index] = true;
+                                    changed = true;
+                                }
+                            }
+                            if has_ptr[index] {
+                                for &(_, input) in inputs.iter() {
+                                    if let Some(&other) = node_of.get(&input)
+                                        && !has_ptr[other]
+                                        && !clearly_int[other]
+                                    {
+                                        has_ptr[other] = true;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        Op::Bin(BinaryOp::Add, a, b) if !has_ptr[index] && !clearly_int[index] => {
+                            let pa = node_of.get(a).is_some_and(|&n| has_ptr[n]);
+                            let pb = node_of.get(b).is_some_and(|&n| has_ptr[n]);
+                            if (pa && !pb && !self.image_address(*b))
+                                || (pb && !pa && !self.image_address(*a))
+                            {
+                                has_ptr[index] = true;
+                                changed = true;
+                            }
+                        }
+                        Op::Bin(BinaryOp::Subtract, a, b)
+                            if !has_ptr[index]
+                                && !clearly_int[index]
+                                && node_of.get(a).is_some_and(|&n| has_ptr[n])
+                                && self.constant(*b).is_some()
+                                && !self.image_address(*b) =>
+                        {
+                            has_ptr[index] = true;
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        has_ptr
+    }
+
+    /// How `reader` steps from `pointer`, admitting a 64-bit integer index
+    /// variable under `self.fields` when `has_ptr` distinguishes pointer and
+    /// index.
+    fn step_of_with_index(
+        &self,
+        reader: ValueId,
+        pointer: ValueId,
+        node_of: &HashMap<ValueId, usize>,
+        has_ptr: &[bool],
+    ) -> Option<Stepped> {
         match self.function.value(reader).op {
             Op::Bin(BinaryOp::Add, a, b) if (a == pointer) != (b == pointer) => {
                 let other = if a == pointer { b } else { a };
-                if node_of.contains_key(&other) || self.image_address(other) {
+                if self.image_address(other) {
                     return None;
                 }
-                Some(match self.constant(other) {
-                    Some(bytes) => Stepped::Bytes(bytes),
-                    None => Stepped::Integer(other),
-                })
+                if let Some(bytes) = self.constant(other) {
+                    return Some(Stepped::Bytes(bytes));
+                }
+                if let Some(&other_node) = node_of.get(&other) {
+                    if !self.fields || has_ptr.is_empty() {
+                        return None;
+                    }
+                    let ptr_is_ptr = node_of
+                        .get(&pointer)
+                        .is_some_and(|&node| has_ptr.get(node).copied().unwrap_or(false));
+                    if !ptr_is_ptr || has_ptr.get(other_node).copied().unwrap_or(false) {
+                        return None;
+                    }
+                    return Some(Stepped::Integer(other));
+                }
+                if self.fields
+                    && !has_ptr.is_empty()
+                    && self.is_inline_ptr_step(other, node_of, has_ptr)
+                {
+                    return None;
+                }
+                Some(Stepped::Integer(other))
             }
             Op::Bin(BinaryOp::Subtract, a, b)
                 if a == pointer && b != pointer && !self.image_address(b) =>
@@ -1259,12 +1521,16 @@ impl Pass<'_> {
                 node_of.insert(value, index);
             }
         }
+        let has_ptr = self.compute_pointer_nodes(nodes, &node_of);
         let mut evidence: Vec<Evidence> = vec![Evidence::default(); nodes.len()];
         // Steps and joins between nodes: (from, to, how far).
         let mut links: Vec<(usize, usize, Stepped)> = Vec::new();
         // Steps printed in place: the step, its pointer, the node, how far.
         let mut inline: Vec<(ValueId, ValueId, usize, Stepped, Vec<u16>)> = Vec::new();
         let mut loads: Vec<(ValueId, usize)> = Vec::new();
+        // Unsigned comparisons between two candidate nodes (field-types layer):
+        // 0 casts when both sides land in the same typed pointer group.
+        let mut peer_cmps: Vec<(usize, usize)> = Vec::new();
         for (index, (owner, values)) in nodes.iter().enumerate() {
             let mut ev = Evidence::default();
             for &member in values {
@@ -1278,6 +1544,24 @@ impl Pass<'_> {
                                         links.push((other, index, Stepped::Bytes(0)));
                                     }
                                     None if self.constant(input) == Some(0) => {}
+                                    // The field-types layer: an inline step of
+                                    // a node fed straight into the phi
+                                    // (`v = v + 1`, `v = v + x`) is linked from
+                                    // its read side and prints without a cast.
+                                    None if self.fields
+                                        && self.tree.var(input).is_none()
+                                        && matches!(
+                                            function.value(input).op,
+                                            Op::Bin(_, a, b)
+                                                if [a, b].into_iter().any(|operand| {
+                                                    node_of.contains_key(&operand)
+                                                        && self
+                                                            .step_of_with_index(
+                                                                input, operand, &node_of, &has_ptr,
+                                                            )
+                                                            .is_some()
+                                                })
+                                        ) => {}
                                     // Any other value is given to the
                                     // variable under a cast to its type.
                                     None if self.integer(input) => ev.casts += 1,
@@ -1285,8 +1569,15 @@ impl Pass<'_> {
                                 }
                             }
                         }
-                        Op::Load { .. } if function.value(member).bits == 64 => {
-                            loads.push((member, index));
+                        Op::Load { addr, .. } if function.value(member).bits == 64 => {
+                            // Under the field-types layer, a load of a struct
+                            // field declared as an integer needs a pointer cast
+                            // (unless typed as a pointer field itself).
+                            if self.fields && inferred.fields.contains_key(addr) {
+                                ev.casts += 1;
+                            } else {
+                                loads.push((member, index));
+                            }
                         }
                         // The first result of a call, under a cast.
                         Op::CallResult {
@@ -1298,14 +1589,21 @@ impl Pass<'_> {
                         Op::Bin(_, a, b)
                             if [*a, *b].into_iter().any(|operand| {
                                 node_of.contains_key(&operand)
-                                    && self.step_of(member, operand, &node_of).is_some()
+                                    && self
+                                        .step_of_with_index(member, operand, &node_of, &has_ptr)
+                                        .is_some()
                             }) => {}
                         _ if self.integer(member) => ev.casts += 1,
                         _ => ev.refused = true,
                     }
                 }
                 // Reads.
-                for &user in self.users(member) {
+                let readers = if self.fields {
+                    self.printed.get(&member).map_or(&[][..], Vec::as_slice)
+                } else {
+                    self.users(member)
+                };
+                for &user in readers {
                     let reader = match user {
                         User::Argument => continue,
                         User::Whole(_) => {
@@ -1324,6 +1622,32 @@ impl Pass<'_> {
                             a,
                             b,
                         } if self.constant(if *a == member { *b } else { *a }) == Some(0) => {}
+                        Op::Cmp {
+                            pred:
+                                Pred::Eq | Pred::Ne | Pred::Ult | Pred::Ule | Pred::Ugt | Pred::Uge,
+                            a,
+                            b,
+                        } if self.fields => {
+                            let other = if *a == member { *b } else { *a };
+                            let peer = node_of.get(&other).copied().or_else(|| {
+                                if self.tree.var(other).is_some() {
+                                    return None;
+                                }
+                                let Op::Bin(_, x, y) = function.value(other).op else {
+                                    return None;
+                                };
+                                [x, y].into_iter().find_map(|operand| {
+                                    let &node = node_of.get(&operand)?;
+                                    self.step_of_with_index(other, operand, &node_of, &has_ptr)
+                                        .map(|_| node)
+                                })
+                            });
+                            if let Some(other_node) = peer {
+                                peer_cmps.push((index, other_node));
+                            } else {
+                                ev.casts += 1;
+                            }
+                        }
                         Op::Call(_) => {
                             // A call through the pointer would call through
                             // an integer.
@@ -1335,11 +1659,14 @@ impl Pass<'_> {
                             Some(&other) => links.push((index, other, Stepped::Bytes(0))),
                             // The exact-casts layer: a join the text gives
                             // no variable is never printed.
-                            None if self.exact && self.tree.var(reader).is_none() => {}
+                            None if (self.exact && self.tree.var(reader).is_none())
+                                || (self.fields && self.unprinted_join(reader, 0)) => {}
                             None => ev.refused = true,
                         },
                         Op::Bin(..) => {
-                            let Some(stepped) = self.step_of(reader, member, &node_of) else {
+                            let Some(stepped) =
+                                self.step_of_with_index(reader, member, &node_of, &has_ptr)
+                            else {
                                 ev.casts += 1;
                                 continue;
                             };
@@ -1354,20 +1681,43 @@ impl Pass<'_> {
                             }
                             // A step printed in place: its own readers.
                             let mut widths = Vec::new();
-                            for &next in self.users(reader) {
+                            let mut non_phi_reader = false;
+                            let step_readers = if self.fields {
+                                self.printed.get(&reader).map_or(&[][..], Vec::as_slice)
+                            } else {
+                                self.users(reader)
+                            };
+                            for &next in step_readers {
                                 match next {
-                                    User::Argument => {}
-                                    User::Whole(_) => ev.casts += 1,
+                                    User::Argument => non_phi_reader = true,
+                                    User::Whole(_) => {
+                                        non_phi_reader = true;
+                                        ev.casts += 1;
+                                    }
                                     User::Value(access) => {
                                         if let Some(width) = self.access_width(access, reader) {
                                             widths.push(width);
+                                        } else if self.fields
+                                            && matches!(function.value(access).op, Op::Phi { .. })
+                                            && let Some(&other) = node_of.get(&access)
+                                        {
+                                            links.push((index, other, stepped));
+                                        } else if self.fields
+                                            && matches!(function.value(access).op, Op::Phi { .. })
+                                            && self.unprinted_join(access, 0)
+                                        {
                                         } else if !self.passes(access, reader) {
+                                            non_phi_reader = true;
                                             ev.casts += 1;
+                                        } else {
+                                            non_phi_reader = true;
                                         }
                                     }
                                 }
                             }
-                            ev.steps.push((stepped, widths.clone()));
+                            if !self.fields || !widths.is_empty() || non_phi_reader {
+                                ev.steps.push((stepped, widths.clone()));
+                            }
                             inline.push((reader, member, index, stepped, widths));
                         }
                         _ => ev.casts += 1,
@@ -1392,6 +1742,12 @@ impl Pass<'_> {
             group.casts += ev.casts;
             group.refused |= ev.refused;
         }
+        for &(a, b) in &peer_cmps {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra != rb {
+                groups.entry(ra).or_default().casts += 1;
+            }
+        }
         let mut group_links: HashMap<usize, Vec<Stepped>> = HashMap::new();
         for &(a, _, stepped) in &links {
             let root = find(&mut parent, a);
@@ -1407,17 +1763,13 @@ impl Pass<'_> {
                         .is_some_and(|(_, bytes)| bytes == u64::from(width / 8))
             }
         };
-        let mut width_of: HashMap<usize, u16> = HashMap::new();
-        for (&root, group) in &groups {
+        let best_width = |group: &Evidence, link_steps: &[Stepped], extra_casts: usize| {
             if group.refused {
-                continue;
+                return None;
             }
             let mut best: Option<(i64, u16)> = None;
             for width in [8u16, 16, 32, 64] {
-                if group_links
-                    .get(&root)
-                    .is_some_and(|steps| steps.iter().any(|&step| !whole(step, width)))
-                {
+                if link_steps.iter().any(|&step| !whole(step, width)) {
                     continue;
                 }
                 // At the pointer itself an access of another width keeps
@@ -1442,18 +1794,51 @@ impl Pass<'_> {
                         saved -= (widths.len() as i64).max(1);
                     }
                 }
-                saved -= group.casts as i64;
+                saved -= (group.casts + extra_casts) as i64;
                 if saved > 0 && best.is_none_or(|(most, _)| saved > most) {
                     best = Some((saved, width));
                 }
             }
-            if let Some((_, width)) = best {
+            best.map(|(_, width)| width)
+        };
+        let mut width_of: HashMap<usize, u16> = HashMap::new();
+        for (&root, group) in &groups {
+            let link_steps = group_links.get(&root).map_or(&[][..], Vec::as_slice);
+            if let Some(width) = best_width(group, link_steps, 0) {
                 width_of.insert(root, width);
             }
         }
-        let width_by_node: Vec<Option<u16>> = (0..nodes.len())
+        let mut width_by_node: Vec<Option<u16>> = (0..nodes.len())
             .map(|index| width_of.get(&find(&mut parent, index)).copied())
             .collect();
+        // The field-types layer: when a merged group fails (a base node is
+        // cast-heavy or refused), retry clean member nodes standalone so a
+        // derived pointer (`v4 = v3 + 8`) still saves its own dereferences.
+        if self.fields {
+            let mut self_steps: Vec<Stepped> = Vec::new();
+            for index in 0..nodes.len() {
+                if width_by_node[index].is_some() || evidence[index].refused {
+                    continue;
+                }
+                self_steps.clear();
+                let mut extra_casts = 0usize;
+                for &(from, to, stepped) in &links {
+                    if from == index && to == index {
+                        self_steps.push(stepped);
+                    } else if from == index || to == index {
+                        extra_casts += 1;
+                    }
+                }
+                for &(a, b) in &peer_cmps {
+                    if a == index && b != index {
+                        extra_casts += 1;
+                    }
+                }
+                if let Some(width) = best_width(&evidence[index], &self_steps, extra_casts) {
+                    width_by_node[index] = Some(width);
+                }
+            }
+        }
         let step = |stepped: Stepped, width: u16| match stepped {
             Stepped::Bytes(bytes) => Step::Elements(bytes / i64::from(width / 8)),
             Stepped::Integer(value) => match self.scaled_index(value) {
@@ -1484,7 +1869,8 @@ impl Pass<'_> {
                             .get(operand)
                             .is_some_and(|&from| width_by_node[from] == Some(width))
                     })
-                    && let Some(stepped) = self.step_of(member, pointer, &node_of)
+                    && let Some(stepped) =
+                        self.step_of_with_index(member, pointer, &node_of, &has_ptr)
                     && whole(stepped, width)
                 {
                     inferred

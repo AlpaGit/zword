@@ -868,6 +868,43 @@ impl Printer<'_> {
             .is_some_and(|(base, _)| self.typed_pointer(base).is_some())
     }
 
+    /// The field-types layer: the pointer declaration (`Pointer(w)` or
+    /// `Struct(idx)`) `id` prints with, either directly or via an inline
+    /// step of one.
+    pub(super) fn expr_pointer_decl(&self, id: ValueId) -> Option<Decl> {
+        if let Some(decl @ (Decl::Pointer(_) | Decl::Struct(_))) = self.pointer_decl(id) {
+            return Some(decl);
+        }
+        if self.tree.var(id).is_none()
+            && let Some((base, _)) = self.decls.step(id)
+        {
+            return match self.pointer_decl(base) {
+                Some(decl @ Decl::Pointer(_)) => Some(decl),
+                Some(decl @ Decl::Struct(index))
+                    if self
+                        .decls
+                        .structs
+                        .get(usize::from(index))
+                        .and_then(|structure| structure.size)
+                        .is_some() =>
+                {
+                    Some(decl)
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// The field-types layer: whether `a` and `b` print with the same
+    /// pointer declaration, so an unsigned comparison needs no casts.
+    pub(super) fn same_pointer_decl(&self, a: ValueId, b: ValueId) -> bool {
+        matches!(
+            (self.expr_pointer_decl(a), self.expr_pointer_decl(b)),
+            (Some(x), Some(y)) if x == y
+        )
+    }
+
     /// Whether `id` prints as a typed pointer: a variable or parameter the
     /// layer declares a pointer, or a step of one printed in its elements.
     /// Whether `id` is read from a variable the propagated-types layer

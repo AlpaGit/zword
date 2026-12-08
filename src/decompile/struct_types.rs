@@ -208,7 +208,7 @@ struct Candidate {
 impl Pass<'_> {
     /// Whether the join `phi` is printed nowhere: no variable holds it and
     /// nothing the text prints reads it, or only further such joins.
-    fn unprinted_join(&self, phi: ValueId, depth: usize) -> bool {
+    pub(super) fn unprinted_join(&self, phi: ValueId, depth: usize) -> bool {
         if depth > 8 || self.tree.var(phi).is_some() {
             return false;
         }

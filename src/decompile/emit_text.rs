@@ -1279,11 +1279,26 @@ impl Printer<'_> {
                             field.is_some_and(|f| f.pointee.is_none() && f.bits == bits)
                         });
             let pointer = if operation {
-                self.decls.pointer_loads.contains_key(&id)
-                    || self.pointer_step_of(id)
-                    || matching_field_addr
+                if self.field_types {
+                    self.decls.pointer_loads.get(&id) == Some(&bits)
+                        || self
+                            .decls
+                            .step(id)
+                            .and_then(|(base, _)| self.typed_pointer(base))
+                            == Some(bits)
+                        || matching_field_addr
+                } else {
+                    self.decls.pointer_loads.contains_key(&id)
+                        || self.pointer_step_of(id)
+                        || matching_field_addr
+                }
             } else {
-                (self.pointer_expression(id) && self.decls.taken_slot(id).is_none())
+                let matching_expr = if self.field_types {
+                    self.expr_pointer_decl(id) == Some(super::inferred_types::Decl::Pointer(bits))
+                } else {
+                    self.pointer_expression(id) && self.decls.taken_slot(id).is_none()
+                };
+                matching_expr
                     || (self.tree.var(id).is_none() && matching_field_addr)
                     || (self.tree.var(id).is_none()
                         && matches!(self.function.value(id).op, Op::Const(c) if c.get() == 0))
@@ -1752,11 +1767,14 @@ impl Printer<'_> {
             }
         } else if self.inferred() {
             // A typed pointer compared with 0 is compared as a pointer.
+            // Under the field-types layer, two pointers of the same declared
+            // pointer type are compared as pointers directly.
             let null = |side: ValueId| {
                 self.tree.var(side).is_none()
                     && matches!(self.function.value(side).op, Op::Const(c) if c.get() == 0)
             };
-            if equality && null(b) {
+            let same_ptr = self.field_types && self.same_pointer_decl(a, b);
+            if (equality && null(b)) || same_ptr {
                 self.pointer_ok = Some(a);
             }
             self.compared(line, a, ADD);
@@ -1764,7 +1782,7 @@ impl Printer<'_> {
             line.text.push(' ');
             self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
             line.text.push(' ');
-            if equality && null(a) {
+            if (equality && null(a)) || same_ptr {
                 self.pointer_ok = Some(b);
             }
             self.compared(line, b, ADD);
