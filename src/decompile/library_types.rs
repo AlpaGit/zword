@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Types for the values that flow into and out of calls with a known
 //! prototype (semantic profiles with library types: see
 //! `profile::SemanticProfile::has_library_types`).
@@ -46,7 +47,9 @@
 //! (`Decompilation::library_types`) lists each printed type with its
 //! source, the callee or structure that gave it, and the role it played.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::fast_hash::{FastHashMap as HashMap, FastHashSet as HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -848,7 +851,7 @@ pub fn infer_all(
         family: Family::for_format(format),
         convention: calls::convention_for_image(format, architecture),
         sp,
-        users: HashMap::new(),
+        users: HashMap::default(),
         live: Vec::new(),
         calls: Vec::new(),
         readable,
@@ -856,7 +859,7 @@ pub fn infer_all(
         named: named && declarations && readable,
         propagated: propagated && named && declarations && readable,
         table,
-        bodies: HashMap::new(),
+        bodies: HashMap::default(),
         arrays: arrays && propagated && named && declarations && readable,
         layouts: (arrays && propagated && named && declarations && readable)
             .then(|| known::AbiLayouts::for_image(format, architecture))
@@ -899,7 +902,7 @@ pub fn void_call_results(
         family: Family::for_format(format),
         convention: calls::convention_for_image(format, architecture),
         sp: None,
-        users: HashMap::new(),
+        users: HashMap::default(),
         live: Vec::new(),
         calls: Vec::new(),
         readable: true,
@@ -907,7 +910,7 @@ pub fn void_call_results(
         named: false,
         propagated: false,
         table,
-        bodies: HashMap::new(),
+        bodies: HashMap::default(),
         arrays: false,
         layouts: None,
     };
@@ -1058,8 +1061,8 @@ impl<'a> Pass<'a> {
         HashSet<super::origin::InsnIx>,
         HashSet<(super::origin::InsnIx, ValueId)>,
     ) {
-        let mut prototyped = HashSet::new();
-        let mut integer = HashSet::new();
+        let mut prototyped = HashSet::default();
+        let mut integer = HashSet::default();
         for call in &table.calls {
             let Some((signature, mapping, _)) = self.signature(call) else {
                 continue;
@@ -1144,7 +1147,7 @@ impl<'a> Pass<'a> {
         &self,
         profile: Option<&'static SemanticProfile>,
     ) -> HashMap<u64, Arc<BodySignature>> {
-        let mut bodies = HashMap::new();
+        let mut bodies = HashMap::default();
         let Some(profile) = profile else {
             return bodies;
         };
@@ -1675,7 +1678,7 @@ impl<'a> Pass<'a> {
         // documented for a value is never contradicted by an inferred one.
         let weak = self.body_facts(&calls);
         if !weak.is_empty() {
-            let mut documented: HashSet<u32> = HashSet::new();
+            let mut documented: HashSet<u32> = HashSet::default();
             for &id in seeds.keys() {
                 if (id as usize) < parent.len() {
                     documented.insert(find(&mut parent, id));
@@ -1703,7 +1706,7 @@ impl<'a> Pass<'a> {
             return typing;
         }
         // The live members of each group, once: the groups do not change.
-        let mut members_of: HashMap<u32, BTreeSet<ValueId>> = HashMap::new();
+        let mut members_of: HashMap<u32, BTreeSet<ValueId>> = HashMap::default();
         for &id in &self.live {
             let root = find(&mut parent, id);
             members_of.entry(root).or_default().insert(id);
@@ -1846,8 +1849,8 @@ impl<'a> Pass<'a> {
         }
         let mut typing = Typing {
             groups,
-            group_of: HashMap::new(),
-            field_addresses: HashMap::new(),
+            group_of: HashMap::default(),
+            field_addresses: HashMap::default(),
             conflicts,
             slots,
             entry,
@@ -1860,8 +1863,8 @@ impl<'a> Pass<'a> {
             void_exits: self.void_exits(),
             declarations: self.declarations,
             named: self.named,
-            prototyped: HashSet::new(),
-            integer_args: HashSet::new(),
+            prototyped: HashSet::default(),
+            integer_args: HashSet::default(),
         };
         self.check(&mut typing);
         if self.readable {
@@ -2313,12 +2316,12 @@ impl<'a> Pass<'a> {
     /// Mark the groups whose type the text cannot show without changing
     /// what it means, and record the field accesses it prints.
     fn check(&self, typing: &mut Typing) {
-        let mut field_addresses = HashMap::new();
+        let mut field_addresses = HashMap::default();
         let mut byte_arithmetic = Vec::new();
         let pointers = if self.readable {
             pointer_members(typing)
         } else {
-            HashSet::new()
+            HashSet::default()
         };
         for (index, group) in typing.groups.iter_mut().enumerate() {
             let bits = u16::from(group.ty.bytes) * 8;
@@ -2672,7 +2675,7 @@ pub struct Rendered<'t> {
 impl Typing {
     /// What the printer of `tree` shows.
     pub fn for_tree<'t>(&'t self, function: &Function, tree: &Tree) -> Rendered<'t> {
-        let mut blocked = HashSet::new();
+        let mut blocked = HashSet::default();
         for (&address, &(base, _)) in &self.field_addresses {
             if tree.var(address).is_some()
                 && let Some(&group) = self.group_of.get(&base)
@@ -2714,8 +2717,8 @@ impl Typing {
                 chosen.filter(|&group| printable(group))
             })
             .collect();
-        let mut params = HashMap::new();
-        let mut untypable: HashSet<VarId> = HashSet::new();
+        let mut params = HashMap::default();
+        let mut untypable: HashSet<VarId> = HashSet::default();
         for (id, value) in function.values.iter().enumerate() {
             if let Op::LiveIn(var) = value.op
                 && let Some(&group) = self.group_of.get(&(id as ValueId))
@@ -2729,7 +2732,7 @@ impl Typing {
         }
         // An entry parameter the body never reads still has its documented
         // type and name; one the text cannot type keeps its register.
-        let mut entry_params = HashMap::new();
+        let mut entry_params = HashMap::default();
         if let Some(entry) = &self.entry {
             for &(var, name, index) in &entry.params {
                 let Some((_, ty)) = entry.signature.params.get(index) else {
@@ -2753,7 +2756,7 @@ impl Typing {
         // A buffer whose frame address the text keeps in a variable would
         // assign an array to an integer: it is not declared.
         let mut buffers = Vec::new();
-        let mut buffer_of = HashMap::new();
+        let mut buffer_of = HashMap::default();
         for (index, buffer) in readable
             .map_or(&[][..], |readable| readable.buffers.as_slice())
             .iter()
@@ -2774,7 +2777,7 @@ impl Typing {
         let narrow = if self.named {
             self.narrow_params(function, &printable)
         } else {
-            HashMap::new()
+            HashMap::default()
         };
         Rendered {
             typing: Some(self),
@@ -2802,7 +2805,7 @@ impl Typing {
         function: &Function,
         printable: &dyn Fn(usize) -> bool,
     ) -> HashMap<(VarId, u16), usize> {
-        let mut found: HashMap<(VarId, u16), Option<usize>> = HashMap::new();
+        let mut found: HashMap<(VarId, u16), Option<usize>> = HashMap::default();
         for (id, value) in function.values.iter().enumerate() {
             let Op::Extract { lo: 0, v } = value.op else {
                 continue;

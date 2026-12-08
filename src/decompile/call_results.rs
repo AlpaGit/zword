@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Results of a call in registers after the first.
 //!
 //! The builder names what a call leaves in its convention's integer return
@@ -31,7 +32,9 @@
 //! them after a call to it is the callee's output and is named the same
 //! way. Any other register the call leaves unknown stays unknown.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use crate::fast_hash::FastHashMap;
 
 use super::calls::ObjcArcRegister;
 use super::hir::{Function, Op, RetLoc, Target, Terminator, ValueId, VarId};
@@ -108,7 +111,7 @@ pub(super) fn name_extra_results_with_objc_arc(
     let outputs: &[(u64, Vec<String>)] = side.map_or(&[], |side| &side.callee_outputs);
     // By call instruction: the call, its block and the registers it
     // returns results in after the first.
-    let mut calls: HashMap<InsnIx, (ValueId, usize, Vec<&str>)> = HashMap::new();
+    let mut calls: FastHashMap<InsnIx, (ValueId, usize, Vec<&str>)> = FastHashMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
             let value = function.value(id);
@@ -185,7 +188,7 @@ fn really_read(function: &Function) -> Vec<bool> {
     let mut read = vec![false; count];
     // Phi inputs, propagated below.
     let mut phi_inputs: Vec<(ValueId, ValueId)> = Vec::new();
-    let mut mark = |operand: ValueId, read: &mut Vec<bool>| {
+    let mark = |operand: ValueId, read: &mut Vec<bool>| {
         if let Some(slot) = read.get_mut(operand as usize) {
             *slot = true;
         }

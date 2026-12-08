@@ -17,7 +17,9 @@
 //! An effect this evaluator does not model is reported as `Unmodeled`, so a
 //! caller can skip the function and count it. It is never treated as a no-op.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::fast_hash::FastHashMap as HashMap;
 
 use crate::ir::{
     Aarch64AesOp, Aarch64Condition, Arm32Condition, BinaryOp, CallConvention, ControlTarget,
@@ -778,7 +780,7 @@ impl Machine {
             flags: initial_flags(seed),
             nzcv: initial_nzcv(seed),
             direction: Some(initial_direction(seed)),
-            memory: HashMap::new(),
+            memory: HashMap::default(),
             memory_clobbered: false,
             memory_version: 0,
             writes: VecDeque::new(),
@@ -3050,7 +3052,7 @@ impl Machine {
         let mut rcx = self.register("rcx");
         let mut rax = self.register("rax");
         let mut flags = self.flags;
-        let mut written: HashMap<u64, Option<u8>> = HashMap::new();
+        let mut written: HashMap<u64, Option<u8>> = HashMap::default();
         let mut order: Vec<(u64, u16, Scalar)> = Vec::new();
         let load = |written: &HashMap<u64, Option<u8>>, address: Scalar| -> Scalar {
             let address = address? as u64;
@@ -3819,7 +3821,7 @@ pub fn run_hir_from(
         live_in: live_in.map(<[V]>::to_vec),
         values: vec![None; function.values.len()],
         machine: Machine::scratch(seed),
-        clobbered_at: HashMap::new(),
+        clobbered_at: HashMap::default(),
         events: Vec::new(),
         stop: None,
     };
@@ -4034,7 +4036,7 @@ impl<'a> BlockRun<'a> {
                 live_in: None,
                 values: vec![None; function.values.len()],
                 machine: Machine::scratch(seed),
-                clobbered_at: HashMap::new(),
+                clobbered_at: HashMap::default(),
                 events: Vec::new(),
                 stop: None,
             },
@@ -4673,8 +4675,8 @@ pub fn run_tree(
 ) -> Result<TreeTrace, HirError> {
     let mut compiled = Compiled {
         steps: Vec::new(),
-        labels: HashMap::new(),
-        landings: HashMap::new(),
+        labels: HashMap::default(),
+        landings: HashMap::default(),
     };
     compile(&tree.nodes, &mut compiled, &mut Vec::new())?;
     let mut state = TreeRun {
@@ -4684,7 +4686,7 @@ pub fn run_tree(
             live_in: None,
             values: vec![None; function.values.len()],
             machine: Machine::scratch(seed).with_image(&tree.image),
-            clobbered_at: HashMap::new(),
+            clobbered_at: HashMap::default(),
             events: Vec::new(),
             stop: None,
         },
@@ -4899,7 +4901,7 @@ impl<'a> TreeDriver<'a> {
                     live_in: None,
                     values: vec![None; function.values.len()],
                     machine: Machine::scratch(seed).with_image(&tree.image),
-                    clobbered_at: HashMap::new(),
+                    clobbered_at: HashMap::default(),
                     events: Vec::new(),
                     stop: None,
                 },

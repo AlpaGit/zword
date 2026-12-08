@@ -26,7 +26,9 @@
 //! The work is bounded per function: at most [`MAX_CONSTANTS`] constants
 //! are looked up and at most [`MAX_BYTES`] section bytes read.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use crate::fast_hash::{FastHashMap, FastHashSet};
 
 use super::calls::CalleeSource;
 use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId};
@@ -116,20 +118,20 @@ pub struct Stats {
 /// The rendered constants of one function, by value.
 #[derive(Debug, Clone, Default)]
 pub struct Constants {
-    shown: HashMap<ValueId, Shown>,
+    shown: FastHashMap<ValueId, Shown>,
     pub stats: Stats,
     /// The constants a later layer's rule printed (`Hook`).
-    hooked: HashSet<ValueId>,
+    hooked: FastHashSet<ValueId>,
     /// Addresses a later layer names only where the text reads or writes
     /// through them (`*(T *)&g_X`): no other rule sees them as printed.
-    places: HashMap<ValueId, Shown>,
+    places: FastHashMap<ValueId, Shown>,
     /// Constants the names layer found to be addresses the instructions
     /// compute in a mapped section that is not executable, however they
     /// are used (the field-types layer: such a constant is no offset).
-    data: HashSet<ValueId>,
+    data: FastHashSet<ValueId>,
     /// Data symbols resolved by `LiteralSource::data_symbol`: each value's
     /// symbol start address and identifier name (the field-types layer).
-    symbols: HashMap<ValueId, (u64, String)>,
+    symbols: FastHashMap<ValueId, (u64, String)>,
 }
 
 impl Constants {
@@ -152,11 +154,11 @@ impl Constants {
         self.places.get(&value)
     }
 
-    pub(crate) fn set_places(&mut self, places: HashMap<ValueId, Shown>) {
+    pub(crate) fn set_places(&mut self, places: FastHashMap<ValueId, Shown>) {
         self.places = places;
     }
 
-    pub(crate) fn set_data(&mut self, data: HashSet<ValueId>) {
+    pub(crate) fn set_data(&mut self, data: FastHashSet<ValueId>) {
         self.data = data;
     }
 
@@ -277,7 +279,7 @@ pub(crate) fn resolve_hooked_with_sliced(
     };
     let users = users(function);
     // Candidates in the order the blocks read them, once each.
-    let mut seen = HashSet::new();
+    let mut seen = FastHashSet::default();
     let mut candidates = Vec::new();
     for block in &function.blocks {
         let mut visit = |value: ValueId| {
@@ -470,8 +472,8 @@ fn candidate(function: &Function, id: ValueId) -> Option<u64> {
 }
 
 /// Every reader of every value the blocks hold.
-fn users(function: &Function) -> HashMap<ValueId, Vec<User>> {
-    let mut users: HashMap<ValueId, Vec<User>> = HashMap::new();
+fn users(function: &Function) -> FastHashMap<ValueId, Vec<User>> {
+    let mut users: FastHashMap<ValueId, Vec<User>> = FastHashMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in block.phis.iter().chain(&block.body) {
             function.value(id).op.for_each_operand(|operand| {
@@ -490,12 +492,12 @@ fn users(function: &Function) -> HashMap<ValueId, Vec<User>> {
 
 /// How the uses of the constant `id`, followed through phis, selects and
 /// zero extensions, read it.
-fn classify(function: &Function, users: &HashMap<ValueId, Vec<User>>, id: ValueId) -> Uses {
+fn classify(function: &Function, users: &FastHashMap<ValueId, Vec<User>>, id: ValueId) -> Uses {
     let mut uses = Uses::default();
     let narrow = function.value(id).bits == 32;
     // (value, widened to 64 bits, read straight from the constant)
     let mut stack = vec![(id, !narrow, true)];
-    let mut visited = HashSet::new();
+    let mut visited = FastHashSet::default();
     let mut steps = 0;
     while let Some((current, wide, direct)) = stack.pop() {
         if !visited.insert((current, wide)) {

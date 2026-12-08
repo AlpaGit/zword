@@ -1984,10 +1984,11 @@ fn analyze_function_as(
                 early_stack_failure,
             )
         };
-        // The Intel Mach-O sweep can discard most of the preliminary
-        // instruction records. Their bytes and control flow still guide
-        // refinement, but nothing there reads their assembly text.
-        let defer_x86_text = isa == InstructionSet::X86 && image.info.format == "macho";
+        // x86-64 refinement can discard preliminary instruction records across
+        // Mach-O, PE, and ELF. Their bytes and control flow still guide
+        // refinement, and nothing there reads their assembly text.
+        let defer_x86_text = isa == InstructionSet::X86
+            && matches!(image.info.format.as_str(), "macho" | "pe" | "elf");
         let mut graph = analyze(defer_x86_text)?;
         if defer_x86_text && !render_retained_x86_text(&mut graph) {
             graph = analyze(false)?;

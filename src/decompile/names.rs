@@ -37,7 +37,9 @@
 //! is inferred from its uses, as for every constant literal (basis
 //! `assumed`). An inferred function start says so in its comment.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use crate::fast_hash::{FastHashMap, FastHashSet};
 
 use super::calls::{ArgPlace, CallTable, Callee, CalleeSource, Source};
 use super::hir::{Function, ValueId};
@@ -77,7 +79,7 @@ pub struct AddressBook {
     /// Addresses of landing instructions in executable sections, ascending.
     landings: Vec<u64>,
     /// Constant `CFString`s by address.
-    cf_strings: HashMap<u64, Vec<u8>>,
+    cf_strings: FastHashMap<u64, Vec<u8>>,
     /// Whether every executable byte was scanned for landings.
     pub landings_complete: bool,
 }
@@ -263,10 +265,10 @@ pub(crate) fn resolve(
         .then(|| super::profile::without_callee_types(profile));
     // Data the text only reads or writes through: named where it does so
     // (`Constants::place`), and left a constant for every other rule.
-    let places = std::cell::RefCell::new(HashMap::new());
+    let places = std::cell::RefCell::new(FastHashMap::default());
     // Addresses of data however they are used, for the field-types layer
     // (`Constants::image_address`): an offset added to one is an index.
-    let data = std::cell::RefCell::new(HashSet::new());
+    let data = std::cell::RefCell::new(FastHashSet::default());
     let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &HashSet<String>| {
         if uses.other {
             return None;

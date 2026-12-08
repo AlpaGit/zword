@@ -1037,7 +1037,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
     };
     let diagnostics = encode_json_blob(&mut pack, &decomp.unknowns, MAX_CHUNK_BYTES as u64, false)?;
     let mut chunks = Vec::new();
-    if derive && benchmark_line_bound_enabled() && compact_chunks_are_line_limited(&decomp.lines) {
+    if derive && compact_chunks_are_line_limited(&decomp.lines) {
         for (index, lines) in decomp
             .lines
             .chunks(MAX_DECOMPILATION_PAGE_LINES)
@@ -1320,7 +1320,7 @@ fn repair_cache_hint(
     if is_transient(&error) {
         return Err(error);
     }
-    let mut names = vec![index_path.to_owned(), index_path.with_extension("link")];
+    let names = vec![index_path.to_owned(), index_path.with_extension("link")];
     #[cfg(windows)]
     names.push(index_path.with_extension("packref"));
     for name in names {
@@ -2908,13 +2908,6 @@ impl Write for DigestingDocument {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-fn benchmark_line_bound_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("ZWORD_BENCH_BOUND_SOURCE_LINES").is_some_and(|value| value == "1")
-    })
 }
 
 /// Prove that the old JSON sizing pass would cut every compact chunk only

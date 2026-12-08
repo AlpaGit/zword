@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Load-exclusive/store-exclusive retry loops (A64 LDXR/STXR and their
 //! acquire and release forms).
 //!
@@ -22,7 +23,9 @@
 //! A store-exclusive whose status is used any other way stays an effect
 //! with an undetermined outcome.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use crate::fast_hash::FastHashMap;
 
 use crate::ir::{Effect, Value as IrValue};
 use crate::ssa::Variable;
@@ -97,8 +100,8 @@ struct Candidate {
 }
 
 /// The results of every intrinsic tuple, by tuple, in one pass.
-fn results_by_tuple(function: &Function) -> HashMap<ValueId, Vec<(u8, ValueId)>> {
-    let mut results: HashMap<ValueId, Vec<(u8, ValueId)>> = HashMap::new();
+fn results_by_tuple(function: &Function) -> FastHashMap<ValueId, Vec<(u8, ValueId)>> {
+    let mut results: FastHashMap<ValueId, Vec<(u8, ValueId)>> = FastHashMap::default();
     for (id, value) in function.values.iter().enumerate() {
         if let Op::Result { of, index } = value.op {
             results.entry(of).or_default().push((index, id as ValueId));
@@ -110,7 +113,7 @@ fn results_by_tuple(function: &Function) -> HashMap<ValueId, Vec<(u8, ValueId)>>
 fn candidate(
     function: &Function,
     lookup: &Lookup<'_>,
-    results: &HashMap<ValueId, Vec<(u8, ValueId)>>,
+    results: &FastHashMap<ValueId, Vec<(u8, ValueId)>>,
     block: BlockId,
     tuple: ValueId,
 ) -> Option<Candidate> {
@@ -241,7 +244,7 @@ fn retry_test(
 fn retried(
     candidate: &Candidate,
     (cond, ext): (ValueId, Option<ValueId>),
-    readers: &HashMap<ValueId, Vec<ValueId>>,
+    readers: &FastHashMap<ValueId, Vec<ValueId>>,
 ) -> bool {
     let only = |of: ValueId, allowed: &[ValueId]| {
         readers
@@ -280,7 +283,7 @@ pub fn run(function: &mut Function) -> bool {
             }
         }
     }
-    let mut readers: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut readers: FastHashMap<ValueId, Vec<ValueId>> = FastHashMap::default();
     for (candidate, (cond, ext)) in &shaped {
         for of in [Some(candidate.status), Some(*cond), *ext]
             .into_iter()
