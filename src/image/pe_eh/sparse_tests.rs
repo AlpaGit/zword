@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The by-kind reader over an original synthetic PE32+ file with sparse
 //! sections, independently generated handlers, and an ordinary import table.
 
@@ -1008,16 +1009,16 @@ fn the_by_kind_reader_has_an_analyzer_id_of_its_own() {
 #[test]
 fn an_unindexed_exception_directory_flags_every_function() {
     let mut bytes = fixture();
-    // Swap the first two unwind rows: the directory is no longer sorted.
+    // Extend the first unwind row so it overlaps the second row.
     let pdata = 0x400
         + SECTIONS
             .iter()
             .take_while(|row| row.0 != ".pdata")
             .map(|row| row.3 as usize)
             .sum::<usize>();
-    let (first, second) = bytes[pdata..pdata + 24].split_at_mut(12);
-    first.swap_with_slice(second);
-    let opened = open(&bytes, "unsorted");
+    let second_start = u32::from_le_bytes(bytes[pdata + 12..pdata + 16].try_into().unwrap());
+    bytes[pdata + 4..pdata + 8].copy_from_slice(&(second_start + 4).to_le_bytes());
+    let opened = open(&bytes, "overlapping");
     let result = opened
         .0
         .pe_x64_exception_scopes_by_kind(BASE + 0x1f2000, false, false);
@@ -1025,6 +1026,26 @@ fn an_unindexed_exception_directory_flags_every_function() {
         result.unwrap_err(),
         "the exception directory is not indexed (overlapping, unsorted, or empty PE exception owners), so this function's language handler, if it has one, is not read"
     );
+}
+
+#[test]
+fn unsorted_disjoint_and_zero_pdata_rows_still_index_valid_owners() {
+    let mut bytes = fixture();
+    let pdata = 0x400
+        + SECTIONS
+            .iter()
+            .take_while(|row| row.0 != ".pdata")
+            .map(|row| row.3 as usize)
+            .sum::<usize>();
+    // Swap the first two disjoint unwind rows (as the Go Windows linker emits).
+    let (first, second) = bytes[pdata..pdata + 24].split_at_mut(12);
+    first.swap_with_slice(second);
+    let opened = open(&bytes, "unsorted_disjoint");
+    let evidence = opened
+        .0
+        .pe_x64_exception_scopes_by_kind(BASE + 0x1f2000, false, false)
+        .expect("disjoint unsorted pdata should still index");
+    assert!(!matches!(evidence, PeOwnerEvidence::Absent));
 }
 
 /// Not a pass or fail test. Writes the fixture image and the two changed

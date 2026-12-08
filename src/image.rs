@@ -471,6 +471,7 @@ pub(crate) struct RuntimeStarts {
     pub source: RuntimeStartSource,
     pub entries: Vec<RuntimeStart>,
     pub truncated: bool,
+    pub skipped_entries: usize,
 }
 
 pub(crate) struct RuntimeStart {
@@ -2914,9 +2915,12 @@ impl Image {
         else {
             return Ok((Vec::new(), false));
         };
-        let bytes = sections
-            .pe_data_at(&bounded, config.virtual_address.get(endian))
+        let (config_offset, available) = sections
+            .pe_file_range_at(config.virtual_address.get(endian))
             .context("PE load configuration outside section data")?;
+        let bytes = bounded
+            .read_bytes_at(u64::from(config_offset), u64::from(available.min(0x400)))
+            .map_err(|_| anyhow!("PE load configuration outside the file"))?;
         let field = |offset: usize, width: usize| -> Option<u64> {
             let declared = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
             if offset + width > declared.min(bytes.len()) {
@@ -4867,7 +4871,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
     data: R,
     reserve_exception_directory: bool,
 ) -> Result<Vec<Range<u64>>> {
-    const MAX_LOADER_WRITES: usize = 1 << 20;
+    const MAX_LOADER_WRITES: usize = 4 << 20;
     const MAX_THUNKS: usize = 1 << 16;
     const MAX_IMPORT_DESCRIPTORS: u32 = 1 << 16;
     let endian = object::LittleEndian;
@@ -4893,6 +4897,20 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
         writes.push(start..start.saturating_add(len));
         Ok(())
     };
+    let push_coalesced = |writes: &mut Vec<Range<u64>>, start: u64, len: u64| -> Result<()> {
+        let end = start.saturating_add(len);
+        // Relocation blocks arrive in page and offset order; coalescing
+        // adjacent or overlapping ranges on the fly collapses dense pointer
+        // tables (vtables, IL2CPP metadata) and keeps peak memory small.
+        if let Some(last) = writes.last_mut()
+            && start >= last.start
+            && start <= last.end
+        {
+            last.end = last.end.max(end);
+            return Ok(());
+        }
+        push(writes, start, len)
+    };
     for (index, directory) in directories.iter().enumerate() {
         let rva = u64::from(directory.virtual_address.get(endian));
         let size = u64::from(directory.size.get(endian));
@@ -4913,7 +4931,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
                     // DIR64 and every type this check does not size.
                     _ => 8,
                 };
-                push(&mut writes, u64::from(relocation.virtual_address), width)?;
+                push_coalesced(&mut writes, u64::from(relocation.virtual_address), width)?;
             }
         }
     }
@@ -7520,6 +7538,7 @@ fn collect_macho_starts(
         source: RuntimeStartSource::MachOFunctionStarts,
         entries: Vec::new(),
         truncated: false,
+        skipped_entries: 0,
     };
     while let Some(address) = starts.next()? {
         if result.entries.len() == limit {
@@ -7585,6 +7604,7 @@ fn pe_function_starts<'data>(
         source: RuntimeStartSource::PeExceptionDirectory,
         entries: Vec::with_capacity((read_size / stride) as usize),
         truncated: row_count > limit as u64,
+        skipped_entries: 0,
     };
     // One small read per row spends the reader's operation budget on a large
     // image (one row per function), so the fragment check and the owner check
@@ -7596,11 +7616,16 @@ fn pe_function_starts<'data>(
         None
     };
     let mut previous = None;
-    let mut previous_end = 0;
+    let mut unsorted = false;
+    let mut strict_ranges: Vec<(u64, u64)> = Vec::new();
     for row in rows.chunks_exact(stride as usize) {
         let begin_rva = u64::from(u32_at(row, 0, 1)?);
-        if begin_rva == 0 || previous.is_some_and(|old| begin_rva <= old) {
-            bail!("invalid or unsorted PE exception function address");
+        if begin_rva == 0 {
+            result.skipped_entries += 1;
+            continue;
+        }
+        if previous.is_some_and(|old| begin_rva <= old) {
+            unsorted = true;
         }
         previous = Some(begin_rva);
         let read_unwind = |rva| {
@@ -7612,29 +7637,34 @@ fn pe_function_starts<'data>(
         let (size, fragment) = if stride == 12 {
             let end_rva = u64::from(u32_at(row, 4, 1)?);
             let unwind_rva = u64::from(u32_at(row, 8, 1)?);
-            let length = end_rva
-                .checked_sub(begin_rva)
-                .context("PE exception function range is reversed")?;
+            let Some(length) = end_rva.checked_sub(begin_rva).filter(|&len| len > 0) else {
+                result.skipped_entries += 1;
+                continue;
+            };
             let fragment = match read {
                 RuntimeUnwindRead::Ranges | RuntimeUnwindRead::VerifiedPeOwners => false,
                 RuntimeUnwindRead::Fragments if unwind_rva & 1 != 0 => true,
                 RuntimeUnwindRead::Fragments => {
                     // CHAININFO describes a secondary portion of an unwind range.
                     if unwind_rva == 0 {
-                        bail!("invalid PE unwind record RVA");
+                        result.skipped_entries += 1;
+                        continue;
                     }
                     let flags = match unwind_span.as_ref().and_then(|s| s.first_byte(unwind_rva)) {
                         Some(flags) => flags,
-                        None => read_unwind(unwind_rva)?[0],
+                        None => match read_unwind(unwind_rva) {
+                            Ok(bytes) => bytes[0],
+                            Err(_) => {
+                                result.skipped_entries += 1;
+                                continue;
+                            }
+                        },
                     };
                     flags & (4 << 3) != 0
                 }
             };
             if strict {
-                if begin_rva < previous_end || length == 0 {
-                    bail!("overlapping or empty AMD64 PE exception function range");
-                }
-                previous_end = end_rva;
+                strict_ranges.push((begin_rva, end_rva));
                 let read = |rva: u64, length: u64| {
                     if ranges_overlap(rva..rva.checked_add(length)?, directory_rva, size) {
                         return None;
@@ -7660,26 +7690,59 @@ fn pe_function_starts<'data>(
             match unwind & 3 {
                 0 => {
                     if unwind == 0 {
-                        bail!("invalid ARM64 unwind record RVA");
+                        result.skipped_entries += 1;
+                        continue;
                     }
-                    let header = u32_at(read_unwind(u64::from(unwind))?, 0, 1)?;
+                    let Ok(bytes) = read_unwind(u64::from(unwind)) else {
+                        result.skipped_entries += 1;
+                        continue;
+                    };
+                    let header = u32_at(bytes, 0, 1)?;
                     (Some(u64::from(header & 0x3ffff) * 4), false)
                 }
                 flag @ (1 | 2) => (Some(u64::from((unwind >> 2) & 0x7ff) * 4), flag == 2),
                 _ => (None, true), // Jump-island link to another .pdata row.
             }
         };
-        let address = address(begin_rva)?;
+        let Ok(address) = address(begin_rva) else {
+            result.skipped_entries += 1;
+            continue;
+        };
         if size == Some(0)
             || mapped_file_offset(segments, address, size.unwrap_or(1), true).is_none()
         {
-            bail!("PE exception function range is outside executable file-backed memory");
+            result.skipped_entries += 1;
+            continue;
         }
         result.entries.push(RuntimeStart {
             address,
             size,
             fragment,
         });
+    }
+    if row_count > 0 && result.entries.is_empty() && result.skipped_entries > 0 {
+        bail!(
+            "PE exception directory has no valid executable entries ({} skipped)",
+            result.skipped_entries
+        );
+    }
+    if strict {
+        if unsorted {
+            strict_ranges.sort_unstable_by_key(|&(start, _)| start);
+        }
+        let mut previous_end = 0;
+        let mut previous_start = None;
+        for (start, end) in strict_ranges {
+            if previous_start.is_some_and(|old| start <= old) || start < previous_end {
+                bail!("overlapping or empty AMD64 PE exception function range");
+            }
+            previous_start = Some(start);
+            previous_end = end;
+        }
+    }
+    if unsorted {
+        result.entries.sort_unstable_by_key(|entry| entry.address);
+        result.entries.dedup_by_key(|entry| entry.address);
     }
     Ok(Some(result))
 }
@@ -10814,6 +10877,70 @@ mod tests {
                 .to_string()
                 .contains("file size exceeds its memory size")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pe_function_starts_skips_invalid_rows_and_sorts_disjoint_entries() -> Result<()> {
+        let code = Segment {
+            name: Some(".text".to_owned()),
+            address: 0x1000,
+            memory_size: 0x40,
+            file_offset: 0,
+            file_size: 0x40,
+            readable: true,
+            writable: false,
+            executable: true,
+        };
+        let data = Segment {
+            name: Some(".pdata".to_owned()),
+            address: 0x2000,
+            memory_size: 0x80,
+            file_offset: 0x40,
+            file_size: 0x80,
+            readable: true,
+            writable: false,
+            executable: false,
+        };
+        let segments = [code, data];
+        let mut bytes = [0u8; 0xc0];
+        // Unwind header at RVA 0x2060 (file offset 0xa0): version 1, flags 0.
+        bytes[0xa0] = 1;
+        let mut put_row = |idx: usize, begin: u32, end: u32, unwind: u32| {
+            let at = 0x40 + idx * 12;
+            bytes[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&end.to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&unwind.to_le_bytes());
+        };
+        // Row 0: valid function at 0x1020..0x1030 (placed before 0x1000 to test sorting).
+        put_row(0, 0x1020, 0x1030, 0x2060);
+        // Row 1: zero padding entry.
+        put_row(1, 0, 0, 0);
+        // Row 2: reversed range (end < begin).
+        put_row(2, 0x1018, 0x1010, 0x2060);
+        // Row 3: out-of-section non-executable entry (like INITDATA).
+        put_row(3, 0x2000, 0x2010, 0x2060);
+        // Row 4: valid function at 0x1000..0x1010 (out of order relative to row 0).
+        put_row(4, 0x1000, 0x1010, 0x2060);
+
+        let starts = pe_function_starts(
+            &bytes[..],
+            &segments,
+            0,
+            0x2000,
+            5 * 12,
+            "x86_64",
+            16,
+            RuntimeUnwindRead::Fragments,
+        )?
+        .context("missing x86-64 entries")?;
+        assert_eq!(starts.skipped_entries, 3);
+        let addrs: Vec<(u64, Option<u64>)> = starts
+            .entries
+            .iter()
+            .map(|entry| (entry.address, entry.size))
+            .collect();
+        assert_eq!(addrs, vec![(0x1000, Some(0x10)), (0x1020, Some(0x10))]);
         Ok(())
     }
 }

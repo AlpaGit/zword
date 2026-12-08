@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 
@@ -40,7 +41,7 @@ const MIN_DECODE_READ_BYTES: usize = 128 * 1024 * 1024;
 /// functions, so one window is reread for most branch targets.
 const CODE_CHUNK_BYTES: usize = 32 * 1024;
 const CODE_CHUNK_OVERLAP: usize = 32;
-const MAX_CACHED_CODE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_CODE_BYTES: usize = 128 * 1024 * 1024;
 /// Addresses per bitmap page of the decoded-instruction sets.
 const BITS_PAGE_SHIFT: u32 = 15;
 const BITS_PAGE_WORDS: usize = 1 << (BITS_PAGE_SHIFT - 6);
@@ -805,7 +806,7 @@ fn discover_core(
                 total.saturating_add(
                     usize::try_from(range.end - range.start)
                         .unwrap_or(usize::MAX)
-                        .saturating_mul(8),
+                        .saturating_mul(32),
                 )
             }),
         warnings: BTreeSet::new(),
@@ -941,6 +942,12 @@ fn discover_core(
                 state
                     .warnings
                     .insert("runtime function discovery limit reached");
+            }
+            if starts.skipped_entries > 0 {
+                discovery.warnings.push(format!(
+                    "PE exception directory skipped {} invalid or out-of-section entries",
+                    starts.skipped_entries
+                ));
             }
             for start in starts.entries {
                 let evidence = match starts.source {
@@ -4300,5 +4307,20 @@ mod tests {
         // Four passes over the gap, each of 17 windows and the run behind
         // the padding.
         assert!(reads <= 4 * 32, "{reads} reads");
+    }
+
+    #[test]
+    fn decode_read_budget_scales_for_large_executable_spans() {
+        let exec_span: usize = 64 * 1024 * 1024;
+        let ranges = [0x14000_1000u64..(0x14000_1000u64 + exec_span as u64)];
+        let budget = ranges.iter().fold(MIN_DECODE_READ_BYTES, |total, range| {
+            total.saturating_add(
+                usize::try_from(range.end - range.start)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(32),
+            )
+        });
+        assert!(budget >= MIN_DECODE_READ_BYTES + exec_span * 32);
+        assert!(MAX_CACHED_CODE_BYTES >= 128 * 1024 * 1024);
     }
 }

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! PE x64 exception owners by handler kind.
 //!
 //! The index keeps one small row per owner and one identification per
@@ -423,15 +424,36 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
         .read_bytes_at(runtime_offset, length)
         .map_err(|_| "PE exception directory bytes unavailable")?;
 
+    let mut valid_rows: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(runtime.len() / 12);
+    let mut unsorted = false;
+    let mut previous_start = 0;
+    for (ordinal, row) in runtime.chunks_exact(12).enumerate() {
+        let (start, end, unwind) = (dword(row, 0), dword(row, 4), dword(row, 8));
+        // Skip zero padding and empty or reversed rows: an empty range can
+        // never match a program counter at runtime.
+        if start == 0 || start >= end {
+            continue;
+        }
+        if start <= previous_start {
+            unsorted = true;
+        }
+        previous_start = start;
+        valid_rows.push((ordinal, start, end, unwind));
+    }
+    if valid_rows.is_empty() {
+        return Err("overlapping, unsorted, or empty PE exception owners");
+    }
+    if unsorted {
+        valid_rows.sort_unstable_by_key(|&(_, start, _, _)| start);
+    }
     let mut previous_start = 0;
     let mut previous_end = 0;
-    let mut unwind_rvas = Vec::new();
+    let mut unwind_rvas = Vec::with_capacity(valid_rows.len());
     // Every row, for the extent of a handler routine.
     let mut rows = BTreeMap::new();
     let mut declared = BTreeMap::new();
-    for row in runtime.chunks_exact(12) {
-        let (start, end, unwind) = (dword(row, 0), dword(row, 4), dword(row, 8));
-        if start <= previous_start || start < previous_end || start >= end {
+    for &(_, start, end, unwind) in &valid_rows {
+        if start <= previous_start || start < previous_end {
             return Err("overlapping, unsorted, or empty PE exception owners");
         }
         previous_start = start;
@@ -687,8 +709,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
     let mut handler_slots: BTreeMap<u64, u32> = BTreeMap::new();
     let mut handlers = Vec::new();
     let mut owners = Vec::new();
-    for (ordinal, row) in runtime.chunks_exact(12).enumerate() {
-        let (start, end, own_unwind) = (dword(row, 0), dword(row, 4), dword(row, 8));
+    for (ordinal, start, end, own_unwind) in valid_rows {
         let error = |reason: &'static str| Owner {
             start: start as u32,
             end: end as u32,
