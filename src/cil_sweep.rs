@@ -1,16 +1,19 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Bounded, resumable pseudocode sweeps of the managed PE MethodDef table.
 
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::cil_pseudocode_store::{
-    CilPseudocodeArtifact, Profile, build_pseudocode_batch_with_snapshot,
+    CilPseudocodeArtifact, Profile, SharedCilInput, build_pseudocode_batch_with_snapshot,
     sweep_inventory_with_snapshot,
 };
+use crate::fast_hash::sha256_hex;
 use crate::store::{is_redirect, object_directory, validate_binary_id};
 use crate::sweep::{SweepResultStatus, SweepStatus, publish_json, read_json_for_store};
 use crate::sweep_results::{
@@ -19,6 +22,8 @@ use crate::sweep_results::{
 };
 
 pub const MAX_SWEEP_SLICE_METHODS: usize = sweep_results::MAX_BATCH_ROWS;
+pub const MAX_SWEEP_WORKERS: usize = 64;
+const RUN_CHUNK_METHODS: usize = sweep_results::MAX_RUN_ROWS;
 pub const MAX_SWEEP_PAGE_ENTRIES: usize = 128;
 const MAX_SWEEP_METHODS: usize = 1_000_000;
 const MAX_PLAN_BYTES: u64 = 4096;
@@ -33,7 +38,7 @@ struct Plan {
 
 impl Plan {
     fn id(&self) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+        Ok(sha256_hex(&serde_json::to_vec(self)?))
     }
 
     fn validate(&self) -> Result<Profile> {
@@ -256,11 +261,166 @@ impl Runner {
             }
             processed = rows.len();
             if processed != 0 {
-                sweep_results::publish_batch(&results, &rows)?;
+                publish_result_rows(&results, &rows)?;
             }
         }
         drop(claims);
         Ok(self.summarize(&self.statuses(&results)?, Some(processed)))
+    }
+
+    /// Run a full resumable CIL sweep to completion across `workers` threads,
+    /// sharing one verified snapshot and parsed metadata instance and writing
+    /// compact 256-method `.cilpack` and contiguous `.zrun` files.
+    pub fn run_to_completion_with_snapshot(
+        &self,
+        workers: usize,
+        open: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<Progress> {
+        ensure!(
+            (1..=MAX_SWEEP_WORKERS).contains(&workers),
+            "CIL sweep workers must be 1..={MAX_SWEEP_WORKERS}"
+        );
+        let results = checked_directory(&self.directory, "results", true)?;
+        let claims_dir = checked_directory(&self.directory, "claims", true)?;
+        let initial_statuses = self.statuses(&results)?;
+        let method_count = self.plan.method_count;
+        let groups: Vec<usize> = (0..method_count.div_ceil(RUN_CHUNK_METHODS))
+            .filter(|&group| {
+                let start = group * RUN_CHUNK_METHODS;
+                let end = (start + RUN_CHUNK_METHODS).min(method_count);
+                initial_statuses[start..end]
+                    .iter()
+                    .any(|status| status.is_none())
+            })
+            .collect();
+        if groups.is_empty() {
+            return Ok(self.summarize(&initial_statuses, Some(0)));
+        }
+        let path = open()?;
+        let shared = SharedCilInput::open(&self.root, &self.plan.binary_id, &path)?;
+        let parsed = shared.parse_metadata();
+        let next_group = AtomicUsize::new(0);
+        let total_processed = AtomicUsize::new(0);
+        let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let worker_count = workers.min(groups.len()).max(1);
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    while let Some(&group) = {
+                        if first_error.lock().is_ok_and(|err| err.is_some()) {
+                            None
+                        } else {
+                            let idx = next_group.fetch_add(1, Ordering::Relaxed);
+                            groups.get(idx)
+                        }
+                    } {
+                        match self.run_group(
+                            group,
+                            &claims_dir,
+                            &results,
+                            &initial_statuses,
+                            &shared,
+                            parsed.as_ref(),
+                        ) {
+                            Ok(count) => {
+                                total_processed.fetch_add(count, Ordering::Relaxed);
+                            }
+                            Err(error) => {
+                                if let Ok(mut slot) = first_error.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(error);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(error) = first_error.into_inner().ok().flatten() {
+            return Err(error);
+        }
+        Ok(self.summarize(
+            &self.statuses(&results)?,
+            Some(total_processed.load(Ordering::Relaxed)),
+        ))
+    }
+
+    fn run_group(
+        &self,
+        group: usize,
+        claims_dir: &Path,
+        results: &Path,
+        initial_statuses: &[Option<SweepResultStatus>],
+        shared: &SharedCilInput,
+        parsed: Option<&Result<crate::clr::PseudocodeInput<'_>>>,
+    ) -> Result<usize> {
+        let start = group * RUN_CHUNK_METHODS;
+        let end = (start + RUN_CHUNK_METHODS).min(self.plan.method_count);
+        let lock = open_checked_lock(&claims_dir.join(format!("run-{group}.lock")))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(0),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        // Re-check pending rows if anything already existed in the sweep.
+        let statuses_owned;
+        let statuses = if initial_statuses.iter().any(Option::is_some) {
+            statuses_owned = self.statuses(results)?;
+            statuses_owned.as_slice()
+        } else {
+            initial_statuses
+        };
+        let indices: Vec<usize> = (start..end)
+            .filter(|&index| statuses[index].is_none())
+            .collect();
+        if indices.is_empty() {
+            return Ok(0);
+        }
+        let tokens: Vec<u32> = indices.iter().map(|&index| method_token(index)).collect();
+        let artifacts = isolate_batch(&tokens, |tokens| {
+            shared.build_chunk(
+                &self.root,
+                &self.plan.binary_id,
+                tokens,
+                parsed,
+                self.profile,
+            )
+        })?;
+        let failed = |diagnostic| MethodResult {
+            status: MethodStatus::Failed,
+            artifact_id: None,
+            error: Some(diagnostic),
+        };
+        let mut rows = Vec::with_capacity(indices.len());
+        for ((index, token), artifact) in indices.into_iter().zip(tokens).zip(artifacts) {
+            let result = match artifact {
+                Isolated::Panicked(diagnostic) => failed(diagnostic),
+                Isolated::Built(Err(error)) if is_transient(&error) => {
+                    match transient_member(&lock, &error) {
+                        Some(diagnostic) => failed(diagnostic),
+                        None => continue,
+                    }
+                }
+                Isolated::Built(artifact) => self.method_result(token, artifact)?,
+            };
+            rows.push((
+                index,
+                StoredResult {
+                    sweep_id: self.sweep_id.clone(),
+                    token,
+                    result,
+                },
+            ));
+        }
+        let processed = rows.len();
+        if processed != 0 {
+            publish_result_rows(results, &rows)?;
+        }
+        drop(lock);
+        Ok(processed)
     }
 
     fn method_result(
@@ -424,6 +584,24 @@ pub fn read_page(
     })
 }
 
+fn publish_result_rows(results: &Path, rows: &[(usize, StoredResult)]) -> Result<()> {
+    let contiguous = rows
+        .windows(2)
+        .all(|pair| pair[0].0.checked_add(1) == Some(pair[1].0));
+    if contiguous {
+        for chunk in rows.chunks(RUN_CHUNK_METHODS) {
+            let staged = sweep_results::stage_publication_chunk(results, chunk)?;
+            staged.sync()?;
+            staged.publish()?;
+        }
+    } else {
+        for chunk in rows.chunks(sweep_results::MAX_BATCH_ROWS) {
+            sweep_results::publish_batch(results, chunk)?;
+        }
+    }
+    Ok(())
+}
+
 fn method_token(index: usize) -> u32 {
     0x0600_0001 + index as u32
 }
@@ -580,7 +758,7 @@ mod tests {
         let plan = format!(
             r#"{{"binary_id":"{binary_id}","profile":"cil_pseudocode-v1","method_count":2}}"#
         );
-        let sweep_id = format!("{:x}", Sha256::digest(plan.as_bytes()));
+        let sweep_id = sha256_hex(plan.as_bytes());
         let directory = sweep_directory(root, binary_id, &sweep_id, true)?;
         checked_directory(&directory, "claims", true)?;
         checked_directory(&directory, "results", true)?;
@@ -599,7 +777,7 @@ mod tests {
             method_token(1),
             &snapshot.path,
         )?;
-        assert_eq!(current.metadata.schema_version, 3);
+        assert_eq!(current.metadata.schema_version, 4);
         let runner = Runner::open(root, binary_id, &sweep_id)?;
         let progress = runner.run_with_snapshot(1, || Ok(snapshot.path.clone()))?;
         assert_eq!((progress.unsupported, progress.pending), (2, 0));
@@ -623,7 +801,7 @@ mod tests {
             0,
             1,
         )?;
-        assert_eq!(artifact.artifact.metadata.schema_version, 3);
+        assert_eq!(artifact.artifact.metadata.schema_version, 4);
         Ok(())
     }
 
@@ -681,5 +859,243 @@ mod tests {
         assert_eq!(page.next_offset, Some(1));
         let error = read_page(root, &binary_id, &sweep_id, 1, 1).unwrap_err();
         assert!(error.to_string().contains("MethodDef or plan mismatch"));
+    }
+
+    /// Build a minimal valid PE32 managed assembly with `method_count` tiny
+    /// methods (`ldc.i4.1; ret`) so full parallel sweep, `.cilpack` batching,
+    /// offline reads, and integrity checks run without any external fixture.
+    fn synthetic_managed_pe(method_count: usize) -> Vec<u8> {
+        const TEXT_RVA: u32 = 0x2000;
+        const TEXT_OFF: usize = 0x200;
+        // Tiny method body at RVA 0x2080: header = (2 << 2) | 2 = 0x0a, ldc.i4.1 (0x17), ret (0x2a).
+        const BODY_REL: usize = 0x80;
+        const META_REL: usize = 0x100;
+
+        let strings = b"\0Test\0Demo\0Run\0";
+        let blobs = [0u8, 3, 0x00, 0x00, 0x08]; // static int32 ()
+        // #~ stream: valid tables TypeDef (bit 2) and MethodDef (bit 6).
+        let mut tables = Vec::new();
+        tables.extend_from_slice(&0u32.to_le_bytes()); // Reserved
+        tables.push(2); // MajorVersion
+        tables.push(0); // MinorVersion
+        tables.push(0); // HeapSizes (all 2-byte indices)
+        tables.push(1); // Reserved
+        let valid_mask: u64 = (1 << 2) | (1 << 6);
+        tables.extend_from_slice(&valid_mask.to_le_bytes());
+        tables.extend_from_slice(&0u64.to_le_bytes()); // Sorted
+        tables.extend_from_slice(&1u32.to_le_bytes()); // TypeDef rows = 1
+        tables.extend_from_slice(&(method_count as u32).to_le_bytes()); // MethodDef rows
+        // TypeDef #1 (14 bytes): flags=0, name=6("Demo"), ns=1("Test"), extends=0, field_list=1, method_list=1
+        tables.extend_from_slice(&[0, 0, 0, 0, 6, 0, 1, 0, 0, 0, 1, 0, 1, 0]);
+        // MethodDef rows (14 bytes each): rva, impl=0, flags=0x10(static), name=11("Run"), sig=1, param=1
+        let body_rva = TEXT_RVA + BODY_REL as u32;
+        for _ in 0..method_count {
+            tables.extend_from_slice(&body_rva.to_le_bytes());
+            tables.extend_from_slice(&0u16.to_le_bytes());
+            tables.extend_from_slice(&0x0010u16.to_le_bytes());
+            tables.extend_from_slice(&11u16.to_le_bytes());
+            tables.extend_from_slice(&1u16.to_le_bytes());
+            tables.extend_from_slice(&1u16.to_le_bytes());
+        }
+        while tables.len() % 4 != 0 {
+            tables.push(0);
+        }
+        let mut strings_padded = strings.to_vec();
+        while strings_padded.len() % 4 != 0 {
+            strings_padded.push(0);
+        }
+        let mut blobs_padded = blobs.to_vec();
+        while blobs_padded.len() % 4 != 0 {
+            blobs_padded.push(0);
+        }
+
+        // BSJB metadata root
+        let version = b"v4.0.30319\0\0"; // 12 bytes
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&0x424a_5342u32.to_le_bytes()); // BSJB
+        meta.extend_from_slice(&1u16.to_le_bytes());
+        meta.extend_from_slice(&1u16.to_le_bytes());
+        meta.extend_from_slice(&0u32.to_le_bytes());
+        meta.extend_from_slice(&(version.len() as u32).to_le_bytes());
+        meta.extend_from_slice(version);
+        meta.extend_from_slice(&0u16.to_le_bytes()); // Flags
+        meta.extend_from_slice(&3u16.to_le_bytes()); // 3 streams: #~, #Strings, #Blob
+        let hdr_tables = meta.len();
+        meta.extend_from_slice(&[0u8; 8]);
+        meta.extend_from_slice(b"#~\0\0");
+        let hdr_strings = meta.len();
+        meta.extend_from_slice(&[0u8; 8]);
+        meta.extend_from_slice(b"#Strings\0\0\0\0");
+        let hdr_blobs = meta.len();
+        meta.extend_from_slice(&[0u8; 8]);
+        meta.extend_from_slice(b"#Blob\0\0\0");
+
+        let off_tables = meta.len() as u32;
+        meta.extend_from_slice(&tables);
+        let off_strings = meta.len() as u32;
+        meta.extend_from_slice(&strings_padded);
+        let off_blobs = meta.len() as u32;
+        meta.extend_from_slice(&blobs_padded);
+
+        meta[hdr_tables..hdr_tables + 4].copy_from_slice(&off_tables.to_le_bytes());
+        meta[hdr_tables + 4..hdr_tables + 8].copy_from_slice(&(tables.len() as u32).to_le_bytes());
+        meta[hdr_strings..hdr_strings + 4].copy_from_slice(&off_strings.to_le_bytes());
+        meta[hdr_strings + 4..hdr_strings + 8]
+            .copy_from_slice(&(strings_padded.len() as u32).to_le_bytes());
+        meta[hdr_blobs..hdr_blobs + 4].copy_from_slice(&off_blobs.to_le_bytes());
+        meta[hdr_blobs + 4..hdr_blobs + 8]
+            .copy_from_slice(&(blobs_padded.len() as u32).to_le_bytes());
+
+        let text_len = (META_REL + meta.len()).next_multiple_of(0x200);
+        let mut pe = vec![0u8; TEXT_OFF + text_len];
+        // DOS header
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        // PE signature + COFF header at 0x80
+        let pe_off = 0x80usize;
+        pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        pe[pe_off + 4..pe_off + 6].copy_from_slice(&0x014cu16.to_le_bytes()); // i386
+        pe[pe_off + 6..pe_off + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        let opt_size = 224u16; // PE32 optional header
+        pe[pe_off + 20..pe_off + 22].copy_from_slice(&opt_size.to_le_bytes());
+        pe[pe_off + 22..pe_off + 24].copy_from_slice(&0x2102u16.to_le_bytes());
+        // PE32 optional header at pe_off + 24
+        let opt = pe_off + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x010bu16.to_le_bytes()); // PE32
+        pe[opt + 56..opt + 60]
+            .copy_from_slice(&((TEXT_RVA + text_len as u32) + 0x1000).to_le_bytes());
+        pe[opt + 60..opt + 64].copy_from_slice(&(TEXT_OFF as u32).to_le_bytes());
+        pe[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // DataDirectory[14] (COM Descriptor / CLI header) at opt + 96 + 14*8 = opt + 208
+        pe[opt + 208..opt + 212].copy_from_slice(&TEXT_RVA.to_le_bytes());
+        pe[opt + 212..opt + 216].copy_from_slice(&72u32.to_le_bytes());
+        // Section header .text at opt + 224
+        let sec = opt + opt_size as usize;
+        pe[sec..sec + 5].copy_from_slice(b".text");
+        pe[sec + 8..sec + 12].copy_from_slice(&(text_len as u32).to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&TEXT_RVA.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&(text_len as u32).to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&(TEXT_OFF as u32).to_le_bytes());
+        pe[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        // CLI header (72 bytes) at TEXT_OFF
+        pe[TEXT_OFF..TEXT_OFF + 4].copy_from_slice(&72u32.to_le_bytes()); // cb
+        pe[TEXT_OFF + 4..TEXT_OFF + 6].copy_from_slice(&2u16.to_le_bytes()); // MajorRuntimeVersion
+        pe[TEXT_OFF + 6..TEXT_OFF + 8].copy_from_slice(&5u16.to_le_bytes()); // MinorRuntimeVersion
+        pe[TEXT_OFF + 8..TEXT_OFF + 12]
+            .copy_from_slice(&(TEXT_RVA + META_REL as u32).to_le_bytes());
+        pe[TEXT_OFF + 12..TEXT_OFF + 16].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+        pe[TEXT_OFF + 16..TEXT_OFF + 20].copy_from_slice(&1u32.to_le_bytes()); // ILONLY
+        // Tiny method body at TEXT_OFF + BODY_REL
+        pe[TEXT_OFF + BODY_REL..TEXT_OFF + BODY_REL + 3].copy_from_slice(&[0x0a, 0x17, 0x2a]);
+        // Metadata root at TEXT_OFF + META_REL
+        pe[TEXT_OFF + META_REL..TEXT_OFF + META_REL + meta.len()].copy_from_slice(&meta);
+        pe
+    }
+
+    #[test]
+    fn full_parallel_cil_sweep_uses_compact_packs_and_serves_offline_pages() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let source = root.join("synthetic-400.dll");
+        fs::write(&source, synthetic_managed_pe(400))?;
+        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+
+        let prepared = prepare_with_snapshot(root, binary_id, &snapshot.path)?;
+        assert_eq!(prepared.method_count, 400);
+        assert_eq!(prepared.pending, 400);
+
+        let runner = Runner::open(root, binary_id, &prepared.sweep_id)?;
+        let done = runner.run_to_completion_with_snapshot(4, || Ok(snapshot.path.clone()))?;
+        assert_eq!(done.complete, 400);
+        assert_eq!(done.pending, 0);
+        assert_eq!(done.failed, 0);
+        assert_eq!(done.processed_this_call, Some(400));
+
+        // Verify compact storage: at most 2 `.cilpack` files, at most 2 result
+        // files, and zero loose per-method `.bin`/`.id`/`.lock` files.
+        let obj_dir = object_directory(root, binary_id, false)?;
+        let loose_count = fs::read_dir(&obj_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("cil-pseudocode-")
+            })
+            .count();
+        assert_eq!(loose_count, 0, "expected zero loose per-method CIL files");
+        let packs_dir = obj_dir.join("cil-sweep-packs-v4");
+        let pack_files: Vec<PathBuf> = fs::read_dir(&packs_dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(
+            pack_files.len(),
+            2,
+            "400 methods should fit in 2 .cilpack files"
+        );
+        let results_dir =
+            sweep_directory(root, binary_id, &prepared.sweep_id, false)?.join("results");
+        let result_count = fs::read_dir(&results_dir)?.count();
+        assert_eq!(
+            result_count, 2,
+            "400 methods should fit in 2 contiguous result files"
+        );
+
+        // Remove snapshot and verify offline pinned page reads & integrity.
+        fs::remove_file(&snapshot.path)?;
+        let page0 = read_page(root, binary_id, &prepared.sweep_id, 0, 128)?;
+        let page3 = read_page(root, binary_id, &prepared.sweep_id, 399, 1)?;
+        assert_eq!(page0.entries.len(), 128);
+        let first_id = page0.entries[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .as_ref()
+            .unwrap();
+        let last_id = page3.entries[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .as_ref()
+            .unwrap();
+        let first_doc =
+            cil_pseudocode_store::page(root, binary_id, method_token(0), first_id, 0, 8)?;
+        assert_eq!(first_doc.artifact.metadata.schema_version, 4);
+        assert_eq!(first_doc.lines.len(), 2);
+        assert!(first_doc.lines[0].text.contains("cil.ldc.i4.1(1)"));
+        assert!(first_doc.lines[1].text.contains("return s0"));
+        let last_doc =
+            cil_pseudocode_store::page(root, binary_id, method_token(399), last_id, 0, 8)?;
+        assert_eq!(last_doc.lines.len(), 2);
+
+        let integrity = read_integrity(root, binary_id, &prepared.sweep_id, 0, 64)?;
+        assert_eq!(integrity.entries.len(), 64);
+        assert!(
+            integrity
+                .entries
+                .iter()
+                .all(|e| e.integrity == sweep_results::ResultIntegrity::Verified)
+        );
+
+        // Tampering with a `.cilpack` byte must be rejected on read.
+        let target_pack = pack_files
+            .iter()
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("06000001")
+            })
+            .expect("first pack");
+        let mut bytes = fs::read(target_pack)?;
+        bytes[0] ^= 0xff;
+        fs::write(target_pack, bytes)?;
+        assert!(
+            cil_pseudocode_store::page(root, binary_id, method_token(0), first_id, 0, 8).is_err()
+        );
+        Ok(())
     }
 }

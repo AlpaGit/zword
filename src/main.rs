@@ -213,6 +213,25 @@ struct MethodSweepRunInput {
 }
 
 #[derive(Args)]
+struct CilSweepRunInput {
+    #[command(flatten)]
+    slice: MethodSweepRunInput,
+    #[arg(
+        long,
+        conflicts_with = "max_methods",
+        help = "Run until no unclaimed methods remain"
+    )]
+    all: bool,
+    #[arg(
+        long,
+        requires = "all",
+        default_value_t = 1,
+        help = "Maximum concurrent workers for a full sweep"
+    )]
+    workers: usize,
+}
+
+#[derive(Args)]
 struct DexSweepRunInput {
     #[command(flatten)]
     slice: MethodSweepRunInput,
@@ -823,8 +842,8 @@ enum Command {
     CilReadDecompilation(CilDecompilationPageInput),
     /// Prepare a shared sweep of all MethodDef entries in a managed PE.
     CilSweepPrepare(BytecodeSweepPrepareInput),
-    /// Decompile a bounded slice of managed methods and publish the results.
-    CilSweepRun(MethodSweepRunInput),
+    /// Decompile a bounded slice or run a full CIL sweep and publish the results.
+    CilSweepRun(CilSweepRunInput),
     /// Read durable progress for a managed assembly sweep.
     CilSweepProgress(BytecodeSweepInput),
     /// Page MethodDef tokens and their pinned pseudocode IDs.
@@ -2881,14 +2900,22 @@ fn run(command: Command) -> Result<()> {
             println!("{}", serde_json::to_string(&progress)?);
         }
         Command::CilSweepRun(input) => {
+            let CilSweepRunInput {
+                slice: MethodSweepRunInput { sweep, max_methods },
+                all,
+                workers,
+            } = input;
             let BytecodeSweepInput {
                 binary: BytecodeSweepPrepareInput { binary_id, store },
                 sweep_id,
-            } = input.sweep;
-            let progress = cil_sweep::Runner::open(&store, &binary_id, &sweep_id)?
-                .run_with_snapshot(input.max_methods, || {
-                    store::open_snapshot(&store, &binary_id)
-                })?;
+            } = sweep;
+            let runner = cil_sweep::Runner::open(&store, &binary_id, &sweep_id)?;
+            let open = || store::open_snapshot(&store, &binary_id);
+            let progress = if all {
+                runner.run_to_completion_with_snapshot(workers, open)?
+            } else {
+                runner.run_with_snapshot(max_methods, open)?
+            };
             println!("{}", serde_json::to_string(&progress)?);
         }
         Command::CilSweepProgress(BytecodeSweepInput {
@@ -5232,6 +5259,41 @@ mod dex_sweep_cli_tests {
 
                 assert!(parse(&["--workers", "4"]).is_err());
                 assert!(parse(&["--result-pages"]).is_err());
+                assert!(parse(&["--all", "--max-methods", "4"]).is_err());
+            })
+            .expect("spawn")
+            .join()
+            .expect("parse");
+    }
+
+    #[test]
+    fn full_cil_sweep_flags_preserve_the_bounded_default() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let parse = |options: &[&str]| {
+                    Cli::try_parse_from(
+                        ["zword", "cil-sweep-run", "binary", "sweep"]
+                            .into_iter()
+                            .chain(options.iter().copied()),
+                    )
+                };
+                let Command::CilSweepRun(slice) = parse(&[]).expect("bounded route").command else {
+                    panic!("expected CIL sweep command");
+                };
+                assert_eq!(slice.slice.max_methods, 8);
+                assert!(!slice.all);
+
+                let Command::CilSweepRun(full) = parse(&["--all", "--workers", "4"])
+                    .expect("full route")
+                    .command
+                else {
+                    panic!("expected CIL sweep command");
+                };
+                assert_eq!(full.workers, 4);
+                assert!(full.all);
+
+                assert!(parse(&["--workers", "4"]).is_err());
                 assert!(parse(&["--all", "--max-methods", "4"]).is_err());
             })
             .expect("spawn")

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::sync::OnceLock;
@@ -279,10 +280,19 @@ struct Metadata<'a> {
 }
 
 struct TokenMetadata<'a> {
+    type_refs: Option<&'a [u8]>,
+    type_ref_scope_width: usize,
+    type_defs: Option<&'a [u8]>,
+    type_def_width: usize,
+    type_def_field_list_offset: usize,
+    type_def_field_index_width: usize,
+    type_def_method_list_offset: usize,
+    type_def_method_index_width: usize,
     fields: Option<&'a [u8]>,
     member_refs: Option<&'a [u8]>,
     member_ref_parent_width: usize,
     member_ref_parent_counts: [usize; 5],
+    module_refs: Option<&'a [u8]>,
     type_specs: Option<&'a [u8]>,
     method_specs: Option<&'a [u8]>,
     method_def_or_ref_width: usize,
@@ -474,21 +484,30 @@ impl<'a> Metadata<'a> {
                 4
             }
         };
+        let type_ref_scope_width = coded(2, &[0, 26, 35, 1]);
+        let type_def_extends_width = coded(2, &[2, 1, 27]);
+        let type_def_field_index_width = index(3).max(index(4));
+        let type_def_method_index_width = index(5).max(index(6));
         let preceding_widths = [
-            2 + string_width + 3 * guid_width,            // Module
-            coded(2, &[0, 26, 35, 1]) + 2 * string_width, // TypeRef
+            2 + string_width + 3 * guid_width,       // Module
+            type_ref_scope_width + 2 * string_width, // TypeRef
             4 + 2 * string_width
-                + coded(2, &[2, 1, 27])
-                + index(3).max(index(4))
-                + index(5).max(index(6)), // TypeDef
-            index(4),                                     // FieldPtr
-            2 + string_width + blob_width,                // Field
-            index(6),                                     // MethodPtr
+                + type_def_extends_width
+                + type_def_field_index_width
+                + type_def_method_index_width, // TypeDef
+            index(4),                                // FieldPtr
+            2 + string_width + blob_width,           // Field
+            index(6),                                // MethodPtr
         ];
+        let mut type_ref_offset = 0;
+        let mut type_def_offset = 0;
         let mut field_offset = 0;
         for (table, (count, width)) in rows.iter().zip(preceding_widths).enumerate() {
-            if table == 4 {
-                field_offset = cursor;
+            match table {
+                1 => type_ref_offset = cursor,
+                2 => type_def_offset = cursor,
+                4 => field_offset = cursor,
+                _ => {}
             }
             cursor = cursor
                 .checked_add(count * width)
@@ -564,10 +583,22 @@ impl<'a> Metadata<'a> {
                 bytes_at(tables, offset, rows[id] * following_widths[id - 7])
             };
             let tokens = TokenMetadata {
+                type_refs: bytes_at(tables, type_ref_offset, rows[1] * preceding_widths[1]),
+                type_ref_scope_width,
+                type_defs: bytes_at(tables, type_def_offset, rows[2] * preceding_widths[2]),
+                type_def_width: preceding_widths[2],
+                type_def_field_list_offset: 4 + 2 * string_width + type_def_extends_width,
+                type_def_field_index_width,
+                type_def_method_list_offset: 4
+                    + 2 * string_width
+                    + type_def_extends_width
+                    + type_def_field_index_width,
+                type_def_method_index_width,
                 fields: bytes_at(tables, field_offset, rows[4] * preceding_widths[4]),
                 member_refs: table(10),
                 member_ref_parent_width: parent_width,
                 member_ref_parent_counts: parent_tables.map(|table| rows[table]),
+                module_refs: table(26),
                 type_specs: table(27),
                 method_specs: (rows[43] != 0).then(|| table(43)).flatten(),
                 method_def_or_ref_width,
@@ -1401,6 +1432,451 @@ impl<'a> PseudocodeInput<'a> {
             .and_then(|metadata| metadata.user_strings.as_ref())
             .is_some_and(|strings| strings.valid_token(token))
     }
+
+    pub(crate) fn resolve_type_name(&self, token: u32) -> Option<String> {
+        self.0.resolve_type_name(token, 0)
+    }
+
+    pub(crate) fn resolve_method_name(&self, token: u32) -> Option<String> {
+        self.0.resolve_method_name(token)
+    }
+
+    pub(crate) fn resolve_field_name(&self, token: u32) -> Option<(Option<String>, String)> {
+        self.0.resolve_field_name(token)
+    }
+
+    pub(crate) fn resolve_user_string(&self, token: u32) -> Option<String> {
+        self.0.resolve_user_string(token)
+    }
+
+    pub(crate) fn resolve_runtime_handle(&self, token: u32) -> Option<String> {
+        match token >> 24 {
+            4 => self
+                .resolve_field_name(token)
+                .map(|(owner, name)| match owner {
+                    Some(owner) => format!("{owner}.{name}"),
+                    None => name,
+                }),
+            6 | 10 | 43 => self.resolve_method_name(token).or_else(|| {
+                self.resolve_field_name(token).map(|(o, n)| match o {
+                    Some(owner) => format!("{owner}.{n}"),
+                    None => n,
+                })
+            }),
+            _ => self.resolve_type_name(token),
+        }
+    }
+}
+
+const MAX_RESOLVED_TYPE_BYTES: usize = 200;
+const MAX_USER_STRING_CHARS: usize = 160;
+
+fn push_sanitized_ident(out: &mut String, name: &str) -> bool {
+    if name.is_empty() || out.len() + name.len() > MAX_RESOLVED_TYPE_BYTES {
+        return false;
+    }
+    for ch in name.chars() {
+        if ch.is_control() {
+            return false;
+        }
+    }
+    out.push_str(name);
+    true
+}
+
+fn format_qualified_type(namespace: Option<&str>, name: &str) -> Option<String> {
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return None;
+    }
+    let clean_name = name.split('`').next().unwrap_or(name);
+    let clean_name = if clean_name.is_empty() {
+        name
+    } else {
+        clean_name
+    };
+    match namespace.filter(|ns| !ns.is_empty() && !ns.chars().any(char::is_control)) {
+        Some(ns) if ns.len() + 1 + clean_name.len() <= MAX_RESOLVED_TYPE_BYTES => {
+            let mut out = String::with_capacity(ns.len() + 1 + clean_name.len());
+            out.push_str(ns);
+            out.push('.');
+            out.push_str(clean_name);
+            Some(out)
+        }
+        _ if clean_name.len() <= MAX_RESOLVED_TYPE_BYTES => Some(clean_name.to_owned()),
+        _ => None,
+    }
+}
+
+impl<'a> Metadata<'a> {
+    fn resolve_type_name(&self, token: u32, depth: u8) -> Option<String> {
+        if depth >= 8 {
+            return None;
+        }
+        let metadata = self.token_metadata.as_ref()?;
+        match token >> 24 {
+            1 => {
+                let width = metadata.type_ref_scope_width + 2 * self.string_width;
+                let row = metadata_row(metadata.type_refs?, width, token, 1)?;
+                let name = self.token_name(heap_index(
+                    row,
+                    metadata.type_ref_scope_width,
+                    self.string_width,
+                ))?;
+                let ns = self.token_name(heap_index(
+                    row,
+                    metadata.type_ref_scope_width + self.string_width,
+                    self.string_width,
+                ));
+                format_qualified_type(ns, name)
+            }
+            2 => {
+                let row = metadata_row(metadata.type_defs?, metadata.type_def_width, token, 2)?;
+                let name = self.token_name(heap_index(row, 4, self.string_width))?;
+                let ns = self.token_name(heap_index(row, 4 + self.string_width, self.string_width));
+                format_qualified_type(ns, name)
+            }
+            27 => {
+                let row = metadata_row(metadata.type_specs?, self.blob_width, token, 27)?;
+                let mut sig = self.signature_at(row, 0)?;
+                let mut out = String::new();
+                sig.format_type(self, depth + 1, &mut out)?;
+                (!out.is_empty()).then_some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn owning_type_for_list(
+        &self,
+        rid: u32,
+        list_offset: usize,
+        index_width: usize,
+    ) -> Option<String> {
+        let metadata = self.token_metadata.as_ref()?;
+        let table = metadata.type_defs?;
+        let width = metadata.type_def_width;
+        if width == 0 || rid == 0 {
+            return None;
+        }
+        let count = table.len() / width;
+        if count == 0 {
+            return None;
+        }
+        // TypeDef FieldList/MethodList starts are non-decreasing; binary search
+        // finds the last TypeDef whose list start <= rid in O(log N).
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let row = &table[mid * width..(mid + 1) * width];
+            let start = heap_index(row, list_offset, index_width);
+            if start <= rid {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return None;
+        }
+        let owner_rid = lo as u32;
+        let owner = self.resolve_type_name(0x0200_0000 | owner_rid, 0)?;
+        (owner != "<Module>").then_some(owner)
+    }
+
+    fn resolve_member_ref_owner_and_name(&self, token: u32) -> Option<(Option<String>, &'a str)> {
+        let metadata = self.token_metadata.as_ref()?;
+        let parent_width = metadata.member_ref_parent_width;
+        let width = parent_width + self.string_width + self.blob_width;
+        let row = metadata_row(metadata.member_refs?, width, token, 10)?;
+        let parent = heap_index(row, 0, parent_width) as usize;
+        let tag = parent & 7;
+        let rid = (parent >> 3) as u32;
+        if tag == 3 || !(1..=*metadata.member_ref_parent_counts.get(tag)?).contains(&(rid as usize))
+        {
+            return None;
+        }
+        let name = self.token_name(heap_index(row, parent_width, self.string_width))?;
+        let owner = match tag {
+            0 => self.resolve_type_name(0x0200_0000 | rid, 0),
+            1 => self.resolve_type_name(0x0100_0000 | rid, 0),
+            2 => metadata
+                .module_refs
+                .and_then(|rows| metadata_row(rows, self.string_width, 0x1a00_0000 | rid, 26))
+                .and_then(|mrow| self.token_name(heap_index(mrow, 0, self.string_width)))
+                .map(str::to_owned),
+            4 => self.resolve_type_name(0x1b00_0000 | rid, 0),
+            _ => None,
+        };
+        Some((owner, name))
+    }
+
+    fn resolve_method_name(&self, token: u32) -> Option<String> {
+        let metadata = self.token_metadata.as_ref()?;
+        match token >> 24 {
+            6 => {
+                let row = metadata_row(self.methods, self.row_width, token, 6)?;
+                let name = self.token_name(heap_index(row, 8, self.string_width))?;
+                if name.chars().any(char::is_control) {
+                    return None;
+                }
+                let rid = token & 0x00ff_ffff;
+                let owner = self.owning_type_for_list(
+                    rid,
+                    metadata.type_def_method_list_offset,
+                    metadata.type_def_method_index_width,
+                );
+                Some(match owner {
+                    Some(owner) => format!("{owner}.{name}"),
+                    None => name.to_owned(),
+                })
+            }
+            10 => {
+                let (owner, name) = self.resolve_member_ref_owner_and_name(token)?;
+                if name.chars().any(char::is_control) {
+                    return None;
+                }
+                Some(match owner {
+                    Some(owner) => format!("{owner}.{name}"),
+                    None => name.to_owned(),
+                })
+            }
+            43 => {
+                let width = metadata.method_def_or_ref_width;
+                let row = metadata_row(metadata.method_specs?, width + self.blob_width, token, 43)?;
+                let encoded = heap_index(row, 0, width);
+                let table = if encoded & 1 == 0 { 6 } else { 10 };
+                let rid = encoded >> 1;
+                if !(1..=0x00ff_ffff).contains(&rid) {
+                    return None;
+                }
+                let base = self.resolve_method_name((table << 24) | rid)?;
+                let mut sig = self.signature_at(row, width)?;
+                let mut formatted = base;
+                if sig.consume(0x0a)
+                    && let Some(arg_count) = sig.unsigned()
+                    && (1..=16).contains(&arg_count)
+                {
+                    let mut args = String::new();
+                    let mut ok = true;
+                    for index in 0..arg_count {
+                        if index != 0 {
+                            args.push_str(", ");
+                        }
+                        if sig.format_type(self, 1, &mut args).is_none() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && formatted.len() + args.len() + 2 <= MAX_RESOLVED_TYPE_BYTES + 64 {
+                        formatted.push('<');
+                        formatted.push_str(&args);
+                        formatted.push('>');
+                    }
+                }
+                Some(formatted)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_field_name(&self, token: u32) -> Option<(Option<String>, String)> {
+        let metadata = self.token_metadata.as_ref()?;
+        match token >> 24 {
+            4 => {
+                let width = 2 + self.string_width + self.blob_width;
+                let row = metadata_row(metadata.fields?, width, token, 4)?;
+                let name = self.token_name(heap_index(row, 2, self.string_width))?;
+                if name.chars().any(char::is_control) {
+                    return None;
+                }
+                let rid = token & 0x00ff_ffff;
+                let owner = self.owning_type_for_list(
+                    rid,
+                    metadata.type_def_field_list_offset,
+                    metadata.type_def_field_index_width,
+                );
+                Some((owner, name.to_owned()))
+            }
+            10 => {
+                let (owner, name) = self.resolve_member_ref_owner_and_name(token)?;
+                if name.chars().any(char::is_control) {
+                    return None;
+                }
+                Some((owner, name.to_owned()))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_user_string(&self, token: u32) -> Option<String> {
+        let strings = self.token_metadata.as_ref()?.user_strings.as_ref()?;
+        if !strings.valid_token(token) {
+            return None;
+        }
+        let offset = (token & 0x00ff_ffff) as usize;
+        let mut entry = Signature::new(strings.heap.get(offset..)?);
+        let length = entry.unsigned()?;
+        let raw = entry.0.get(..length.checked_sub(1)?)?;
+        let units = raw
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        let mut out = String::with_capacity(raw.len().min(MAX_USER_STRING_CHARS) + 4);
+        out.push('"');
+        let mut emitted = 0usize;
+        let mut truncated = false;
+        for decoded in std::char::decode_utf16(units) {
+            if emitted >= MAX_USER_STRING_CHARS {
+                truncated = true;
+                break;
+            }
+            match decoded {
+                Ok('\\') => out.push_str("\\\\"),
+                Ok('"') => out.push_str("\\\""),
+                Ok('\n') => out.push_str("\\n"),
+                Ok('\r') => out.push_str("\\r"),
+                Ok('\t') => out.push_str("\\t"),
+                Ok('\0') => out.push_str("\\0"),
+                Ok(ch) if ch.is_control() => {
+                    use std::fmt::Write;
+                    let _ = write!(out, "\\u{:04x}", ch as u32);
+                }
+                Ok(ch) => out.push(ch),
+                Err(unpaired) => {
+                    use std::fmt::Write;
+                    let _ = write!(out, "\\u{:04x}", unpaired.unpaired_surrogate());
+                }
+            }
+            emitted += 1;
+        }
+        if truncated {
+            out.push_str("...");
+        }
+        out.push('"');
+        Some(out)
+    }
+}
+
+impl<'a> Signature<'a> {
+    fn format_type(&mut self, meta: &Metadata<'_>, depth: u8, out: &mut String) -> Option<()> {
+        use std::fmt::Write;
+        if depth >= 8 || out.len() >= MAX_RESOLVED_TYPE_BYTES {
+            return None;
+        }
+        self.1 = self.1.checked_sub(1)?;
+        self.modifiers()?;
+        match self.byte()? {
+            0x01 => push_sanitized_ident(out, "void").then_some(()),
+            0x02 => push_sanitized_ident(out, "bool").then_some(()),
+            0x03 => push_sanitized_ident(out, "char").then_some(()),
+            0x04 => push_sanitized_ident(out, "sbyte").then_some(()),
+            0x05 => push_sanitized_ident(out, "byte").then_some(()),
+            0x06 => push_sanitized_ident(out, "short").then_some(()),
+            0x07 => push_sanitized_ident(out, "ushort").then_some(()),
+            0x08 => push_sanitized_ident(out, "int").then_some(()),
+            0x09 => push_sanitized_ident(out, "uint").then_some(()),
+            0x0a => push_sanitized_ident(out, "long").then_some(()),
+            0x0b => push_sanitized_ident(out, "ulong").then_some(()),
+            0x0c => push_sanitized_ident(out, "float").then_some(()),
+            0x0d => push_sanitized_ident(out, "double").then_some(()),
+            0x0e => push_sanitized_ident(out, "string").then_some(()),
+            0x18 => push_sanitized_ident(out, "nint").then_some(()),
+            0x19 => push_sanitized_ident(out, "nuint").then_some(()),
+            0x1c => push_sanitized_ident(out, "object").then_some(()),
+            0x0f => {
+                self.modifiers()?;
+                if self.consume(0x01) {
+                    push_sanitized_ident(out, "void*").then_some(())
+                } else {
+                    self.format_type(meta, depth + 1, out)?;
+                    push_sanitized_ident(out, "*").then_some(())
+                }
+            }
+            0x10 => {
+                push_sanitized_ident(out, "ref ").then_some(())?;
+                self.format_type(meta, depth + 1, out)
+            }
+            0x11 | 0x12 => {
+                let encoded = self.unsigned()?;
+                let table = match encoded & 3 {
+                    0 => 2u32,
+                    1 => 1u32,
+                    2 => 27u32,
+                    _ => return None,
+                };
+                let rid = (encoded >> 2) as u32;
+                let name = meta.resolve_type_name((table << 24) | rid, depth + 1)?;
+                push_sanitized_ident(out, &name).then_some(())
+            }
+            0x13 => {
+                let idx = self.unsigned()?;
+                let _ = write!(out, "T{idx}");
+                Some(())
+            }
+            0x1e => {
+                let idx = self.unsigned()?;
+                let _ = write!(out, "M{idx}");
+                Some(())
+            }
+            0x14 => {
+                self.format_type(meta, depth + 1, out)?;
+                let rank = self.unsigned()?;
+                let sizes = self.unsigned()?;
+                if rank == 0 || sizes > rank {
+                    return None;
+                }
+                for _ in 0..sizes {
+                    self.unsigned()?;
+                }
+                let lower_bounds = self.unsigned()?;
+                if lower_bounds > rank {
+                    return None;
+                }
+                for _ in 0..lower_bounds {
+                    self.compressed()?;
+                }
+                out.push('[');
+                for _ in 1..rank.min(8) {
+                    out.push(',');
+                }
+                out.push(']');
+                Some(())
+            }
+            0x15 => {
+                if !matches!(self.byte()?, 0x11 | 0x12) {
+                    return None;
+                }
+                let encoded = self.unsigned()?;
+                let table = match encoded & 3 {
+                    0 => 2u32,
+                    1 => 1u32,
+                    2 => 27u32,
+                    _ => return None,
+                };
+                let rid = (encoded >> 2) as u32;
+                let base = meta.resolve_type_name((table << 24) | rid, depth + 1)?;
+                push_sanitized_ident(out, &base).then_some(())?;
+                let arguments = self.unsigned()?;
+                if !(1..=16).contains(&arguments) {
+                    return None;
+                }
+                out.push('<');
+                for i in 0..arguments {
+                    if i != 0 {
+                        out.push_str(", ");
+                    }
+                    self.format_type(meta, depth + 1, out)?;
+                }
+                out.push('>');
+                Some(())
+            }
+            0x1d => {
+                self.format_type(meta, depth + 1, out)?;
+                push_sanitized_ident(out, "[]").then_some(())
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn method_count(bytes: &[u8]) -> Result<usize> {
@@ -2177,6 +2653,15 @@ mod tests {
             blobs: Some(&blobs),
             standalone_signatures: None,
             token_metadata: Some(TokenMetadata {
+                type_refs: None,
+                type_ref_scope_width: 2,
+                type_defs: None,
+                type_def_width: 14,
+                type_def_field_list_offset: 10,
+                type_def_field_index_width: 2,
+                type_def_method_list_offset: 12,
+                type_def_method_index_width: 2,
+                module_refs: None,
                 type_specs: None,
                 method_specs: None,
                 method_def_or_ref_width: 2,
@@ -2490,5 +2975,177 @@ mod tests {
         assert_eq!(shape.parameter_count, 200);
         *wide.last_mut().unwrap() = 0xff;
         assert_eq!(Signature::new(&wide).call_shape(Some(0x10), None), None);
+    }
+
+    #[test]
+    fn resolves_csharp_names_and_user_strings_for_v4_while_preserving_v3() {
+        // String heap layout (offsets):
+        //   0: \0
+        //   1: System.Text\0 (12 bytes) -> next 13
+        //  13: StringBuilder\0 (14 bytes) -> next 27
+        //  27: App\0 (4 bytes) -> next 31
+        //  31: Worker\0 (7 bytes) -> next 38
+        //  38: .ctor\0 (6 bytes) -> next 44
+        //  44: Helper\0 (7 bytes) -> next 51
+        //  51: count\0 (6 bytes) -> next 57
+        //  57: s_flag\0 (7 bytes) -> next 64
+        let strings = b"\0System.Text\0StringBuilder\0App\0Worker\0.ctor\0Helper\0count\0s_flag\0";
+        // Blob heap:
+        //   0: 0
+        //   1: [4, 0x20, 1, 0x01, 0x0e] -> instance void .ctor(string) (len 5 -> next 6)
+        //   6: [5, 0x10, 1, 1, 0x08, 0x1e, 0] -> static generic<1> int Helper(M0) (len 7 -> next 13)
+        //  13: [2, 0x06, 0x08] -> field int (len 3 -> next 16)
+        //  16: [3, 0x0a, 1, 0x08] -> MethodSpec<int> (len 4 -> next 20)
+        let blobs = [
+            0, 4, 0x20, 1, 0x01, 0x0e, 6, 0x10, 1, 1, 0x08, 0x1e, 0, 2, 0x06, 0x08, 3, 0x0a, 1,
+            0x08,
+        ];
+        // TypeRef #1: scope=0 (2B), name=13 ("StringBuilder"), ns=1 ("System.Text")
+        let type_refs = [0u8, 0, 13, 0, 1, 0];
+        // TypeDef #1: flags=0 (4B), name=31 ("Worker"), ns=27 ("App"), extends=0 (2B), field_list=1 (2B), method_list=1 (2B)
+        let type_defs = [0u8, 0, 0, 0, 31, 0, 27, 0, 0, 0, 1, 0, 1, 0];
+        // Field #1: instance field `count` (flags=0, name=51, sig=13)
+        // Field #2: static field `s_flag` (flags=0x10, name=57, sig=13)
+        let fields = [0u8, 0, 51, 0, 13, 0, 0x10, 0, 57, 0, 13, 0];
+        // MethodDef #1: static generic `Helper` (rva=0, impl=0, flags=0x10, name=44, sig=6, param_list=1)
+        let methods = [0u8, 0, 0, 0, 0, 0, 0x10, 0, 44, 0, 6, 0, 1, 0];
+        // MemberRef #1: parent = TypeRef #1 ((1 << 3) | 1 = 9), name=38 (".ctor"), sig=1
+        let member_refs = [9u8, 0, 38, 0, 1, 0];
+        // MethodSpec #1: method = MethodDef #1 ((1 << 1) | 0 = 2), instantiation=16
+        let method_specs = [2u8, 0, 16, 0];
+        // #US heap: offset 1 -> len=7 (3 UTF-16 chars "hi\n" + terminal 0)
+        let us_heap = [0u8, 7, b'h', 0, b'i', 0, b'\n', 0, 0];
+
+        let input = PseudocodeInput(Metadata {
+            pe: Pe {
+                data: &[],
+                sections: None,
+                headers_size: 0,
+                cli_rva: 0,
+                cli_size: 0,
+            },
+            cli_flags: 0,
+            managed_native_header_rva: 0,
+            methods: &methods,
+            strings,
+            row_width: 14,
+            string_width: 2,
+            blob_width: 2,
+            blobs: Some(&blobs),
+            standalone_signatures: None,
+            token_metadata: Some(TokenMetadata {
+                type_refs: Some(&type_refs),
+                type_ref_scope_width: 2,
+                type_defs: Some(&type_defs),
+                type_def_width: 14,
+                type_def_field_list_offset: 10,
+                type_def_field_index_width: 2,
+                type_def_method_list_offset: 12,
+                type_def_method_index_width: 2,
+                module_refs: None,
+                type_specs: None,
+                method_specs: Some(&method_specs),
+                method_def_or_ref_width: 2,
+                fields: Some(&fields),
+                member_refs: Some(&member_refs),
+                member_ref_parent_width: 2,
+                member_ref_parent_counts: [1, 1, 0, 1, 0],
+                user_strings: Some(UserStrings {
+                    heap: &us_heap,
+                    entry_offsets: Default::default(),
+                }),
+            }),
+        });
+
+        // IL sequence exercising ldstr (0x70), newobj MemberRef (0x0a), pop,
+        // ldarg.0, ldfld FieldDef (0x04), call MethodSpec (0x2b), stsfld FieldDef (0x04),
+        // ldtoken TypeRef (0x01), pop, ldarg.0, castclass TypeDef (0x02), pop, ret
+        let mut code = Vec::new();
+        code.push(0x72);
+        code.extend_from_slice(&0x7000_0001u32.to_le_bytes()); // ldstr "hi\n"
+        code.push(0x73);
+        code.extend_from_slice(&0x0a00_0001u32.to_le_bytes()); // newobj StringBuilder..ctor
+        code.push(0x26); // pop
+        code.push(0x02); // ldarg.0
+        code.push(0x7b);
+        code.extend_from_slice(&0x0400_0001u32.to_le_bytes()); // ldfld App.Worker.count
+        code.push(0x28);
+        code.extend_from_slice(&0x2b00_0001u32.to_le_bytes()); // call App.Worker.Helper<int>
+        code.push(0x80);
+        code.extend_from_slice(&0x0400_0002u32.to_le_bytes()); // stsfld App.Worker.s_flag
+        code.push(0xd0);
+        code.extend_from_slice(&0x0100_0001u32.to_le_bytes()); // ldtoken StringBuilder
+        code.push(0x26); // pop
+        code.push(0x02); // ldarg.0
+        code.push(0x74);
+        code.extend_from_slice(&0x0200_0001u32.to_le_bytes()); // castclass App.Worker
+        code.push(0x26); // pop
+        code.push(0x2a); // ret
+
+        let body = super::ClrBody {
+            format: "fat",
+            header_size: 12,
+            code_file_offset: 0x200,
+            code_size: code.len(),
+            max_stack: 4,
+            local_signature_token: 0,
+            initializes_locals: false,
+            has_extra_sections: false,
+            exception_regions_status: "absent",
+            exception_regions_error: None,
+            exception_regions: Vec::new(),
+        };
+        let sig = Some(super::CilStackSignature {
+            argument_count: 1,
+            local_count: 0,
+            return_slots: 0,
+        });
+        let v4 = crate::cil_pseudocode::render(&code, &body, sig, Some(&input), true, true);
+        assert_eq!(v4.status, "complete", "{:?}", v4.diagnostics);
+        let texts: Vec<&str> = v4.lines.iter().map(|line| line.text.as_str()).collect();
+        assert!(
+            texts.iter().any(|t| t.ends_with(r#"s0 = "hi\n""#)),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("s0 = new System.Text.StringBuilder(s0)")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("s0 = s0.count /* App.Worker */")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("s0 = App.Worker.Helper<int>(s0)")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.ends_with("App.Worker.s_flag = s0")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("s0 = typeof(System.Text.StringBuilder)")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("s0 = cil.castclass<App.Worker>(s0)")),
+            "{texts:?}"
+        );
+
+        // V3 keeps exact raw hex tokens without name resolution.
+        let v3 = crate::cil_pseudocode::render(&code, &body, sig, Some(&input), true, false);
+        assert_eq!(v3.status, "complete", "{:?}", v3.diagnostics);
+        assert!(v3.lines[0].text.contains("cil.ldstr(0x70000001)"));
+        assert!(v3.lines[1].text.contains("cil.newobj(0x0a000001, s0)"));
     }
 }

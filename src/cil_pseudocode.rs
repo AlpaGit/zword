@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::{collections::VecDeque, fmt::Write};
 
 use serde::{Deserialize, Serialize};
@@ -141,6 +142,7 @@ pub(crate) fn render(
     signature: Option<CilStackSignature>,
     input: Option<&PseudocodeInput<'_>>,
     object_semantics: bool,
+    resolve_names: bool,
 ) -> CilPseudocode {
     let mut result = CilPseudocode {
         status: "complete",
@@ -247,7 +249,13 @@ pub(crate) fn render(
                 let (after, problem) = node.effect.apply(depth, max_stack);
                 if let Depth::Known(after) = after {
                     (
-                        render_effect(&node, bytes, before, after),
+                        render_effect(
+                            &node,
+                            bytes,
+                            before,
+                            after,
+                            resolve_names.then_some(input).flatten(),
+                        ),
                         Some(before),
                         Some(after),
                     )
@@ -589,7 +597,13 @@ fn propagate(nodes: &[Node], depths: &mut [Depth], max: usize, result: &mut CilP
     }
 }
 
-fn render_effect(node: &Node, bytes: &[u8], before: usize, after: usize) -> String {
+fn render_effect(
+    node: &Node,
+    bytes: &[u8],
+    before: usize,
+    after: usize,
+    names: Option<&PseudocodeInput<'_>>,
+) -> String {
     let instruction = &node.instruction;
     let mnemonic = instruction.mnemonic;
     let next = instruction.il_offset + instruction.size;
@@ -622,6 +636,19 @@ fn render_effect(node: &Node, bytes: &[u8], before: usize, after: usize) -> Stri
             pushes,
         } => {
             let first = before - pops;
+            if let (Some(token), Some(input)) = (token, names)
+                && let Some(named) = render_named_intrinsic(
+                    instruction.opcode,
+                    mnemonic,
+                    token,
+                    first,
+                    before,
+                    pushes,
+                    input,
+                )
+            {
+                return named;
+            }
             let mut text = if pushes == 0 {
                 String::new()
             } else {
@@ -678,6 +705,152 @@ fn render_effect(node: &Node, bytes: &[u8], before: usize, after: usize) -> Stri
     }
 }
 
+fn push_slot_args(text: &mut String, first: usize, before: usize) {
+    for slot in first..before {
+        if slot != first {
+            text.push_str(", ");
+        }
+        let _ = write!(text, "s{slot}");
+    }
+}
+
+fn render_named_intrinsic(
+    opcode: u16,
+    mnemonic: &str,
+    token: u32,
+    first: usize,
+    before: usize,
+    pushes: usize,
+    input: &PseudocodeInput<'_>,
+) -> Option<String> {
+    let mut text = if pushes == 0 {
+        String::new()
+    } else {
+        format!("s{first} = ")
+    };
+    match opcode {
+        // call, callvirt
+        0x28 | 0x6f => {
+            let callee = input.resolve_method_name(token)?;
+            let _ = write!(text, "{callee}(");
+            push_slot_args(&mut text, first, before);
+            text.push(')');
+            Some(text)
+        }
+        // newobj
+        0x73 => {
+            let callee = input.resolve_method_name(token)?;
+            let ty = callee.strip_suffix("..ctor").unwrap_or(&callee);
+            let _ = write!(text, "new {ty}(");
+            push_slot_args(&mut text, first, before);
+            text.push(')');
+            Some(text)
+        }
+        // ldstr
+        0x72 => {
+            let literal = input.resolve_user_string(token)?;
+            text.push_str(&literal);
+            Some(text)
+        }
+        // ldfld
+        0x7b => {
+            let (owner, field) = input.resolve_field_name(token)?;
+            match owner {
+                Some(owner) => {
+                    let _ = write!(text, "s{first}.{field} /* {owner} */");
+                }
+                None => {
+                    let _ = write!(text, "s{first}.{field}");
+                }
+            }
+            Some(text)
+        }
+        // ldflda
+        0x7c => {
+            let (owner, field) = input.resolve_field_name(token)?;
+            match owner {
+                Some(owner) => {
+                    let _ = write!(text, "&s{first}.{field} /* {owner} */");
+                }
+                None => {
+                    let _ = write!(text, "&s{first}.{field}");
+                }
+            }
+            Some(text)
+        }
+        // stfld
+        0x7d => {
+            let (owner, field) = input.resolve_field_name(token)?;
+            let value = first + 1;
+            match owner {
+                Some(owner) => {
+                    let _ = write!(text, "s{first}.{field} = s{value} /* {owner} */");
+                }
+                None => {
+                    let _ = write!(text, "s{first}.{field} = s{value}");
+                }
+            }
+            Some(text)
+        }
+        // ldsfld
+        0x7e => {
+            let (owner, field) = input.resolve_field_name(token)?;
+            match owner {
+                Some(owner) => {
+                    let _ = write!(text, "{owner}.{field}");
+                }
+                None => text.push_str(&field),
+            }
+            Some(text)
+        }
+        // ldsflda
+        0x7f => {
+            let (owner, field) = input.resolve_field_name(token)?;
+            match owner {
+                Some(owner) => {
+                    let _ = write!(text, "&{owner}.{field}");
+                }
+                None => {
+                    let _ = write!(text, "&{field}");
+                }
+            }
+            Some(text)
+        }
+        // stsfld
+        0x80 => {
+            let (owner, field) = input.resolve_field_name(token)?;
+            match owner {
+                Some(owner) => {
+                    let _ = write!(text, "{owner}.{field} = s{first}");
+                }
+                None => {
+                    let _ = write!(text, "{field} = s{first}");
+                }
+            }
+            Some(text)
+        }
+        // ldtoken
+        0xd0 => {
+            let resolved = input.resolve_runtime_handle(token)?;
+            if matches!(token >> 24, 1 | 2 | 27) {
+                let _ = write!(text, "typeof({resolved})");
+            } else {
+                let _ = write!(text, "cil.ldtoken({resolved})");
+            }
+            Some(text)
+        }
+        // Type-token instructions (castclass, isinst, box, unbox, unbox.any,
+        // newarr, ldelem, stelem, ldelema, ldobj, stobj, initobj, sizeof, etc.)
+        _ => {
+            let ty = input.resolve_type_name(token)?;
+            let _ = write!(text, "cil.{mnemonic}<{ty}>(");
+            push_slot_args(&mut text, first, before);
+            text.push(')');
+            Some(text)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,6 +878,7 @@ mod tests {
                 return_slots: returns,
             }),
             None,
+            false,
             false,
         )
     }
@@ -856,7 +1030,7 @@ mod tests {
                 effect,
                 successors: Vec::new(),
             };
-            assert_eq!(render_effect(&node, &bytes, before, after), expected);
+            assert_eq!(render_effect(&node, &bytes, before, after, None), expected);
         }
     }
 
