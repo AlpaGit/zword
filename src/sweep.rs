@@ -3318,10 +3318,26 @@ impl CandidateContext {
     }
 }
 
-/// Candidates per claim chunk of a sealed-plan sweep (profiles v46 and
-/// later): chunk `k` holds candidates `k * CLAIM_CHUNK ..`. See
-/// [`SweepRunner::claim_pending`].
-const CLAIM_CHUNK: usize = sweep_results::MAX_BATCH_ROWS;
+/// Candidates per claim chunk on small sealed-plan sweeps (`< 2,048`
+/// candidates): matches one batch file (`MAX_BATCH_ROWS = 32`).
+const SMALL_CLAIM_CHUNK: usize = sweep_results::MAX_BATCH_ROWS;
+/// Candidates per claim chunk on large sealed-plan sweeps (`>= 2,048`
+/// candidates): aligned with one contiguous run file (`MAX_RUN_ROWS = 256`)
+/// to cut `claims/chunk-*.lock` files and directory scans by 8x.
+const LARGE_CLAIM_CHUNK: usize = sweep_results::MAX_RUN_ROWS;
+/// Candidate threshold at which large-sweep claim chunks and publication
+/// groups activate.
+const LARGE_SWEEP_CANDIDATES: usize = 2048;
+
+/// Deterministic claim-chunk size for a sweep with `candidate_count` rows, so
+/// every concurrent runner on the same sealed sweep agrees on chunk boundaries.
+pub(crate) const fn claim_chunk_size_for(candidate_count: usize) -> usize {
+    if candidate_count >= LARGE_SWEEP_CANDIDATES {
+        LARGE_CLAIM_CHUNK
+    } else {
+        SMALL_CLAIM_CHUNK
+    }
+}
 
 /// The lock on one claim chunk's file, shared by every claim this runner
 /// took under it in one claim call.
@@ -4062,6 +4078,10 @@ impl SweepRunner {
         self.batched && self.context.analysis_profile.recovers_function_bounds()
     }
 
+    fn claim_chunk_size(&self) -> usize {
+        claim_chunk_size_for(self.addresses.len())
+    }
+
     fn chunk_path(&self, chunk: usize) -> PathBuf {
         self.directory
             .join("claims")
@@ -4152,9 +4172,10 @@ impl SweepRunner {
         claims: &mut Vec<(Claim, ClaimReservation<'a>)>,
     ) -> Result<()> {
         let count = self.addresses.len();
-        let chunk = *next / CLAIM_CHUNK;
-        let first = chunk * CLAIM_CHUNK;
-        let end = (first + CLAIM_CHUNK).min(count);
+        let claim_chunk = self.claim_chunk_size();
+        let chunk = *next / claim_chunk;
+        let first = chunk * claim_chunk;
+        let end = (first + claim_chunk).min(count);
         let start = *next;
         let (free, reservations) = self.reserve_all_or_none(start, end, completed, wanted);
         if free == 0 {
@@ -9338,6 +9359,15 @@ mod tests {
         assert_eq!(done.processed_this_call, Some(2));
         assert_eq!(done.pending, 0);
         assert!(!directory.join("claims/chunk-0.lock").exists());
+    }
+
+    #[test]
+    fn claim_chunk_size_aligns_with_run_rows_on_large_sweeps() {
+        assert_eq!(claim_chunk_size_for(0), SMALL_CLAIM_CHUNK);
+        assert_eq!(claim_chunk_size_for(2047), SMALL_CLAIM_CHUNK);
+        assert_eq!(claim_chunk_size_for(2048), LARGE_CLAIM_CHUNK);
+        assert_eq!(LARGE_CLAIM_CHUNK, sweep_results::MAX_RUN_ROWS);
+        assert_eq!(claim_chunk_size_for(500_000), 256);
     }
 
     #[test]

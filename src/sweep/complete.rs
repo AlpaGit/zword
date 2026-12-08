@@ -20,11 +20,11 @@ use serde::Serialize;
 
 use super::export::{FreshText, StagedPseudocodeExport};
 use super::{
-    CLAIM_CHUNK, CandidateContext, CandidateOutcome, Claim, ClaimReservation,
-    MAX_PACK_GROUP_BATCHES, MAX_SWEEP_SLICE_CANDIDATES, MAX_TRANSIENT_ATTEMPTS,
-    SMALL_PACK_GROUP_BATCHES, StagedPacks, SweepInputFailed, SweepProgress, SweepResult,
-    SweepResultStatus, SweepRunner, finalize_progress, inline_draft_barriers, sweep_results,
-    sync_directory, sync_private_file_with, sync_staged_batches, sync_sweep_plan,
+    CandidateContext, CandidateOutcome, Claim, ClaimReservation, MAX_PACK_GROUP_BATCHES,
+    MAX_SWEEP_SLICE_CANDIDATES, MAX_TRANSIENT_ATTEMPTS, SMALL_PACK_GROUP_BATCHES, StagedPacks,
+    SweepInputFailed, SweepProgress, SweepResult, SweepResultStatus, SweepRunner,
+    finalize_progress, inline_draft_barriers, sweep_results, sync_directory,
+    sync_private_file_with, sync_staged_batches, sync_sweep_plan,
 };
 use crate::arm32::ArmMode;
 use crate::batch_pack::{
@@ -772,7 +772,8 @@ impl SweepRunner {
         // them are left, two claim chunks at a time or more, so a claim
         // (one results scan, one lock per chunk) is shared by many
         // candidates.
-        let target = (4 * workers).max(4 * CLAIM_CHUNK);
+        let claim_chunk = self.claim_chunk_size();
+        let target = (4 * workers).max(4 * claim_chunk);
         let cancelled = || {
             options
                 .cancel
@@ -3218,7 +3219,10 @@ mod tests {
                 let claim = open_lock(&claims.join(format!("{index}.lock"))).unwrap();
                 assert!(claim.try_lock().is_ok(), "claim {index} is still held");
             }
-            for chunk in 0..self.candidates.div_ceil(CLAIM_CHUNK) {
+            for chunk in 0..self
+                .candidates
+                .div_ceil(super::super::claim_chunk_size_for(self.candidates))
+            {
                 let claim = open_lock(&claims.join(format!("chunk-{chunk}.lock"))).unwrap();
                 assert!(
                     claim.try_lock().is_ok(),
