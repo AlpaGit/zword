@@ -1386,6 +1386,15 @@ impl<'a> PseudocodeInput<'a> {
         self.0.field_signature(opcode, token).is_some()
     }
 
+    pub(crate) fn valid_method(&self, token: u32) -> bool {
+        match token >> 24 {
+            6 => metadata_row(self.0.methods, self.0.row_width, token, 6).is_some(),
+            10 => self.0.member_ref(token).is_some(),
+            43 => self.0.resolve_method_name(token).is_some(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn valid_type(&self, token: u32) -> bool {
         let Some(metadata) = &self.0.token_metadata else {
             return false;
@@ -3174,6 +3183,124 @@ mod tests {
         assert_eq!(v3.status, "complete", "{:?}", v3.diagnostics);
         assert!(v3.lines[0].text.contains("cil.ldstr(0x70000001)"));
         assert!(v3.lines[1].text.contains("cil.newobj(0x0a000001, s0)"));
+    }
+
+    #[test]
+    fn v4_resolves_ldftn_ldvirtftn_constrained_callvirt_and_localloc() {
+        // Strings: 0:\0, 1:App\0, 5:Boxed\0, 11:ToString\0
+        let strings = b"\0App\0Boxed\0ToString\0";
+        // Blobs: 0:0, 1:[3, 0x20, 0, 0x0e] -> instance string ToString()
+        let blobs = [0u8, 3, 0x20, 0, 0x0e];
+        // TypeDef #1: App.Boxed (name=5, ns=1)
+        let type_defs = [0u8, 0, 0, 0, 5, 0, 1, 0, 0, 0, 1, 0, 1, 0];
+        // MethodDef #1: instance `ToString` (flags=0x00, name=11, sig=1)
+        let methods = [0u8, 0, 0, 0, 0, 0, 0x00, 0, 11, 0, 1, 0, 1, 0];
+        let input = PseudocodeInput(Metadata {
+            pe: Pe {
+                data: &[],
+                sections: None,
+                headers_size: 0,
+                cli_rva: 0,
+                cli_size: 0,
+            },
+            cli_flags: 0,
+            managed_native_header_rva: 0,
+            methods: &methods,
+            strings,
+            row_width: 14,
+            string_width: 2,
+            blob_width: 2,
+            blobs: Some(&blobs),
+            standalone_signatures: None,
+            token_metadata: Some(TokenMetadata {
+                type_refs: None,
+                type_ref_scope_width: 2,
+                type_defs: Some(&type_defs),
+                type_def_width: 14,
+                type_def_field_list_offset: 10,
+                type_def_field_index_width: 2,
+                type_def_method_list_offset: 12,
+                type_def_method_index_width: 2,
+                module_refs: None,
+                type_specs: None,
+                method_specs: None,
+                method_def_or_ref_width: 2,
+                fields: None,
+                member_refs: None,
+                member_ref_parent_width: 2,
+                member_ref_parent_counts: [1, 0, 0, 0, 0],
+                user_strings: None,
+            }),
+        });
+
+        let mut code = Vec::new();
+        // ldftn App.Boxed.ToString; pop
+        code.extend_from_slice(&[0xfe, 0x06]);
+        code.extend_from_slice(&0x0600_0001u32.to_le_bytes());
+        code.push(0x26);
+        // ldarg.0; ldvirtftn App.Boxed.ToString; pop
+        code.push(0x02);
+        code.extend_from_slice(&[0xfe, 0x07]);
+        code.extend_from_slice(&0x0600_0001u32.to_le_bytes());
+        code.push(0x26);
+        // ldarg.0; constrained. App.Boxed; callvirt App.Boxed.ToString; pop
+        code.push(0x02);
+        code.extend_from_slice(&[0xfe, 0x16]);
+        code.extend_from_slice(&0x0200_0001u32.to_le_bytes());
+        code.push(0x6f);
+        code.extend_from_slice(&0x0600_0001u32.to_le_bytes());
+        code.push(0x26);
+        // ldc.i4.8; localloc; pop; ret
+        code.push(0x1e);
+        code.extend_from_slice(&[0xfe, 0x0f]);
+        code.push(0x26);
+        code.push(0x2a);
+
+        let body = super::ClrBody {
+            format: "fat",
+            header_size: 12,
+            code_file_offset: 0x200,
+            code_size: code.len(),
+            max_stack: 4,
+            local_signature_token: 0,
+            initializes_locals: false,
+            has_extra_sections: false,
+            exception_regions_status: "absent",
+            exception_regions_error: None,
+            exception_regions: Vec::new(),
+        };
+        let sig = Some(super::CilStackSignature {
+            argument_count: 1,
+            local_count: 0,
+            return_slots: 0,
+        });
+        let v4 = crate::cil_pseudocode::render(&code, &body, sig, Some(&input), true, true);
+        assert_eq!(v4.status, "complete", "{:?}", v4.diagnostics);
+        let texts: Vec<&str> = v4.lines.iter().map(|line| line.text.as_str()).collect();
+        assert!(
+            texts.iter().any(|t| t.ends_with("s0 = &App.Boxed.ToString")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("s0 = cil.ldvirtftn(s0, App.Boxed.ToString)")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("s0 = App.Boxed.ToString(s0) /* constrained. App.Boxed */")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.ends_with("s0 = stackalloc(s0)")),
+            "{texts:?}"
+        );
+
+        // V3 stays unchanged (still marks these partial/unsupported).
+        let v3 = crate::cil_pseudocode::render(&code, &body, sig, Some(&input), true, false);
+        assert_eq!(v3.status, "partial");
     }
 
     #[test]

@@ -85,6 +85,11 @@ enum Effect {
     Unary,
     Binary,
     Branch(usize),
+    Leave,
+    EndFinally,
+    EndFilter,
+    Rethrow,
+    Constrained(u32),
     Switch,
     Return(usize),
     Throw,
@@ -95,7 +100,7 @@ enum Effect {
 impl Effect {
     fn shape(self) -> Option<(usize, usize)> {
         Some(match self {
-            Self::Noop => (0, 0),
+            Self::Noop | Self::Constrained(_) => (0, 0),
             Self::Load(..) | Self::Address(..) | Self::Constant => (0, 1),
             Self::Intrinsic { pops, pushes, .. } => (pops, pushes),
             Self::Store(..) | Self::Pop | Self::Switch => (1, 0),
@@ -103,7 +108,8 @@ impl Effect {
             Self::Unary => (1, 1),
             Self::Binary => (2, 1),
             Self::Branch(count) | Self::Return(count) => (count, 0),
-            Self::Throw => (1, 0),
+            Self::Throw | Self::EndFilter => (1, 0),
+            Self::Leave | Self::EndFinally | Self::Rethrow => (0, 0),
             Self::Opaque(_) | Self::Invalid(_) => return None,
         })
     }
@@ -118,7 +124,10 @@ impl Effect {
         let Some(remaining) = before.checked_sub(pops) else {
             return (Depth::Unknown, Some("evaluation stack underflow"));
         };
-        let after = if matches!(self, Self::Throw) {
+        let after = if matches!(
+            self,
+            Self::Throw | Self::Leave | Self::EndFinally | Self::EndFilter | Self::Rethrow
+        ) {
             0
         } else {
             remaining + pushes
@@ -134,6 +143,7 @@ struct Node {
     instruction: ClrInstruction,
     effect: Effect,
     successors: Vec<usize>,
+    constrained_type: Option<u32>,
 }
 
 pub(crate) fn render(
@@ -153,7 +163,9 @@ pub(crate) fn render(
     let exception_free = !body.has_extra_sections
         && body.exception_regions_status == "absent"
         && body.exception_regions.is_empty();
-    if !exception_free {
+    let eh_supported = resolve_names
+        && matches!(body.exception_regions_status, "absent" | "complete");
+    if !exception_free && !eh_supported {
         result.diagnose("partial", || {
             "extra method sections or exception handling are unsupported".into()
         });
@@ -168,6 +180,7 @@ pub(crate) fn render(
 
     let mut nodes = Vec::new();
     let mut previous_prefix = false;
+    let mut constrained_prefix: Option<u32> = None;
     let mut bounded_cfg = true;
     while result.decoded_bytes < code.len() {
         let offset = result.decoded_bytes;
@@ -193,13 +206,45 @@ pub(crate) fn render(
             });
             bounded_cfg = false;
         }
-        let effect = if previous_prefix {
+        let mut constrained_type = None;
+        let effect = if let Some(ty_token) = constrained_prefix.take() {
+            if instruction.opcode == 0x6f {
+                constrained_type = Some(ty_token);
+                classify(
+                    &instruction,
+                    signature.as_ref(),
+                    input,
+                    object_semantics,
+                    resolve_names,
+                )
+            } else {
+                Effect::Opaque("prefixed instruction is unsupported")
+            }
+        } else if previous_prefix {
             Effect::Opaque("prefixed instruction is unsupported")
+        } else if resolve_names && instruction.opcode == 0xfe16 {
+            let token = instruction
+                .operand_value
+                .and_then(|value| u32::try_from(value).ok());
+            match token {
+                Some(token) if input.is_some_and(|i| i.valid_type(token)) => {
+                    constrained_prefix = Some(token);
+                    Effect::Constrained(token)
+                }
+                Some(_) => Effect::Opaque("type token unavailable"),
+                None => Effect::Invalid("missing metadata token"),
+            }
         } else {
-            classify(&instruction, signature.as_ref(), input, object_semantics)
+            classify(
+                &instruction,
+                signature.as_ref(),
+                input,
+                object_semantics,
+                resolve_names,
+            )
         };
-        previous_prefix = instruction.mnemonic.ends_with('.');
-        if previous_prefix && result.decoded_bytes == code.len() {
+        previous_prefix = constrained_prefix.is_none() && instruction.mnemonic.ends_with('.');
+        if (previous_prefix || constrained_prefix.is_some()) && result.decoded_bytes == code.len() {
             result.diagnose("failed", || {
                 format!("IL_{offset:04x}: missing instruction after prefix")
             });
@@ -217,17 +262,127 @@ pub(crate) fn render(
             instruction,
             effect,
             successors: Vec::new(),
+            constrained_type,
         });
     }
 
     let max_stack = usize::from(body.max_stack);
     let mut depths = vec![Depth::Unreachable; nodes.len()];
-    if bounded_cfg && exception_free {
-        connect(code, &mut nodes, &mut result);
-        if !nodes.is_empty() {
-            propagate(&nodes, &mut depths, max_stack, &mut result);
+    let mut eh_seeds: Vec<(usize, usize)> = Vec::new();
+    let mut eh_valid = true;
+    if bounded_cfg && !exception_free && eh_supported {
+        let valid_boundary = |offset: usize| -> Option<usize> {
+            if offset == code.len() {
+                Some(nodes.len())
+            } else {
+                nodes
+                    .binary_search_by_key(&offset, |node| node.instruction.il_offset)
+                    .ok()
+            }
+        };
+        for region in &body.exception_regions {
+            let try_start = region.try_il_offset as usize;
+            let Some(try_end) = try_start.checked_add(region.try_length as usize) else {
+                eh_valid = false;
+                break;
+            };
+            let handler_start = region.handler_il_offset as usize;
+            let Some(handler_end) = handler_start.checked_add(region.handler_length as usize)
+            else {
+                eh_valid = false;
+                break;
+            };
+            let (Some(_), Some(_), Some(handler_idx), Some(_)) = (
+                valid_boundary(try_start),
+                valid_boundary(try_end),
+                valid_boundary(handler_start).filter(|&idx| idx < nodes.len()),
+                valid_boundary(handler_end),
+            ) else {
+                eh_valid = false;
+                result.diagnose("failed", || {
+                    format!(
+                        "exception region at IL_{handler_start:04x} does not align with instruction boundaries"
+                    )
+                });
+                break;
+            };
+            if handler_idx > 0
+                && nodes[handler_idx - 1].instruction.mnemonic.ends_with('.')
+            {
+                eh_valid = false;
+                result.diagnose("failed", || {
+                    format!(
+                        "exception handler at IL_{handler_start:04x} enters a prefix sequence"
+                    )
+                });
+                break;
+            }
+            match region.kind {
+                "catch" => {
+                    if max_stack == 0 {
+                        eh_valid = false;
+                        result.diagnose("failed", || {
+                            format!(
+                                "IL_{handler_start:04x}: catch handler requires MaxStack >= 1"
+                            )
+                        });
+                        break;
+                    }
+                    eh_seeds.push((handler_idx, 1));
+                }
+                "filter" => {
+                    let Some(filter_start) = region.filter_il_offset.map(|o| o as usize) else {
+                        eh_valid = false;
+                        break;
+                    };
+                    let Some(filter_idx) =
+                        valid_boundary(filter_start).filter(|&idx| idx < nodes.len())
+                    else {
+                        eh_valid = false;
+                        result.diagnose("failed", || {
+                            format!(
+                                "exception filter at IL_{filter_start:04x} does not align with instruction boundaries"
+                            )
+                        });
+                        break;
+                    };
+                    if max_stack == 0 {
+                        eh_valid = false;
+                        result.diagnose("failed", || {
+                            format!(
+                                "IL_{filter_start:04x}: filter handler requires MaxStack >= 1"
+                            )
+                        });
+                        break;
+                    }
+                    eh_seeds.push((filter_idx, 1));
+                    eh_seeds.push((handler_idx, 1));
+                }
+                "finally" | "fault" => {
+                    eh_seeds.push((handler_idx, 0));
+                }
+                _ => {
+                    eh_valid = false;
+                    break;
+                }
+            }
         }
     }
+    let run_cfg = bounded_cfg && (exception_free || (eh_supported && eh_valid));
+    if run_cfg {
+        connect(code, &mut nodes, &mut result);
+        if !nodes.is_empty() {
+            propagate(&nodes, &mut depths, max_stack, &eh_seeds, &mut result);
+        }
+    }
+
+    // Precompute inline structured EH boundary annotations by IL offset (V4 only).
+    let eh_annotations: std::collections::BTreeMap<usize, String> =
+        if resolve_names && eh_valid && !body.exception_regions.is_empty() {
+            build_eh_annotations(&body.exception_regions, input)
+        } else {
+            std::collections::BTreeMap::new()
+        };
 
     for (node, depth) in nodes.into_iter().zip(depths) {
         let instruction = &node.instruction;
@@ -244,7 +399,7 @@ pub(crate) fn render(
             } else {
                 String::new()
             };
-        let (text, stack_before, stack_after) = match depth {
+        let (rendered_body, stack_before, stack_after) = match depth {
             Depth::Known(before) => {
                 let (after, problem) = node.effect.apply(depth, max_stack);
                 if let Depth::Known(after) = after {
@@ -273,15 +428,19 @@ pub(crate) fn render(
                 None,
             ),
             Depth::Unreachable => {
-                let reason = if !exception_free {
+                let reason = if !exception_free && !eh_supported {
                     "exception control flow unsupported"
-                } else if !bounded_cfg {
+                } else if !run_cfg {
                     "control flow unavailable"
                 } else {
                     "unreachable via method entry"
                 };
                 (opaque(instruction, reason), None, None)
             }
+        };
+        let text = match eh_annotations.get(&il_offset) {
+            Some(prefix) => format!("IL_{il_offset:04x}: {prefix} {rendered_body}"),
+            None => format!("IL_{il_offset:04x}: {rendered_body}"),
         };
         result.lines.push(CilPseudocodeLine {
             il_offset,
@@ -290,7 +449,7 @@ pub(crate) fn render(
             opcode: instruction.opcode,
             mnemonic: instruction.mnemonic.to_owned(),
             bytes_hex,
-            text: format!("IL_{il_offset:04x}: {text}"),
+            text,
             stack_before,
             stack_after,
         });
@@ -298,11 +457,58 @@ pub(crate) fn render(
     result
 }
 
+fn build_eh_annotations(
+    regions: &[crate::clr::ClrExceptionRegion],
+    input: Option<&PseudocodeInput<'_>>,
+) -> std::collections::BTreeMap<usize, String> {
+    let mut map: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
+    let mut push_note = |offset: usize, note: &str| {
+        let entry = map.entry(offset).or_default();
+        if !entry.is_empty() {
+            entry.push(' ');
+        }
+        entry.push_str(note);
+    };
+    let mut seen_try = std::collections::BTreeSet::new();
+    for region in regions {
+        let try_off = region.try_il_offset as usize;
+        if seen_try.insert((try_off, region.try_length)) {
+            push_note(try_off, "/* try { */");
+        }
+        let handler_off = region.handler_il_offset as usize;
+        match region.kind {
+            "catch" => {
+                let ty = region
+                    .catch_type_token
+                    .and_then(|token| {
+                        input
+                            .and_then(|i| i.resolve_type_name(token))
+                            .or_else(|| Some(format!("{token:#010x}")))
+                    })
+                    .unwrap_or_else(|| "object".to_owned());
+                let safe_ty = sanitize_comment_fragment(&ty);
+                push_note(handler_off, &format!("/* catch ({safe_ty}) {{ */"));
+            }
+            "filter" => {
+                if let Some(filter_off) = region.filter_il_offset {
+                    push_note(filter_off as usize, "/* filter { */");
+                }
+                push_note(handler_off, "/* catch_filtered { */");
+            }
+            "finally" => push_note(handler_off, "/* finally { */"),
+            "fault" => push_note(handler_off, "/* fault { */"),
+            _ => {}
+        }
+    }
+    map
+}
+
 fn classify(
     instruction: &ClrInstruction,
     signature: Option<&CilStackSignature>,
     input: Option<&PseudocodeInput<'_>>,
     object_semantics: bool,
+    resolve_names: bool,
 ) -> Effect {
     let op = instruction.opcode;
     let encoded_index = instruction.operand_value.unwrap_or_default() as usize;
@@ -352,6 +558,31 @@ fn classify(
         0x2c | 0x2d | 0x39 | 0x3a => Effect::Branch(1),
         0x2e..=0x37 | 0x3b..=0x44 => Effect::Branch(2),
         0x45 => Effect::Switch,
+        0xdd | 0xde if resolve_names => Effect::Leave,
+        0xdc if resolve_names => Effect::EndFinally,
+        0xfe11 if resolve_names => Effect::EndFilter,
+        0xfe1a if resolve_names => Effect::Rethrow,
+        0xfe0f if resolve_names => Effect::Intrinsic {
+            token: None,
+            pops: 1,
+            pushes: 1,
+        },
+        0xfe06 | 0xfe07 if resolve_names => {
+            let Some(token) = instruction
+                .operand_value
+                .and_then(|value| u32::try_from(value).ok())
+            else {
+                return Effect::Invalid("missing metadata token");
+            };
+            if !input.is_some_and(|i| i.valid_method(token)) {
+                return Effect::Opaque("method token unavailable");
+            }
+            Effect::Intrinsic {
+                token: Some(token),
+                pops: usize::from(op == 0xfe07),
+                pushes: 1,
+            }
+        }
         0x58..=0x64 | 0xd6..=0xdb | 0xfe01..=0xfe05 => Effect::Binary,
         0x65..=0x6e | 0x76 | 0x82..=0x8b | 0xb3..=0xba | 0xc3 | 0xd1..=0xd5 | 0xe0 => Effect::Unary,
         0x28 | 0x6f | 0x72 | 0x73 | 0x7b..=0x80 => input
@@ -554,13 +785,46 @@ fn connect(code: &[u8], nodes: &mut [Node], result: &mut CilPseudocode) {
     }
 }
 
-fn propagate(nodes: &[Node], depths: &mut [Depth], max: usize, result: &mut CilPseudocode) {
+fn propagate(
+    nodes: &[Node],
+    depths: &mut [Depth],
+    max: usize,
+    eh_seeds: &[(usize, usize)],
+    result: &mut CilPseudocode,
+) {
     // Equal depths share the same numbered slots. Once an incoming depth becomes
     // unknown, a known edge cannot establish the stack layout at that join.
     depths[0] = Depth::Known(0);
-    let mut queue = VecDeque::from([0]);
+    let mut queue = VecDeque::with_capacity(1 + eh_seeds.len());
+    queue.push_back(0);
     let mut queued = vec![false; nodes.len()];
     queued[0] = true;
+    for &(seed_idx, seed_depth) in eh_seeds {
+        if seed_idx >= nodes.len() {
+            continue;
+        }
+        let target_depth = Depth::Known(seed_depth);
+        let incoming = match (depths[seed_idx], target_depth) {
+            (Depth::Unreachable, next) => next,
+            (Depth::Known(previous), Depth::Known(next)) if previous != next => {
+                let target = nodes[seed_idx].instruction.il_offset;
+                result.diagnose("failed", || {
+                    format!(
+                        "IL_{target:04x}: conflicting incoming stack depths {previous} and {next}"
+                    )
+                });
+                Depth::Unknown
+            }
+            (current, _) => current,
+        };
+        if incoming != depths[seed_idx] {
+            depths[seed_idx] = incoming;
+            if !queued[seed_idx] {
+                queue.push_back(seed_idx);
+                queued[seed_idx] = true;
+            }
+        }
+    }
     while let Some(index) = queue.pop_front() {
         queued[index] = false;
         let node = &nodes[index];
@@ -636,6 +900,9 @@ fn render_effect(
             pushes,
         } => {
             let first = before - pops;
+            if instruction.opcode == 0xfe0f && names.is_some() {
+                return format!("s{first} = stackalloc(s{first})");
+            }
             if let (Some(token), Some(input)) = (token, names)
                 && let Some(named) = render_named_intrinsic(
                     instruction.opcode,
@@ -644,6 +911,7 @@ fn render_effect(
                     first,
                     before,
                     pushes,
+                    node.constrained_type,
                     input,
                 )
             {
@@ -690,6 +958,20 @@ fn render_effect(
                 ),
             }
         }
+        Effect::Leave => {
+            let target = instruction.branch_target_il_offset.unwrap_or_default();
+            format!("leave IL_{target:04x}")
+        }
+        Effect::EndFinally => "endfinally".into(),
+        Effect::EndFilter => format!("endfilter(s{})", before - 1),
+        Effect::Rethrow => "rethrow".into(),
+        Effect::Constrained(token) => {
+            let ty = names
+                .and_then(|input| input.resolve_type_name(token))
+                .unwrap_or_else(|| format!("{token:#010x}"));
+            let safe_ty = sanitize_comment_fragment(&ty);
+            format!("/* constrained. {safe_ty} */")
+        }
         Effect::Switch => {
             let mut text = format!("switch cil.switch(s{after}) {{ ");
             for (index, target) in switch_targets(bytes, next).enumerate() {
@@ -732,6 +1014,7 @@ fn sanitize_comment_fragment(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_named_intrinsic(
     opcode: u16,
     mnemonic: &str,
@@ -739,6 +1022,7 @@ fn render_named_intrinsic(
     first: usize,
     before: usize,
     pushes: usize,
+    constrained_type: Option<u32>,
     input: &PseudocodeInput<'_>,
 ) -> Option<String> {
     let mut text = if pushes == 0 {
@@ -747,12 +1031,30 @@ fn render_named_intrinsic(
         format!("s{first} = ")
     };
     match opcode {
-        // call, callvirt
+        // call, callvirt (with optional constrained.<T> prefix)
         0x28 | 0x6f => {
             let callee = input.resolve_method_name(token)?;
             let _ = write!(text, "{callee}(");
             push_slot_args(&mut text, first, before);
             text.push(')');
+            if let Some(ty_token) = constrained_type
+                && let Some(ty) = input.resolve_type_name(ty_token)
+            {
+                let safe_ty = sanitize_comment_fragment(&ty);
+                let _ = write!(text, " /* constrained. {safe_ty} */");
+            }
+            Some(text)
+        }
+        // ldftn
+        0xfe06 => {
+            let callee = input.resolve_method_name(token)?;
+            let _ = write!(text, "&{callee}");
+            Some(text)
+        }
+        // ldvirtftn
+        0xfe07 => {
+            let callee = input.resolve_method_name(token)?;
+            let _ = write!(text, "cil.ldvirtftn(s{first}, {callee})");
             Some(text)
         }
         // newobj
@@ -1050,6 +1352,7 @@ mod tests {
                 instruction,
                 effect,
                 successors: Vec::new(),
+                constrained_type: None,
             };
             assert_eq!(render_effect(&node, &bytes, before, after, None), expected);
         }
@@ -1131,5 +1434,149 @@ mod tests {
             assert!(!safe.contains("*/"), "{sample} -> {safe}");
         }
         assert_eq!(sanitize_comment_fragment("System.String"), "System.String");
+    }
+
+    #[test]
+    fn v4_handles_try_catch_finally_leave_endfinally_rethrow_and_preserves_v3() {
+        // IL layout:
+        //   0x00: 0x00       nop             (try start)
+        //   0x01: 0xde 0x05  leave.s IL_0008 (try end = 0x03)
+        //   0x03: 0x26       pop             (catch handler start, stack=1 -> 0)
+        //   0x04: 0xfe 0x1a  rethrow         (catch handler end = 0x06)
+        //   0x06: 0x00       nop             (finally handler start, stack=0)
+        //   0x07: 0xdc       endfinally      (finally handler end = 0x08)
+        //   0x08: 0x2a       ret
+        let code = [0x00, 0xde, 0x05, 0x26, 0xfe, 0x1a, 0x00, 0xdc, 0x2a];
+        let body = ClrBody {
+            format: "fat",
+            header_size: 12,
+            code_file_offset: 0x100,
+            code_size: code.len(),
+            max_stack: 2,
+            local_signature_token: 0,
+            initializes_locals: false,
+            has_extra_sections: true,
+            exception_regions_status: "complete",
+            exception_regions_error: None,
+            exception_regions: vec![
+                crate::clr::ClrExceptionRegion {
+                    section_file_offset: 0x120,
+                    file_offset: 0x124,
+                    size: 12,
+                    kind: "catch",
+                    flags: 0,
+                    try_il_offset: 0,
+                    try_length: 3,
+                    handler_il_offset: 3,
+                    handler_length: 3,
+                    catch_type_token: Some(0x0100_0001),
+                    filter_il_offset: None,
+                },
+                crate::clr::ClrExceptionRegion {
+                    section_file_offset: 0x120,
+                    file_offset: 0x130,
+                    size: 12,
+                    kind: "finally",
+                    flags: 2,
+                    try_il_offset: 0,
+                    try_length: 6,
+                    handler_il_offset: 6,
+                    handler_length: 2,
+                    catch_type_token: None,
+                    filter_il_offset: None,
+                },
+            ],
+        };
+        let sig = Some(CilStackSignature {
+            argument_count: 0,
+            local_count: 0,
+            return_slots: 0,
+        });
+
+        // V4 resolves try/catch/finally completely with exact stack depths.
+        let v4 = render(&code, &body, sig, None, true, true);
+        assert_eq!(v4.status, "complete", "{:?}", v4.diagnostics);
+        assert!(v4.diagnostics.is_empty(), "{:?}", v4.diagnostics);
+        assert!(v4.lines[0].text.contains("/* try { */"), "{}", v4.lines[0].text);
+        assert!(v4.lines[1].text.ends_with("leave IL_0008"), "{}", v4.lines[1].text);
+        assert_eq!(v4.lines[1].stack_after, Some(0));
+        assert!(
+            v4.lines[2].text.contains("/* catch (0x01000001) { */"),
+            "{}",
+            v4.lines[2].text
+        );
+        assert_eq!(v4.lines[2].stack_before, Some(1));
+        assert_eq!(v4.lines[2].stack_after, Some(0));
+        assert!(v4.lines[3].text.ends_with("rethrow"), "{}", v4.lines[3].text);
+        assert!(v4.lines[4].text.contains("/* finally { */"), "{}", v4.lines[4].text);
+        assert_eq!(v4.lines[4].stack_before, Some(0));
+        assert!(v4.lines[5].text.ends_with("endfinally"), "{}", v4.lines[5].text);
+        assert!(v4.lines[6].text.ends_with("return"), "{}", v4.lines[6].text);
+        assert_eq!(v4.lines[6].stack_before, Some(0));
+
+        // V3 keeps archived behavior (partial with unsupported EH diagnostic).
+        let v3 = render(&code, &body, sig, None, true, false);
+        assert_eq!(v3.status, "partial");
+        assert!(
+            v3.diagnostics
+                .iter()
+                .any(|d| d.contains("extra method sections or exception handling are unsupported"))
+        );
+    }
+
+    #[test]
+    fn hostile_misaligned_and_failed_exception_regions_degrade_cleanly() {
+        // Handler offset 2 lands in the middle of `leave.s` (bytes 1..3).
+        let code = [0x00, 0xde, 0x00, 0x2a];
+        let sig = Some(CilStackSignature {
+            argument_count: 0,
+            local_count: 0,
+            return_slots: 0,
+        });
+        let misaligned = ClrBody {
+            format: "fat",
+            header_size: 12,
+            code_file_offset: 0x100,
+            code_size: code.len(),
+            max_stack: 2,
+            local_signature_token: 0,
+            initializes_locals: false,
+            has_extra_sections: true,
+            exception_regions_status: "complete",
+            exception_regions_error: None,
+            exception_regions: vec![crate::clr::ClrExceptionRegion {
+                section_file_offset: 0x120,
+                file_offset: 0x124,
+                size: 12,
+                kind: "finally",
+                flags: 2,
+                try_il_offset: 0,
+                try_length: 2,
+                handler_il_offset: 2,
+                handler_length: 2,
+                catch_type_token: None,
+                filter_il_offset: None,
+            }],
+        };
+        let res_misaligned = render(&code, &misaligned, sig, None, true, true);
+        assert_eq!(res_misaligned.status, "failed");
+        assert!(
+            res_misaligned
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("does not align with instruction boundaries")),
+            "{:?}",
+            res_misaligned.diagnostics
+        );
+
+        // Failed/truncated EH section degrades to partial instead of complete.
+        let failed_eh = ClrBody {
+            exception_regions_status: "failed",
+            exception_regions_error: Some("truncated exception section".into()),
+            exception_regions: Vec::new(),
+            ..misaligned
+        };
+        let res_failed = render(&code, &failed_eh, sig, None, true, true);
+        assert_eq!(res_failed.status, "partial");
     }
 }
