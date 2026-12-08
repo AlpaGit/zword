@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Loads printed at each reader instead of through a variable.
 //!
 //! `uint32_t v1 = *(uint32_t*)(rcx + 8); if (v1 == 0x5c || v1 == 0x2f)`
@@ -83,7 +84,8 @@ pub(crate) fn rematerialize(
     let count = function.values.len();
     // Each store's address with each instruction it cites: a load that
     // shares both is the read half of a read-modify-write instruction.
-    let mut stored: std::collections::HashSet<(ValueId, u32)> = std::collections::HashSet::new();
+    let mut stored: crate::fast_hash::FastHashSet<(ValueId, u32)> =
+        crate::fast_hash::FastHashSet::default();
     for block in &function.blocks {
         budget.spend(1 + block.body.len() as u64)?;
         for &id in &block.body {
@@ -147,8 +149,8 @@ pub(crate) fn rematerialize(
     let mut state_at = vec![0u64; count];
     // The writer that made each state from the one before it (states a
     // block with several predecessors starts have none).
-    let mut made_by: std::collections::HashMap<u64, (ValueId, u64)> =
-        std::collections::HashMap::new();
+    let mut made_by: crate::fast_hash::FastHashMap<u64, (ValueId, u64)> =
+        crate::fast_hash::FastHashMap::default();
     let mut fresh = 1u64;
     for (index, block) in function.blocks.iter().enumerate() {
         budget.spend(1 + block.body.len() as u64)?;

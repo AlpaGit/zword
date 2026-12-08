@@ -77,7 +77,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
-use sha2::{Digest, Sha256};
+use sha2_fast::{Digest, Sha256};
+
+use crate::fast_hash::{copy_into_sha256, sha256_hex};
 
 use crate::io_stats::{self, Op};
 
@@ -1368,7 +1370,7 @@ impl ExportPackDigest {
             "committed export pack has wrong size"
         );
         let mut hash = Sha256::new();
-        let copied = std::io::copy(&mut file.take(self.bytes.saturating_add(1)), &mut hash)?;
+        let copied = copy_into_sha256(&mut file.take(self.bytes.saturating_add(1)), &mut hash)?;
         let actual: [u8; 32] = hash.finalize().into();
         ensure!(
             copied == self.bytes && actual == self.sha256,
@@ -2273,7 +2275,7 @@ impl Located {
         Ok(if self.is_derived() {
             std::str::from_utf8(&manifest[..DERIVED_ID_BYTES])?.to_owned()
         } else {
-            format!("{:x}", Sha256::digest(manifest))
+            sha256_hex(manifest)
         })
     }
 
@@ -3056,7 +3058,7 @@ mod tests {
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        crate::fast_hash::sha256_hex(bytes)
     }
 
     /// Read every pack back through the pinned lookup: its manifest, its

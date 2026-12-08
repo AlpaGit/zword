@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Stores that cannot change what a load reads.
 //!
 //! A folded expression (`emit`) is printed where its reader is, so a load
@@ -41,7 +42,7 @@
 //! `eval::run_tree` evaluates a moved load where the text reads it and fails
 //! the run when a store in between wrote any byte it reads.
 
-use std::collections::HashMap;
+use crate::fast_hash::FastHashMap;
 
 use super::hir::{Function, Op, ValueId, VarId};
 use crate::ir::{BinaryOp, CallConvention};
@@ -228,7 +229,8 @@ impl Aliasing {
     pub(crate) fn new(function: &Function, convention: Option<CallConvention>) -> Self {
         let mut rmw = vec![false; function.values.len()];
         // (address, instruction) -> (accesses, has a load, has a store)
-        let mut halves: HashMap<(ValueId, u32), (Vec<ValueId>, bool, bool)> = HashMap::new();
+        let mut halves: FastHashMap<(ValueId, u32), (Vec<ValueId>, bool, bool)> =
+            FastHashMap::default();
         for block in &function.blocks {
             for &id in &block.body {
                 let value = function.value(id);

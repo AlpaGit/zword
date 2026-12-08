@@ -12,8 +12,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use sha2_fast::{Digest as FastDigest, Sha256 as FastSha256};
+use sha2_fast::{Digest, Sha256};
+
+use crate::fast_hash::{copy_into_sha256, encode_sha256_hex, sha256_bytes, sha256_hex};
 
 use crate::analysis::{
     AnalysisProfile, AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, Limits,
@@ -680,7 +681,7 @@ fn copy_input(
     mut capture: Option<&mut Vec<u8>>,
 ) -> Result<(u64, String)> {
     let mut reader = BufReader::with_capacity(1024 * 1024, input);
-    let mut hasher = FastSha256::new();
+    let mut hasher = Sha256::new();
     let mut copied = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -707,12 +708,8 @@ fn copy_input(
     Ok((copied, fast_sha256_hex(hasher)))
 }
 
-fn fast_sha256_hex(hasher: FastSha256) -> String {
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+fn fast_sha256_hex(hasher: Sha256) -> String {
+    encode_sha256_hex(&hasher.finalize())
 }
 
 /// A temporary copy whose digest identifies the copied bytes.
@@ -1239,7 +1236,7 @@ pub fn save_child_origin(root: &Path, origin: &serde_json::Value) -> Result<Stri
     if bytes.len() as u64 > MAX_CHILD_ORIGIN_BYTES {
         bail!("child origin exceeds the storage limit");
     }
-    let id = format!("{:x}", Sha256::digest(&bytes));
+    let id = sha256_hex(&bytes);
     let directory = store_directory(root, &["origins", &id[..2]], true)?;
     replace_record_file(&directory, &format!("{id}.json"), &bytes)?;
     #[cfg(unix)]
@@ -1263,8 +1260,7 @@ pub fn read_child_origin(root: &Path, id: &str) -> Result<serde_json::Value> {
     opened
         .take(MAX_CHILD_ORIGIN_BYTES + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CHILD_ORIGIN_BYTES || format!("{:x}", Sha256::digest(&bytes)) != id
-    {
+    if bytes.len() as u64 > MAX_CHILD_ORIGIN_BYTES || sha256_hex(&bytes) != id {
         bail!("child origin failed size or SHA-256 verification");
     }
     Ok(serde_json::from_slice(&bytes)?)
@@ -1414,7 +1410,7 @@ fn read_jni_member(
         bytes.len() as u64 == size,
         "APK JNI member has a different decoded size"
     );
-    member.binary_id = format!("{:x}", Sha256::digest(&bytes));
+    member.binary_id = sha256_hex(&bytes);
     member.validate(parent_size)?;
     Ok((member, bytes))
 }
@@ -1504,9 +1500,9 @@ pub fn resolve_android_jni_binding_from_apk(
     );
     // Authenticate the exact open descriptor that will supply the ZIP bytes.
     let mut digest = Sha256::new();
-    let hashed = std::io::copy(&mut (&mut parent).take(parent_size + 1), &mut digest)?;
+    let hashed = copy_into_sha256(&mut (&mut parent).take(parent_size + 1), &mut digest)?;
     ensure!(
-        hashed == parent_size && format!("{:x}", digest.finalize()) == parent_binary_id,
+        hashed == parent_size && encode_sha256_hex(&digest.finalize()) == parent_binary_id,
         "APK JNI parent failed SHA-256 verification"
     );
     let [dex, elf] = selected_jni_members(&mut parent, dex_member_index, elf_member_index)?;
@@ -1551,7 +1547,7 @@ fn save_android_jni_binding(root: &Path, binding: &AndroidJniBinding) -> Result<
         bytes.len() as u64 <= MAX_JNI_BINDING_BYTES,
         "APK JNI binding exceeds the storage limit"
     );
-    let id = format!("{:x}", Sha256::digest(&bytes));
+    let id = sha256_hex(&bytes);
     let directory = store_directory(root, &["android-jni-bindings", &id[..2]], true)?;
     let name = format!("{id}.json");
     let temporary = unique_temp_path(&directory, &name)?;
@@ -1604,8 +1600,7 @@ pub fn read_android_jni_binding(root: &Path, binding_id: &str) -> Result<Android
     #[cfg(target_os = "macos")]
     mac_same_file(&opened, &file)?;
     ensure!(
-        bytes.len() as u64 <= MAX_JNI_BINDING_BYTES
-            && format!("{:x}", Sha256::digest(&bytes)) == id,
+        bytes.len() as u64 <= MAX_JNI_BINDING_BYTES && sha256_hex(&bytes) == id,
         "APK JNI binding failed size or SHA-256 verification"
     );
     let mut binding: AndroidJniBinding =
@@ -2490,7 +2485,7 @@ pub fn hash_file(path: &Path) -> Result<String> {
 pub(crate) fn hash_open_file(file: &mut File) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    let mut hasher = FastSha256::new();
+    let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
         let count = reader.read(&mut buffer)?;
@@ -2507,7 +2502,7 @@ pub(crate) fn hash_open_file(file: &mut File) -> Result<String> {
 /// byte beyond the cap so an oversized stream is rejected before reuse.
 pub(crate) fn hash_open_file_bounded(file: &mut File, max_bytes: u64) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
-    let mut hasher = FastSha256::new();
+    let mut hasher = Sha256::new();
     let mut total = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -2710,7 +2705,7 @@ fn decode_manifest(
     artifact_id: &str,
     payload_bytes: Option<u64>,
 ) -> Result<Manifest> {
-    if format!("{:x}", Sha256::digest(encoded)) != artifact_id {
+    if sha256_hex(encoded) != artifact_id {
         bail!("manifest failed SHA-256 verification");
     }
     let manifest: Manifest = serde_json::from_slice(encoded)?;
@@ -3180,7 +3175,7 @@ fn read_lookup(path: &Path) -> Result<LookupRecord> {
         bail!("invalid function lookup record length");
     }
     let (checksum, payload) = encoded.split_at(32);
-    if checksum != &Sha256::digest(payload)[..] {
+    if checksum != &sha256_bytes(payload)[..] {
         bail!("function lookup record failed SHA-256 verification");
     }
     Ok(serde_json::from_slice(payload)?)
@@ -3188,7 +3183,7 @@ fn read_lookup(path: &Path) -> Result<LookupRecord> {
 
 fn write_lookup(dir: &Path, name: &str, record: &LookupRecord) -> Result<()> {
     let payload = serde_json::to_vec(record)?;
-    let mut encoded = Sha256::digest(&payload).to_vec();
+    let mut encoded = sha256_bytes(&payload).to_vec();
     encoded.extend(payload);
     replace_record_file(dir, name, &encoded)
 }
@@ -3610,7 +3605,7 @@ fn invalidate_lookup_hints(lookup: &Path) -> Result<()> {
         }
         // A clean directory has no selection to invalidate. Existing hints may
         // carry a generation of None, so check for hints under the lookup lock.
-        let generation = format!("{:x}", Sha256::digest(unique_suffix()?.as_bytes()));
+        let generation = sha256_hex(unique_suffix()?.as_bytes());
         replace_record_file(lookup, "generation", generation.as_bytes())?;
         sync_directory(lookup)?;
         return Ok(());
@@ -3740,8 +3735,8 @@ fn verify_existing_graph(path: PathBuf, block_digest: &str) -> Result<()> {
     let (mut file, length) = existing.open_blocks()?;
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
-    let read = std::io::copy(&mut file.take(length), &mut hasher)?;
-    if read != length || format!("{:x}", hasher.finalize()) != block_digest {
+    let read = copy_into_sha256(&mut file.take(length), &mut hasher)?;
+    if read != length || encode_sha256_hex(&hasher.finalize()) != block_digest {
         bail!("existing packed graph payload failed SHA-256 verification");
     }
     Ok(())
@@ -3806,11 +3801,11 @@ fn encode_graph(
             start: block.start,
             offset,
             length,
-            sha256: format!("{:x}", Sha256::digest(&encoded)),
+            sha256: sha256_hex(&encoded),
         });
         offset = next_offset;
     }
-    let block_digest = format!("{:x}", hasher.finalize());
+    let block_digest = encode_sha256_hex(&hasher.finalize());
     let block_file = format!("blocks-{block_digest}.jsonl");
     let manifest = Manifest {
         store_version: STORE_VERSION,
@@ -3849,7 +3844,7 @@ fn encode_graph(
     if encoded_manifest.len() as u64 > MAX_MANIFEST_BYTES {
         bail!("manifest exceeds {MAX_MANIFEST_BYTES} bytes");
     }
-    let manifest_digest = format!("{:x}", Sha256::digest(&encoded_manifest));
+    let manifest_digest = sha256_hex(&encoded_manifest);
     Ok(EncodedGraph {
         manifest,
         encoded_manifest,
@@ -4178,7 +4173,7 @@ impl BlockReader {
         );
         self.file.read_exact(&mut self.encoded)?;
         self.position = Some(record_end);
-        if format!("{:x}", Sha256::digest(&self.encoded)) != location.sha256 {
+        if sha256_hex(&self.encoded) != location.sha256 {
             bail!("stored block failed SHA-256 verification");
         }
         if self.packed {
@@ -4413,7 +4408,7 @@ pub fn export_function_pack(
         bail!("stored graph predates packed graphs");
     }
     let encoded = serde_json::to_vec(&*saved.manifest)?;
-    if format!("{:x}", Sha256::digest(&encoded)) != artifact_id {
+    if sha256_hex(&encoded) != artifact_id {
         bail!("manifest failed SHA-256 verification");
     }
     let (mut source, length) = saved.open_blocks()?;
@@ -4781,8 +4776,7 @@ mod derived {
                 }
                 encoded.manifest.analyzer_version = version.to_owned();
                 encoded.encoded_manifest = serde_json::to_vec(&encoded.manifest)?;
-                encoded.manifest_digest =
-                    format!("{:x}", Sha256::digest(&encoded.encoded_manifest));
+                encoded.manifest_digest = sha256_hex(&encoded.encoded_manifest);
                 if encoded.manifest_digest == artifact_id {
                     break;
                 }
@@ -5058,7 +5052,7 @@ mod tests {
             .map(|index| (index as u8).wrapping_mul(37))
             .collect();
         fs::write(&path, &bytes)?;
-        let expected = format!("{:x}", Sha256::digest(&bytes));
+        let expected = sha256_hex(&bytes);
         assert_eq!(hash_open_file(&mut File::open(&path)?)?, expected);
         assert_eq!(
             hash_open_file_bounded(&mut File::open(&path)?, bytes.len() as u64)?,
@@ -5160,7 +5154,7 @@ mod tests {
             (&binding.dex_member, &dex[..]),
             (&binding.elf_member, &elf[..]),
         ] {
-            assert_eq!(record.binary_id, format!("{:x}", Sha256::digest(bytes)));
+            assert_eq!(record.binary_id, sha256_hex(bytes));
             assert_eq!(record.size, bytes.len() as u64);
             let local = record.local_header_offset as usize;
             let central = record.central_directory_offset as usize;
@@ -5445,10 +5439,7 @@ mod tests {
         file.read_exact(&mut packed_blocks)?;
         drop(file);
         assert_eq!(packed_blocks, legacy_blocks);
-        assert_eq!(
-            format!("{:x}", Sha256::digest(&manifest_bytes)),
-            saved.artifact_id
-        );
+        assert_eq!(sha256_hex(&manifest_bytes), saved.artifact_id);
         let dir = function_dir(&root, &binary_id, address)?;
         fs::write(dir.join(&manifest.block_file), &legacy_blocks)?;
         fs::write(pack.with_extension("json"), &manifest_bytes)?;
@@ -5628,7 +5619,7 @@ mod tests {
         };
         let root = std::env::temp_dir().join(format!("zword-child-{}", unique_suffix()?));
         let bytes = b"completed materialized child";
-        let id = format!("{:x}", Sha256::digest(bytes));
+        let id = sha256_hex(bytes);
         let dir = object_directory(&root, &id, true)?;
         let canonical = dir.join("input.bin");
         write_private(&canonical, b"damaged input")?;
@@ -5698,7 +5689,7 @@ mod tests {
         fs::remove_file(root.join("staging"))?;
 
         let bytes = b"verified but outside";
-        let id = format!("{:x}", Sha256::digest(bytes));
+        let id = sha256_hex(bytes);
         let source = outside.join(&id);
         fs::write(&source, bytes)?;
         let replaced = Materialization::new(&root)?;

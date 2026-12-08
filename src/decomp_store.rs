@@ -13,7 +13,9 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
+use sha2_fast::{Digest, Sha256};
+
+use crate::fast_hash::{encode_sha256_hex, sha256_bytes, sha256_hex};
 
 use crate::analysis::{AnalysisStatus, BoundaryConfidence};
 use crate::batch_pack;
@@ -519,7 +521,7 @@ pub(crate) struct StagedDecompilation {
 pub(crate) struct PublishedDecompilation {
     directory: PathBuf,
     artifact_id: String,
-    manifest_digest: sha2::digest::Output<Sha256>,
+    manifest_digest: [u8; 32],
     manifest: Manifest,
 }
 
@@ -976,7 +978,7 @@ fn validate_semantic_inputs<S: Serialize + ?Sized>(
 struct EncodedDecompilation {
     manifest: Manifest,
     manifest_bytes: Vec<u8>,
-    manifest_digest: sha2::digest::Output<Sha256>,
+    manifest_digest: [u8; 32],
     artifact_id: String,
     payload_bytes: u64,
 }
@@ -1172,8 +1174,8 @@ fn encode_decompilation<S: Serialize + ?Sized>(
         LimitedWriter::new(&mut manifest_bytes, MAX_MANIFEST_BYTES as u64),
         &manifest,
     )?;
-    let manifest_digest = Sha256::digest(&manifest_bytes);
-    let artifact_id = format!("{manifest_digest:x}");
+    let manifest_digest = sha256_bytes(&manifest_bytes);
+    let artifact_id = encode_sha256_hex(&manifest_digest);
     let payload_bytes = manifest.blobs().map(|blob| blob.bytes).sum();
     Ok(EncodedDecompilation {
         manifest,
@@ -1390,7 +1392,7 @@ fn open_batch_manifest(
         "a decompilation pack is never derived"
     );
     let (bytes, payload) = located.open(MAX_MANIFEST_BYTES as u64, paged)?;
-    let artifact_id = format!("{:x}", Sha256::digest(&bytes));
+    let artifact_id = sha256_hex(&bytes);
     let manifest = PACK_MANIFESTS.get_or_decode(&artifact_id, payload_bytes, bytes, |bytes| {
         let mut manifest = decode_manifest(bytes, &artifact_id, binary_id, address)?;
         manifest.index_pack(payload_bytes)?;
@@ -1460,13 +1462,13 @@ fn read_cache_entry(root: &Path, path: &Path) -> Result<Option<String>> {
                 .and_then(|name| name.strip_prefix("id-"))
                 .filter(|encoded| encoded.len() == 43)
                 .context("invalid semantic cache link target")?;
-            let mut digest = sha2::digest::Output::<Sha256>::default();
+            let mut digest = [0_u8; 32];
             let decoded = URL_SAFE_NO_PAD.decode_slice(encoded, &mut digest)?;
             ensure!(
                 decoded == digest.len(),
                 "invalid semantic cache digest size"
             );
-            Ok(Some(format!("{digest:x}")))
+            Ok(Some(encode_sha256_hex(&digest)))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             #[cfg(windows)]
@@ -1478,11 +1480,7 @@ fn read_cache_entry(root: &Path, path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn publish_cache_entry(
-    directory: &Path,
-    path: &Path,
-    digest: &sha2::digest::Output<Sha256>,
-) -> Result<()> {
+fn publish_cache_entry(directory: &Path, path: &Path, digest: &[u8; 32]) -> Result<()> {
     #[cfg(unix)]
     if !path.try_exists()? {
         // Keep writing regular hints at addresses that already have one.
@@ -1524,7 +1522,7 @@ fn publish_cache_entry(
         return Ok(());
     }
     let (temporary, mut file) = temporary_file(directory)?;
-    file.write_all(format!("{digest:x}").as_bytes())?;
+    file.write_all(encode_sha256_hex(digest).as_bytes())?;
     io_stats::timed(Op::FileSync, || file.sync_all())?;
     drop(file);
     io_stats::timed(Op::Rename, || fs::rename(&temporary.0, path))?;
@@ -1558,7 +1556,7 @@ fn read_windows_pack_hint(root: Option<&Path>, path: &Path) -> Result<Option<Str
     // checks its manifest, requested profile, and payload as for a regular hint.
     let (_, bytes) = semantic_pack::read_manifest(&mut file, MAX_MANIFEST_BYTES as u64)
         .with_context(|| format!("reading {}", path.display()))?;
-    let artifact_id = format!("{:x}", Sha256::digest(bytes));
+    let artifact_id = sha256_hex(bytes);
     let directory = path.parent().context("missing pack hint directory")?;
     let canonical = pack_path(directory, &artifact_id);
     // Keep the established fallback to a loose manifest at the same ID.
@@ -1579,12 +1577,8 @@ fn read_windows_pack_hint(root: Option<&Path>, path: &Path) -> Result<Option<Str
 }
 
 #[cfg(windows)]
-fn publish_windows_pack_hint(
-    directory: &Path,
-    hint: &Path,
-    digest: &sha2::digest::Output<Sha256>,
-) -> Result<bool> {
-    let artifact_id = format!("{digest:x}");
+fn publish_windows_pack_hint(directory: &Path, hint: &Path, digest: &[u8; 32]) -> Result<bool> {
+    let artifact_id = encode_sha256_hex(digest);
     let pack = pack_path(directory, &artifact_id);
     // The pack has already been flushed. Publishing another name needs no
     // additional payload write, and a missing hint can be rebuilt.
@@ -1627,7 +1621,7 @@ fn verify_blobs(storage: &mut BlobStorage, manifest: &Manifest) -> Result<()> {
             remaining -= bytes as u64;
         }
         ensure!(
-            format!("{:x}", hasher.finalize()) == blob.sha256,
+            encode_sha256_hex(&hasher.finalize()) == blob.sha256,
             "SHA-256 verification failed for semantic blob {}",
             blob.sha256
         );
@@ -1874,7 +1868,7 @@ fn decode_line_chunk(
             None => decode_hashed_json(bytes, &blob.sha256)?,
             Some(_) => {
                 ensure!(
-                    format!("{:x}", Sha256::digest(bytes)) == blob.sha256,
+                    sha256_hex(bytes) == blob.sha256,
                     "SHA-256 verification failed for pseudocode chunk {}",
                     blob.sha256
                 );
@@ -2254,7 +2248,7 @@ pub(crate) fn read_provenance_for_evidence(
     } else {
         let bytes = storage.read_blob(&manifest.ssa)?;
         ensure!(
-            format!("{:x}", Sha256::digest(&bytes)) == manifest.ssa.sha256,
+            sha256_hex(&bytes) == manifest.ssa.sha256,
             "SHA-256 verification failed for saved provenance"
         );
         bytes
@@ -2476,7 +2470,7 @@ fn derive_document(
         hasher.update(&bytes);
         documents.push((kind, bytes));
     }
-    if format!("{:x}", hasher.finalize()) != digest {
+    if encode_sha256_hex(&hasher.finalize()) != digest {
         return Err(stale_unless_frozen(
             manifest.semantic_profile,
             anyhow::anyhow!(
@@ -2489,7 +2483,7 @@ fn derive_document(
     let mut found = None;
     if let Ok(mut cache) = DERIVED_DOCUMENTS.lock() {
         for (kind, bytes) in documents {
-            let sha = format!("{:x}", Sha256::digest(&bytes));
+            let sha = sha256_hex(&bytes);
             let bytes = Arc::new(bytes);
             if kind as u8 == document as u8 {
                 found = Some((Arc::clone(&bytes), sha.clone()));
@@ -2554,7 +2548,7 @@ fn read_blob_range(
         let page_end = (page_start + page_size).min(blob.bytes);
         let bytes = &mut scratch[..(page_end - page_start) as usize];
         file.read_exact(bytes)?;
-        let digest = Sha256::digest(&*bytes);
+        let digest = sha256_bytes(bytes);
         if let Some(legacy_pages) = &legacy_pages {
             ensure!(
                 digest[..] == legacy_pages[page as usize],
@@ -2562,12 +2556,12 @@ fn read_blob_range(
             );
         } else if indexed {
             ensure!(
-                format!("{digest:x}") == blob.page_hashes[page as usize],
+                encode_sha256_hex(&digest) == blob.page_hashes[page as usize],
                 "SHA-256 verification failed for semantic document page {page}"
             );
         } else {
             whole_digest.update(&*bytes);
-            measured_pages.push(digest.into());
+            measured_pages.push(digest);
         }
         let from = offset.max(page_start);
         let to = end.min(page_end);
@@ -2579,7 +2573,7 @@ fn read_blob_range(
     }
     if !indexed {
         ensure!(
-            format!("{:x}", whole_digest.finalize()) == blob.sha256,
+            encode_sha256_hex(&whole_digest.finalize()) == blob.sha256,
             "SHA-256 verification failed for semantic document"
         );
         remember_legacy_pages(blob, measured_pages.into());
@@ -2685,7 +2679,7 @@ pub fn export_decompilation_pack(
     );
     let encoded = serde_json::to_vec(&*manifest)?;
     ensure!(
-        format!("{:x}", Sha256::digest(&encoded)) == artifact_id,
+        sha256_hex(&encoded) == artifact_id,
         "SHA-256 verification failed for semantic manifest {artifact_id}"
     );
     let payload_bytes: u64 = manifest.blobs().map(|blob| blob.bytes).sum();
@@ -2701,8 +2695,7 @@ pub fn export_decompilation_pack(
         // The callee answers carry no digest of their own; deriving the
         // documents checks them against `documents_sha256` below.
         ensure!(
-            blob.sha256.is_empty()
-                || format!("{:x}", Sha256::digest(&pack[start..])) == blob.sha256,
+            blob.sha256.is_empty() || sha256_hex(&pack[start..]) == blob.sha256,
             "SHA-256 verification failed for semantic blob {}",
             blob.sha256
         );
@@ -2745,7 +2738,7 @@ fn pack_path(directory: &Path, digest: &str) -> PathBuf {
 
 fn decode_hashed_json<T: DeserializeOwned>(bytes: &[u8], digest: &str) -> Result<T> {
     ensure!(
-        format!("{:x}", Sha256::digest(bytes)) == digest,
+        sha256_hex(bytes) == digest,
         "SHA-256 verification failed for semantic JSON {digest}"
     );
     serde_json::from_slice(bytes).with_context(|| format!("decoding semantic JSON {digest}"))
@@ -2765,7 +2758,7 @@ fn save_chunk(
     );
     pack.write_all(bytes)?;
     let blob = SemanticBlob {
-        sha256: format!("{:x}", Sha256::digest(bytes.as_slice())),
+        sha256: sha256_hex(bytes.as_slice()),
         bytes: bytes.len() as u64,
         page_hashes: Vec::new(),
         derived: false,
@@ -2822,7 +2815,7 @@ impl DerivedDocuments {
         let (limited, buffer) = self.writer.into_parts();
         debug_assert!(buffer.is_ok_and(|bytes| bytes.is_empty()));
         let DigestingDocument(hash) = limited.inner;
-        format!("{:x}", hash.finalize())
+        encode_sha256_hex(&hash.finalize())
     }
 }
 
@@ -2915,7 +2908,7 @@ fn save_compact_chunk(
         offset,
         line_count: lines.len(),
         blob: SemanticBlob {
-            sha256: format!("{:x}", hasher.finalize()),
+            sha256: encode_sha256_hex(&hasher.finalize()),
             bytes,
             page_hashes: Vec::new(),
             derived: false,
@@ -2935,7 +2928,7 @@ struct PageHashes {
 impl PageHashes {
     fn finish_page(&mut self) {
         let digest = std::mem::take(&mut self.page_digest).finalize();
-        self.hashes.push(format!("{digest:x}"));
+        self.hashes.push(encode_sha256_hex(&digest));
         self.used = 0;
     }
 
@@ -3077,7 +3070,7 @@ fn encode_json_blob<T: Serialize>(
         index.hashes
     });
     Ok(SemanticBlob {
-        sha256: format!("{:x}", output.hasher.finalize()),
+        sha256: encode_sha256_hex(&output.hasher.finalize()),
         bytes: output.target.bytes,
         page_hashes,
         derived: false,
@@ -5020,7 +5013,7 @@ mod tests {
         let root = TestStore::new()?;
         let pointer = root.0.join("cache.ref");
         let hint = pointer.with_extension("packref");
-        let digest = Sha256::digest(b"directory is not a hardlink source");
+        let digest = sha256_bytes(b"directory is not a hardlink source");
 
         assert!(publish_windows_pack_hint(&root.0, &hint, &digest).is_err());
         assert!(!hint.exists());
@@ -5246,10 +5239,10 @@ mod tests {
         let blob = encode_json_blob(&mut encoded, &value, limit, true)?;
         assert_eq!(encoded, expected);
         assert_eq!(blob.bytes, limit);
-        assert_eq!(blob.sha256, format!("{:x}", Sha256::digest(&expected)));
+        assert_eq!(blob.sha256, sha256_hex(&expected));
         let expected_hashes: Vec<_> = expected
             .chunks(DOCUMENT_STORAGE_PAGE_BYTES)
-            .map(|page| format!("{:x}", Sha256::digest(page)))
+            .map(sha256_hex)
             .collect();
         assert_eq!(blob.page_hashes, expected_hashes);
 
@@ -5436,10 +5429,7 @@ mod tests {
         )?;
         let bytes = STANDARD.decode(document.data_base64)?;
         assert_eq!(bytes, serde_json::to_vec(&ir)?);
-        assert_eq!(
-            document.document_sha256,
-            format!("{:x}", Sha256::digest(&bytes))
-        );
+        assert_eq!(document.document_sha256, sha256_hex(&bytes));
         assert_eq!(document.next_offset, None);
         assert!(
             read_decompilation_page(&root.0, BINARY_ID, ENTRY, &first.artifact_id, 261, 1).is_err()
@@ -5633,7 +5623,7 @@ mod tests {
             // The artifact ID is the SHA-256 of the manifest, which embeds
             // the package version the baseline was recorded with.
             assert_eq!(saved.artifact_id, GOLDEN_ARTIFACT);
-            assert_eq!(format!("{:x}", Sha256::digest(&pack)), GOLDEN_PACK_SHA256);
+            assert_eq!(sha256_hex(&pack), GOLDEN_PACK_SHA256);
         }
         // The pipeline's entry point writes the same bytes for a legacy run.
         let output = Output {
@@ -5801,7 +5791,7 @@ mod tests {
             .as_ref()
             .context("expected a Go recovery blob")?;
         assert!(!blob.derived);
-        assert_eq!(blob.sha256, format!("{:x}", Sha256::digest(&expected)));
+        assert_eq!(blob.sha256, sha256_hex(&expected));
         assert_eq!(
             manifest.callees.as_ref().unwrap().pack_offset,
             blob.pack_offset + blob.bytes
@@ -5858,7 +5848,7 @@ mod tests {
                 .as_deref()
                 .context("expected a Mach-O cleanup document")?,
         )?;
-        let expected_digest = format!("{:x}", Sha256::digest(&expected));
+        let expected_digest = sha256_hex(&expected);
 
         let files = TestStore::new()?;
         output.profile = profile::native();
@@ -6623,7 +6613,7 @@ mod tests {
         )?;
         let bytes = serde_json::to_vec(&lines)?;
         let blob = SemanticBlob {
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            sha256: sha256_hex(&bytes),
             bytes: bytes.len() as u64,
             page_hashes: Vec::new(),
             derived: false,
@@ -6723,8 +6713,8 @@ mod tests {
         let both = [ir.as_slice(), ssa.as_slice()].concat();
         assert!(
             manifest.ends_with(&format!(
-                ",\"documents_sha256\":\"{:x}\",\"line_encoding\":1}}",
-                Sha256::digest(&both)
+                ",\"documents_sha256\":\"{}\",\"line_encoding\":1}}",
+                sha256_hex(&both)
             )),
             "{manifest}"
         );
@@ -6758,7 +6748,7 @@ mod tests {
         // A manifest that marks a stored blob derived is refused.
         let tampered =
             manifest.replacen("\"diagnostics\":{", "\"diagnostics\":{\"derived\":true,", 1);
-        let id = format!("{:x}", Sha256::digest(tampered.as_bytes()));
+        let id = sha256_hex(tampered.as_bytes());
         assert!(decode_manifest(tampered.as_bytes(), &id, BINARY_ID, ENTRY).is_err());
         Ok(())
     }

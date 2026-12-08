@@ -37,7 +37,7 @@
 //! otherwise; the guard's out-of-range arm becomes its `default`. Every
 //! other edge is a `goto`. No block is emitted twice.
 
-use std::collections::HashMap;
+use crate::fast_hash::FastHashMap;
 
 use crate::ir::{Aarch64PacOp, BinaryOp, CallConvention, Effect};
 use crate::ssa::Variable;
@@ -949,7 +949,7 @@ struct Plan {
     var_of: Vec<u32>,
     vars: Vec<VarInfo>,
     /// Results of each effect statement, in definition order.
-    binds: HashMap<ValueId, Vec<ValueId>>,
+    binds: FastHashMap<ValueId, Vec<ValueId>>,
     hidden_saves: Vec<String>,
 }
 
@@ -1228,7 +1228,7 @@ fn plan(
     let mut kind = vec![Kind::Skip; count];
     let mut var_of = vec![NONE; count];
     let mut vars: Vec<VarInfo> = Vec::new();
-    let mut binds: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut binds: FastHashMap<ValueId, Vec<ValueId>> = FastHashMap::default();
     for block in &function.blocks {
         for &id in block.phis.iter().chain(&block.body) {
             let value = function.value(id);
@@ -1446,7 +1446,7 @@ fn coalesce(
     let mut defs = BitMatrix::new(blocks, total);
     let mut exit_uses = BitMatrix::new(blocks, total);
     // Last position in each block at which a candidate is read.
-    let mut last_use: HashMap<(u32, u32), i64> = HashMap::new();
+    let mut last_use: FastHashMap<(u32, u32), i64> = FastHashMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
         let mut touch = |operand: ValueId, at: i64, uses: &mut BitMatrix| {
             let candidate = number[operand as usize];
@@ -1669,15 +1669,16 @@ type EdgeCopy = (VarIx, ValueId, Vec<VarIx>);
 /// Readiness never ends, so taking the lowest ready index each time gives
 /// the same order as the search did.
 fn order_copies(copies: Vec<EdgeCopy>) -> (Vec<(VarIx, ValueId)>, Vec<(VarIx, ValueId)>) {
-    use std::collections::{BTreeSet, HashMap};
+    use crate::fast_hash::FastHashMap;
+    use std::collections::BTreeSet;
     #[cfg(test)]
     let step = || ORDER_STEPS.with(|steps| steps.set(steps.get() + 1));
     #[cfg(not(test))]
     let step = || {};
     // The distinct variables each copy reads, and per variable the copies
     // that read it and the copies that write it.
-    let mut reading: HashMap<VarIx, Vec<usize>> = HashMap::new();
-    let mut writing: HashMap<VarIx, Vec<usize>> = HashMap::new();
+    let mut reading: FastHashMap<VarIx, Vec<usize>> = FastHashMap::default();
+    let mut writing: FastHashMap<VarIx, Vec<usize>> = FastHashMap::default();
     let mut distinct = Vec::with_capacity(copies.len());
     for (index, (target, _, reads)) in copies.iter().enumerate() {
         let mut vars = reads.clone();
@@ -1690,7 +1691,7 @@ fn order_copies(copies: Vec<EdgeCopy>) -> (Vec<(VarIx, ValueId)>, Vec<(VarIx, Va
         writing.entry(*target).or_default().push(index);
         distinct.push(vars);
     }
-    let mut readers: HashMap<VarIx, usize> = reading
+    let mut readers: FastHashMap<VarIx, usize> = reading
         .iter()
         .map(|(&var, list)| (var, list.len()))
         .collect();

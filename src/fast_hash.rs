@@ -10,6 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+use sha2_fast::{Digest as _, Sha256 as FastSha256};
+
 const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
 /// Multiplicative integer mixer (FxHash) with zero external dependencies.
@@ -121,6 +123,51 @@ pub type FastBuildHasher = BuildHasherDefault<FxHasher>;
 pub type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
 pub type FastHashSet<T> = HashSet<T, FastBuildHasher>;
 
+/// Encode raw SHA-256 digest bytes into lowercase ASCII hex without `format!`.
+pub(crate) fn encode_sha256_hex(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Compute a hardware-accelerated SHA-256 digest (`sha2` 0.11) as 32 raw bytes.
+#[inline]
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    FastSha256::digest(bytes).into()
+}
+
+/// Compute a hardware-accelerated SHA-256 digest (`sha2` 0.11) as lowercase hex.
+#[inline]
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = FastSha256::digest(bytes).into();
+    encode_sha256_hex(&digest)
+}
+
+/// Stream all bytes from `reader` into a `sha2_fast::Sha256` hasher using a
+/// 64 KiB stack buffer, returning the total byte count hashed.
+pub(crate) fn copy_into_sha256(
+    reader: &mut impl std::io::Read,
+    hasher: &mut FastSha256,
+) -> std::io::Result<u64> {
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut total = 0_u64;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(total),
+            Ok(read) => {
+                hasher.update(&buffer[..read]);
+                total += read as u64;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +195,21 @@ mod tests {
         h2.write(b"abc1234567890");
         assert_eq!(h1.finish(), h2.finish());
         assert_ne!(h1.finish(), 0);
+    }
+
+    #[test]
+    fn hardware_sha256_helpers_match_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            encode_sha256_hex(&sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

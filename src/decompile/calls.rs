@@ -13,7 +13,9 @@
 //! one. Each call therefore records where its convention and arity came
 //! from, and each argument carries a confidence.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::fast_hash::FastHashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -655,9 +657,9 @@ fn go_runtime_contract(
 pub fn keep_go_runtime_registers(function: &mut Function, callees: &dyn CalleeSource) -> u32 {
     // By call instruction: the call, what each kept register held before
     // it, and the register of its result.
-    let mut calls: HashMap<InsnIx, (ValueId, Vec<(VarId, ValueId)>, Option<VarId>)> =
-        HashMap::new();
-    let mut blocks: HashMap<ValueId, usize> = HashMap::new();
+    let mut calls: FastHashMap<InsnIx, (ValueId, Vec<(VarId, ValueId)>, Option<VarId>)> =
+        FastHashMap::default();
+    let mut blocks: FastHashMap<ValueId, usize> = FastHashMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
             let value = function.value(id);
@@ -707,15 +709,15 @@ pub fn keep_go_runtime_registers(function: &mut Function, callees: &dyn CalleeSo
     if calls.is_empty() {
         return 0;
     }
-    let by_call: HashMap<ValueId, InsnIx> = calls
+    let by_call: FastHashMap<ValueId, InsnIx> = calls
         .iter()
         .map(|(&instruction, (call, _, _))| (*call, instruction))
         .collect();
-    let mut forward: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut forward: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     // The named first result of a call, and the unknown of the register
     // the routine really returns in.
-    let mut named: HashMap<ValueId, ValueId> = HashMap::new();
-    let mut returned: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut named: FastHashMap<ValueId, ValueId> = FastHashMap::default();
+    let mut returned: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     for (id, value) in function.values.iter().enumerate() {
         let id = id as ValueId;
         let (var, instruction) = match value.op {
@@ -771,7 +773,7 @@ pub fn keep_go_runtime_registers(function: &mut Function, callees: &dyn CalleeSo
     }
     // The named first result now stands for the register the routine
     // returns in: it takes over that register's unknown.
-    let mut renamed: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut renamed: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     for (&call, &unknown) in &returned {
         let Op::Unknown { var, .. } = function.value(unknown).op else {
             continue;
@@ -1581,8 +1583,8 @@ pub struct CallTable {
     pub definition_name: Option<String>,
     /// Constants printed as the strings and data names they point at.
     pub constants: super::literals::Constants,
-    by_value: HashMap<ValueId, u32>,
-    by_block: HashMap<BlockId, u32>,
+    by_value: FastHashMap<ValueId, u32>,
+    by_block: FastHashMap<BlockId, u32>,
 }
 
 impl CallTable {
@@ -2053,7 +2055,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
 /// in the HIR as an effect, and later uses of the clobbered register stay
 /// visible without falsely flowing from the call as a returned object.
 pub(super) fn forget_void_results(function: &mut Function, callees: &dyn CalleeSource) -> u32 {
-    let mut void_calls = HashMap::new();
+    let mut void_calls = FastHashMap::default();
     for (id, value) in function.values.iter().enumerate() {
         let Op::Call(site) = &value.op else { continue };
         let Target::Direct { address } = site.target else {
@@ -2526,8 +2528,8 @@ fn kept_through(function: &Function, site: &CallSite) -> Option<ValueId> {
 /// held before. This is an assumption about the callee, recorded on the
 /// call (`keeps_result`) and listed in the output's header.
 pub fn keep_checked_results(function: &mut Function) -> u32 {
-    let mut forward: HashMap<ValueId, ValueId> = HashMap::new();
-    let mut kept: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut forward: FastHashMap<ValueId, ValueId> = FastHashMap::default();
+    let mut kept: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     for block in &function.blocks {
         for &id in &block.body {
             match &function.value(id).op {
@@ -2555,7 +2557,7 @@ pub fn keep_checked_results(function: &mut Function) -> u32 {
     // before it, so the replacement dominates every reader. One check may
     // follow another: each result is resolved through a bounded number of
     // such steps, and one left unresolved is still the result of a check.
-    let resolved: HashMap<ValueId, ValueId> = forward
+    let resolved: FastHashMap<ValueId, ValueId> = forward
         .iter()
         .map(|(&result, &before)| {
             let mut id = before;
@@ -2763,7 +2765,7 @@ fn is_go_register_convention(convention: CallConvention) -> bool {
 /// For each Go call whose further results something reads, how many
 /// argument positions reach the last such result register: one more than
 /// its position among the convention's argument registers.
-fn further_positions(function: &Function) -> HashMap<ValueId, usize> {
+fn further_positions(function: &Function) -> FastHashMap<ValueId, usize> {
     // What the function itself reads: an operand of anything but a call's
     // candidate argument list (every tracked Go argument register is a
     // candidate, read or not), and a returned integer result.
@@ -2799,7 +2801,7 @@ fn further_positions(function: &Function) -> HashMap<ValueId, usize> {
             }),
         }
     }
-    let mut reach: HashMap<ValueId, usize> = HashMap::new();
+    let mut reach: FastHashMap<ValueId, usize> = FastHashMap::default();
     for (id, value) in function.values.iter().enumerate() {
         let Op::CallResult {
             call,

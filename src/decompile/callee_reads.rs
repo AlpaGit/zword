@@ -23,7 +23,7 @@
 //! register writes (`Insert`) carry the old value only when something
 //! reads the merged value.
 
-use std::collections::HashMap;
+use crate::fast_hash::FastHashMap;
 use std::fmt;
 use std::mem::Discriminant;
 use std::path::PathBuf;
@@ -149,7 +149,7 @@ fn scan_reads(
         )
     };
     // Bit of each variable that is an argument register.
-    let mut bit_of: HashMap<usize, u32> = HashMap::new();
+    let mut bit_of: FastHashMap<usize, u32> = FastHashMap::default();
     // Argument registers the body never names: they reach every exit as
     // they came.
     let mut unnamed = 0u32;
@@ -543,7 +543,11 @@ pub fn analyze_arity(image: &Image, entry: u64, convention: CallConvention) -> O
 
 /// Entry argument register bits reachable from `value` through simple moves,
 /// joins, and width conversions (never through arithmetic or memory).
-fn reachable_entry_bits(function: &Function, value: ValueId, bit_of: &HashMap<usize, u32>) -> u32 {
+fn reachable_entry_bits(
+    function: &Function,
+    value: ValueId,
+    bit_of: &FastHashMap<usize, u32>,
+) -> u32 {
     let mut mask = 0u32;
     let mut stack = [value; 16];
     let mut len = 1usize;
@@ -664,7 +668,7 @@ fn body_arity_with(
             |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
         )
     };
-    let mut bit_of: HashMap<usize, u32> = HashMap::new();
+    let mut bit_of: FastHashMap<usize, u32> = FastHashMap::default();
     for (index, root) in registers.iter().enumerate().take(32) {
         if let Some(var) = var_of(root) {
             bit_of.insert(var, 1 << index);
@@ -959,7 +963,7 @@ pub fn resolve_arity(
     visit(entry, &mut Vec::new(), &mut limited).map(|(arity, _)| arity)
 }
 
-type BodyArityMap = HashMap<(u64, Discriminant<CallConvention>), Option<BodyArity>>;
+type BodyArityMap = FastHashMap<(u64, Discriminant<CallConvention>), Option<BodyArity>>;
 
 /// The argument registers the functions of one stored binary read, opened
 /// lazily from the store and remembered for the process.
@@ -968,16 +972,16 @@ pub struct StoredReads {
     binary_id: String,
     snapshot: Option<OwnedSnapshot>,
     image: OnceLock<Option<Box<Image>>>,
-    bodies: Mutex<HashMap<(u64, Discriminant<CallConvention>), Option<BodyReads>>>,
+    bodies: Mutex<FastHashMap<(u64, Discriminant<CallConvention>), Option<BodyReads>>>,
     /// Per-body arity facts (the callee-arity layer), by entry and convention.
     arities: Mutex<BodyArityMap>,
     /// Callee signatures (the callee-types layer), by entry and profile.
-    signatures: Mutex<HashMap<(u64, ProfileId), Option<Arc<BodySignature>>>>,
+    signatures: Mutex<FastHashMap<(u64, ProfileId), Option<Arc<BodySignature>>>>,
     /// The image's caller index (the return-types layer), built on first
     /// use; `Some(None)` when the image has none.
     callers: Mutex<Option<Option<Arc<CallerIndex>>>>,
     /// Unread-result answers (the return-types layer), by entry.
-    unread: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
+    unread: Mutex<FastHashMap<u64, Option<Arc<UnreadResult>>>>,
 }
 
 impl fmt::Debug for StoredReads {
@@ -995,11 +999,11 @@ impl StoredReads {
             binary_id,
             snapshot: None,
             image: OnceLock::new(),
-            bodies: Mutex::new(HashMap::new()),
-            arities: Mutex::new(HashMap::new()),
-            signatures: Mutex::new(HashMap::new()),
+            bodies: Mutex::new(FastHashMap::default()),
+            arities: Mutex::new(FastHashMap::default()),
+            signatures: Mutex::new(FastHashMap::default()),
             callers: Mutex::new(None),
-            unread: Mutex::new(HashMap::new()),
+            unread: Mutex::new(FastHashMap::default()),
         }
     }
 

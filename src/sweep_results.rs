@@ -14,7 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
+use sha2_fast::{Digest, Sha256};
+
+use crate::fast_hash::{copy_into_sha256, encode_sha256_hex, sha256_hex};
 
 mod dex_bundle;
 
@@ -1164,10 +1166,11 @@ impl ResultIndex {
             }
             let max_stored = record.max_stored_bytes();
             let mut hash = Sha256::new();
-            let bytes = std::io::copy(&mut file.take((max_stored + 1) as u64), &mut hash)?;
+            let bytes = copy_into_sha256(&mut file.take((max_stored + 1) as u64), &mut hash)?;
+            let digest: [u8; 32] = hash.finalize().into();
             ensure!(
                 bytes <= max_stored as u64
-                    && record.digest.as_deref() == Some(format!("{:x}", hash.finalize()).as_str()),
+                    && record.digest.as_deref() == Some(encode_sha256_hex(&digest).as_str()),
                 "fresh export result digest mismatch"
             );
         }
@@ -1606,7 +1609,7 @@ fn read_batch<R: BatchRecord>(
 }
 
 fn body_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    sha256_hex(bytes)
 }
 
 fn valid_result_digest(digest: &str) -> bool {
