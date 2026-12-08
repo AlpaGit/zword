@@ -1642,16 +1642,19 @@ impl CallConvention {
                     | "mips_r29"
                     | "mips_r30"
             ),
-            // Go code never writes MXCSR; the runtime keeps the default.
-            Self::GoInternalAmd64 => matches!(root, "rsp" | "rbp" | "r14" | "mxcsr"),
+            // Go code never writes MXCSR and keeps X15 as the fixed zero
+            // register (`ABIInternal`, amd64 architecture).
+            Self::GoInternalAmd64 => matches!(root, "rsp" | "rbp" | "r14" | "mxcsr" | "xmm15"),
             // Go code never writes FPCR; the runtime keeps the default.
             Self::GoInternalArm64 => matches!(root, "sp" | "fpcr" | "x18" | "x28" | "x29"),
             Self::GoStackI386 => root == "esp",
             Self::GoUnresolved => false,
-            // `gogo` restores SP, BP, the closure context (DX) and g (R14).
-            // The floating-point control state is the thread's, which Go
-            // code never writes (also below).
-            Self::GoMorestackAmd64 => matches!(root, "rsp" | "rbp" | "rdx" | "r14" | "mxcsr"),
+            // `gogo` restores SP, BP, the closure context (DX), g (R14) and
+            // clears X15 back to zero. The floating-point control state is the
+            // thread's, which Go code never writes (also below).
+            Self::GoMorestackAmd64 => {
+                matches!(root, "rsp" | "rbp" | "rdx" | "r14" | "mxcsr" | "xmm15")
+            }
             // `gogo` restores SP, FP (R29), LR (R30, set from the R3 copy
             // the prologue made of it), the closure context (R26) and g
             // (R28). R18 is the platform register no Go code writes.
@@ -1675,6 +1678,8 @@ impl CallConvention {
                     | "r13"
                     | "r14"
                     | "r15"
+                    | "mxcsr"
+                    | "xmm15"
             ),
             Self::GoWriteBarrierArm64 => {
                 root == "sp"
@@ -6132,7 +6137,7 @@ mod tests {
         assert!(arm_barrier.preserves_register("sp"));
         let amd_barrier = CallConvention::GoWriteBarrierAmd64;
         for root in [
-            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r15",
+            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r15", "mxcsr", "xmm15",
         ] {
             assert!(amd_barrier.preserves_register(root), "{root}");
         }
@@ -6147,11 +6152,18 @@ mod tests {
             assert!(!arm_grow.preserves_register(root), "{root}");
         }
         let amd_grow = CallConvention::GoMorestackAmd64;
-        for root in ["rsp", "rbp", "rdx", "r14"] {
+        for root in ["rsp", "rbp", "rdx", "r14", "mxcsr", "xmm15"] {
             assert!(amd_grow.preserves_register(root), "{root}");
         }
-        for root in ["rax", "rbx", "rcx", "r11"] {
+        for root in ["rax", "rbx", "rcx", "r11", "xmm0"] {
             assert!(!amd_grow.preserves_register(root), "{root}");
+        }
+        let amd_go = CallConvention::GoInternalAmd64;
+        for root in ["rsp", "rbp", "r14", "mxcsr", "xmm15"] {
+            assert!(amd_go.preserves_register(root), "{root}");
+        }
+        for root in ["rax", "rbx", "rcx", "r12", "xmm0"] {
+            assert!(!amd_go.preserves_register(root), "{root}");
         }
     }
 

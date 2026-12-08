@@ -2852,3 +2852,85 @@ fn relro_got_slot_resolves_indirect_call_target_and_arity() {
         "expected no (?) after RELRO GOT resolution, got:\n{rendered}"
     );
 }
+
+#[test]
+fn go_internal_amd64_preserves_r14_xmm15_df_and_models_multi_returns() {
+    use crate::decompile::DecompilationStatus;
+    use crate::decompile::ssa_build::tests::{add, based, memory, read, read_bits, store, write};
+
+    let store_xmm = |base: &str, disp: i64, reg: &str| Effect::Write {
+        destination: memory(based(base, disp), 128),
+        value: read_bits(reg, 128),
+        zero_extend_upper: false,
+    };
+    let go_call = |convention: CallConvention, target: u64| Effect::AbiCall {
+        target: ControlTarget::Direct { address: target },
+        convention,
+        link_address: None,
+        go_evidence: None,
+    };
+
+    // Go amd64 ABIInternal function:
+    // 1. Calls runtime.morestack_noctxt (GoMorestackAmd64)
+    // 2. Calls a Go function returning (RAX, RBX) (string / (val, err))
+    // 3. Calls a Go function returning (RAX, RBX, RCX) (slice)
+    // 4. Reads R14 (goroutine g), XMM15 (zero reg), and multi-return results
+    //    (RAX, RBX, RCX) after the calls -> must be Complete with 0 unknowns.
+    let ir = program(vec![
+        go_call(CallConvention::GoMorestackAmd64, 0x2000),
+        store_xmm("rsp", 0x10, "xmm15"),
+        go_call(CallConvention::GoInternalAmd64, 0x2100),
+        store(based("r14", 0x10), read("rbx")),
+        go_call(CallConvention::GoInternalAmd64, 0x2200),
+        store_xmm("rsp", 0x20, "xmm15"),
+        write("rax", add(add(read("rax"), read("rbx")), read("rcx"))),
+        ret(),
+    ]);
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..crate::decompile::ssa_build::BuildOptions::default()
+    };
+    let output = crate::decompile::pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &crate::decompile::calls::NoCallees,
+    );
+    let rendered = text(&output);
+    assert_eq!(
+        output.decompilation.status,
+        DecompilationStatus::Complete,
+        "expected Go ABIInternal function with r14/xmm15 and multi-returns to be complete, unknowns={:?}\n{rendered}",
+        output.decompilation.unknowns
+    );
+    assert!(
+        !rendered.contains("unknown_"),
+        "expected zero unknown_* in Go ABIInternal output, got:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("&rbx=") && rendered.contains("&rcx="),
+        "expected explicit Go multi-return results, got:\n{rendered}"
+    );
+
+    // Non-regression: reading a register that Go ABIInternal does NOT preserve
+    // or return in (r12) after a Go call must still produce an unknown read.
+    let clobbered_ir = program(vec![
+        go_call(CallConvention::GoInternalAmd64, 0x2100),
+        store(absolute(0x5000), read("r12")),
+        ret(),
+    ]);
+    let clobbered = crate::decompile::pipeline::native(
+        clobbered_ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &crate::decompile::calls::NoCallees,
+    );
+    assert_eq!(clobbered.decompilation.status, DecompilationStatus::Partial);
+    assert!(
+        text(&clobbered).contains("unknown_r12"),
+        "expected clobbered r12 after Go call to stay unknown, got:\n{}",
+        text(&clobbered)
+    );
+}

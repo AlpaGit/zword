@@ -4696,13 +4696,20 @@ impl<'a> Builder<'a> {
                 self.push_definition(id, Reach::Value(result.id));
                 continue;
             }
-            // Both x86-64 conventions return with the direction flag clear
-            // (System V ABI 3.2.1 and Microsoft x64 "Caller/callee saved
-            // registers": DF must be clear on function entry and return),
-            // so under the assumed convention the call leaves DF zero.
+            // All x86-64 conventions return with the direction flag clear
+            // (System V ABI 3.2.1, Microsoft x64 "Caller/callee saved
+            // registers", and Go internal ABI amd64: DF must be clear on
+            // function entry and return), so under the assumed convention the
+            // call leaves DF zero.
             if matches!(
                 unknowns,
-                Unknowns::Call(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
+                Unknowns::Call(
+                    CallConvention::SysvAmd64
+                        | CallConvention::MicrosoftX64
+                        | CallConvention::GoInternalAmd64
+                        | CallConvention::GoMorestackAmd64
+                        | CallConvention::GoWriteBarrierAmd64
+                )
             ) && !restarts
                 && self.vars.list[var].variable == Variable::DirectionFlag
             {

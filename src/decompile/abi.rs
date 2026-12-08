@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Calling-convention tables and a pure parameter-location assigner.
 //!
 //! Everything here is plain data: no IR, SSA or HIR types. A consumer hands
@@ -1075,9 +1076,9 @@ pub static GO_INTERNAL_AMD64: AbiModel = AbiModel {
         "xmm11", "xmm12", "xmm13", "xmm14",
     ],
     // Go has no callee-saved registers; these are the fixed-role registers a
-    // call leaves intact: stack pointer, frame pointer and the current
-    // goroutine.
-    preserved: &["rsp", "rbp", "r14"],
+    // call leaves intact: stack pointer, frame pointer, the current goroutine
+    // and the fixed zero register X15.
+    preserved: &["rsp", "rbp", "r14", "xmm15"],
     partially_preserved: &[],
     indirect_result: None,
     // rdx: closure context pointer.
