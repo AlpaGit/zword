@@ -1719,7 +1719,7 @@ impl SweepRunner {
         mut on_published: impl FnMut(usize, SweepResultStatus),
     ) -> Result<()> {
         let total = group.len();
-        let group_rows = MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
+        let group_rows = self.pack_group_batches() * MAX_SWEEP_SLICE_CANDIDATES;
         let groups = total.div_ceil(group_rows);
         let mut packs = Vec::with_capacity(groups);
         let mut batches = Vec::with_capacity(total.div_ceil(MAX_SWEEP_SLICE_CANDIDATES));

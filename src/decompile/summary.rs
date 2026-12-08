@@ -317,7 +317,7 @@ pub(super) fn summarize_with_go_floats(
                 .rposition(|index| loaded[index] && !stored[index])
                 .map_or(0, |last| last + 1);
             if stack > 0 {
-                for (index, root) in registers.iter().enumerate().skip(params.len()) {
+                for (index, root) in registers.iter().enumerate().skip(count) {
                     params.push(Param {
                         place: ParamPlace::Register(read[index].map_or(VarId::MAX, |(var, _)| var)),
                         name: (*root).to_owned(),

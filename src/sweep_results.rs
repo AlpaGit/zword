@@ -1377,14 +1377,40 @@ impl ResultFile {
     }
 }
 
+pub(crate) fn is_capsule_result_member(name: &str) -> bool {
+    (name.starts_with("batch-")
+        && (name.ends_with(".cbatch") || name.ends_with(".zbatch") || name.ends_with(".batch")))
+        || (name.starts_with(RUN_PREFIX)
+            && (name.ends_with(COMPACT_RUN_SUFFIX) || name.ends_with(COMPRESSED_RUN_SUFFIX)))
+}
+
+pub(crate) fn max_compressed_result_bytes(name: &str) -> usize {
+    if name.starts_with(RUN_PREFIX) {
+        run_max_compressed_bytes(MAX_RUN_ROWS)
+    } else {
+        MAX_COMPRESSED_BATCH_BYTES
+    }
+}
+
 pub(crate) fn capsule_batch(name: &str, bytes: &[u8]) -> Result<Vec<(usize, SweepResult)>> {
-    let mut members = [(0, SweepResultStatus::Failed); MAX_BATCH_ROWS];
-    let (count, digest, body) = parse_batch_name(name, &mut members)?;
-    let file = ResultFile {
-        name: name.to_owned(),
-        entries: members[..count].to_vec(),
-        digest: Some(digest.to_owned()),
-        body,
+    let file = if name.starts_with(RUN_PREFIX) {
+        let mut members = [(0, SweepResultStatus::Failed); MAX_RUN_ROWS];
+        let (count, digest, body) = parse_run_name(name, &mut members)?;
+        ResultFile {
+            name: name.to_owned(),
+            entries: members[..count].to_vec(),
+            digest: Some(digest.to_owned()),
+            body,
+        }
+    } else {
+        let mut members = [(0, SweepResultStatus::Failed); MAX_BATCH_ROWS];
+        let (count, digest, body) = parse_batch_name(name, &mut members)?;
+        ResultFile {
+            name: name.to_owned(),
+            entries: members[..count].to_vec(),
+            digest: Some(digest.to_owned()),
+            body,
+        }
     };
     let rows = file.read_from(bytes)?;
     Ok(file

@@ -99,6 +99,9 @@ pub struct BodyArity {
     /// the entry block before any read, call, or opaque effect (and the body
     /// is non-variadic with no float live-in or caller-stack argument load).
     pub arg0_killed: bool,
+    /// True when every closed exit of the body is a `NoReturn` or trap/breakpoint
+    /// exit with no normal `Return` path.
+    pub noreturn_or_trap: bool,
 }
 
 impl BodyReads {
@@ -516,7 +519,10 @@ pub fn analyze_arity(image: &Image, entry: u64, convention: CallConvention) -> O
                     )
                     || warning.starts_with("interrupt or exception at ")
             }));
-    let ir_schema = super::profile::for_graph(super::profile::current(), &graph).ir_schema;
+    // Pin the analysis IR schema to X86_SIMD_PROFILE (schema <= 50) rather than
+    // `current()` so future IR schema bumps cannot drift archived profiles.
+    let pinned = super::profile::profile(super::profile::X86_SIMD_PROFILE)?;
+    let ir_schema = super::profile::for_graph(pinned, &graph).ir_schema;
     let ir = lift_function_for_schema(&graph, ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     drop(graph);
@@ -685,6 +691,8 @@ fn body_arity_with(
         used[id] && matches!(value.op, Op::LiveIn(var) if is_float_var(usize::from(var)))
     });
     let mut stack_arg_load = false;
+    let mut has_return = false;
+    let mut has_noreturn = graph_complete_extended && !graph_complete;
     for block in &function.blocks {
         for &id in &block.body {
             let Some(value) = function.values.get(id as usize) else {
@@ -730,12 +738,13 @@ fn body_arity_with(
             }
         }
         match &block.term {
-            Terminator::Jump(_)
-            | Terminator::Branch { .. }
-            | Terminator::Switch { .. }
-            | Terminator::Return { .. } => {}
+            Terminator::Jump(_) | Terminator::Branch { .. } | Terminator::Switch { .. } => {}
+            Terminator::Return { .. } => {
+                has_return = true;
+            }
             Terminator::NoReturn => {
                 exact = false;
+                has_noreturn = true;
             }
             Terminator::Unrecovered {
                 target: Some(_),
@@ -787,11 +796,13 @@ fn body_arity_with(
                     .iter()
                     .any(|value| matches!(value.op, Op::LiveIn(var) if usize::from(var) == v0))
             });
+    let noreturn_or_trap = has_noreturn && !has_return;
     BodyArity {
         reads,
         exact,
         exact_extended,
         arg0_killed,
+        noreturn_or_trap,
     }
 }
 
@@ -854,6 +865,7 @@ fn prototype_integer_arity(
         exact: true,
         exact_extended: true,
         arg0_killed: count == 0,
+        noreturn_or_trap: false,
     })
 }
 
@@ -895,8 +907,8 @@ pub fn resolve_arity(
                     uncertain |= handed & !mask;
                 }
             }
-            let exact_extended =
-                info.exact_extended && (uncertain == 0 || (mask == 0 && uncertain & 1 == 0));
+            let exact_extended = info.exact_extended
+                && (uncertain == 0 || (info.noreturn_or_trap && mask == 0 && uncertain & 1 == 0));
             return Some((
                 CalleeArity {
                     reads: mask,
@@ -933,8 +945,8 @@ pub fn resolve_arity(
         }
         chain.pop();
         uncertain &= !mask;
-        let exact_extended =
-            info.exact_extended && (uncertain == 0 || (mask == 0 && uncertain & 1 == 0));
+        let exact_extended = info.exact_extended
+            && (uncertain == 0 || (info.noreturn_or_trap && mask == 0 && uncertain & 1 == 0));
         Some((
             CalleeArity {
                 reads: mask,
@@ -1022,10 +1034,10 @@ impl StoredReads {
         }
         let image = self.image()?;
         let found = analyze(image, entry, convention);
-        if image.capture_failure().is_some() {
+        if image.capture_failure().is_some() || super::cancel::requested() {
             // `found` may be "no answer" only because a read of the verified
-            // capture failed. It is not remembered, and the sweep records
-            // nothing computed after that read.
+            // capture failed or per-function cancellation fired. It is not
+            // remembered, and the sweep records nothing computed after it.
             return found;
         }
         let mut bodies = self
@@ -1138,7 +1150,7 @@ impl StoredReads {
         }
         let image = self.image()?;
         let found = analyze_arity(image, entry, convention);
-        if image.capture_failure().is_some() {
+        if image.capture_failure().is_some() || super::cancel::requested() {
             return found;
         }
         let mut arities = self

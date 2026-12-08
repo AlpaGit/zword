@@ -445,6 +445,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact: true,
             exact_extended: true,
             arg0_killed: false,
+            noreturn_or_trap: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -454,6 +455,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact: true,
             exact_extended: true,
             arg0_killed: false,
+            noreturn_or_trap: false,
         }),
         _ => None,
     });
@@ -477,6 +479,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact: true,
             exact_extended: true,
             arg0_killed: false,
+            noreturn_or_trap: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -486,6 +489,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact: false,
             exact_extended: false,
             arg0_killed: false,
+            noreturn_or_trap: false,
         }),
         _ => None,
     });
@@ -524,6 +528,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
     assert!(!helper_arity.exact);
     assert!(helper_arity.exact_extended);
     assert!(helper_arity.arg0_killed);
+    assert!(helper_arity.noreturn_or_trap);
 
     // Even if the inner runtime helper is unanalyzed (`None`), overwriting
     // `rdi` (arg 0) before forwarding only higher registers leaves `arg 0`
@@ -552,11 +557,37 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             exact: true,
             exact_extended: true,
             arg0_killed: false,
+            noreturn_or_trap: false,
         }),
         _ => None,
     });
     assert_eq!(
         forwarding,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: false,
+        })
+    );
+
+    // An ordinary returning wrapper `f(unused, msg) { unknown(CONST, msg); }`
+    // that overwrites arg 0 but forwards arg 1.. to an unanalyzed callee must
+    // NOT be promoted to an exact 0-argument signature.
+    let ordinary_arg1_forward = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x9000, 0b1110)],
+            },
+            exact: true,
+            exact_extended: true,
+            arg0_killed: true,
+            noreturn_or_trap: false,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        ordinary_arg1_forward,
         Some(CalleeArity {
             reads: 0,
             exact: false,

@@ -352,6 +352,9 @@ fn read_file_exact_at(file: &File, mut offset: u64, mut bytes: &mut [u8]) -> io:
 
 struct Page {
     bytes: RwLock<Option<Box<[u8]>>>,
+    /// True while `bytes` holds a resident page; read in `evict` to skip empty
+    /// slots with a single read-only load instead of atomic RMWs under the lock.
+    present: AtomicBool,
     /// Read since the eviction hand last passed.
     used: AtomicBool,
 }
@@ -449,6 +452,7 @@ impl PagedSnapshot {
             pages: (0..count)
                 .map(|_| Page {
                     bytes: RwLock::new(None),
+                    present: AtomicBool::new(false),
                     used: AtomicBool::new(false),
                 })
                 .collect(),
@@ -547,7 +551,9 @@ impl PagedSnapshot {
     #[cfg(test)]
     pub(crate) fn forget_resident_pages(&self) {
         for page in &self.pages {
-            if write_lock(&page.bytes).take().is_some() {
+            let mut slot = write_lock(&page.bytes);
+            if slot.take().is_some() {
+                page.present.store(false, Ordering::Relaxed);
                 self.resident.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -584,7 +590,11 @@ impl PagedSnapshot {
                 loaded = slot.is_none();
                 let bytes = match &mut *slot {
                     Some(bytes) => bytes,
-                    empty => empty.insert(self.load(index)?),
+                    empty => {
+                        let loaded_bytes = self.load(index)?;
+                        page.present.store(true, Ordering::Release);
+                        empty.insert(loaded_bytes)
+                    }
                 };
                 take = (bytes.len() - within).min(out.len());
                 let (head, tail) = std::mem::take(&mut out).split_at_mut(take);
@@ -606,22 +616,37 @@ impl PagedSnapshot {
     /// Drop pages that were not read since the hand last passed them, until
     /// the budget holds. `keep` is the page just read.
     fn evict(&self, keep: usize) {
+        const EVICT_BATCH: usize = 32;
+        if self.resident.load(Ordering::Relaxed) <= self.budget {
+            return;
+        }
         let mut hand = lock(&self.hand);
+        if self.resident.load(Ordering::Relaxed) <= self.budget {
+            return;
+        }
+        let batch = EVICT_BATCH.min(self.budget / 4);
+        let target = self.budget.saturating_sub(batch).max(1);
         // One pass clears the use marks, the next finds every page unused.
+        // Skipping empty slots with a read-only `present` load avoids RMW
+        // cache-line churn under the global hand lock on > 128 MiB binaries.
         for _ in 0..2 * self.pages.len() {
-            if self.resident.load(Ordering::Relaxed) <= self.budget {
+            if self.resident.load(Ordering::Relaxed) <= target {
                 break;
             }
             let index = *hand;
             *hand = (index + 1) % self.pages.len();
             let page = &self.pages[index];
-            if index == keep || page.used.swap(false, Ordering::Relaxed) {
+            if index == keep || !page.present.load(Ordering::Relaxed) {
+                continue;
+            }
+            if page.used.swap(false, Ordering::Relaxed) {
                 continue;
             }
             // A page another reader holds right now is in use.
             if let Ok(mut slot) = page.bytes.try_write()
                 && slot.take().is_some()
             {
+                page.present.store(false, Ordering::Relaxed);
                 self.resident.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -807,6 +832,29 @@ mod tests {
         assert_eq!(pages_per_worker(2_818_208), 86);
         assert_eq!(pages_per_worker(8 * 1024 * 1024), 256);
         assert_eq!(pages_per_worker(u64::MAX), 256);
+    }
+
+    #[test]
+    fn sparse_eviction_skips_empty_slots_and_preserves_present_invariant() -> io::Result<()> {
+        let bytes = pattern(128 * PAGE_BYTES);
+        let scratch = Scratch::new("sparse-evict", &bytes);
+        let snapshot = scratch.capture(&bytes, 16)?;
+        let mut reader = ImageInput::from_paged(Arc::clone(&snapshot));
+        let mut buf = [0_u8; 64];
+        for page_idx in (0..128).step_by(3) {
+            let offset = (page_idx * PAGE_BYTES + 17) as u64;
+            reader.read_exact_at(offset, &mut buf)?;
+            assert_eq!(buf, bytes[offset as usize..offset as usize + 64]);
+        }
+        assert!(snapshot.resident_pages() <= 16);
+        for page in &snapshot.pages {
+            let has_bytes = read_lock(&page.bytes).is_some();
+            assert_eq!(page.present.load(Ordering::Relaxed), has_bytes);
+        }
+        // Re-read an evicted page to ensure reload succeeds cleanly.
+        reader.read_exact_at(17, &mut buf)?;
+        assert_eq!(buf, bytes[17..81]);
+        Ok(())
     }
 
     #[test]
