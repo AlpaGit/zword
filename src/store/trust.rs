@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Installation trust: which stores and capsules this installation produced.
 //!
 //! Every integrity check inside a store or a capsule is a hash kept in or
@@ -246,44 +247,79 @@ pub(crate) fn admit_local_cached_directory(root: &Path, directory: &Path) -> Res
 
 #[cfg(windows)]
 pub(crate) fn admit_local_cached_file(root: &Path, path: &Path, opened: &File) -> Result<()> {
-    use std::path::Component;
-
     if origin(root) != Origin::Local {
         return Ok(());
     }
     let admitted = || -> Result<()> {
-        let relative = path.strip_prefix(root)?;
-        ensure!(
-            relative.components().count() > 0
-                && relative
-                    .components()
-                    .all(|component| matches!(component, Component::Normal(_))),
-            "cached file path is not a plain store descendant"
-        );
         let parent = path.parent().context("cached file has no parent")?;
         local_cached_directory_is_private(root, parent)?;
-        let metadata = fs::symlink_metadata(path)?;
-        ensure!(
-            metadata.is_file() && !crate::store::is_redirect(&metadata),
-            "cached file path is redirected or not regular"
-        );
-        ensure!(opened.metadata()?.is_file(), "cached file is not regular");
-        crate::windows_path_trust::windows_profile::verify_private_file(opened)?;
-        let current = File::open(path)?;
-        let original_identity = object_identity(opened)?;
-        let current_identity = object_identity(&current)?;
-        ensure!(
-            (original_identity.device, original_identity.inode)
-                == (current_identity.device, current_identity.inode),
-            "cached file changed while it was admitted"
-        );
-        Ok(())
+        admit_local_cached_file_in_admitted_directory_inner(root, path, opened)
     };
     admitted().map_err(|_| UnsafeLocalCache.into())
 }
 
+/// Admit a cached file whose parent directory was already verified with
+/// `admit_local_cached_directory` in the same scan, avoiding repeated
+/// ancestor ACL walks across thousands of sibling batch files.
+#[cfg(windows)]
+pub(crate) fn admit_local_cached_file_in_admitted_directory(
+    root: &Path,
+    path: &Path,
+    opened: &File,
+) -> Result<()> {
+    if origin(root) != Origin::Local {
+        return Ok(());
+    }
+    admit_local_cached_file_in_admitted_directory_inner(root, path, opened)
+        .map_err(|_| UnsafeLocalCache.into())
+}
+
+#[cfg(windows)]
+fn admit_local_cached_file_in_admitted_directory_inner(
+    root: &Path,
+    path: &Path,
+    opened: &File,
+) -> Result<()> {
+    use std::path::Component;
+
+    let relative = path.strip_prefix(root)?;
+    ensure!(
+        relative.components().count() > 0
+            && relative
+                .components()
+                .all(|component| matches!(component, Component::Normal(_))),
+        "cached file path is not a plain store descendant"
+    );
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_file() && !crate::store::is_redirect(&metadata),
+        "cached file path is redirected or not regular"
+    );
+    ensure!(opened.metadata()?.is_file(), "cached file is not regular");
+    crate::windows_path_trust::windows_profile::verify_private_file(opened)?;
+    let current = File::open(path)?;
+    let original_identity = object_identity(opened)?;
+    let current_identity = object_identity(&current)?;
+    ensure!(
+        (original_identity.device, original_identity.inode)
+            == (current_identity.device, current_identity.inode),
+        "cached file changed while it was admitted"
+    );
+    Ok(())
+}
+
 #[cfg(not(windows))]
 pub(crate) fn admit_local_cached_file(root: &Path, path: &Path, opened: &File) -> Result<()> {
+    let _ = (root, path, opened);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn admit_local_cached_file_in_admitted_directory(
+    root: &Path,
+    path: &Path,
+    opened: &File,
+) -> Result<()> {
     let _ = (root, path, opened);
     Ok(())
 }

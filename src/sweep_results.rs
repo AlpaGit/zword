@@ -1046,7 +1046,9 @@ fn scan_directory(
         if let Some(root) = root {
             let path = entry.path();
             let opened = File::open(&path)?;
-            crate::store::trust::admit_local_cached_file(root, &path, &opened)?;
+            crate::store::trust::admit_local_cached_file_in_admitted_directory(
+                root, &path, &opened,
+            )?;
         }
         for &(candidate, status) in entries {
             ensure!(
@@ -1116,11 +1118,16 @@ impl ResultIndex {
     /// Authenticate the exact stored bodies staged by this export. The known
     /// filenames bind their member indices, statuses, and compressed bytes.
     pub(crate) fn verify_export_batches(&self, directory: &Path, names: &[String]) -> Result<()> {
+        if let Some(root) = self.local_root.as_deref() {
+            crate::store::trust::admit_local_cached_directory(root, directory)?;
+        }
         for record in self.export_files(names)? {
             let path = directory.join(&record.name);
             let file = crate::source_index::open_checked(&path, false)?;
             if let Some(root) = self.local_root.as_deref() {
-                crate::store::trust::admit_local_cached_file(root, &path, &file)?;
+                crate::store::trust::admit_local_cached_file_in_admitted_directory(
+                    root, &path, &file,
+                )?;
             }
             let mut hash = Sha256::new();
             let bytes = std::io::copy(

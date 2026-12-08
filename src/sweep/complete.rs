@@ -705,9 +705,10 @@ impl SweepRunner {
     ) -> Result<SweepRunReport> {
         let workers = options.pool_workers();
         // Reserve the extra thread for fresh plans with at least two full
-        // publication groups and another group to overlap their work.
-        let pipeline = export.is_some()
-            && self.batched
+        // publication groups and another group to overlap their work. Both
+        // `sweep-export` and `sweep-run --all` benefit from overlapping
+        // worker analysis with pack and batch publication.
+        let pipeline = self.batched
             && self.context.analysis_profile.recovers_function_bounds()
             && options.max_candidates.is_none()
             && workers > 1
@@ -833,6 +834,7 @@ impl SweepRunner {
             *lock(&pool.live) += 1;
             let spawned = thread::Builder::new()
                 .name("zword-sweep".to_owned())
+                .stack_size(16 * 1024 * 1024)
                 .spawn(move || worker(shared, sender));
             if spawned.is_err() {
                 *lock(&pool.live) -= 1;
@@ -1386,6 +1388,7 @@ impl SweepRunner {
             };
             thread::Builder::new()
                 .name(name)
+                .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
                     while let Ok(group) = groups.recv() {
                         if prep_pool.shutdown.load(Ordering::SeqCst) {
@@ -1410,6 +1413,7 @@ impl SweepRunner {
         let (results, pool, events) = (results.to_owned(), Arc::clone(pool), events.clone());
         let writer = thread::Builder::new()
             .name("zword-sweep-publish".to_owned())
+            .stack_size(8 * 1024 * 1024)
             .spawn_scoped(scope, move || {
                 let notify = |receipt| {
                     done.send(receipt).is_ok() && events.send(Event::PublicationReady).is_ok()

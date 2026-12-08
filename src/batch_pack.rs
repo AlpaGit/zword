@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Batch containers: one immutable file holding the graph and semantic packs
 //! of every function a sweep batch publishes.
 //!
@@ -1216,6 +1217,8 @@ impl BatchWriter {
         let destination = self.destination.clone().expect("sealed container is named");
         #[cfg(target_os = "macos")]
         let mut mac_link_checked = false;
+        #[cfg(windows)]
+        let mut win_link_checked = false;
         if self.state == WriterState::Synced {
             #[cfg(target_os = "macos")]
             {
@@ -1285,11 +1288,9 @@ impl BatchWriter {
             }
             #[cfg(windows)]
             {
-                crate::windows_path_trust::windows_profile::verify_confidential_directory(
-                    &self.directory,
-                )?;
                 let published = File::open(&destination)?;
                 crate::windows_path_trust::windows_profile::verify_private_file(&published)?;
+                win_link_checked = true;
             }
             self.file = None;
             let _ = io_stats::timed(Op::Remove, || fs::remove_file(temporary));
@@ -1304,7 +1305,7 @@ impl BatchWriter {
                 self.verify_mac_published(&destination, false)?;
             }
             #[cfg(windows)]
-            {
+            if !win_link_checked {
                 crate::windows_path_trust::windows_profile::verify_confidential_directory(
                     &self.directory,
                 )?;

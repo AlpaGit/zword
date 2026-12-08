@@ -5361,7 +5361,10 @@ fn inline_draft_barriers(root: &Path) -> bool {
 
 /// All private files are synced before any one of them can be linked.
 fn sync_staged_batches(batches: &[sweep_results::StagedBatch], inline: bool) -> Result<()> {
-    if inline {
+    // On Windows, spawning one OS thread per `.zbatch` file creates thousands
+    // of Win32 threads while NTFS `FlushFileBuffers` serializes on the volume
+    // journal anyway; sync sequentially on the current thread there.
+    if inline || cfg!(windows) {
         return batches
             .iter()
             .try_for_each(sweep_results::StagedBatch::sync);

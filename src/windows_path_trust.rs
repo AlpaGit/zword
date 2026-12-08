@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
 
@@ -165,16 +166,42 @@ pub mod windows_profile {
         )
     }
 
-    fn trusted_sids() -> Result<Vec<Vec<u8>>> {
-        let mut sids = vec![
+    struct TrustedSids {
+        trusted: Vec<Vec<u8>>,
+        owner_rights: Vec<u8>,
+        creator_owner: Vec<u8>,
+    }
+
+    /// Process-lifetime cache of the current user, well-known trusted SIDs,
+    /// and `NT SERVICE\TrustedInstaller` so ACL checks never repeat
+    /// `LookupAccountNameW` RPCs to `lsass.exe` on every file or directory.
+    fn cached_sids() -> Result<&'static TrustedSids> {
+        static CACHE: std::sync::OnceLock<TrustedSids> = std::sync::OnceLock::new();
+        if let Some(sids) = CACHE.get() {
+            return Ok(sids);
+        }
+        let mut trusted = vec![
             current_user_sid()?,
             well_known_sid(WinLocalSystemSid)?,
             well_known_sid(WinBuiltinAdministratorsSid)?,
         ];
         if let Some(sid) = trusted_installer_sid() {
-            sids.push(sid);
+            trusted.push(sid);
         }
-        Ok(sids)
+        let computed = TrustedSids {
+            trusted,
+            owner_rights: well_known_sid(WinCreatorOwnerRightsSid)?,
+            creator_owner: well_known_sid(WinCreatorOwnerSid)?,
+        };
+        let _ = CACHE.set(computed);
+        CACHE
+            .get()
+            .context("trusted Windows security identifier cache was not initialized")
+    }
+
+    #[cfg(test)]
+    fn trusted_sids() -> Result<&'static [Vec<u8>]> {
+        Ok(&cached_sids()?.trusted)
     }
 
     fn trusted_sid(sid: PSID, trusted: &[Vec<u8>]) -> bool {
@@ -191,7 +218,7 @@ pub mod windows_profile {
         PrivateFile,
     }
 
-    fn trusted_acl(file: &File, rule: Rule, trusted: &[Vec<u8>]) -> Result<()> {
+    fn trusted_acl(file: &File, rule: Rule, sids: &TrustedSids) -> Result<()> {
         let mut owner: PSID = std::ptr::null_mut();
         let mut acl: *mut ACL = std::ptr::null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -213,15 +240,15 @@ pub mod windows_profile {
             "cannot inspect Windows path permissions ({status})"
         );
         ensure!(
-            trusted_sid(owner, trusted),
+            trusted_sid(owner, &sids.trusted),
             "Windows path has an untrusted owner"
         );
-        let owner_rights = well_known_sid(WinCreatorOwnerRightsSid)?;
+        let owner_rights = &sids.owner_rights;
         let creator_owner = if matches!(
             rule,
             Rule::ConfidentialDirectory | Rule::FutureChildMutation
         ) {
-            Some(well_known_sid(WinCreatorOwnerSid)?)
+            Some(&sids.creator_owner)
         } else {
             None
         };
@@ -329,10 +356,10 @@ pub mod windows_profile {
                     );
                     let candidate = copy_sid(sid_bytes.cast())?;
                     ensure!(
-                        trusted.contains(&candidate)
-                            || candidate == owner_rights
+                        sids.trusted.contains(&candidate)
+                            || &candidate == owner_rights
                             || (header.AceFlags as u32 & INHERIT_ONLY_ACE != 0
-                                && creator_owner.as_ref() == Some(&candidate)),
+                                && creator_owner == Some(&candidate)),
                         "{}",
                         if matches!(rule, Rule::ConfidentialDirectory) {
                             "Windows confidential directory grants read or mutation rights to another principal"
@@ -411,7 +438,7 @@ pub mod windows_profile {
 
     pub struct Pin {
         held: Vec<Held>,
-        trusted: Vec<Vec<u8>>,
+        sids: &'static TrustedSids,
     }
 
     pub fn accepts_drive_type(kind: u32) -> bool {
@@ -470,7 +497,7 @@ pub mod windows_profile {
     impl Pin {
         pub fn new(path: &Path) -> Result<Self> {
             ensure_fixed_drive(path).context("debug profile program")?;
-            let trusted = trusted_sids()?;
+            let sids = cached_sids()?;
             let mut held = Vec::new();
             let mut directories: Vec<&Path> = path.ancestors().skip(1).collect();
             directories.reverse();
@@ -479,7 +506,7 @@ pub mod windows_profile {
                 if held.is_empty() {
                     ensure_acl_volume(&file)?;
                 }
-                trusted_acl(&file, Rule::AncestorDirectory, &trusted)
+                trusted_acl(&file, Rule::AncestorDirectory, sids)
                     .with_context(|| format!("Windows path {}", directory.display()))?;
                 held.push(Held {
                     path: directory.to_path_buf(),
@@ -491,7 +518,7 @@ pub mod windows_profile {
                 });
             }
             let file = open(path, false, FILE_SHARE_READ)?;
-            trusted_acl(&file, Rule::Executable, &trusted)
+            trusted_acl(&file, Rule::Executable, sids)
                 .with_context(|| format!("Windows path {}", path.display()))?;
             held.push(Held {
                 path: path.to_path_buf(),
@@ -501,7 +528,7 @@ pub mod windows_profile {
                 identity: identity(&file)?,
                 _file: file,
             });
-            let pin = Self { held, trusted };
+            let pin = Self { held, sids };
             pin.verify()?;
             Ok(pin)
         }
@@ -509,7 +536,7 @@ pub mod windows_profile {
         pub fn verify(&self) -> Result<()> {
             for item in &self.held {
                 let current = open(&item.path, item.directory, item.share)?;
-                trusted_acl(&current, item.rule, &self.trusted)?;
+                trusted_acl(&current, item.rule, self.sids)?;
                 ensure!(
                     identity(&current)? == item.identity,
                     "Windows path changed since admission"
@@ -526,7 +553,7 @@ pub mod windows_profile {
             std::env::current_dir()?.join(path)
         };
         ensure_fixed_drive(&path).context("generated output directory")?;
-        let trusted = trusted_sids()?;
+        let sids = cached_sids()?;
         let mut held: Vec<Held> = Vec::new();
         let mut directories: Vec<&Path> = path.ancestors().collect();
         directories.reverse();
@@ -537,14 +564,12 @@ pub mod windows_profile {
                     let parent = held
                         .last_mut()
                         .context("generated output drive root is missing")?;
-                    trusted_acl(&parent._file, Rule::OutputDirectory, &trusted).with_context(
-                        || {
-                            format!(
-                                "generated output parent {} permits untrusted child creation",
-                                parent.path.display()
-                            )
-                        },
-                    )?;
+                    trusted_acl(&parent._file, Rule::OutputDirectory, sids).with_context(|| {
+                        format!(
+                            "generated output parent {} permits untrusted child creation",
+                            parent.path.display()
+                        )
+                    })?;
                     parent.rule = Rule::OutputDirectory;
                     break;
                 }
@@ -560,7 +585,7 @@ pub mod windows_profile {
             if held.is_empty() {
                 ensure_acl_volume(&file)?;
             }
-            trusted_acl(&file, rule, &trusted)
+            trusted_acl(&file, rule, sids)
                 .with_context(|| format!("generated output path {}", directory.display()))?;
             held.push(Held {
                 path: directory.to_path_buf(),
@@ -571,7 +596,7 @@ pub mod windows_profile {
                 _file: file,
             });
         }
-        let pin = Pin { held, trusted };
+        let pin = Pin { held, sids };
         pin.verify()?;
         Ok((path, pin))
     }
@@ -585,7 +610,7 @@ pub mod windows_profile {
         pub fn new(path: &Path) -> Result<Self> {
             let path = std::fs::canonicalize(path)?;
             ensure_fixed_drive(&path).context("generated output directory")?;
-            let trusted = trusted_sids()?;
+            let sids = cached_sids()?;
             let mut held = Vec::new();
             let mut directories: Vec<&Path> = path.ancestors().collect();
             directories.reverse();
@@ -600,7 +625,7 @@ pub mod windows_profile {
                 if held.is_empty() {
                     ensure_acl_volume(&file)?;
                 }
-                trusted_acl(&file, rule, &trusted)
+                trusted_acl(&file, rule, sids)
                     .with_context(|| format!("generated output path {}", directory.display()))?;
                 held.push(Held {
                     path: directory.to_path_buf(),
@@ -611,7 +636,7 @@ pub mod windows_profile {
                     _file: file,
                 });
             }
-            let pin = Pin { held, trusted };
+            let pin = Pin { held, sids };
             pin.verify()?;
             Ok(Self { path, pin })
         }
@@ -626,16 +651,18 @@ pub mod windows_profile {
     }
 
     pub fn verify_private_file(file: &File) -> Result<()> {
-        trusted_acl(file, Rule::PrivateFile, &trusted_sids()?)
+        trusted_acl(file, Rule::PrivateFile, cached_sids()?)
     }
 
     pub fn verify_confidential_directory(path: &Path) -> Result<()> {
-        preflight_confidential_directory(path)?;
         let pin = OutputDirectoryPin::new(path)?;
-        let file = open(pin.path(), true, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
-        trusted_acl(&file, Rule::ConfidentialDirectory, &trusted_sids()?)
-            .with_context(|| format!("confidential directory {}", pin.path().display()))?;
-        pin.verify()
+        let target = pin
+            .pin
+            .held
+            .last()
+            .context("confidential directory drive root is missing")?;
+        trusted_acl(&target._file, Rule::ConfidentialDirectory, pin.pin.sids)
+            .with_context(|| format!("confidential directory {}", pin.path().display()))
     }
 
     pub fn preflight_confidential_directory(path: &Path) -> Result<()> {
@@ -645,7 +672,7 @@ pub mod windows_profile {
             .last()
             .context("confidential directory drive root is missing")?;
         if nearest.path != path {
-            trusted_acl(&nearest._file, Rule::FutureChildMutation, &pin.trusted).with_context(
+            trusted_acl(&nearest._file, Rule::FutureChildMutation, pin.sids).with_context(
                 || format!("confidential directory parent {}", nearest.path.display()),
             )?;
         }
@@ -653,12 +680,16 @@ pub mod windows_profile {
     }
 
     pub fn admit_or_protect_empty_confidential_directory(path: &Path) -> Result<()> {
-        preflight_confidential_directory(path)?;
         let pin = OutputDirectoryPin::new(path)?;
-        let trusted = trusted_sids()?;
-        let current = open(pin.path(), true, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
-        if trusted_acl(&current, Rule::ConfidentialDirectory, &trusted).is_ok() {
-            return pin.verify();
+        let sids = pin.pin.sids;
+        let current = &pin
+            .pin
+            .held
+            .last()
+            .context("confidential directory drive root is missing")?
+            ._file;
+        if trusted_acl(current, Rule::ConfidentialDirectory, sids).is_ok() {
+            return Ok(());
         }
         ensure!(
             fs::read_dir(pin.path())?.next().is_none(),
@@ -671,7 +702,7 @@ pub mod windows_profile {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
         let mutator = options.open(pin.path())?;
         ensure!(
-            identity(&mutator)? == identity(&current)?,
+            identity(&mutator)? == identity(current)?,
             "confidential directory changed during ACL repair"
         );
         ensure!(
@@ -689,7 +720,7 @@ pub mod windows_profile {
             unsafe { InitializeAcl(acl, bytes, ACL_REVISION) } != 0,
             "cannot initialize private directory access list"
         );
-        for sid in trusted.iter().take(3) {
+        for sid in sids.trusted.iter().take(3) {
             let mut aligned = vec![0_usize; sid.len().div_ceil(std::mem::size_of::<usize>())];
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -726,7 +757,7 @@ pub mod windows_profile {
             status == 0,
             "cannot protect directory access list ({status})"
         );
-        trusted_acl(&mutator, Rule::ConfidentialDirectory, &trusted)?;
+        trusted_acl(&mutator, Rule::ConfidentialDirectory, sids)?;
         ensure!(
             fs::read_dir(pin.path())?.next().is_none(),
             "confidential directory gained entries during ACL repair"
@@ -739,7 +770,7 @@ pub mod windows_profile {
             file.metadata()?.len() == 0,
             "cannot protect a generated file after payload bytes were written"
         );
-        let trusted = trusted_sids()?;
+        let sids = cached_sids()?;
         let mut storage = vec![0_usize; 128];
         let acl = storage.as_mut_ptr().cast::<ACL>();
         let bytes = (storage.len() * std::mem::size_of::<usize>()) as u32;
@@ -747,7 +778,7 @@ pub mod windows_profile {
             unsafe { InitializeAcl(acl, bytes, ACL_REVISION) } != 0,
             "cannot initialize private generated-file access list"
         );
-        for sid in trusted.iter().take(3) {
+        for sid in sids.trusted.iter().take(3) {
             let mut aligned = vec![0_usize; sid.len().div_ceil(std::mem::size_of::<usize>())];
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -783,10 +814,11 @@ pub mod windows_profile {
             status == 0,
             "cannot protect generated-file access list ({status})"
         );
-        verify_private_file(file)
+        trusted_acl(file, Rule::PrivateFile, sids)
     }
 
     pub fn create_private_generated_file(path: &Path) -> Result<File> {
+        let sids = cached_sids()?;
         let mut options = OpenOptions::new();
         options
             .write(true)
@@ -796,7 +828,13 @@ pub mod windows_profile {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let created = options.open(path)?;
         let original = identity(&created)?;
-        if let Err(error) = protect_empty_file(&created) {
+        // When the parent directory already carries an inheritable owner-only
+        // protected DACL (true for every verified store directory), the new
+        // file already inherits a private ACL at creation time and needs no
+        // `SetSecurityInfo` metadata rewrite.
+        if trusted_acl(&created, Rule::PrivateFile, sids).is_err()
+            && let Err(error) = protect_empty_file(&created)
+        {
             drop(created);
             let _ = std::fs::remove_file(path);
             return Err(error);
@@ -814,7 +852,7 @@ pub mod windows_profile {
             identity(&file)? == original,
             "generated temporary file changed before writing"
         );
-        verify_private_file(&file)?;
+        trusted_acl(&file, Rule::PrivateFile, sids)?;
         Ok(file)
     }
 
@@ -848,6 +886,8 @@ pub mod windows_profile {
         #[test]
         fn owner_rights_ace_does_not_make_an_untrusted_owner_trusted() -> Result<()> {
             let trusted = trusted_sids()?;
+            let again = trusted_sids()?;
+            assert!(std::ptr::eq(trusted.as_ptr(), again.as_ptr()));
             let owner_rights = well_known_sid(WinCreatorOwnerRightsSid)?;
             let everyone = well_known_sid(WinWorldSid)?;
             let current_user = current_user_sid()?;
