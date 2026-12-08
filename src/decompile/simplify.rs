@@ -499,17 +499,38 @@ impl<'a> Cx<'a> {
         )
     }
 
-    /// Whether two values are one value, or equal constants of one width.
+    /// Whether two values are one value, equal constants of one width, or
+    /// identical slice/extension wrappers of equal underlying values (so
+    /// zero-idioms like `xor r8d, r8d` fold even when value numbering spills
+    /// across many sibling switch arms).
     pub fn same(&mut self, a: ValueId, b: ValueId) -> bool {
+        self.same_depth(a, b, 0)
+    }
+
+    fn same_depth(&mut self, a: ValueId, b: ValueId, depth: u8) -> bool {
         let (a, b) = (self.find(a), self.find(b));
         if a == b {
             return true;
         }
-        match (self.constant(a), self.constant(b)) {
-            (Some(left), Some(right)) => {
-                left == right
-                    && self.function.values[a as usize].bits
-                        == self.function.values[b as usize].bits
+        let va = &self.function.values[a as usize];
+        let vb = &self.function.values[b as usize];
+        if va.bits != vb.bits {
+            return false;
+        }
+        if let (Some(left), Some(right)) = (self.constant(a), self.constant(b)) {
+            return left == right;
+        }
+        if depth >= 4 {
+            return false;
+        }
+        match (&self.function.values[a as usize].op, &self.function.values[b as usize].op) {
+            (Op::Extract { lo: l1, v: v1 }, Op::Extract { lo: l2, v: v2 }) if l1 == l2 => {
+                let (v1, v2) = (*v1, *v2);
+                self.same_depth(v1, v2, depth + 1)
+            }
+            (Op::Ext { signed: s1, v: v1 }, Op::Ext { signed: s2, v: v2 }) if s1 == s2 => {
+                let (v1, v2) = (*v1, *v2);
+                self.same_depth(v1, v2, depth + 1)
             }
             _ => false,
         }

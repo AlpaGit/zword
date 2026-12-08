@@ -471,6 +471,25 @@ fn summary_lists_used_parameter_places_of_each_convention() {
         "{text}"
     );
 
+    // Microsoft x64: an incoming stack parameter loaded in the entry block
+    // before a later spill back to that same slot is still a stack parameter.
+    let ir = program(vec![
+        write("rax", add(read("rcx"), load(based("rsp", 0x38)))),
+        store(based("rsp", 0x38), read("rax")),
+        ret(),
+    ]);
+    let output = run(&ir, Some(side("pe", "x86_64")));
+    let summary = &output.emitted.as_ref().unwrap().summary;
+    let names: Vec<&str> = summary
+        .params
+        .iter()
+        .map(|param| param.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["rcx", "rdx", "r8", "r9", "stack_28", "stack_30", "stack_38"]
+    );
+
     // System V: the seventh parameter is at entry RSP + 8.
     let ir = program(vec![
         write("rax", add(read("rsi"), load(based("rsp", 8)))),

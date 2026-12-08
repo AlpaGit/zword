@@ -282,14 +282,17 @@ pub(super) fn summarize_with_go_floats(
             }
         }
         // Stack parameters: slots above the incoming base that the body
-        // loads and never stores. They follow a full set of register
-        // parameters, which the heuristic adds at low confidence.
+        // loads without storing, OR loads in the entry block before any store
+        // to that slot (handles compilers that later spill back into their
+        // own incoming stack-parameter slot). They follow a full set of
+        // register parameters, which the heuristic adds at low confidence.
         if let (Some(base), Some(sp)) = (
             incoming_stack_base(convention),
             stack_pointer(convention).and_then(|root| register(function, root)),
         ) {
-            let mut loaded = vec![false; MAX_STACK_PARAMETERS];
-            let mut stored = vec![false; MAX_STACK_PARAMETERS];
+            let mut loaded = [false; MAX_STACK_PARAMETERS];
+            let mut stored = [false; MAX_STACK_PARAMETERS];
+            let mut loaded_before_store = [false; MAX_STACK_PARAMETERS];
             let word = super::calls::stack_argument_slot_bytes(convention);
             let slot = |address: ValueId| {
                 let relative = entry_stack_offset(function, address, sp)?.checked_sub(base)?;
@@ -298,6 +301,29 @@ pub(super) fn summarize_with_go_floats(
                     && (relative / word) < MAX_STACK_PARAMETERS as i64)
                     .then_some((relative / word) as usize)
             };
+            if let Some(entry_block) = function.blocks.first() {
+                let mut stored_in_entry = [false; MAX_STACK_PARAMETERS];
+                for &id in &entry_block.body {
+                    match &function.value(id).op {
+                        Op::Load { addr, .. } if used[id as usize] => {
+                            if let Some(index) = slot(*addr)
+                                && !stored_in_entry[index]
+                            {
+                                loaded_before_store[index] = true;
+                            }
+                        }
+                        Op::Store { addr, .. } => {
+                            if let Some(index) = slot(*addr) {
+                                stored_in_entry[index] = true;
+                            } else if entry_stack_offset(function, *addr, sp).is_none() {
+                                break;
+                            }
+                        }
+                        Op::Call { .. } | Op::OpaqueEffect { memory: true, .. } => break,
+                        _ => {}
+                    }
+                }
+            }
             for value in &function.values {
                 match &value.op {
                     Op::Load { addr, .. } => {
@@ -314,7 +340,7 @@ pub(super) fn summarize_with_go_floats(
                 }
             }
             let stack = (0..MAX_STACK_PARAMETERS)
-                .rposition(|index| loaded[index] && !stored[index])
+                .rposition(|index| loaded[index] && (!stored[index] || loaded_before_store[index]))
                 .map_or(0, |last| last + 1);
             if stack > 0 {
                 for (index, root) in registers.iter().enumerate().skip(count) {
