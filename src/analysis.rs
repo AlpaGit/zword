@@ -3783,7 +3783,16 @@ fn noreturn_target(
     if depth == 0 {
         return None;
     }
-    proves_no_return(image, target, isa, depth - 1).map(|proof| {
+    let resolved = stub_slot(image, target, isa)
+        .and_then(|slot| image.local_plt_slot_target(slot))
+        .filter(|&local| local != target)
+        .unwrap_or(target);
+    if resolved != target
+        && let Some(name) = image.noreturn_names().entries.get(&resolved)
+    {
+        return Some((format!("{name} does not return"), false));
+    }
+    proves_no_return(image, resolved, isa, depth - 1).map(|proof| {
         let reason = if !proof.call_free && proof.grounded {
             format!(
                 "every path of the {} instructions reachable from it ends in a call that does not return",

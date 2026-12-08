@@ -264,6 +264,9 @@ pub(crate) struct ImportSlot {
     /// the file offset of the install name. Every slot bound to one dylib
     /// shares the one copy of its name.
     pub library: Option<(Arc<str>, u64)>,
+    /// For an ELF dynamic slot bound to a locally defined executable function
+    /// (`st_shndx != 0`, `STT_FUNC`), the local function's virtual address.
+    pub local_target: Option<u64>,
 }
 
 /// Addresses whose well-known name says control does not come back.
@@ -1465,6 +1468,15 @@ impl Image {
         self.noreturn_names().slots.get(&slot).cloned()
     }
 
+    /// The local executable function address bound to an ELF GOT/PLT slot,
+    /// when the slot's dynamic symbol is locally defined (`-rdynamic` or
+    /// shared-library self-call).
+    pub(crate) fn local_plt_slot_target(&self, slot: u64) -> Option<u64> {
+        self.import_slots()
+            .get(&slot)
+            .and_then(|import| import.local_target)
+    }
+
     /// Limit import-specific stack-failure proofs on a fresh local preview.
     pub(crate) fn require_preview_stack_failure_proof(&mut self) {
         self.function_evidence.strict_preview_stack_failure =
@@ -1979,7 +1991,7 @@ impl Image {
             crate::riscv::RV64_ARCHITECTURE => &[2, 5],
             _ => return Ok(slots),
         };
-        type Named = Option<(String, u64, u64)>;
+        type Named = Option<(String, u64, u64, Option<u64>)>;
         let mut names: BTreeMap<u64, Named> = BTreeMap::new();
         let mut remaining = MAX_RELOCATIONS;
         // DT_JMPREL with DT_PLTRELSZ (when DT_PLTREL says RELA), then DT_RELA.
@@ -2010,9 +2022,18 @@ impl Image {
                     let named = names.entry(symbol).or_insert_with(|| {
                         let row = symbols.checked_add(symbol.checked_mul(SYMBOL_BYTES)?)?;
                         let symbol_file_offset = self.elf_file_offset(row, SYMBOL_BYTES)?;
-                        let offset = u64::from(
-                            u32_at(&self.read_elf_metadata(row, 4).ok()?, 0, endian).ok()?,
-                        );
+                        let sym = self.read_elf_metadata(row, SYMBOL_BYTES).ok()?;
+                        if sym.len() < SYMBOL_BYTES as usize {
+                            return None;
+                        }
+                        let offset = u64::from(u32_at(&sym, 0, endian).ok()?);
+                        let st_info = sym[4];
+                        let st_shndx = u16::from_le_bytes([sym[6], sym[7]]);
+                        let st_value = u64_at(&sym, 8, endian).ok()?;
+                        let local_target = (st_shndx != 0
+                            && (st_info & 0xf) == 2
+                            && self.is_executable_address(st_value))
+                        .then_some(st_value);
                         let length = strings_size.checked_sub(offset)?.min(MAX_NAME_BYTES);
                         let name_address = strings.checked_add(offset)?;
                         let bytes = self.read_elf_metadata(name_address, length).ok()?;
@@ -2022,9 +2043,16 @@ impl Image {
                             return None;
                         }
                         let name_file_offset = self.elf_file_offset(name_address, end as u64)?;
-                        Some((name.to_owned(), name_file_offset, symbol_file_offset))
+                        Some((
+                            name.to_owned(),
+                            name_file_offset,
+                            symbol_file_offset,
+                            local_target,
+                        ))
                     });
-                    let Some((name, name_file_offset, symbol_file_offset)) = named.clone() else {
+                    let Some((name, name_file_offset, symbol_file_offset, local_target)) =
+                        named.clone()
+                    else {
                         continue;
                     };
                     let relocation = start + index as u64 * RELA_BYTES;
@@ -2040,6 +2068,7 @@ impl Image {
                         binding_file_offset,
                         symbol_file_offset: Some(symbol_file_offset),
                         library: None,
+                        local_target,
                     });
                 }
                 row += batch;
@@ -2062,6 +2091,7 @@ impl Image {
                 binding_file_offset: region.offset + row,
                 symbol_file_offset: None,
                 library: None,
+                local_target: None,
             });
         }
         Ok(slots)
@@ -7445,6 +7475,7 @@ fn macho_import_slots(
                 binding_file_offset: base + table_offset + at as u64,
                 symbol_file_offset: Some(base + symbol_offset + u64::from(symbol) * row_bytes),
                 library,
+                local_target: None,
             });
         }
     }

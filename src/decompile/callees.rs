@@ -992,6 +992,8 @@ impl CalleeNames {
             format: image.info.format.clone(),
             candidates: Vec::new(),
             slots: Vec::new(),
+            export_plt_slots: Vec::new(),
+            direct_local_plt_targets: Vec::new(),
             objc_arc_registers: HashMap::new(),
             darwin_stack_checks: BTreeSet::new(),
             ordinal_exports: Vec::new(),
@@ -2342,6 +2344,12 @@ struct Builder {
     /// (address, source, raw name, library) of every function name found.
     candidates: Vec<(u64, NameSource, String, Option<String>)>,
     slots: Vec<(u64, String, Option<String>)>,
+    /// Relocation slots bound to locally defined exported ELF functions
+    /// (`-rdynamic` or shared-library self-calls): `(slot, raw name, local target)`.
+    export_plt_slots: Vec<(u64, String, u64)>,
+    /// Exact ELF PLT stub to local function mappings discovered from
+    /// `export_plt_slots` during PLT scanning.
+    direct_local_plt_targets: Vec<(u64, u64)>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
     /// PE exports with an ordinal and no name, until the image's own name
@@ -3232,6 +3240,16 @@ impl Builder {
                     } else {
                         address
                     };
+                    if !macho
+                        && row.role == SymbolRole::Export
+                        && !row.slots.is_empty()
+                        && image.is_executable_address(address)
+                    {
+                        for slot in &row.slots {
+                            self.export_plt_slots
+                                .push((slot.address, row.name.clone(), address));
+                        }
+                    }
                     self.candidates.push((address, source, row.name, None));
                 }
             }
@@ -3424,7 +3442,12 @@ impl Builder {
             .iter()
             .map(|(slot, name, _)| (*slot, name.clone()))
             .collect();
-        if named.is_empty() {
+        let local_named: crate::fast_hash::FastHashMap<u64, (String, u64)> = self
+            .export_plt_slots
+            .iter()
+            .map(|(slot, name, target)| (*slot, (name.clone(), *target)))
+            .collect();
+        if named.is_empty() && local_named.is_empty() {
             return;
         }
         let Ok(crate::nav_format::Opened::Image(mut source, _)) =
@@ -3477,6 +3500,12 @@ impl Builder {
             if let Some(name) = named.get(&slot) {
                 self.candidates
                     .push((entry, NameSource::ImportStub, name.clone(), None));
+            } else if let Some((name, target)) = local_named.get(&slot) {
+                self.candidates
+                    .push((entry, NameSource::ImportStub, name.clone(), None));
+                if *target != entry {
+                    self.direct_local_plt_targets.push((entry, *target));
+                }
             }
         }
     }
@@ -3526,13 +3555,20 @@ impl Builder {
             .into_iter()
             .map(|(address, source, raw, library)| (address, entry(raw, library, source)))
             .collect();
-        let local_plt_targets = if image.info.format == "elf" {
+        let mut local_plt_targets = if image.info.format == "elf" {
             collect_elf_local_plt_targets(&functions, |address| {
                 image.is_executable_address(address)
             })
         } else {
             crate::fast_hash::FastHashMap::default()
         };
+        if image.info.format == "elf" {
+            for (stub, target) in self.direct_local_plt_targets {
+                if stub != target && image.is_executable_address(target) {
+                    local_plt_targets.entry(stub).or_insert(target);
+                }
+            }
+        }
         let slots = self
             .slots
             .into_iter()
