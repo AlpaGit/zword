@@ -13,7 +13,7 @@
 //! the compact pseudocode encoding (text, line structure, origins, values,
 //! source spans, instruction bytes, extras). The bytes of one column, over
 //! every entry of the container, are one stream. Each stream is cut into
-//! segments of at most 64 KiB (16 KiB for manifests). A writer can deflate
+//! segments of at most 256 KiB (64 KiB for manifests). A writer can deflate
 //! each segment independently, so similar bytes of different functions
 //! compress together, and a reader inflates only the segments a request touches. An
 //! entry's payload is the concatenation of its parts, each a run of bytes in
@@ -85,9 +85,9 @@ use crate::io_stats::{self, Op};
 
 /// The most raw bytes in one independently deflated segment of a payload
 /// column. Each container records the bound it was written with.
-const SEGMENT_BYTES: usize = 64 * 1024;
+const SEGMENT_BYTES: usize = 256 * 1024;
 /// Manifests are read on every lookup, so their segments are smaller.
-const MANIFEST_SEGMENT_BYTES: usize = 16 * 1024;
+const MANIFEST_SEGMENT_BYTES: usize = 64 * 1024;
 const MAX_SEGMENT_BYTES: u32 = 1024 * 1024;
 /// The format this build writes: index rows carry a SHA-256 per segment.
 const MAGIC: [u8; 8] = *b"ZWDBAT03";
@@ -119,8 +119,8 @@ const MAX_CACHED_INDEXES: usize = 64;
 /// an index of up to [`MAX_INDEX_BYTES`], so the cache is bounded by size as
 /// well as by count. An index larger than this is not cached.
 const MAX_CACHED_INDEX_BYTES: u64 = 8 * 1024 * 1024;
-/// Inflated segments kept for repeated paged reads: about 2 MiB.
-const MAX_CACHED_SEGMENTS: usize = 32;
+/// Inflated segments kept for repeated paged reads: at most about 4 MiB.
+const MAX_CACHED_SEGMENTS: usize = 16;
 /// A read inflates a segment up to the end of the bytes it needs, rounded
 /// up to a multiple of this.
 const PARTIAL_STEP: usize = 8 * 1024;
@@ -511,7 +511,8 @@ impl EntryEncoder {
         artifact_id: [u8; 32],
         header: &[u8],
     ) -> Staged {
-        let mut manifest = hex(&artifact_id).into_bytes();
+        let mut manifest = Vec::with_capacity(DERIVED_ID_BYTES + header.len());
+        push_hex(&mut manifest, &artifact_id);
         manifest.extend_from_slice(header);
         Staged {
             address,
@@ -587,6 +588,15 @@ impl Staged {
     #[cfg(test)]
     pub(crate) fn kind(&self) -> Kind {
         self.kind
+    }
+}
+
+fn push_hex(out: &mut Vec<u8>, digest: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(digest.len() * 2);
+    for &byte in digest {
+        out.push(DIGITS[usize::from(byte >> 4)]);
+        out.push(DIGITS[usize::from(byte & 15)]);
     }
 }
 
@@ -956,7 +966,7 @@ impl BatchWriter {
                 }
             }
             self.temporary = Some(path);
-            self.file = Some(BufWriter::with_capacity(64 * 1024, file));
+            self.file = Some(BufWriter::with_capacity(128 * 1024, file));
         }
         ensure!(
             self.segments.len() < MAX_SEGMENTS,
@@ -1399,7 +1409,9 @@ fn encode_index(
     entries: &[WrittenEntry],
     index_offset: u64,
 ) -> Result<Vec<u8>> {
-    let mut index = Vec::new();
+    let mut index = Vec::with_capacity(
+        8 + segments.len() * ROW_BYTES + entries.len() * 24 + FOOTER_BYTES,
+    );
     index.extend_from_slice(&u32::try_from(entries.len())?.to_le_bytes());
     index.extend_from_slice(&u32::try_from(segments.len())?.to_le_bytes());
     for (column, section, raw) in segments {
@@ -3145,7 +3157,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(footer[24..28].try_into().unwrap()), 6);
         assert_eq!(
             u32::from_le_bytes(footer[28..32].try_into().unwrap()),
-            65536
+            SEGMENT_BYTES as u32
         );
         assert_eq!(
             path.file_name().unwrap().to_str().unwrap(),
@@ -3155,9 +3167,10 @@ mod tests {
             )
         );
         // Noise is kept as it is and text deflates: the file cannot be
-        // smaller than its 131072 + 65537 + 3000 noise bytes, and the
-        // 328697 text bytes must take far less than their own size.
-        assert!(bytes.len() > 199_609 && bytes.len() < 199_609 + 40_000);
+        // smaller than its incompressible noise payloads, and the compressible
+        // text bytes must take far less than their own size.
+        let noise_bytes = 3000 + 2 * SEGMENT_BYTES + SEGMENT_BYTES + 1;
+        assert!(bytes.len() > noise_bytes && bytes.len() < noise_bytes + 40_000);
         // No staging file remains after publication.
         let names: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -3233,30 +3246,38 @@ mod tests {
     fn each_column_is_one_stream_cut_into_fixed_segments_across_entries() {
         // Derived from the rule in the module documentation: each column is
         // one stream over every entry, in the order the entries were
-        // appended, and is cut into segments of 64 KiB (16 KiB for
-        // manifests). A segment is written as soon as it is full; the rest
-        // of every column is written at commit, in column order.
+        // appended, and is cut into segments of SEGMENT_BYTES
+        // (MANIFEST_SEGMENT_BYTES for manifests). A segment is written as soon
+        // as it is full; the rest of every column is written at commit, in
+        // column order.
         let scratch = Scratch::new("columns");
         let mut writer = BatchWriter::new(&scratch.0, BINARY).unwrap();
-        // Entry 0: 100 and 5000 general bytes, 70 KiB of text, 10 general.
+        let manifest_chunk = MANIFEST_SEGMENT_BYTES + 3_616;
+        let text_chunk = SEGMENT_BYTES + 6_144;
+        let general_second = SEGMENT_BYTES - 4_536;
+        // Entry 0: 100 and 5000 general bytes, text_chunk of text, 10 general.
         let mut encoder = EntryEncoder::new();
         encoder.write_all(&text(100)).unwrap();
         encoder.write_all(&text(5000)).unwrap();
-        encoder.write_column(COLUMN_TEXT, &text(70 * 1024)).unwrap();
+        encoder.write_column(COLUMN_TEXT, &text(text_chunk)).unwrap();
         encoder.write_all(&text(10)).unwrap();
         writer
             .append(
                 encoder
-                    .finish(0x20, Kind::Semantic, noise(1, 20_000))
+                    .finish(0x20, Kind::Semantic, noise(1, manifest_chunk))
                     .unwrap(),
             )
             .unwrap();
-        // Entry 1: 61 000 general bytes and 3000 bytes of text.
+        // Entry 1: general_second general bytes and 3000 bytes of text.
         let mut encoder = EntryEncoder::new();
-        encoder.write_all(&text(61_000)).unwrap();
+        encoder.write_all(&text(general_second)).unwrap();
         encoder.write_column(COLUMN_TEXT, &text(3000)).unwrap();
         writer
-            .append(encoder.finish(0x10, Kind::Graph, noise(2, 20_000)).unwrap())
+            .append(
+                encoder
+                    .finish(0x10, Kind::Graph, noise(2, manifest_chunk))
+                    .unwrap(),
+            )
             .unwrap();
         // Entry 2: derived, nothing but its 64-digit ID and a 4-byte recipe.
         writer
@@ -3264,20 +3285,14 @@ mod tests {
             .unwrap();
         let path = writer.commit().unwrap().unwrap().to_owned();
         let (segments, parts) = layout(&path);
-        // Entry 0 brings manifests to 20 000 and text to 71 680 bytes: one
-        // full manifest and one full text segment are written at once, in
-        // column order. Entry 1 brings manifests to 3 616 + 20 000 and
-        // general bytes to 66 110: a full manifest and a full general
-        // segment follow. At commit: 7 232 + 68 manifest bytes, 66 110 -
-        // 65 536 general bytes, and 71 680 + 3000 - 65 536 text bytes.
         let raw: Vec<(u8, u32)> = segments.iter().map(|&(c, r, _)| (c, r)).collect();
         assert_eq!(
             raw,
             [
-                (COLUMN_MANIFEST, 16_384),
-                (COLUMN_TEXT, 65_536),
-                (COLUMN_MANIFEST, 16_384),
-                (COLUMN_GENERAL, 65_536),
+                (COLUMN_MANIFEST, MANIFEST_SEGMENT_BYTES as u32),
+                (COLUMN_TEXT, SEGMENT_BYTES as u32),
+                (COLUMN_MANIFEST, MANIFEST_SEGMENT_BYTES as u32),
+                (COLUMN_GENERAL, SEGMENT_BYTES as u32),
                 (COLUMN_MANIFEST, 7_300),
                 (COLUMN_GENERAL, 574),
                 (COLUMN_TEXT, 9_144),
@@ -3292,10 +3307,13 @@ mod tests {
             [
                 vec![
                     (COLUMN_GENERAL, 0, 5100),
-                    (COLUMN_TEXT, 0, 71_680),
+                    (COLUMN_TEXT, 0, text_chunk as u64),
                     (COLUMN_GENERAL, 5100, 10)
                 ],
-                vec![(COLUMN_GENERAL, 5110, 61_000), (COLUMN_TEXT, 71_680, 3000)],
+                vec![
+                    (COLUMN_GENERAL, 5110, general_second as u64),
+                    (COLUMN_TEXT, text_chunk as u64, 3000)
+                ],
                 vec![],
             ]
         );
@@ -3311,15 +3329,15 @@ mod tests {
         assert_eq!(recipe, b"four");
         assert_eq!(payload.read(&mut [0; 4]).unwrap(), 0);
         // A payload read across both columns of entry 0.
-        let id = sha256_hex(&noise(1, 20_000));
+        let id = sha256_hex(&noise(1, manifest_chunk));
         let found = find(&directory, 0x20, Kind::Semantic, Some(&id)).unwrap();
         let (manifest, mut reader) = found[0].open(1 << 20, false).unwrap();
-        assert_eq!(manifest, noise(1, 20_000));
+        assert_eq!(manifest, noise(1, manifest_chunk));
         let mut whole = Vec::new();
         reader.read_to_end(&mut whole).unwrap();
         let mut expected = text(100);
         expected.extend(text(5000));
-        expected.extend(text(70 * 1024));
+        expected.extend(text(text_chunk));
         expected.extend(text(10));
         assert_eq!(whole, expected);
     }

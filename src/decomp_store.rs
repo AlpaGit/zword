@@ -856,7 +856,7 @@ fn stage_parts<S: Serialize + ?Sized>(
     })?;
     let (temporary, file) = temporary_file(&directory)?;
     let mut pack = BufWriter::with_capacity(MAX_SEMANTIC_PAGE_BYTES, file);
-    let encoded = encode_decompilation(&mut pack, binary_id, graph_artifact_id, parts)?;
+    let encoded = encode_decompilation(&mut pack, binary_id, graph_artifact_id, parts, true)?;
     // This process rendered the artifact, so its ID authenticates the pack.
     crate::store::trust::attest(&encoded.artifact_id);
     semantic_pack::append_manifest(&mut pack, encoded.payload_bytes, &encoded.manifest_bytes)?;
@@ -922,7 +922,7 @@ fn stage_parts_batch<S: Serialize + ?Sized>(
         .then(|| function_dir(root, binary_id, entry))
         .transpose()?;
     let mut encoder = batch_pack::EntryEncoder::new();
-    let encoded = encode_decompilation(&mut encoder, binary_id, graph_artifact_id, parts)?;
+    let encoded = encode_decompilation(&mut encoder, binary_id, graph_artifact_id, parts, false)?;
     crate::store::trust::attest(&encoded.artifact_id);
     let summary = encoded.manifest.summary(&encoded.artifact_id);
     // An artifact file with this ID is read before any container. Publish
@@ -934,7 +934,21 @@ fn stage_parts_batch<S: Serialize + ?Sized>(
         verify_blobs(&mut storage, &existing)?;
         return Ok((summary, None));
     }
-    let staged = encoder.finish(entry, batch_pack::Kind::Semantic, encoded.manifest_bytes)?;
+    let staged = if let Some(recipe) = compact_manifest::encode(&encoded.manifest) {
+        encoder.finish_derived(
+            entry,
+            batch_pack::Kind::Semantic,
+            encoded.manifest_digest,
+            &recipe,
+        )
+    } else {
+        let mut manifest_bytes = Vec::new();
+        serde_json::to_writer(
+            LimitedWriter::new(&mut manifest_bytes, MAX_MANIFEST_BYTES as u64),
+            &encoded.manifest,
+        )?;
+        encoder.finish(entry, batch_pack::Kind::Semantic, manifest_bytes)?
+    };
     Ok((summary, Some(staged)))
 }
 
@@ -1001,6 +1015,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
     binary_id: &str,
     graph_artifact_id: &str,
     parts: &SemanticParts<'_, S>,
+    keep_manifest_bytes: bool,
 ) -> Result<EncodedDecompilation> {
     let SemanticParts {
         semantic_profile,
@@ -1174,12 +1189,17 @@ fn encode_decompilation<S: Serialize + ?Sized>(
         callees: callees_blob,
         library_types: decomp.library_types.clone(),
     };
-    let mut manifest_bytes = Vec::new();
-    serde_json::to_writer(
-        LimitedWriter::new(&mut manifest_bytes, MAX_MANIFEST_BYTES as u64),
-        &manifest,
-    )?;
-    let manifest_digest = sha256_bytes(&manifest_bytes);
+    let (manifest_bytes, manifest_digest) = if keep_manifest_bytes {
+        let mut manifest_bytes = Vec::new();
+        serde_json::to_writer(
+            LimitedWriter::new(&mut manifest_bytes, MAX_MANIFEST_BYTES as u64),
+            &manifest,
+        )?;
+        let manifest_digest = sha256_bytes(&manifest_bytes);
+        (manifest_bytes, manifest_digest)
+    } else {
+        (Vec::new(), hash_manifest(&manifest)?)
+    };
     let artifact_id = encode_sha256_hex(&manifest_digest);
     let payload_bytes = manifest.blobs().map(|blob| blob.bytes).sum();
     Ok(EncodedDecompilation {
@@ -1397,10 +1417,19 @@ fn open_batch_manifest(
     paged: bool,
 ) -> Result<(BlobStorage, Arc<Manifest>, String)> {
     let payload_bytes = located.payload_bytes();
-    ensure!(
-        !located.is_derived(),
-        "a decompilation pack is never derived"
-    );
+    if located.is_derived() {
+        let artifact_id = located.artifact_id()?;
+        let (recipe, payload) = located.open(MAX_MANIFEST_BYTES as u64, paged)?;
+        let manifest =
+            PACK_MANIFESTS.get_or_decode(&artifact_id, payload_bytes, recipe, |recipe| {
+                let mut manifest =
+                    compact_manifest::decode(recipe, binary_id, address, &artifact_id)?;
+                manifest.index_pack(payload_bytes)?;
+                Ok(manifest)
+            })?;
+        validate_manifest_identity(&manifest, binary_id, address)?;
+        return Ok((BlobStorage::Batch(Box::new(payload)), manifest, artifact_id));
+    }
     let (bytes, payload) = located.open(MAX_MANIFEST_BYTES as u64, paged)?;
     let artifact_id = sha256_hex(&bytes);
     let manifest = PACK_MANIFESTS.get_or_decode(&artifact_id, payload_bytes, bytes, |bytes| {
@@ -2860,30 +2889,125 @@ fn write_json_blob<T: Serialize>(pack: &mut impl Write, value: &T) -> Result<Sem
     encode_json_blob(pack, value, MAX_BLOB_BYTES, true)
 }
 
+thread_local! {
+    // Reused per-worker buffer for streaming SHA-256 serialization of derived
+    // documents and semantic manifests without per-function heap allocations.
+    static DIGEST_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_digest_scratch() -> Vec<u8> {
+    let mut buf = DIGEST_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    buf.clear();
+    if buf.capacity() < DIGEST_BUFFER_BYTES {
+        buf.reserve(DIGEST_BUFFER_BYTES);
+    }
+    buf
+}
+
+fn return_digest_scratch(mut buf: Vec<u8>) {
+    buf.clear();
+    if buf.capacity() <= DIGEST_BUFFER_BYTES * 4 {
+        DIGEST_SCRATCH.with(|slot| *slot.borrow_mut() = buf);
+    }
+}
+
+/// Buffered streaming writer into a `Sha256` with a strict byte bound and
+/// thread-local scratch buffer reuse.
+struct ScratchSha256Writer {
+    hash: Sha256,
+    buf: Vec<u8>,
+    bytes: u64,
+    limit: u64,
+}
+
+impl ScratchSha256Writer {
+    fn new(limit: u64) -> Self {
+        Self {
+            hash: Sha256::new(),
+            buf: take_digest_scratch(),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    fn flush_buf(&mut self) {
+        if !self.buf.is_empty() {
+            self.hash.update(&self.buf);
+            self.buf.clear();
+        }
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        self.flush_buf();
+        let digest = std::mem::take(&mut self.hash).finalize().into();
+        let buf = std::mem::take(&mut self.buf);
+        return_digest_scratch(buf);
+        digest
+    }
+}
+
+impl Drop for ScratchSha256Writer {
+    fn drop(&mut self) {
+        if self.buf.capacity() > 0 {
+            let buf = std::mem::take(&mut self.buf);
+            return_digest_scratch(buf);
+        }
+    }
+}
+
+impl Write for ScratchSha256Writer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let next = self.bytes.saturating_add(bytes.len() as u64);
+        if next > self.limit {
+            return Err(io::Error::other("serialized artifact exceeds storage limit"));
+        }
+        self.bytes = next;
+        if bytes.len() >= DIGEST_BUFFER_BYTES {
+            self.flush_buf();
+            self.hash.update(bytes);
+        } else {
+            if self.buf.len() + bytes.len() > DIGEST_BUFFER_BYTES {
+                self.flush_buf();
+            }
+            self.buf.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buf();
+        Ok(())
+    }
+}
+
+fn hash_manifest(manifest: &Manifest) -> Result<[u8; 32]> {
+    let mut writer = ScratchSha256Writer::new(MAX_MANIFEST_BYTES as u64);
+    serde_json::to_writer(&mut writer, manifest)?;
+    Ok(writer.finish())
+}
+
 /// Hash derived documents in slot order while keeping each length bounded.
 struct DerivedDocuments {
-    writer: BufWriter<LimitedWriter<DigestingDocument>>,
+    writer: ScratchSha256Writer,
 }
 
 impl DerivedDocuments {
     fn new() -> Self {
         Self {
-            writer: BufWriter::with_capacity(
-                DIGEST_BUFFER_BYTES,
-                LimitedWriter::new(DigestingDocument(Sha256::new()), MAX_BLOB_BYTES),
-            ),
+            writer: ScratchSha256Writer::new(MAX_BLOB_BYTES),
         }
     }
 
     fn add_callees(&mut self, encoded: &[u8]) {
-        self.writer.get_mut().inner.0.update(encoded);
+        self.writer.flush_buf();
+        self.writer.hash.update(encoded);
     }
 
     fn write<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<SemanticBlob> {
         serde_json::to_writer(&mut self.writer, value)?;
         // Count and hash all buffered bytes before resetting the next document's limit.
-        self.writer.flush()?;
-        let bytes = std::mem::take(&mut self.writer.get_mut().bytes);
+        self.writer.flush_buf();
+        let bytes = std::mem::take(&mut self.writer.bytes);
         ensure!(bytes > 0, "a derived document is empty");
         Ok(SemanticBlob {
             sha256: String::new(),
@@ -2895,23 +3019,609 @@ impl DerivedDocuments {
     }
 
     fn finish(self) -> String {
-        let (limited, buffer) = self.writer.into_parts();
-        debug_assert!(buffer.is_ok_and(|bytes| bytes.is_empty()));
-        let DigestingDocument(hash) = limited.inner;
-        encode_sha256_hex(&hash.finalize())
+        encode_sha256_hex(&self.writer.finish())
     }
 }
 
-struct DigestingDocument(Sha256);
+/// Compact binary encoding of a native semantic [`Manifest`] stored inside a
+/// derived `batch_pack` entry (`FLAG_DERIVED`).
+///
+/// Rebuilding the [`Manifest`] and verifying the SHA-256 of its canonical JSON
+/// against the entry's pinned `artifact_id` preserves byte-for-byte artifact
+/// identity while replacing ~3 KiB of JSON per function with ~150 bytes of
+/// binary data. `graph_artifact_id` stays in 64-byte lowercase hex so deflate
+/// backreferences the adjacent `Kind::Graph` derived entry in `COLUMN_MANIFEST`.
+mod compact_manifest {
+    use anyhow::{Context, Result, bail, ensure};
 
-impl Write for DigestingDocument {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
+    use super::{
+        LineChunk, MAX_DECOMPILATION_PAGE_LINES, MAX_LINES, MAX_MANIFEST_BYTES, Manifest,
+        SemanticBlob, encode_sha256_hex, hash_manifest, native_dependencies,
+    };
+    use crate::analysis::{AnalysisStatus, BoundaryConfidence};
+    use crate::decompile::confidence::Confidence;
+    use crate::decompile::{ConfidenceSummary, Coverage, DecompilationStatus};
+    use crate::ssa::SsaStatus;
+
+    const VERSION: u8 = 1;
+    const EMPTY_JSON_ARRAY_SHA256: &str =
+        "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+
+    const FLAG_HAS_HIR: u16 = 1 << 0;
+    const FLAG_HAS_CONFIDENCE: u16 = 1 << 1;
+    const FLAG_HAS_DOCUMENTS_SHA256: u16 = 1 << 2;
+    const FLAG_HAS_LINE_ENCODING: u16 = 1 << 3;
+    const FLAG_HAS_GO_RECOVERY: u16 = 1 << 4;
+    const FLAG_HAS_MACHO_CLEANUP: u16 = 1 << 5;
+    const FLAG_HAS_CALLEES: u16 = 1 << 6;
+    const FLAG_HAS_LIBRARY_TYPES: u16 = 1 << 7;
+    const FLAG_EMPTY_DIAGNOSTICS: u16 = 1 << 8;
+    const FLAG_IR_DERIVED: u16 = 1 << 9;
+    const FLAG_SSA_DERIVED: u16 = 1 << 10;
+    const FLAG_HIR_DERIVED: u16 = 1 << 11;
+    const FLAG_CANONICAL_CHUNKS: u16 = 1 << 12;
+    const FLAG_OUTPUT_LIMITED: u16 = 1 << 13;
+    const ALL_FLAGS: u16 = (1 << 14) - 1;
+
+    fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    fn parse_hex32(text: &str) -> Option<[u8; 32]> {
+        let bytes = text.as_bytes();
+        if bytes.len() != 64 {
+            return None;
+        }
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        let mut out = [0_u8; 32];
+        for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            *slot = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+        }
+        Some(out)
+    }
+
+    fn encode_blob(out: &mut Vec<u8>, blob: &SemanticBlob, allow_empty_hash: bool) -> Option<()> {
+        if !blob.page_hashes.is_empty() {
+            return None;
+        }
+        if blob.derived {
+            if !blob.sha256.is_empty() {
+                return None;
+            }
+            push_varint(out, blob.bytes);
+            return Some(());
+        }
+        if blob.sha256.is_empty() {
+            if !allow_empty_hash {
+                return None;
+            }
+            push_varint(out, blob.bytes);
+            return Some(());
+        }
+        out.extend_from_slice(&parse_hex32(&blob.sha256)?);
+        push_varint(out, blob.bytes);
+        Some(())
+    }
+
+    fn canonical_chunks(line_count: usize, chunks: &[LineChunk]) -> bool {
+        if line_count == 0 {
+            return chunks.is_empty();
+        }
+        let expected_chunks = line_count.div_ceil(MAX_DECOMPILATION_PAGE_LINES);
+        if chunks.len() != expected_chunks {
+            return false;
+        }
+        for (index, chunk) in chunks.iter().enumerate() {
+            let offset = index * MAX_DECOMPILATION_PAGE_LINES;
+            let expected_len = (line_count - offset).min(MAX_DECOMPILATION_PAGE_LINES);
+            if chunk.offset != offset || chunk.line_count != expected_len {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn encode(manifest: &Manifest) -> Option<Vec<u8>> {
+        if manifest.origins.is_some()
+            || manifest.types.is_some()
+            || manifest.names.is_some()
+            || manifest.summary.is_some()
+            || manifest.analyzer_version.len() > 128
+            || manifest.graph_artifact_id.len() != 64
+            || !manifest
+                .graph_artifact_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || manifest.dependencies != native_dependencies(manifest.semantic_profile)
+        {
+            return None;
+        }
+        if manifest.diagnostics.derived || !manifest.diagnostics.page_hashes.is_empty() {
+            return None;
+        }
+        let empty_diagnostics = manifest.diagnostics.bytes == 2
+            && manifest.diagnostics.sha256 == EMPTY_JSON_ARRAY_SHA256;
+        let canonical = canonical_chunks(manifest.line_count, &manifest.chunks);
+
+        let mut flags = 0_u16;
+        if manifest.hir.is_some() {
+            flags |= FLAG_HAS_HIR;
+        }
+        if manifest.confidence.is_some() {
+            flags |= FLAG_HAS_CONFIDENCE;
+        }
+        if manifest.documents_sha256.is_some() {
+            flags |= FLAG_HAS_DOCUMENTS_SHA256;
+        }
+        if manifest.line_encoding.is_some() {
+            flags |= FLAG_HAS_LINE_ENCODING;
+        }
+        if manifest.go_recovery.is_some() {
+            flags |= FLAG_HAS_GO_RECOVERY;
+        }
+        if manifest.macho_cleanup.is_some() {
+            flags |= FLAG_HAS_MACHO_CLEANUP;
+        }
+        if manifest.callees.is_some() {
+            flags |= FLAG_HAS_CALLEES;
+        }
+        if manifest.library_types.is_some() {
+            flags |= FLAG_HAS_LIBRARY_TYPES;
+        }
+        if empty_diagnostics {
+            flags |= FLAG_EMPTY_DIAGNOSTICS;
+        }
+        if manifest.ir.derived {
+            flags |= FLAG_IR_DERIVED;
+        }
+        if manifest.ssa.derived {
+            flags |= FLAG_SSA_DERIVED;
+        }
+        if manifest.hir.as_ref().is_some_and(|blob| blob.derived) {
+            flags |= FLAG_HIR_DERIVED;
+        }
+        if canonical {
+            flags |= FLAG_CANONICAL_CHUNKS;
+        }
+        if manifest.coverage.output_limited {
+            flags |= FLAG_OUTPUT_LIMITED;
+        }
+
+        let mut out = Vec::with_capacity(192 + manifest.chunks.len() * 36);
+        out.push(VERSION);
+        push_varint(&mut out, u64::from(flags));
+        push_varint(&mut out, u64::from(manifest.store_version));
+        out.push(manifest.analyzer_version.len() as u8);
+        out.extend_from_slice(manifest.analyzer_version.as_bytes());
+        push_varint(&mut out, u64::from(manifest.semantic_profile));
+        push_varint(&mut out, u64::from(manifest.schema_version));
+        push_varint(&mut out, u64::from(manifest.ir_schema_version));
+        push_varint(&mut out, u64::from(manifest.ssa_schema_version));
+
+        let status_byte = match manifest.status {
+            DecompilationStatus::Complete => 0,
+            DecompilationStatus::Partial => 1,
+            DecompilationStatus::Unsupported => 2,
+            DecompilationStatus::Failed => 3,
+        } | match manifest.ir_status {
+            AnalysisStatus::Complete => 0,
+            AnalysisStatus::Partial => 1 << 2,
+        } | match manifest.ssa_status {
+            SsaStatus::Complete => 0,
+            SsaStatus::Partial => 1 << 4,
+            SsaStatus::Unsupported => 2 << 4,
+            SsaStatus::Failed => 3 << 4,
+        } | match manifest.boundary_confidence {
+            BoundaryConfidence::Unknown => 0,
+            BoundaryConfidence::Inferred => 1 << 6,
+            BoundaryConfidence::Verified => 2 << 6,
+        };
+        out.push(status_byte);
+        // Keep graph_artifact_id as 64 ASCII hex bytes so deflate matches the
+        // adjacent Kind::Graph derived entry in COLUMN_MANIFEST.
+        out.extend_from_slice(manifest.graph_artifact_id.as_bytes());
+
+        let cov = &manifest.coverage;
+        push_varint(&mut out, cov.blocks as u64);
+        push_varint(&mut out, cov.recorded_instructions as u64);
+        push_varint(&mut out, cov.rendered_instructions as u64);
+        push_varint(&mut out, cov.rendered_exact as u64);
+        push_varint(&mut out, cov.rendered_partial as u64);
+        push_varint(&mut out, cov.rendered_opaque as u64);
+        push_varint(&mut out, cov.structured_diamonds as u64);
+        push_varint(&mut out, cov.structured_loops as u64);
+        push_varint(&mut out, cov.stack_accesses as u64);
+
+        push_varint(&mut out, manifest.line_count as u64);
+        push_varint(&mut out, manifest.unknown_count as u64);
+        push_varint(&mut out, manifest.omitted_unknowns as u64);
+
+        encode_blob(&mut out, &manifest.ir, false)?;
+        encode_blob(&mut out, &manifest.ssa, false)?;
+        if !empty_diagnostics {
+            encode_blob(&mut out, &manifest.diagnostics, false)?;
+        }
+
+        push_varint(&mut out, manifest.chunks.len() as u64);
+        for chunk in &manifest.chunks {
+            if chunk.blob.derived {
+                return None;
+            }
+            if !canonical {
+                push_varint(&mut out, chunk.offset as u64);
+                push_varint(&mut out, chunk.line_count as u64);
+            }
+            encode_blob(&mut out, &chunk.blob, false)?;
+        }
+
+        if let Some(hir) = &manifest.hir {
+            encode_blob(&mut out, hir, false)?;
+        }
+        if let Some(conf) = &manifest.confidence {
+            push_varint(&mut out, u64::from(conf.abi_assumed_calls));
+            push_varint(&mut out, u64::from(conf.prototype_calls));
+            push_varint(&mut out, u64::from(conf.documented_arc_signature_calls));
+            push_varint(&mut out, u64::from(conf.summary_calls));
+            push_varint(&mut out, u64::from(conf.heuristic_arity_calls));
+            push_varint(&mut out, u64::from(conf.alias_assumptions));
+            push_varint(&mut out, u64::from(conf.live_unknown_values));
+            push_varint(&mut out, u64::from(conf.unstructured_edges));
+            out.push(match conf.min {
+                Confidence::Low => 0,
+                Confidence::Medium => 1,
+                Confidence::High => 2,
+            });
+        }
+        if let Some(doc_hash) = &manifest.documents_sha256 {
+            out.extend_from_slice(&parse_hex32(doc_hash)?);
+        }
+        if let Some(encoding) = manifest.line_encoding {
+            push_varint(&mut out, u64::from(encoding));
+        }
+        if let Some(go_recovery) = &manifest.go_recovery {
+            if go_recovery.derived {
+                return None;
+            }
+            encode_blob(&mut out, go_recovery, false)?;
+        }
+        if let Some(macho_cleanup) = &manifest.macho_cleanup {
+            if macho_cleanup.derived {
+                return None;
+            }
+            encode_blob(&mut out, macho_cleanup, false)?;
+        }
+        if let Some(callees) = &manifest.callees {
+            if callees.derived || !callees.sha256.is_empty() {
+                return None;
+            }
+            encode_blob(&mut out, callees, true)?;
+        }
+        if let Some(library_types) = &manifest.library_types {
+            let encoded = serde_json::to_vec(library_types).ok()?;
+            if encoded.len() > MAX_MANIFEST_BYTES {
+                return None;
+            }
+            push_varint(&mut out, encoded.len() as u64);
+            out.extend_from_slice(&encoded);
+        }
+        Some(out)
+    }
+
+    struct Cursor<'a>(&'a [u8]);
+
+    impl<'a> Cursor<'a> {
+        fn take(&mut self, count: usize) -> Result<&'a [u8]> {
+            ensure!(
+                self.0.len() >= count,
+                "compact semantic manifest is truncated"
+            );
+            let (head, tail) = self.0.split_at(count);
+            self.0 = tail;
+            Ok(head)
+        }
+
+        fn byte(&mut self) -> Result<u8> {
+            Ok(self.take(1)?[0])
+        }
+
+        fn varint(&mut self) -> Result<u64> {
+            let mut value = 0_u64;
+            for shift in (0..64).step_by(7) {
+                let byte = self.byte()?;
+                let bits = u64::from(byte & 0x7f);
+                ensure!(
+                    shift < 63 || bits <= 1,
+                    "compact semantic manifest varint overflows"
+                );
+                value |= bits << shift;
+                if byte & 0x80 == 0 {
+                    return Ok(value);
+                }
+            }
+            bail!("compact semantic manifest varint is too long")
+        }
+
+        fn varint_u32(&mut self) -> Result<u32> {
+            u32::try_from(self.varint()?).context("compact semantic manifest u32 overflow")
+        }
+
+        fn varint_usize(&mut self) -> Result<usize> {
+            usize::try_from(self.varint()?).context("compact semantic manifest usize overflow")
+        }
+
+        fn hash32(&mut self) -> Result<String> {
+            let raw: [u8; 32] = self.take(32)?.try_into().expect("32-byte digest");
+            Ok(encode_sha256_hex(&raw))
+        }
+
+        fn blob(&mut self, derived: bool) -> Result<SemanticBlob> {
+            let sha256 = if derived {
+                String::new()
+            } else {
+                self.hash32()?
+            };
+            let bytes = self.varint()?;
+            Ok(SemanticBlob {
+                sha256,
+                bytes,
+                page_hashes: Vec::new(),
+                derived,
+                pack_offset: 0,
+            })
+        }
+    }
+
+    pub(super) fn decode(
+        recipe: &[u8],
+        binary_id: &str,
+        address: u64,
+        artifact_id: &str,
+    ) -> Result<Manifest> {
+        let mut cursor = Cursor(recipe);
+        ensure!(
+            cursor.byte()? == VERSION,
+            "unsupported compact semantic manifest version"
+        );
+        let flags_raw = cursor.varint()?;
+        ensure!(
+            flags_raw <= u64::from(ALL_FLAGS),
+            "compact semantic manifest has unknown flags"
+        );
+        let flags = flags_raw as u16;
+        let store_version = cursor.varint_u32()?;
+        let version_len = usize::from(cursor.byte()?);
+        ensure!(
+            version_len <= 128,
+            "compact semantic manifest analyzer version is too long"
+        );
+        let analyzer_version = std::str::from_utf8(cursor.take(version_len)?)
+            .context("compact semantic manifest analyzer version is not UTF-8")?
+            .to_owned();
+        let semantic_profile = cursor.varint()?;
+        let schema_version = cursor.varint_u32()?;
+        let ir_schema_version = cursor.varint_u32()?;
+        let ssa_schema_version = cursor.varint_u32()?;
+
+        let status_byte = cursor.byte()?;
+        let status = match status_byte & 3 {
+            0 => DecompilationStatus::Complete,
+            1 => DecompilationStatus::Partial,
+            2 => DecompilationStatus::Unsupported,
+            _ => DecompilationStatus::Failed,
+        };
+        let ir_status = match (status_byte >> 2) & 3 {
+            0 => AnalysisStatus::Complete,
+            1 => AnalysisStatus::Partial,
+            _ => bail!("invalid compact semantic manifest IR status"),
+        };
+        let ssa_status = match (status_byte >> 4) & 3 {
+            0 => SsaStatus::Complete,
+            1 => SsaStatus::Partial,
+            2 => SsaStatus::Unsupported,
+            _ => SsaStatus::Failed,
+        };
+        let boundary_confidence = match (status_byte >> 6) & 3 {
+            0 => BoundaryConfidence::Unknown,
+            1 => BoundaryConfidence::Inferred,
+            2 => BoundaryConfidence::Verified,
+            _ => bail!("invalid compact semantic manifest boundary confidence"),
+        };
+
+        let graph_artifact_id = std::str::from_utf8(cursor.take(64)?)
+            .context("compact semantic manifest graph ID is not UTF-8")?
+            .to_owned();
+        super::validate_digest(&graph_artifact_id)?;
+
+        let coverage = Coverage {
+            blocks: cursor.varint_usize()?,
+            recorded_instructions: cursor.varint_usize()?,
+            rendered_instructions: cursor.varint_usize()?,
+            rendered_exact: cursor.varint_usize()?,
+            rendered_partial: cursor.varint_usize()?,
+            rendered_opaque: cursor.varint_usize()?,
+            structured_diamonds: cursor.varint_usize()?,
+            structured_loops: cursor.varint_usize()?,
+            stack_accesses: cursor.varint_usize()?,
+            output_limited: flags & FLAG_OUTPUT_LIMITED != 0,
+        };
+
+        let line_count = cursor.varint_usize()?;
+        let unknown_count = cursor.varint_usize()?;
+        let omitted_unknowns = cursor.varint_usize()?;
+
+        let ir = cursor.blob(flags & FLAG_IR_DERIVED != 0)?;
+        let ssa = cursor.blob(flags & FLAG_SSA_DERIVED != 0)?;
+        let diagnostics = if flags & FLAG_EMPTY_DIAGNOSTICS != 0 {
+            SemanticBlob {
+                sha256: EMPTY_JSON_ARRAY_SHA256.to_owned(),
+                bytes: 2,
+                page_hashes: Vec::new(),
+                derived: false,
+                pack_offset: 0,
+            }
+        } else {
+            cursor.blob(false)?
+        };
+
+        let chunk_count = cursor.varint_usize()?;
+        ensure!(
+            chunk_count <= MAX_LINES && cursor.0.len() / 33 >= chunk_count,
+            "compact semantic manifest chunk count exceeds bounds"
+        );
+        let canonical = flags & FLAG_CANONICAL_CHUNKS != 0;
+        let mut chunks = Vec::new();
+        chunks
+            .try_reserve_exact(chunk_count)
+            .context("allocating compact semantic manifest chunks")?;
+        for index in 0..chunk_count {
+            let (offset, count) = if canonical {
+                let offset = index * MAX_DECOMPILATION_PAGE_LINES;
+                ensure!(
+                    offset < line_count,
+                    "compact semantic manifest canonical chunk exceeds line count"
+                );
+                let count = (line_count - offset).min(MAX_DECOMPILATION_PAGE_LINES);
+                (offset, count)
+            } else {
+                (cursor.varint_usize()?, cursor.varint_usize()?)
+            };
+            let blob = cursor.blob(false)?;
+            chunks.push(LineChunk {
+                offset,
+                line_count: count,
+                blob,
+            });
+        }
+
+        let hir = if flags & FLAG_HAS_HIR != 0 {
+            Some(cursor.blob(flags & FLAG_HIR_DERIVED != 0)?)
+        } else {
+            None
+        };
+        let confidence = if flags & FLAG_HAS_CONFIDENCE != 0 {
+            Some(ConfidenceSummary {
+                abi_assumed_calls: cursor.varint_u32()?,
+                prototype_calls: cursor.varint_u32()?,
+                documented_arc_signature_calls: cursor.varint_u32()?,
+                summary_calls: cursor.varint_u32()?,
+                heuristic_arity_calls: cursor.varint_u32()?,
+                alias_assumptions: cursor.varint_u32()?,
+                live_unknown_values: cursor.varint_u32()?,
+                unstructured_edges: cursor.varint_u32()?,
+                min: match cursor.byte()? {
+                    0 => Confidence::Low,
+                    1 => Confidence::Medium,
+                    2 => Confidence::High,
+                    _ => bail!("invalid compact semantic manifest confidence level"),
+                },
+            })
+        } else {
+            None
+        };
+        let documents_sha256 = if flags & FLAG_HAS_DOCUMENTS_SHA256 != 0 {
+            Some(cursor.hash32()?)
+        } else {
+            None
+        };
+        let line_encoding = if flags & FLAG_HAS_LINE_ENCODING != 0 {
+            Some(cursor.varint_u32()?)
+        } else {
+            None
+        };
+        let go_recovery = if flags & FLAG_HAS_GO_RECOVERY != 0 {
+            Some(cursor.blob(false)?)
+        } else {
+            None
+        };
+        let macho_cleanup = if flags & FLAG_HAS_MACHO_CLEANUP != 0 {
+            Some(cursor.blob(false)?)
+        } else {
+            None
+        };
+        let callees = if flags & FLAG_HAS_CALLEES != 0 {
+            Some(SemanticBlob {
+                sha256: String::new(),
+                bytes: cursor.varint()?,
+                page_hashes: Vec::new(),
+                derived: false,
+                pack_offset: 0,
+            })
+        } else {
+            None
+        };
+        let library_types = if flags & FLAG_HAS_LIBRARY_TYPES != 0 {
+            let len = cursor.varint_usize()?;
+            ensure!(
+                len <= MAX_MANIFEST_BYTES,
+                "compact semantic manifest library types exceed limit"
+            );
+            let raw = cursor.take(len)?;
+            Some(
+                serde_json::from_slice(raw)
+                    .context("decoding compact semantic manifest library types")?,
+            )
+        } else {
+            None
+        };
+        ensure!(
+            cursor.0.is_empty(),
+            "compact semantic manifest has trailing bytes"
+        );
+
+        let manifest = Manifest {
+            store_version,
+            analyzer_version,
+            semantic_profile,
+            binary_id: binary_id.to_owned(),
+            address,
+            graph_artifact_id,
+            schema_version,
+            ir_schema_version,
+            ssa_schema_version,
+            status,
+            ir_status,
+            ssa_status,
+            boundary_confidence,
+            coverage,
+            line_count,
+            unknown_count,
+            omitted_unknowns,
+            ir,
+            ssa,
+            diagnostics,
+            chunks,
+            hir,
+            origins: None,
+            types: None,
+            names: None,
+            summary: None,
+            dependencies: native_dependencies(semantic_profile),
+            confidence,
+            documents_sha256,
+            line_encoding,
+            go_recovery,
+            macho_cleanup,
+            callees,
+            library_types,
+        };
+        let actual = encode_sha256_hex(&hash_manifest(&manifest)?);
+        ensure!(
+            actual == artifact_id,
+            "SHA-256 verification failed for semantic manifest {artifact_id}"
+        );
+        Ok(manifest)
     }
 }
 
@@ -7362,6 +8072,278 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn compact_manifest_test_graph() -> crate::analysis::FunctionGraph {
+        use crate::analysis::{
+            AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, InstructionRecord, Limits,
+        };
+        FunctionGraph {
+            schema_version: 1,
+            stage: "disassembly".to_owned(),
+            format: "elf".to_owned(),
+            architecture: "x86_64".to_owned(),
+            arm_mode: None,
+            entry: ENTRY,
+            limits: Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Verified,
+            instruction_count: 3,
+            blocks: vec![Block {
+                start: ENTRY,
+                instructions: vec![
+                    InstructionRecord {
+                        address: ENTRY,
+                        size: 2,
+                        bytes: "89f8".to_owned(),
+                        text: "mov eax,edi".to_owned(),
+                        flow: "next".to_owned(),
+                        successors: vec![ENTRY + 2],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                    InstructionRecord {
+                        address: ENTRY + 2,
+                        size: 3,
+                        bytes: "83c001".to_owned(),
+                        text: "add eax,1".to_owned(),
+                        flow: "next".to_owned(),
+                        successors: vec![ENTRY + 5],
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                    InstructionRecord {
+                        address: ENTRY + 5,
+                        size: 1,
+                        bytes: "c3".to_owned(),
+                        text: "ret".to_owned(),
+                        flow: "return".to_owned(),
+                        successors: Vec::new(),
+                        thumb_it: None,
+                        jump_table: None,
+                        go_call: None,
+                        pe_import: None,
+                        xbe_kernel_import: None,
+                    },
+                ],
+                successors: Vec::new(),
+            }],
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+            exception_cleanup: None,
+        }
+    }
+
+    #[test]
+    fn compact_semantic_manifest_round_trips_identically_and_shrinks_column() -> Result<()> {
+        use crate::decompile::pipeline;
+
+        assert_eq!(
+            sha256_hex(b"[]"),
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        );
+        let graph = compact_manifest_test_graph();
+        let output = pipeline::run(&graph, &pipeline::Context::for_profile(profile::current()));
+        let log = CalleeLog::default();
+
+        let standalone = TestStore::new()?;
+        let saved_file =
+            save_output_for_sweep(&standalone.0, BINARY_ID, GRAPH_ID, &output, Some(&log))?;
+
+        let containers = TestStore::new()?;
+        let (saved_batch, staged) =
+            stage_output_batch(&containers.0, BINARY_ID, GRAPH_ID, &output, Some(&log))?;
+        assert_eq!(saved_batch.artifact_id, saved_file.artifact_id);
+        let mut writer = batch_pack::BatchWriter::new(&containers.0, BINARY_ID)?;
+        writer.append(staged.context("expected staged compact semantic pack")?)?;
+        writer.commit()?;
+
+        let packs = batch_pack::directory(&containers.0, BINARY_ID)?;
+        let located = batch_pack::find(
+            &packs,
+            graph.entry,
+            batch_pack::Kind::Semantic,
+            Some(&saved_batch.artifact_id),
+        )?;
+        assert_eq!(located.len(), 1);
+        assert!(
+            located[0].is_derived(),
+            "native semantic batch entry should use compact derived manifest"
+        );
+        let (recipe, _) = located[0].open(MAX_MANIFEST_BYTES as u64, false)?;
+        let (_, manifest) =
+            read_manifest(&containers.0, BINARY_ID, graph.entry, &saved_batch.artifact_id)?;
+        let json_bytes = serde_json::to_vec(&*manifest)?;
+        assert!(
+            recipe.len() * 3 < json_bytes.len(),
+            "expected compact semantic recipe ({} B) to be >3x smaller than JSON ({} B)",
+            recipe.len(),
+            json_bytes.len()
+        );
+
+        let batch_page = read_decompilation_page(
+            &containers.0,
+            BINARY_ID,
+            graph.entry,
+            &saved_batch.artifact_id,
+            0,
+            100,
+        )?;
+        let file_page = read_decompilation_page(
+            &standalone.0,
+            BINARY_ID,
+            graph.entry,
+            &saved_file.artifact_id,
+            0,
+            100,
+        )?;
+        assert_eq!(batch_page.lines.len(), file_page.lines.len());
+        for (a, b) in batch_page.lines.iter().zip(&file_page.lines) {
+            assert_eq!(a.text, b.text);
+        }
+        let cached = cached_decompilation_for_profile(
+            &containers.0,
+            BINARY_ID,
+            graph.entry,
+            GRAPH_ID,
+            output.profile,
+        )?
+        .context("expected batch container lookup hit")?;
+        assert_eq!(cached.artifact_id, saved_batch.artifact_id);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_json_semantic_batch_entry_remains_readable_alongside_derived() -> Result<()> {
+        use crate::decompile::pipeline;
+
+        let graph = compact_manifest_test_graph();
+        let output = pipeline::run(&graph, &pipeline::Context::for_profile(profile::current()));
+        let log = CalleeLog::default();
+
+        // Manually construct a non-derived JSON semantic batch entry as older builds wrote.
+        let containers = TestStore::new()?;
+        let mut encoder = batch_pack::EntryEncoder::new();
+        let encoded = with_output_parts(&output, true, Some(&log), |parts| match parts {
+            OutputParts::Legacy(parts) => {
+                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true)
+            }
+            OutputParts::Provenance(parts) => {
+                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true)
+            }
+            OutputParts::Pruned(parts) => {
+                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true)
+            }
+        })?;
+        crate::store::trust::attest(&encoded.artifact_id);
+        let legacy_staged = encoder.finish(
+            graph.entry,
+            batch_pack::Kind::Semantic,
+            encoded.manifest_bytes,
+        )?;
+        let mut writer = batch_pack::BatchWriter::new(&containers.0, BINARY_ID)?;
+        writer.append(legacy_staged)?;
+        writer.commit()?;
+
+        let packs = batch_pack::directory(&containers.0, BINARY_ID)?;
+        let located = batch_pack::find(
+            &packs,
+            graph.entry,
+            batch_pack::Kind::Semantic,
+            Some(&encoded.artifact_id),
+        )?;
+        assert_eq!(located.len(), 1);
+        assert!(!located[0].is_derived());
+        let page = read_decompilation_page(
+            &containers.0,
+            BINARY_ID,
+            graph.entry,
+            &encoded.artifact_id,
+            0,
+            100,
+        )?;
+        assert_eq!(page.lines.len(), output.decompilation.lines.len());
+        Ok(())
+    }
+
+    #[test]
+    fn compact_semantic_manifest_rejects_corrupted_truncated_and_hostile_inputs() -> Result<()> {
+        use crate::decompile::pipeline;
+
+        let graph = compact_manifest_test_graph();
+        let output = pipeline::run(&graph, &pipeline::Context::for_profile(profile::current()));
+        let log = CalleeLog::default();
+        let mut sink = batch_pack::EntryEncoder::new();
+        let encoded = with_output_parts(&output, true, Some(&log), |parts| match parts {
+            OutputParts::Legacy(parts) => {
+                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false)
+            }
+            OutputParts::Provenance(parts) => {
+                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false)
+            }
+            OutputParts::Pruned(parts) => {
+                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false)
+            }
+        })?;
+        let recipe = compact_manifest::encode(&encoded.manifest)
+            .context("expected native manifest to encode compactly")?;
+
+        // Valid decode passes.
+        assert!(
+            compact_manifest::decode(&recipe, BINARY_ID, graph.entry, &encoded.artifact_id).is_ok()
+        );
+        // Wrong binary_id or wrong address fails SHA-256 verification.
+        let other_binary = "f".repeat(64);
+        assert!(
+            compact_manifest::decode(&recipe, &other_binary, graph.entry, &encoded.artifact_id)
+                .is_err()
+        );
+        assert!(
+            compact_manifest::decode(&recipe, BINARY_ID, graph.entry + 4, &encoded.artifact_id)
+                .is_err()
+        );
+        // Unsupported version rejected.
+        let mut bad_version = recipe.clone();
+        bad_version[0] = 99;
+        assert!(
+            compact_manifest::decode(&bad_version, BINARY_ID, graph.entry, &encoded.artifact_id)
+                .is_err()
+        );
+        // Trailing byte rejected.
+        let mut trailing = recipe.clone();
+        trailing.push(0);
+        assert!(
+            compact_manifest::decode(&trailing, BINARY_ID, graph.entry, &encoded.artifact_id)
+                .is_err()
+        );
+        // Truncated recipe rejected.
+        assert!(
+            compact_manifest::decode(
+                &recipe[..recipe.len() / 2],
+                BINARY_ID,
+                graph.entry,
+                &encoded.artifact_id,
+            )
+            .is_err()
+        );
+        // Single bit flip in recipe rejected.
+        let mut flipped = recipe.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 1;
+        assert!(
+            compact_manifest::decode(&flipped, BINARY_ID, graph.entry, &encoded.artifact_id)
+                .is_err()
+        );
         Ok(())
     }
 }

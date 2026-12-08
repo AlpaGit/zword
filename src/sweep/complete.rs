@@ -56,7 +56,7 @@ const MAX_QUEUED_PUBLICATIONS: usize = 2;
 /// most two full groups, which that producer needs in memory at once).
 /// [`MAX_PENDING_STAGED_BYTES`] bounds what is finished and not yet handed
 /// to publication in every other case.
-const MAX_GROUP_STAGED_BYTES: usize = 4 << 20;
+const MAX_GROUP_STAGED_BYTES: usize = 16 << 20;
 /// Bytes of staged packs that finished rows may hold, in the coordinator's
 /// inbox and waiting for their group together, before the run stops claiming
 /// candidates. Workers then finish what is claimed and wait for publication
@@ -698,7 +698,7 @@ impl SweepRunner {
     }
 
     fn pack_group_batches(&self) -> usize {
-        if self.addresses.len() >= 2048 {
+        if self.addresses.len() >= 1024 {
             MAX_PACK_GROUP_BATCHES
         } else {
             SMALL_PACK_GROUP_BATCHES

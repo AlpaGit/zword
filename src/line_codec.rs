@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Compact storage encoding of pseudocode lines (line encoding 1).
 //!
 //! A saved decompilation of the native pipeline stores its lines in chunks
@@ -209,10 +210,15 @@ fn is_hex(text: &str) -> bool {
 #[derive(Default)]
 struct Origins {
     by_kind: [u64; 17],
-    by_variable: std::collections::HashMap<u64, u64>,
+    by_variable: crate::fast_hash::FastHashMap<u64, u64>,
 }
 
 impl Origins {
+    fn clear(&mut self) {
+        self.by_kind = [0; 17];
+        self.by_variable.clear();
+    }
+
     fn reference(&self, kind: u64, variable: Option<u64>) -> u64 {
         variable
             .and_then(|variable| self.by_variable.get(&variable).copied())
@@ -227,142 +233,175 @@ impl Origins {
     }
 }
 
+#[derive(Default)]
+struct EncodeScratch {
+    origins: Origins,
+    json: Vec<u8>,
+}
+
+thread_local! {
+    static LINE_ENCODE_SCRATCH: std::cell::RefCell<EncodeScratch> =
+        std::cell::RefCell::new(EncodeScratch::default());
+}
+
 /// Encode lines as the parts of one chunk, in [`COLUMNS`] order.
 pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
     let mut streams: [Vec<u8>; STREAMS] = Default::default();
-    streams[TEXT].reserve(lines.iter().map(|line| line.text.len()).sum());
-    let mut scratch = Vec::new();
-    let mut origins = Origins::default();
-    let (mut previous_entity, mut previous_end) = (0_u64, 0_u64);
-    let mut version = VERSION;
+    let (mut text_bytes, mut token_count, mut span_count) = (0usize, 0usize, 0usize);
     for line in lines {
-        streams[TEXT].extend_from_slice(line.text.as_bytes());
-        push_varint(&mut streams[STRUCTURE], line.text.len() as u64);
-        let mut flags = 0;
-        if line.source.is_some() {
-            flags |= HAS_SOURCE;
-        }
-        if line
-            .source
-            .as_ref()
-            .is_some_and(|source| !is_hex(&source.bytes))
-        {
-            flags |= TEXT_BYTES;
-        }
-        if !line.stack_accesses.is_empty() {
-            flags |= HAS_STACK;
-        }
-        if !line.tokens.is_empty() {
-            flags |= HAS_TOKENS;
-        }
-        if !line.call_sites.is_empty() {
-            flags |= HAS_CALL_SITES;
-            version = CALL_SITE_VERSION;
-        }
-        streams[STRUCTURE].push(flags);
-        if let Some(source) = &line.source {
-            push_varint(
-                &mut streams[SOURCE],
-                zigzag(source.address.wrapping_sub(previous_end)),
-            );
-            push_varint(&mut streams[SOURCE], u64::from(source.size));
-            previous_end = source.address.wrapping_add(u64::from(source.size));
-            if flags & TEXT_BYTES == 0 {
-                let hex = source.bytes.as_bytes();
-                // The count is almost always the span size. It is kept with
-                // the span, so the bytes stream holds instruction bytes only
-                // and repeats the graph's bytes in the same container column.
+        text_bytes += line.text.len();
+        token_count += line.tokens.len();
+        span_count += usize::from(line.source.is_some());
+    }
+    streams[TEXT].reserve(text_bytes);
+    streams[STRUCTURE].reserve(lines.len() * 2 + token_count * 4);
+    streams[ORIGINS].reserve(token_count * 2);
+    streams[SOURCE].reserve(span_count * 4);
+    streams[BYTES].reserve(span_count * 5);
+    let mut scratch = LINE_ENCODE_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    scratch.origins.clear();
+    let result = (|| -> Result<u8> {
+        let (mut previous_entity, mut previous_end) = (0_u64, 0_u64);
+        let mut version = VERSION;
+        for line in lines {
+            streams[TEXT].extend_from_slice(line.text.as_bytes());
+            push_varint(&mut streams[STRUCTURE], line.text.len() as u64);
+            let mut flags = 0;
+            if line.source.is_some() {
+                flags |= HAS_SOURCE;
+            }
+            if line
+                .source
+                .as_ref()
+                .is_some_and(|source| !is_hex(&source.bytes))
+            {
+                flags |= TEXT_BYTES;
+            }
+            if !line.stack_accesses.is_empty() {
+                flags |= HAS_STACK;
+            }
+            if !line.tokens.is_empty() {
+                flags |= HAS_TOKENS;
+            }
+            if !line.call_sites.is_empty() {
+                flags |= HAS_CALL_SITES;
+                version = CALL_SITE_VERSION;
+            }
+            streams[STRUCTURE].push(flags);
+            if let Some(source) = &line.source {
                 push_varint(
                     &mut streams[SOURCE],
-                    zigzag(((hex.len() / 2) as u64).wrapping_sub(u64::from(source.size))),
+                    zigzag(source.address.wrapping_sub(previous_end)),
                 );
-                for pair in hex.chunks_exact(2) {
-                    let nibble = |byte: u8| match byte {
-                        b'0'..=b'9' => byte - b'0',
-                        _ => byte - b'a' + 10,
-                    };
-                    streams[BYTES].push(nibble(pair[0]) << 4 | nibble(pair[1]));
-                }
-            } else {
-                push_varint(&mut streams[EXTRA], source.bytes.len() as u64);
-                streams[EXTRA].extend_from_slice(source.bytes.as_bytes());
-            }
-        }
-        if flags & HAS_STACK != 0 {
-            scratch.clear();
-            serde_json::to_writer(&mut scratch, &line.stack_accesses)?;
-            push_varint(&mut streams[EXTRA], scratch.len() as u64);
-            streams[EXTRA].extend_from_slice(&scratch);
-        }
-        if flags & HAS_CALL_SITES != 0 {
-            scratch.clear();
-            serde_json::to_writer(&mut scratch, &line.call_sites)?;
-            push_varint(&mut streams[EXTRA], scratch.len() as u64);
-            streams[EXTRA].extend_from_slice(&scratch);
-        }
-        if flags & HAS_TOKENS != 0 {
-            push_varint(&mut streams[STRUCTURE], line.tokens.len() as u64);
-            let mut previous_token_end = 0_u64;
-            for token in &line.tokens {
-                let start = u64::from(token.start);
-                let length = u64::from(token.len);
-                let origin = u64::from(token.origin);
-                let fields = token.wire_fields();
-                let structure = &mut streams[STRUCTURE];
-                let predicted = next_lexeme(line.text.as_bytes(), previous_token_end);
-                push_varint(structure, zigzag(start.wrapping_sub(predicted)));
-                push_varint(
-                    structure,
-                    zigzag(length.wrapping_sub(lexeme_len(line.text.as_bytes(), start))),
-                );
-                previous_token_end = start.wrapping_add(length);
-                // kind, basis, and whether a flag word follows, in one byte.
-                let flagged = if fields.flags != 0 { HEAD_FLAGGED } else { 0 };
-                if fields.kind < 16 && fields.basis < 4 {
-                    structure.push(fields.kind as u8 | (fields.basis as u8) << 4 | flagged);
+                push_varint(&mut streams[SOURCE], u64::from(source.size));
+                previous_end = source.address.wrapping_add(u64::from(source.size));
+                if flags & TEXT_BYTES == 0 {
+                    let hex = source.bytes.as_bytes();
+                    // The count is almost always the span size. It is kept with
+                    // the span, so the bytes stream holds instruction bytes only
+                    // and repeats the graph's bytes in the same container column.
+                    push_varint(
+                        &mut streams[SOURCE],
+                        zigzag(((hex.len() / 2) as u64).wrapping_sub(u64::from(source.size))),
+                    );
+                    for pair in hex.chunks_exact(2) {
+                        let nibble = |byte: u8| match byte {
+                            b'0'..=b'9' => byte - b'0',
+                            _ => byte - b'a' + 10,
+                        };
+                        streams[BYTES].push(nibble(pair[0]) << 4 | nibble(pair[1]));
+                    }
                 } else {
-                    structure.push(HEAD_WIDE | flagged);
-                    push_varint(structure, fields.kind);
-                    push_varint(structure, fields.basis);
+                    push_varint(&mut streams[EXTRA], source.bytes.len() as u64);
+                    streams[EXTRA].extend_from_slice(source.bytes.as_bytes());
                 }
-                if fields.flags != 0 {
-                    push_varint(structure, fields.flags);
-                }
-                let variable = fields
-                    .entity
-                    .and_then(|(kind, value)| (kind == ENTITY_VARIABLE).then_some(value));
-                let reference = origins.reference(fields.kind, variable);
-                push_varint(
-                    &mut streams[ORIGINS],
-                    zigzag(origin.wrapping_sub(reference)),
-                );
-                origins.record(fields.kind, variable, origin);
-                if let Some((kind, value)) = fields.entity {
-                    // A value the token's own text spells is not stored.
-                    let spelled =
-                        spelled_value(line.text.as_bytes(), start, length, kind) == Some(value);
-                    push_varint(&mut streams[STRUCTURE], kind << 1 | u64::from(spelled));
-                    if spelled {
-                        if kind == ENTITY_ADDRESS {
-                            previous_entity = value;
-                        }
-                    } else if kind == ENTITY_ADDRESS {
-                        push_varint(
-                            &mut streams[VALUES],
-                            zigzag(value.wrapping_sub(previous_entity)),
-                        );
-                        previous_entity = value;
+            }
+            if flags & HAS_STACK != 0 {
+                scratch.json.clear();
+                serde_json::to_writer(&mut scratch.json, &line.stack_accesses)?;
+                push_varint(&mut streams[EXTRA], scratch.json.len() as u64);
+                streams[EXTRA].extend_from_slice(&scratch.json);
+            }
+            if flags & HAS_CALL_SITES != 0 {
+                scratch.json.clear();
+                serde_json::to_writer(&mut scratch.json, &line.call_sites)?;
+                push_varint(&mut streams[EXTRA], scratch.json.len() as u64);
+                streams[EXTRA].extend_from_slice(&scratch.json);
+            }
+            if flags & HAS_TOKENS != 0 {
+                push_varint(&mut streams[STRUCTURE], line.tokens.len() as u64);
+                let mut previous_token_end = 0_u64;
+                for token in &line.tokens {
+                    let start = u64::from(token.start);
+                    let length = u64::from(token.len);
+                    let origin = u64::from(token.origin);
+                    let fields = token.wire_fields();
+                    let structure = &mut streams[STRUCTURE];
+                    let predicted = next_lexeme(line.text.as_bytes(), previous_token_end);
+                    push_varint(structure, zigzag(start.wrapping_sub(predicted)));
+                    push_varint(
+                        structure,
+                        zigzag(length.wrapping_sub(lexeme_len(line.text.as_bytes(), start))),
+                    );
+                    previous_token_end = start.wrapping_add(length);
+                    // kind, basis, and whether a flag word follows, in one byte.
+                    let flagged = if fields.flags != 0 { HEAD_FLAGGED } else { 0 };
+                    if fields.kind < 16 && fields.basis < 4 {
+                        structure.push(fields.kind as u8 | (fields.basis as u8) << 4 | flagged);
                     } else {
-                        push_varint(&mut streams[VALUES], value);
+                        structure.push(HEAD_WIDE | flagged);
+                        push_varint(structure, fields.kind);
+                        push_varint(structure, fields.basis);
+                    }
+                    if fields.flags != 0 {
+                        push_varint(structure, fields.flags);
+                    }
+                    let variable = fields
+                        .entity
+                        .and_then(|(kind, value)| (kind == ENTITY_VARIABLE).then_some(value));
+                    let reference = scratch.origins.reference(fields.kind, variable);
+                    push_varint(
+                        &mut streams[ORIGINS],
+                        zigzag(origin.wrapping_sub(reference)),
+                    );
+                    scratch.origins.record(fields.kind, variable, origin);
+                    if let Some((kind, value)) = fields.entity {
+                        // A value the token's own text spells is not stored.
+                        let spelled =
+                            spelled_value(line.text.as_bytes(), start, length, kind) == Some(value);
+                        push_varint(&mut streams[STRUCTURE], kind << 1 | u64::from(spelled));
+                        if spelled {
+                            if kind == ENTITY_ADDRESS {
+                                previous_entity = value;
+                            }
+                        } else if kind == ENTITY_ADDRESS {
+                            push_varint(
+                                &mut streams[VALUES],
+                                zigzag(value.wrapping_sub(previous_entity)),
+                            );
+                            previous_entity = value;
+                        } else {
+                            push_varint(&mut streams[VALUES], value);
+                        }
+                    }
+                    if let Some(assumption) = token.assumption {
+                        push_varint(&mut streams[VALUES], u64::from(assumption));
                     }
                 }
-                if let Some(assumption) = token.assumption {
-                    push_varint(&mut streams[VALUES], u64::from(assumption));
-                }
             }
         }
+        Ok(version)
+    })();
+    if scratch.origins.by_variable.capacity() > 4096 {
+        scratch.origins.by_variable = crate::fast_hash::FastHashMap::default();
     }
-    let mut header = vec![version];
+    if scratch.json.capacity() > 64 * 1024 {
+        scratch.json = Vec::new();
+    }
+    LINE_ENCODE_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
+    let version = result?;
+    let mut header = Vec::with_capacity(24);
+    header.push(version);
     push_varint(&mut header, lines.len() as u64);
     for stream in &streams {
         push_varint(&mut header, stream.len() as u64);

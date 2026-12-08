@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Compact binary encoding of one function graph for batch containers.
 //!
 //! A graph's artifact ID is the SHA-256 of its JSON manifest, which records
@@ -541,10 +542,26 @@ pub(crate) fn encode_indexed(graph: &FunctionGraph) -> Result<(Encoded, BlockInd
     Ok((encoded, index))
 }
 
+struct EncodeScratch {
+    model_id: u8,
+    model: Option<Model>,
+    instruction_bytes: Vec<u8>,
+}
+
+thread_local! {
+    // iced-x86's MasmFormatter is not Send and expensive to construct per
+    // function. Reuse one encoder model and byte buffer per worker thread.
+    static ENCODE_SCRATCH: std::cell::RefCell<Option<EncodeScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Result<Encoded> {
     let mut encoded = Encoded {
+        structure: Vec::with_capacity(graph.instruction_count.saturating_mul(2).min(64 * 1024)),
+        bytes: Vec::with_capacity(graph.instruction_count.saturating_mul(4).min(128 * 1024)),
+        text: Vec::new(),
+        extra: Vec::new(),
         has_exception_cleanup: graph.exception_cleanup.is_some(),
-        ..Encoded::default()
     };
     let mut out = Writer { out: &mut encoded };
     out.varint(u64::from(graph.schema_version));
@@ -575,7 +592,6 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
         index.blocks.reserve_exact(graph.block_count());
     }
     out.byte(model_id);
-    let mut model = Model::new(model_id, true)?;
     out.addresses(&graph.call_targets, graph.entry);
     out.varint(graph.warnings.len() as u64);
     for warning in &graph.warnings {
@@ -589,154 +605,172 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
         );
         out.json(&cleanup.evidence)?;
     }
-    let mut instruction_bytes = Vec::with_capacity(MAX_INSTRUCTION_BYTES);
-    let mut expected_block = graph.entry;
-    for block in graph.all_blocks() {
-        if let Some(index) = &mut index {
-            index.blocks.push(BlockCheckpoint {
-                offsets: [
-                    u32::try_from(out.out.structure.len())?,
-                    u32::try_from(out.out.bytes.len())?,
-                    u32::try_from(out.out.text.len())?,
-                    u32::try_from(out.out.extra.len())?,
-                ],
-                expected_block,
-            });
-        }
-        out.varint(delta(block.start, expected_block));
-        out.varint(block.instructions.len() as u64);
-        let mut expected = block.start;
-        for record in &block.instructions {
-            let bytes = canonical_hex(&record.bytes, &mut instruction_bytes);
-            let size = record.size as usize;
-            // The model decodes exactly the bytes the record holds.
-            let prediction = match (&mut model, bytes) {
-                (Some(model), Some(bytes)) => {
-                    let prediction = model.predict(record.address, bytes);
-                    (prediction.len == bytes.len()).then_some((prediction, &model.text))
-                }
-                _ => None,
-            };
-            let next = record.address.wrapping_add(u64::from(record.size));
-            let mut flags = 0;
-            if record.address != expected {
-                flags |= ADDRESS_MOVED;
-            }
-            let evidence = [
-                (record.thumb_it.is_some(), EVIDENCE_THUMB_IT),
-                (record.jump_table.is_some(), EVIDENCE_JUMP_TABLE),
-                (record.go_call.is_some(), EVIDENCE_GO_CALL),
-                (record.pe_import.is_some(), EVIDENCE_PE_IMPORT),
-                (
-                    record.xbe_kernel_import.is_some(),
-                    EVIDENCE_XBE_KERNEL_IMPORT,
-                ),
-            ]
-            .into_iter()
-            .filter(|(present, _)| *present)
-            .fold(0, |bits, (_, bit)| bits | bit);
-            if evidence != 0 {
-                flags |= HAS_EVIDENCE;
-            }
-            if bytes.is_none() {
-                flags |= BYTES_LITERAL;
-            }
-            if bytes.map(<[u8]>::len) != Some(size) {
-                flags |= SIZE_DIFFERS;
-            }
-            // The reader learns the size by decoding the bytes that follow,
-            // which only a valid instruction of exactly this size spells.
-            let predicted_size = prediction
-                .as_ref()
-                .is_some_and(|(prediction, _)| !prediction.invalid && prediction.len == size);
-            if !predicted_size {
-                flags |= SIZE_LITERAL;
-            }
-            if !prediction
-                .as_ref()
-                .is_some_and(|(_, text)| **text == record.text)
-            {
-                flags |= TEXT_LITERAL;
-            }
-            if !prediction
-                .as_ref()
-                .is_some_and(|(prediction, _)| prediction.flow == record.flow)
-            {
-                flags |= FLOW_LITERAL;
-            }
-            if !prediction.as_ref().is_some_and(|(prediction, _)| {
-                prediction.successors.as_slice() == record.successors
-            }) {
-                flags |= SUCCESSORS_LITERAL;
-            }
-            out.byte(flags);
-            if flags & ADDRESS_MOVED != 0 {
-                out.varint(delta(record.address, expected));
-            }
-            match bytes {
-                Some(bytes) => {
-                    if flags & SIZE_LITERAL != 0 {
-                        out.varint(u64::from(record.size));
-                        if flags & SIZE_DIFFERS != 0 {
-                            out.varint(bytes.len() as u64);
-                        }
-                    }
-                    out.out.bytes.extend_from_slice(bytes);
-                }
-                None => {
-                    out.varint(u64::from(record.size));
-                    out.extra(record.bytes.as_bytes());
-                }
-            }
-            if flags & TEXT_LITERAL != 0 {
-                out.varint(record.text.len() as u64);
-                out.out.text.extend_from_slice(record.text.as_bytes());
-            }
-            if flags & FLOW_LITERAL != 0 {
-                let flow = FLOWS
-                    .iter()
-                    .position(|label| *label == record.flow)
-                    .map_or(0, |code| code as u8 + 1);
-                out.byte(flow);
-                if flow == 0 {
-                    out.extra(record.flow.as_bytes());
-                }
-            }
-            if flags & SUCCESSORS_LITERAL != 0 {
-                out.successors(&record.successors, record.address, next);
-            }
-            if evidence != 0 {
-                out.byte(evidence);
-                if let Some(slot) = &record.thumb_it {
-                    out.json(slot)?;
-                }
-                if let Some(table) = &record.jump_table {
-                    out.json(table)?;
-                }
-                if let Some(call) = &record.go_call {
-                    out.json(call)?;
-                }
-                if let Some(import) = &record.pe_import {
-                    out.json(import)?;
-                }
-                if let Some(import) = &record.xbe_kernel_import {
-                    out.json(import)?;
-                }
-            }
-            expected = next;
-        }
-        let last = block
-            .instructions
-            .last()
-            .map(|record| record.successors.as_slice());
-        if last == Some(block.successors.as_slice()) {
-            out.byte(BLOCK_SUCCESSORS_LAST);
-        } else {
-            out.byte(BLOCK_SUCCESSORS_LISTED);
-            out.addresses(&block.successors, block.start);
-        }
-        expected_block = expected;
+    let mut scratch = ENCODE_SCRATCH
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_else(|| EncodeScratch {
+            model_id: u8::MAX,
+            model: None,
+            instruction_bytes: Vec::with_capacity(MAX_INSTRUCTION_BYTES),
+        });
+    if scratch.model_id != model_id {
+        scratch.model = Model::new(model_id, true)?;
+        scratch.model_id = model_id;
     }
+    let encode_result = (|| -> Result<()> {
+        let mut expected_block = graph.entry;
+        for block in graph.all_blocks() {
+            if let Some(index) = &mut index {
+                index.blocks.push(BlockCheckpoint {
+                    offsets: [
+                        u32::try_from(out.out.structure.len())?,
+                        u32::try_from(out.out.bytes.len())?,
+                        u32::try_from(out.out.text.len())?,
+                        u32::try_from(out.out.extra.len())?,
+                    ],
+                    expected_block,
+                });
+            }
+            out.varint(delta(block.start, expected_block));
+            out.varint(block.instructions.len() as u64);
+            let mut expected = block.start;
+            for record in &block.instructions {
+                let bytes = canonical_hex(&record.bytes, &mut scratch.instruction_bytes);
+                let size = record.size as usize;
+                // The model decodes exactly the bytes the record holds.
+                let prediction = match (&mut scratch.model, bytes) {
+                    (Some(model), Some(bytes)) => {
+                        let prediction = model.predict(record.address, bytes);
+                        (prediction.len == bytes.len()).then_some((prediction, &model.text))
+                    }
+                    _ => None,
+                };
+                let next = record.address.wrapping_add(u64::from(record.size));
+                let mut flags = 0;
+                if record.address != expected {
+                    flags |= ADDRESS_MOVED;
+                }
+                let evidence = [
+                    (record.thumb_it.is_some(), EVIDENCE_THUMB_IT),
+                    (record.jump_table.is_some(), EVIDENCE_JUMP_TABLE),
+                    (record.go_call.is_some(), EVIDENCE_GO_CALL),
+                    (record.pe_import.is_some(), EVIDENCE_PE_IMPORT),
+                    (
+                        record.xbe_kernel_import.is_some(),
+                        EVIDENCE_XBE_KERNEL_IMPORT,
+                    ),
+                ]
+                .into_iter()
+                .filter(|(present, _)| *present)
+                .fold(0, |bits, (_, bit)| bits | bit);
+                if evidence != 0 {
+                    flags |= HAS_EVIDENCE;
+                }
+                if bytes.is_none() {
+                    flags |= BYTES_LITERAL;
+                }
+                if bytes.map(<[u8]>::len) != Some(size) {
+                    flags |= SIZE_DIFFERS;
+                }
+                // The reader learns the size by decoding the bytes that follow,
+                // which only a valid instruction of exactly this size spells.
+                let predicted_size = prediction
+                    .as_ref()
+                    .is_some_and(|(prediction, _)| !prediction.invalid && prediction.len == size);
+                if !predicted_size {
+                    flags |= SIZE_LITERAL;
+                }
+                if !prediction
+                    .as_ref()
+                    .is_some_and(|(_, text)| **text == record.text)
+                {
+                    flags |= TEXT_LITERAL;
+                }
+                if !prediction
+                    .as_ref()
+                    .is_some_and(|(prediction, _)| prediction.flow == record.flow)
+                {
+                    flags |= FLOW_LITERAL;
+                }
+                if !prediction.as_ref().is_some_and(|(prediction, _)| {
+                    prediction.successors.as_slice() == record.successors
+                }) {
+                    flags |= SUCCESSORS_LITERAL;
+                }
+                out.byte(flags);
+                if flags & ADDRESS_MOVED != 0 {
+                    out.varint(delta(record.address, expected));
+                }
+                match bytes {
+                    Some(bytes) => {
+                        if flags & SIZE_LITERAL != 0 {
+                            out.varint(u64::from(record.size));
+                            if flags & SIZE_DIFFERS != 0 {
+                                out.varint(bytes.len() as u64);
+                            }
+                        }
+                        out.out.bytes.extend_from_slice(bytes);
+                    }
+                    None => {
+                        out.varint(u64::from(record.size));
+                        out.extra(record.bytes.as_bytes());
+                    }
+                }
+                if flags & TEXT_LITERAL != 0 {
+                    out.varint(record.text.len() as u64);
+                    out.out.text.extend_from_slice(record.text.as_bytes());
+                }
+                if flags & FLOW_LITERAL != 0 {
+                    let flow = FLOWS
+                        .iter()
+                        .position(|label| *label == record.flow)
+                        .map_or(0, |code| code as u8 + 1);
+                    out.byte(flow);
+                    if flow == 0 {
+                        out.extra(record.flow.as_bytes());
+                    }
+                }
+                if flags & SUCCESSORS_LITERAL != 0 {
+                    out.successors(&record.successors, record.address, next);
+                }
+                if evidence != 0 {
+                    out.byte(evidence);
+                    if let Some(slot) = &record.thumb_it {
+                        out.json(slot)?;
+                    }
+                    if let Some(table) = &record.jump_table {
+                        out.json(table)?;
+                    }
+                    if let Some(call) = &record.go_call {
+                        out.json(call)?;
+                    }
+                    if let Some(import) = &record.pe_import {
+                        out.json(import)?;
+                    }
+                    if let Some(import) = &record.xbe_kernel_import {
+                        out.json(import)?;
+                    }
+                }
+                expected = next;
+            }
+            let last = block
+                .instructions
+                .last()
+                .map(|record| record.successors.as_slice());
+            if last == Some(block.successors.as_slice()) {
+                out.byte(BLOCK_SUCCESSORS_LAST);
+            } else {
+                out.byte(BLOCK_SUCCESSORS_LISTED);
+                out.addresses(&block.successors, block.start);
+            }
+            expected_block = expected;
+        }
+        Ok(())
+    })();
+    if scratch.instruction_bytes.capacity() > 1024 {
+        scratch.instruction_bytes = Vec::with_capacity(MAX_INSTRUCTION_BYTES);
+    }
+    ENCODE_SCRATCH.with(|slot| *slot.borrow_mut() = Some(scratch));
+    encode_result?;
     Ok(encoded)
 }
 
