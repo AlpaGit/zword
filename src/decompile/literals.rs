@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Constant addresses printed as what they point at (semantic profiles with
 //! `PassSet::CONSTANT_LITERALS`, docs/pseudocode-semantics.md "Constant
 //! addresses").
@@ -219,6 +220,10 @@ pub(crate) struct Uses {
 /// used, and the names the text already gives a meaning.
 pub(crate) type Hook<'a> = &'a dyn Fn(ValueId, u64, u16, Uses, &HashSet<String>) -> Option<Shown>;
 
+/// A later layer's rule for length-sliced strings (`PassSet::SLICED_STRINGS`),
+/// tried when NUL-terminated string detection fails or truncates a packed pool.
+pub(crate) type SlicedHook<'a> = &'a dyn Fn(ValueId, u64, Uses) -> Option<Shown>;
+
 /// A reader of a value: a value of a block or a block's terminator.
 #[derive(Debug, Clone, Copy)]
 enum User {
@@ -251,6 +256,20 @@ pub(crate) fn resolve_hooked(
     callees: &dyn CalleeSource,
     function_starts: bool,
     hook: Option<Hook<'_>>,
+) -> Constants {
+    resolve_hooked_with_sliced(function, callees, function_starts, hook, None)
+}
+
+/// As `resolve_hooked`; when `sliced` is supplied (`PassSet::SLICED_STRINGS`),
+/// a pointer constant whose NUL-terminated lookup failed or truncated a packed
+/// string pool is offered to `sliced` before falling back to a truncated
+/// literal or `&g_<address>`.
+pub(crate) fn resolve_hooked_with_sliced(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    function_starts: bool,
+    hook: Option<Hook<'_>>,
+    sliced: Option<SlicedHook<'_>>,
 ) -> Constants {
     let mut out = Constants::default();
     let Some(source) = callees.constant_literals() else {
@@ -313,6 +332,18 @@ pub(crate) fn resolve_hooked(
                 string_literal(&read(MAX_STRING_BYTES.saturating_add(2))?, address)
             })
             .flatten();
+        if !uses.address
+            && !uses.offset
+            && !uses.compare
+            && string.as_ref().is_none_or(|lit| lit.truncated.is_some())
+            && let Some(sliced_hook) = sliced
+            && let Some(shown) = sliced_hook(id, address, uses)
+        {
+            out.stats.strings += 1;
+            out.hooked.insert(id);
+            out.shown.insert(id, shown);
+            continue;
+        }
         if let Some(literal) = string {
             let text = if uses.value {
                 format!("(uint{bits}_t){}", literal.text)
@@ -624,9 +655,18 @@ pub fn string_literal(window: &StringWindow, address: u64) -> Option<Literal> {
     })
 }
 
+/// Format a validated byte slice of known length as a C string literal.
+pub(crate) fn format_string_slice(bytes: &[u8]) -> Literal {
+    let (body, truncated) = escape_bytes(bytes);
+    Literal {
+        text: format!("\"{body}\""),
+        truncated: truncated.then_some(bytes.len()),
+    }
+}
+
 /// A character text holds: not a control character other than tab, line
 /// feed and carriage return.
-fn textual(c: char) -> bool {
+pub(crate) fn textual(c: char) -> bool {
     !c.is_control() || matches!(c, '\t' | '\n' | '\r')
 }
 

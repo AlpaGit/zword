@@ -490,7 +490,9 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
     // field types) apply to every
     // format.
     assert_eq!(
-        profile::without_callee_arity(profile::without_field_types(elf)),
+        profile::without_sliced_strings(profile::without_callee_arity(
+            profile::without_field_types(elf)
+        )),
         profile::with_return_types(profile::with_names(profile::with_cast_types(
             profile::with_array_types(profile::with_callee_types(profile::with_propagated_types(
                 profile::with_struct_types(profile::with_exact_casts(profile::with_named_types(

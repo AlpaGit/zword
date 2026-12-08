@@ -642,6 +642,7 @@ fn analyze_image(
         let profile = decompile::profile::with_return_types(profile);
         let profile = decompile::profile::with_field_types(profile);
         let profile = decompile::profile::with_callee_arity(profile);
+        let profile = decompile::profile::with_sliced_strings(profile);
         let context = decompile::pipeline::Context::for_profile(profile);
         decompile::pipeline::run_with(&graph, &context, callees)
     };
