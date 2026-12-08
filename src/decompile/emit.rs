@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Statement tree of the C-like emitter.
 //!
 //! The emitter turns simplified HIR into a tree of statements and control
@@ -1834,6 +1835,9 @@ struct Builder<'a> {
     emitted: Vec<bool>,
     reserved: Vec<u32>,
     label_used: Vec<bool>,
+    /// Number of blocks marked in `label_used`, so `drain_arm_leftovers`
+    /// skips arms that introduced no jump target in constant time.
+    labels_marked: u32,
     /// Blocks that print nothing but a return or a trap.
     bare_exit: Vec<bool>,
     /// Starts of short tails that are copied wherever they are reached
@@ -1881,6 +1885,10 @@ struct Builder<'a> {
     /// Plain post-dominators (`NONE` for the virtual exit), under the
     /// readable-structure layer only.
     joins: Vec<u32>,
+    /// Place loop header labels before `do`/`while (true)` and lay out
+    /// arm-dominated jump targets inside their enclosing branch arm before
+    /// the join, preventing dead-looking code after `return`.
+    clean_loops: bool,
 }
 
 /// Whether a pending tree must be written out before `store` runs: it
@@ -2169,7 +2177,10 @@ impl Builder<'_> {
             self.depth -= 1;
             return result;
         }
-        self.label_used[target as usize] = true;
+        if !self.label_used[target as usize] {
+            self.label_used[target as usize] = true;
+            self.labels_marked += 1;
+        }
         self.stats.gotos += 1;
         let cause = self.goto_cause(from, target);
         self.goto_causes.push(cause);
@@ -2880,7 +2891,10 @@ impl Builder<'_> {
                 }
                 self.flush_all(out);
                 for target in targets {
-                    self.label_used[target as usize] = true;
+                    if !self.label_used[target as usize] {
+                        self.label_used[target as usize] = true;
+                        self.labels_marked += 1;
+                    }
                 }
                 out.push(Node::Exit { block });
                 for (target, copies) in landings {
@@ -2960,7 +2974,11 @@ impl Builder<'_> {
             for (arm, target) in arms.iter_mut().zip([then_, else_]) {
                 let inline = self.dominated_child(block, target);
                 if let Flow::Inline(next) = self.transfer(block, target, Some(join), inline, arm)? {
+                    let labels_before = self.labels_marked;
                     self.nested(next, Some(join), arm)?;
+                    if self.clean_loops && self.labels_marked > labels_before {
+                        self.drain_arm_leftovers(next, join, arm)?;
+                    }
                 }
             }
             self.release(join);
@@ -3792,7 +3810,10 @@ impl Builder<'_> {
         };
         self.emitted[header as usize] = true;
         self.stats.loops += 1;
-        let mut head = vec![Node::Label(header)];
+        let mut head = Vec::new();
+        if !self.clean_loops {
+            head.push(Node::Label(header));
+        }
         self.block_statements(header, &mut head)?;
 
         // A single latch that ends in the loop's own test makes a
@@ -3850,6 +3871,9 @@ impl Builder<'_> {
                 {
                     self.nested(next, Some(header), &mut body)?;
                 }
+                if self.clean_loops {
+                    head.insert(0, Node::Label(header));
+                }
                 out.push(Node::While {
                     header,
                     prelude: head,
@@ -3878,6 +3902,9 @@ impl Builder<'_> {
                     self.transfer(header, inside, Some(header), inline, &mut body)?
                 {
                     self.nested(next, Some(header), &mut body)?;
+                }
+                if self.clean_loops {
+                    out.push(Node::Label(header));
                 }
                 out.push(Node::Loop { header, body });
             }
@@ -3930,6 +3957,9 @@ impl Builder<'_> {
             let exit_copies = self.edge_copies(latch, latch_exit)?;
             self.flush_all(&mut body);
             if back_copies.is_empty() && exit_copies.is_empty() && latch_exit == exit {
+                if self.clean_loops {
+                    out.push(Node::Label(header));
+                }
                 out.push(Node::DoWhile {
                     latch,
                     body,
@@ -3952,6 +3982,9 @@ impl Builder<'_> {
                     else_: Vec::new(),
                 });
                 body.extend(back_copies);
+                if self.clean_loops {
+                    out.push(Node::Label(header));
+                }
                 out.push(Node::Loop { header, body });
             }
             self.loops.pop();
@@ -3975,6 +4008,9 @@ impl Builder<'_> {
         if let Flow::Inline(next) = self.finish(header, Some(header), &mut body)? {
             self.nested(next, Some(header), &mut body)?;
         }
+        if self.clean_loops {
+            out.push(Node::Label(header));
+        }
         out.push(Node::Loop { header, body });
         self.loops.pop();
         if let Some(exit) = exit {
@@ -3982,6 +4018,75 @@ impl Builder<'_> {
         }
         self.after_loop(header, exit, follow, out)
     }
+
+    /// Lay out unemitted jump targets strictly dominated by a branch arm's
+    /// root inside that arm, before the branch join, so they do not spill
+    /// to the end of the function after a `return`.
+    fn drain_arm_leftovers(
+        &mut self,
+        root: BlockId,
+        join: BlockId,
+        arm: &mut Vec<Node>,
+    ) -> Result<(), EmitError> {
+        if self.depth + 1 >= MAX_NESTING {
+            return Ok(());
+        }
+        let root_rpo = self.graph.dom.rpo_index[root as usize];
+        if root_rpo == NONE {
+            return Ok(());
+        }
+        let start = root_rpo as usize + 1;
+        let rpo_len = self.graph.dom.rpo.len();
+        loop {
+            let mut progressed = false;
+            for i in start..rpo_len {
+                let candidate = self.graph.dom.rpo[i];
+                let slot = candidate as usize;
+                if candidate == root
+                    || candidate == join
+                    || self.emitted[slot]
+                    || !self.label_used[slot]
+                    || self.reserved[slot] != 0
+                    || !self.graph.dom.dominates(root, candidate)
+                    || self.loops.last().is_some_and(|ctx| {
+                        ctx.header != NONE && !self.in_loop(ctx.header, candidate)
+                    })
+                {
+                    continue;
+                }
+                if !never_falls_through(arm) {
+                    let from = last_block_in(arm).unwrap_or(root);
+                    self.explicit(from, join, arm)?;
+                }
+                self.nested(candidate, Some(join), arm)?;
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The last block referenced at the top level of `nodes`, used to cite a
+/// fallthrough jump when arm-dominated blocks are placed after it.
+fn last_block_in(nodes: &[Node]) -> Option<BlockId> {
+    for node in nodes.iter().rev() {
+        match node {
+            Node::Label(block) => return Some(*block & !super::structure_merge::COPY_MARK),
+            Node::If { block, .. }
+            | Node::Switch { block, .. }
+            | Node::Exit { block }
+            | Node::Break { block }
+            | Node::Continue { block }
+            | Node::Goto { block, .. } => return Some(*block),
+            Node::While { header, .. } | Node::Loop { header, .. } => return Some(*header),
+            Node::DoWhile { latch, .. } => return Some(*latch),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Most statements a copied tail may print, its control lines included.
@@ -4402,10 +4507,39 @@ pub fn build_declared(
     structured: bool,
     declared: bool,
 ) -> Result<Tree, EmitError> {
+    build_with_options(
+        function, calls, convention, switches, budget, readable, structured, declared, false,
+    )
+}
+
+/// As `build_declared`; `clean_loops` places loop header labels outside
+/// `do`/`while (true)` and lays out arm-dominated jump targets inside their
+/// enclosing branch arm before the join.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_options(
+    function: &Function,
+    calls: &CallTable,
+    convention: Option<CallConvention>,
+    switches: &Switches,
+    budget: Budget,
+    readable: bool,
+    structured: bool,
+    declared: bool,
+    clean_loops: bool,
+) -> Result<Tree, EmitError> {
     let structured = structured && readable;
     if !readable {
         return build_inner(
-            function, calls, convention, switches, budget, false, false, false, declared,
+            function,
+            calls,
+            convention,
+            switches,
+            budget,
+            false,
+            false,
+            false,
+            declared,
+            clean_loops,
         );
     }
     if structured {
@@ -4421,6 +4555,7 @@ pub fn build_declared(
             true,
             true,
             declared,
+            clean_loops,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -4440,6 +4575,7 @@ pub fn build_declared(
         true,
         false,
         declared,
+        clean_loops,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -4454,12 +4590,22 @@ pub fn build_declared(
         false,
         false,
         declared,
+        clean_loops,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
     }
     build_inner(
-        function, calls, convention, switches, budget, false, false, false, declared,
+        function,
+        calls,
+        convention,
+        switches,
+        budget,
+        false,
+        false,
+        false,
+        declared,
+        clean_loops,
     )
 }
 
@@ -4474,6 +4620,7 @@ fn build_inner(
     cycles: bool,
     structured: bool,
     declared: bool,
+    clean_loops: bool,
 ) -> Result<Tree, EmitError> {
     let mut budget = budget;
     budget.enter(Stage::Emit);
@@ -4608,6 +4755,7 @@ fn build_inner(
             emitted: vec![false; blocks],
             reserved: vec![0; blocks],
             label_used: vec![false; blocks],
+            labels_marked: 0,
             bare_exit: bare_exit.clone(),
             tail: tail.clone(),
             passing: passing.clone(),
@@ -4635,6 +4783,7 @@ fn build_inner(
             } else {
                 Vec::new()
             },
+            clean_loops,
         };
         let nodes = builder.layout(&graph)?;
         if compound_ok && (builder.compound_overflow || labels_repeat(&nodes, &builder.label_used))

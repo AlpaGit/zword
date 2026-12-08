@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Tests of the layout choices that keep `goto` out of the text: the
 //! two-test condition laid out as one `if`, the meeting point of a
 //! branch's arms inside one loop iteration, and copies of a longer return
@@ -597,4 +598,170 @@ fn arms_in_front_of_a_cycle_that_only_returns_meet_under_the_readable_layer() {
     let (_, printed) = checked_readable("diamond_before_a_sealed_cycle", &ir);
     assert!(!printed.contains("goto"), "{printed}");
     assert!(printed.contains("else"), "{printed}");
+}
+
+/// As `checked`, under the x86-SIMD profile with readable structure enabled.
+fn checked_x86_simd(name: &str, ir: &FunctionIr) -> (Output, String) {
+    let profile = crate::decompile::profile::with_readable_declarations(
+        crate::decompile::profile::with_readable_structure(
+            crate::decompile::profile::with_readable(crate::decompile::profile::x86_simd()),
+        ),
+    );
+    let output =
+        crate::decompile::emit::tests::run_profile(ir, Some(side("pe", "x86_64")), profile);
+    assert_eq!(check_traces(name, ir, &output), 6, "{name}: tree seeds");
+    match check(ir, &output, 1..9) {
+        TextCheck::Passed { compared } => assert_eq!(compared, 8, "{name}: text seeds"),
+        other => panic!("{name}: {other:?}\n{}", text(&output)),
+    }
+    check_citations(name, &output);
+    let printed = text(&output);
+    (output, printed)
+}
+
+/// ```c
+/// rcx &= 7; rdx = (rdx & 7) + 1;
+/// if (rcx == 0) {
+///     rax = 1;
+/// } else {
+///     if (rdx < 3) { rax = 2; goto L_tail; }
+///     if (rdx < 6) { rax = 3; goto L_tail; }
+///     rax = rdx;
+///     goto join;
+///     L_tail:
+///     do { rax += 1; rdx -= 1; } while (rdx != 0);
+/// }
+/// join: 48 stores; return;
+/// ```
+/// The multi-entry loop `L_tail` is strictly dominated by the `else` arm and
+/// exits to the long branch join. With `clean_loops` it stays inside the
+/// `else` arm before the join rather than spilling after `return;`, its header
+/// label stands before `do {` rather than inside the body, and nothing follows
+/// the `return`.
+#[test]
+fn arm_dominated_multi_entry_loop_stays_before_the_branch_join() {
+    let ir = function(vec![
+        block(
+            0,
+            &[0x10, 5],
+            vec![
+                masked("rcx", 7),
+                masked("rdx", 7),
+                write("rdx", add(read("rdx"), constant(1))),
+                compare(read("rcx"), constant(0)),
+                branch(0x10, Some("e")),
+            ],
+        ),
+        block(
+            0x10,
+            &[0x64],
+            vec![write("rax", constant(1)), branch(0x64, None)],
+        ),
+        block(
+            5,
+            &[0x24, 7],
+            vec![compare(read("rdx"), constant(3)), branch(0x24, Some("b"))],
+        ),
+        block(
+            0x24,
+            &[0x60],
+            vec![write("rax", constant(2)), branch(0x60, None)],
+        ),
+        block(
+            7,
+            &[0x34, 9],
+            vec![compare(read("rdx"), constant(6)), branch(0x34, Some("b"))],
+        ),
+        block(
+            0x34,
+            &[0x60],
+            vec![write("rax", constant(3)), branch(0x60, None)],
+        ),
+        block(
+            9,
+            &[0x64],
+            vec![write("rax", read("rdx")), branch(0x64, None)],
+        ),
+        block(
+            0x60,
+            &[0x60, 0x64],
+            vec![
+                write("rax", add(read("rax"), constant(1))),
+                decrement("rdx"),
+                compare(read("rdx"), constant(0)),
+                branch(0x60, Some("ne")),
+            ],
+        ),
+        block(0x64, &[], long_return()),
+    ]);
+    let (_, printed) = checked_x86_simd("arm_dominated_multi_entry_loop", &ir);
+    assert!(!printed.contains("__unknown_continuation"), "{printed}");
+    let loop_pos = printed
+        .find("while (true) {")
+        .or_else(|| printed.find("do {"))
+        .unwrap_or_else(|| panic!("loop in output:\n{printed}"));
+    let join_pos = printed.find("0xa000 =").expect("join stores in output");
+    assert!(
+        loop_pos < join_pos,
+        "loop spilled after branch join:\n{printed}"
+    );
+    let label_pos = printed.find("L_60:").expect("loop label in output");
+    assert!(
+        label_pos < loop_pos,
+        "loop header label must stand before the loop:\n{printed}"
+    );
+    assert!(!printed.contains("do {\n    L_"), "{printed}");
+    assert!(!printed.contains("do {\n        L_"), "{printed}");
+    assert!(!printed.contains("while (true) {\n    L_"), "{printed}");
+    assert!(!printed.contains("while (true) {\n        L_"), "{printed}");
+    let ret_pos = printed.find("return ").expect("return in output");
+    let after_ret = &printed[ret_pos..];
+    assert!(
+        !after_ret.contains("do {") && !after_ret.contains("while") && !after_ret.contains("L_"),
+        "code emitted after return:\n{printed}"
+    );
+}
+
+#[test]
+fn clean_loops_preserves_ir_semantics_on_random_programs() {
+    use crate::decompile::dom::tests::Rng;
+    use crate::decompile::ssa_build::tests::Generator;
+
+    let profile = crate::decompile::profile::with_readable_declarations(
+        crate::decompile::profile::with_readable_structure(
+            crate::decompile::profile::with_readable(crate::decompile::profile::x86_simd()),
+        ),
+    );
+    let mut generator = Generator {
+        rng: Rng(0x51a0_7e57),
+    };
+    let mut compared = 0;
+    for round in 0..200 {
+        let ir = generator.function();
+        let format = if round % 2 == 0 { "pe" } else { "elf" };
+        let output =
+            crate::decompile::emit::tests::run_profile(&ir, Some(side(format, "x86_64")), profile);
+        let name = format!("clean_loops random {round}");
+        assert!(
+            check_traces(&name, &ir, &output) >= 1 || output.emitted.is_none(),
+            "{name}"
+        );
+        if let TextCheck::Passed { compared: n } = check(&ir, &output, 1..5) {
+            compared += n;
+        } else if let TextCheck::Failed(err) = check(&ir, &output, 1..5) {
+            panic!("{name}: {err}\n{}", text(&output));
+        }
+        let printed = text(&output);
+        for line_pair in printed.lines().collect::<Vec<_>>().windows(2) {
+            let a = line_pair[0].trim();
+            let b = line_pair[1].trim();
+            assert!(
+                !((a == "do {" || a == "while (true) {")
+                    && b.starts_with("L_")
+                    && b.ends_with(':')),
+                "{name}: loop header label inside loop:\n{printed}"
+            );
+        }
+    }
+    assert!(compared >= 400, "only {compared} runs compared");
 }
