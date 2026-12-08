@@ -681,6 +681,12 @@ enum Body {
     /// The compact rows of [`BatchRecord::encode_compact`], back to back,
     /// deflated (`.cbatch`); the digest covers the stored bytes.
     Compact,
+    /// Deflated JSON array of a contiguous run of up to `MAX_RUN_ROWS` rows
+    /// (`.zrun`); the digest covers the stored bytes.
+    DeflatedRun,
+    /// Deflated compact rows of a contiguous run of up to `MAX_RUN_ROWS` rows
+    /// (`.crun`); the digest covers the stored bytes.
+    CompactRun,
     DexRun,
 }
 
@@ -691,9 +697,25 @@ const COMPRESSED_SUFFIX: &str = ".zbatch";
 /// (profiles v46 and later) write these, or `.zbatch` for rows without a
 /// compact encoding.
 const COMPACT_SUFFIX: &str = ".cbatch";
+/// Contiguous run batch of up to 256 rows (171-byte filename, safely under
+/// 255-byte NAME_MAX) to amortize per-file fsyncs on large sweeps.
+pub(crate) const MAX_RUN_ROWS: usize = 256;
+const MAX_RUN_STATUS_BYTES: usize = MAX_RUN_ROWS.div_ceil(4);
+const RUN_PREFIX: &str = "run-";
+const COMPACT_RUN_SUFFIX: &str = ".crun";
+const COMPRESSED_RUN_SUFFIX: &str = ".zrun";
 /// A deflated body never needs more than this many stored bytes: deflate
 /// adds at most five bytes per 16 KiB stored block.
 pub(crate) const MAX_COMPRESSED_BATCH_BYTES: usize = MAX_BATCH_BYTES + MAX_BATCH_BYTES / 1024 + 64;
+
+fn run_max_body_bytes(count: usize) -> usize {
+    count * (MAX_ROW_BYTES + 16) + 2
+}
+
+fn run_max_compressed_bytes(count: usize) -> usize {
+    let body = run_max_body_bytes(count);
+    body + body / 1024 + 64
+}
 
 pub(crate) fn scan(results: &Path, candidate_count: usize) -> Result<ResultIndex> {
     scan_from(None, results, candidate_count, 0, ScanMode::Legacy)
@@ -985,7 +1007,8 @@ fn scan_directory(
     }
     let mut statuses = vec![None; candidate_count];
     let mut batch_members = [(0, SweepResultStatus::Complete); MAX_BATCH_ROWS];
-    let mut run_members = [(0, SweepResultStatus::Complete); MAX_DEX_RUN_ROWS];
+    let mut run_members = [(0, SweepResultStatus::Complete); MAX_RUN_ROWS];
+    let mut dex_members = [(0, SweepResultStatus::Complete); MAX_DEX_RUN_ROWS];
     // The Unix DEX progress scan only needs entry types: a regular
     // DirEntry is already distinct from a symlink. The indexed scan keeps
     // checking paths, and Windows still checks reparse attributes.
@@ -1001,9 +1024,16 @@ fn scan_directory(
         let (entries, digest, body) = if matches!(mode, ScanMode::DexBundles)
             && dex_bundle::matches_filename(&name)
         {
-            let (count, digest) = dex_bundle::parse_filename(&name, &mut run_members)
+            let (count, digest) = dex_bundle::parse_filename(&name, &mut dex_members)
                 .with_context(|| format!("invalid DEX result run {name}"))?;
-            (&run_members[..count], Some(digest), Body::DexRun)
+            (&dex_members[..count], Some(digest), Body::DexRun)
+        } else if name.starts_with(RUN_PREFIX)
+            || name.ends_with(COMPACT_RUN_SUFFIX)
+            || name.ends_with(COMPRESSED_RUN_SUFFIX)
+        {
+            let (count, digest, stored) = parse_run_name(&name, &mut run_members)
+                .with_context(|| format!("invalid sweep run batch {name}"))?;
+            (&run_members[..count], Some(digest), stored)
         } else if name.starts_with("batch-")
             || name.ends_with(".batch")
             || name.ends_with(COMPRESSED_SUFFIX)
@@ -1090,7 +1120,10 @@ impl ResultIndex {
         ensure!(
             self.files.iter().all(|record| {
                 expected.contains(record.name.as_str())
-                    && matches!(record.body, Body::Deflated | Body::Compact)
+                    && matches!(
+                        record.body,
+                        Body::Deflated | Body::Compact | Body::DeflatedRun | Body::CompactRun
+                    )
             }),
             "fresh export result file has changed"
         );
@@ -1129,13 +1162,11 @@ impl ResultIndex {
                     root, &path, &file,
                 )?;
             }
+            let max_stored = record.max_stored_bytes();
             let mut hash = Sha256::new();
-            let bytes = std::io::copy(
-                &mut file.take((MAX_COMPRESSED_BATCH_BYTES + 1) as u64),
-                &mut hash,
-            )?;
+            let bytes = std::io::copy(&mut file.take((max_stored + 1) as u64), &mut hash)?;
             ensure!(
-                bytes <= MAX_COMPRESSED_BATCH_BYTES as u64
+                bytes <= max_stored as u64
                     && record.digest.as_deref() == Some(format!("{:x}", hash.finalize()).as_str()),
                 "fresh export result digest mismatch"
             );
@@ -1274,22 +1305,34 @@ impl ResultFile {
         self.read_from(file)
     }
 
+    fn max_stored_bytes(&self) -> usize {
+        match self.body {
+            Body::DeflatedRun | Body::CompactRun => run_max_compressed_bytes(self.entries.len()),
+            _ => MAX_COMPRESSED_BATCH_BYTES,
+        }
+    }
+
     fn read_from<R: BatchRecord>(&self, input: impl Read) -> Result<Vec<R>> {
         let mut bytes = Vec::new();
         let limit = match self.body {
             Body::DexRun => dex_bundle::max_body_bytes(self.entries.len()),
+            Body::DeflatedRun | Body::CompactRun => run_max_body_bytes(self.entries.len()),
             _ if self.digest.is_some() => MAX_BATCH_BYTES,
             _ => MAX_ROW_BYTES,
         };
-        let compressed = matches!(self.body, Body::Deflated | Body::Compact);
+        let compressed = matches!(
+            self.body,
+            Body::Deflated | Body::Compact | Body::DeflatedRun | Body::CompactRun
+        );
         if compressed {
+            let max_stored = self.max_stored_bytes();
             let mut stored = Vec::new();
             input
-                .take((MAX_COMPRESSED_BATCH_BYTES + 1) as u64)
+                .take((max_stored + 1) as u64)
                 .read_to_end(&mut stored)?;
             ensure!(
-                stored.len() <= MAX_COMPRESSED_BATCH_BYTES,
-                "sweep result exceeds {MAX_COMPRESSED_BATCH_BYTES} bytes"
+                stored.len() <= max_stored,
+                "sweep result exceeds {max_stored} bytes"
             );
             // The name's digest covers the stored bytes, so a changed bit is
             // reported even where the deflate stream would ignore it.
@@ -1316,7 +1359,7 @@ impl ResultFile {
                 compressed || *digest == body_digest(&bytes),
                 "sweep batch digest mismatch"
             );
-            if self.body == Body::Compact {
+            if matches!(self.body, Body::Compact | Body::CompactRun) {
                 read_compact_batch(&bytes, &self.entries)?
             } else {
                 read_batch(&bytes, &self.entries)?
@@ -1350,6 +1393,67 @@ pub(crate) fn capsule_batch(name: &str, bytes: &[u8]) -> Result<Vec<(usize, Swee
         .map(|(index, _)| index)
         .zip(rows)
         .collect())
+}
+
+fn fixed_hex(field: &str, width: usize) -> Result<usize> {
+    ensure!(
+        field.len() == width
+            && field
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "invalid sweep run coordinate"
+    );
+    Ok(usize::from_str_radix(field, 16)?)
+}
+
+fn parse_run_name<'a>(
+    name: &'a str,
+    entries: &mut [(usize, SweepResultStatus); MAX_RUN_ROWS],
+) -> Result<(usize, &'a str, Body)> {
+    let name = name
+        .strip_prefix(RUN_PREFIX)
+        .context("invalid sweep run prefix or suffix")?;
+    let (stem, body) = if let Some(stem) = name.strip_suffix(COMPACT_RUN_SUFFIX) {
+        (stem, Body::CompactRun)
+    } else {
+        (
+            name.strip_suffix(COMPRESSED_RUN_SUFFIX)
+                .context("invalid sweep run prefix or suffix")?,
+            Body::DeflatedRun,
+        )
+    };
+    let (start, remaining) = stem.split_once('-').context("missing sweep run start")?;
+    let (count, remaining) = remaining
+        .split_once('-')
+        .context("missing sweep run count")?;
+    let (statuses, digest) = remaining
+        .rsplit_once('-')
+        .context("missing sweep run digest")?;
+    let start = fixed_hex(start, 6)?;
+    let count = fixed_hex(count, 3)?;
+    ensure!(
+        (1..=MAX_RUN_ROWS).contains(&count) && start <= MAX_INDEX + 1 - count,
+        "sweep run range exceeds encoding limits"
+    );
+    ensure!(valid_result_digest(digest), "invalid sweep run digest");
+    let status_bytes = count.div_ceil(4);
+    ensure!(
+        statuses.len() == (status_bytes * 4).div_ceil(3),
+        "invalid sweep run status length"
+    );
+    let mut packed = [0u8; MAX_RUN_STATUS_BYTES + 1];
+    let decoded = URL_SAFE_NO_PAD.decode_slice(statuses, &mut packed)?;
+    ensure!(decoded == status_bytes, "invalid sweep run status length");
+    let tail = count % 4;
+    ensure!(
+        tail == 0 || packed[decoded - 1] >> (tail * 2) == 0,
+        "nonzero sweep run status padding"
+    );
+    for (offset, entry) in entries[..count].iter_mut().enumerate() {
+        let status = (packed[offset / 4] >> ((offset % 4) * 2)) & 3;
+        *entry = (start + offset, STATUSES[usize::from(status)]);
+    }
+    Ok((count, digest, body))
 }
 
 fn parse_batch_name<'a>(
@@ -1625,6 +1729,103 @@ pub(crate) fn stage_compressed_batch(
     rows: &[(usize, impl BatchRecord)],
 ) -> Result<StagedBatch> {
     stage_batch(results, rows, true)
+}
+
+/// Partition sorted publication rows into contiguous runs of up to
+/// `MAX_RUN_ROWS` (when longer than `MAX_BATCH_ROWS`) and standard
+/// `MAX_BATCH_ROWS` chunks otherwise. Deterministic for any input slice so
+/// prefix retry tracking stays exact.
+pub(crate) fn plan_publication_chunks<T>(rows: &[(usize, T)]) -> Vec<Range<usize>> {
+    let mut chunks = Vec::new();
+    let mut cursor = 0;
+    while cursor < rows.len() {
+        let mut run_end = cursor + 1;
+        while run_end < rows.len()
+            && run_end - cursor < MAX_RUN_ROWS
+            && rows[run_end].0 == rows[run_end - 1].0 + 1
+        {
+            run_end += 1;
+        }
+        if run_end - cursor > MAX_BATCH_ROWS {
+            chunks.push(cursor..run_end);
+            cursor = run_end;
+        } else {
+            let end = (cursor + MAX_BATCH_ROWS).min(rows.len());
+            chunks.push(cursor..end);
+            cursor = end;
+        }
+    }
+    chunks
+}
+
+pub(crate) fn stage_publication_chunk(
+    results: &Path,
+    rows: &[(usize, impl BatchRecord)],
+) -> Result<StagedBatch> {
+    if rows.len() > MAX_BATCH_ROWS {
+        stage_encoded_batch(results, encode_run(results, rows)?)
+    } else {
+        stage_compressed_batch(results, rows)
+    }
+}
+
+fn encode_run(results: &Path, rows: &[(usize, impl BatchRecord)]) -> Result<EncodedBatch> {
+    ensure!(
+        !rows.is_empty() && rows.len() <= MAX_RUN_ROWS,
+        "invalid sweep run size"
+    );
+    let start = rows[0].0;
+    ensure!(
+        start <= MAX_INDEX + 1 - rows.len(),
+        "sweep run index exceeds batch encoding"
+    );
+    let mut compact_rows = Vec::new();
+    let bounded_json = rows.iter().all(|(_, row)| row.compact_json_is_bounded());
+    let bounded_compact = bounded_json && encode_compact_rows(rows, &mut compact_rows);
+    let mut body = Vec::new();
+    if !bounded_compact {
+        body.push(b'[');
+    }
+    let mut packed = [0u8; MAX_RUN_STATUS_BYTES];
+    for (ordinal, (index, row)) in rows.iter().enumerate() {
+        ensure!(
+            *index == start + ordinal,
+            "sweep run requires a contiguous range"
+        );
+        if !bounded_compact {
+            append_json_row(&mut body, *index, row, ordinal > 0)?;
+        }
+        packed[ordinal / 4] |= status_code(row.status()) << ((ordinal % 4) * 2);
+    }
+    if !bounded_compact {
+        body.push(b']');
+        let max_body = run_max_body_bytes(rows.len());
+        ensure!(body.len() <= max_body, "sweep run exceeds {max_body} bytes");
+    }
+    let status_bytes = rows.len().div_ceil(4);
+    let statuses = URL_SAFE_NO_PAD.encode(&packed[..status_bytes]);
+    let compact =
+        bounded_compact || (!bounded_json && encode_compact_rows(rows, &mut compact_rows));
+    let level = crate::capsule::draft_deflate_level(results, 9);
+    let (suffix, raw) = if compact {
+        (COMPACT_RUN_SUFFIX, compact_rows.as_slice())
+    } else {
+        (COMPRESSED_RUN_SUFFIX, body.as_slice())
+    };
+    let mut deflater =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
+    deflater.write_all(raw)?;
+    let stored = deflater.finish()?;
+    let digest = body_digest(&stored);
+    let destination = results.join(format!(
+        "{RUN_PREFIX}{start:06x}-{:03x}-{statuses}-{digest}{suffix}",
+        rows.len()
+    ));
+    Ok(EncodedBatch {
+        destination,
+        body: stored,
+        sha256: digest,
+    })
 }
 
 fn encode_compact_rows<R: BatchRecord>(rows: &[(usize, R)], out: &mut Vec<u8>) -> bool {
@@ -2639,5 +2840,80 @@ mod tests {
                 .to_string()
                 .contains("duplicate sweep result for candidate 3")
         );
+    }
+
+    #[test]
+    fn contiguous_run_batch_round_trips_and_detects_tampering() {
+        struct RunDir(PathBuf);
+        impl Drop for RunDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        #[cfg(windows)]
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        #[cfg(not(windows))]
+        let base = std::env::temp_dir();
+        let path = base.join(format!("zword-run-test-{}-{now}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        admit_private_write_directory(&path).unwrap();
+        let directory = RunDir(path);
+        let results = &directory.0;
+
+        let rows: Vec<(usize, SweepResult)> = (0..MAX_RUN_ROWS)
+            .map(|i| {
+                let mut row = complete(0x1000 + i as u64 * 16);
+                if i % 17 == 0 {
+                    row.status = SweepResultStatus::Failed;
+                    row.graph_status = None;
+                    row.graph_artifact_id = None;
+                    row.decompilation_status = None;
+                    row.decompilation_artifact_id = None;
+                    row.error = Some("synthetic failure".into());
+                }
+                (i, row)
+            })
+            .collect();
+        let chunks = plan_publication_chunks(&rows);
+        assert_eq!(chunks, vec![0..MAX_RUN_ROWS]);
+        let staged = stage_publication_chunk(results, &rows).unwrap();
+        let name = staged.name().to_owned();
+        assert!(name.starts_with(RUN_PREFIX) && name.len() < 200, "{name}");
+        staged.sync().unwrap();
+        staged.publish().unwrap();
+
+        let index = scan(results, MAX_RUN_ROWS).unwrap();
+        assert_eq!(
+            scan_statuses(results, MAX_RUN_ROWS).unwrap(),
+            index.statuses
+        );
+        index
+            .verify_export_batches(results, &[name.clone()])
+            .unwrap();
+        let mut seen = Vec::new();
+        index
+            .visit(results, 0..MAX_RUN_ROWS, |idx, row: SweepResult| {
+                seen.push((idx, row.address, row.status));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen.len(), MAX_RUN_ROWS);
+        assert_eq!(seen[0].2, SweepResultStatus::Failed);
+        assert_eq!(seen[1].2, SweepResultStatus::Complete);
+
+        // Tamper one byte: digest verification must reject the run.
+        let run_path = results.join(&name);
+        OpenOptions::new()
+            .append(true)
+            .open(&run_path)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        let err = index.verify_export_batches(results, &[name]).unwrap_err();
+        assert!(format!("{err:#}").contains("digest mismatch"));
     }
 }

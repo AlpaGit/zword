@@ -21,10 +21,10 @@ use serde::Serialize;
 use super::export::{FreshText, StagedPseudocodeExport};
 use super::{
     CLAIM_CHUNK, CandidateContext, CandidateOutcome, Claim, ClaimReservation,
-    MAX_PACK_GROUP_BATCHES, MAX_SWEEP_SLICE_CANDIDATES, MAX_TRANSIENT_ATTEMPTS, StagedPacks,
-    SweepInputFailed, SweepProgress, SweepResult, SweepResultStatus, SweepRunner,
-    finalize_progress, inline_draft_barriers, sweep_results, sync_directory,
-    sync_private_file_with, sync_staged_batches, sync_sweep_plan,
+    MAX_PACK_GROUP_BATCHES, MAX_SWEEP_SLICE_CANDIDATES, MAX_TRANSIENT_ATTEMPTS,
+    SMALL_PACK_GROUP_BATCHES, StagedPacks, SweepInputFailed, SweepProgress, SweepResult,
+    SweepResultStatus, SweepRunner, finalize_progress, inline_draft_barriers, sweep_results,
+    sync_directory, sync_private_file_with, sync_staged_batches, sync_sweep_plan,
 };
 use crate::arm32::ArmMode;
 use crate::batch_pack::{
@@ -56,7 +56,7 @@ const MAX_QUEUED_PUBLICATIONS: usize = 2;
 /// most two full groups, which that producer needs in memory at once).
 /// [`MAX_PENDING_STAGED_BYTES`] bounds what is finished and not yet handed
 /// to publication in every other case.
-const MAX_GROUP_STAGED_BYTES: usize = 1 << 20;
+const MAX_GROUP_STAGED_BYTES: usize = 4 << 20;
 /// Bytes of staged packs that finished rows may hold, in the coordinator's
 /// inbox and waiting for their group together, before the run stops claiming
 /// candidates. Workers then finish what is claimed and wait for publication
@@ -64,7 +64,7 @@ const MAX_GROUP_STAGED_BYTES: usize = 1 << 20;
 /// packs of the candidates already claimed (at most `max(4 * workers, 128)`
 /// of them, each of unbounded size). A private bulk export is exempt: it
 /// publishes nothing until every row is ready.
-const MAX_PENDING_STAGED_BYTES: usize = 16 << 20;
+const MAX_PENDING_STAGED_BYTES: usize = 32 << 20;
 /// Abandoned analyses that may still be running while replacement workers
 /// are started, when the pool itself is smaller than this.
 const MIN_ABANDONED_ANALYSES: usize = 4;
@@ -520,6 +520,7 @@ struct PreparedPublication<'a> {
     owned: PublicationRows<'a>,
     staged_results: VecDeque<sweep_results::StagedBatch>,
     linked: usize,
+    had_pack: bool,
     digest: Option<ExportPackDigest>,
 }
 
@@ -696,6 +697,14 @@ impl SweepRunner {
         self.run_to_completion_inner(options, open_image, on_progress, &mut None)
     }
 
+    fn pack_group_batches(&self) -> usize {
+        if self.addresses.len() >= 2048 {
+            MAX_PACK_GROUP_BATCHES
+        } else {
+            SMALL_PACK_GROUP_BATCHES
+        }
+    }
+
     fn run_to_completion_inner(
         &self,
         options: &SweepRunOptions,
@@ -712,7 +721,7 @@ impl SweepRunner {
             && self.context.analysis_profile.recovers_function_bounds()
             && options.max_candidates.is_none()
             && workers > 1
-            && self.addresses.len() > 2 * MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
+            && self.addresses.len() > 2 * SMALL_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
         if pipeline {
             thread::scope(|scope| {
                 self.run_to_completion_scoped(
@@ -781,7 +790,7 @@ impl SweepRunner {
         let use_pipeline = scope.is_some();
         // Retained publication requires a complete roster. Keep ordinary
         // publication for every prefix.
-        let bulk_group_rows = MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
+        let bulk_group_rows = self.pack_group_batches() * MAX_SWEEP_SLICE_CANDIDATES;
         let multiple_bulk_groups = count > bulk_group_rows;
         let bulk_writer = if !use_pipeline
             && count <= 2 * bulk_group_rows
@@ -922,7 +931,7 @@ impl SweepRunner {
                     && in_flight.len() <= target / 2
                     && now >= next_claim
                     && (!use_pipeline
-                        || ready.len() < MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES)
+                        || ready.len() < self.pack_group_batches() * MAX_SWEEP_SLICE_CANDIDATES)
                     && (private_bulk
                         || ready_bytes + pool.inbox_staged.load(Ordering::Relaxed)
                             < pending_staged_bytes())
@@ -1029,7 +1038,7 @@ impl SweepRunner {
             // several batches. Bounded runs group at most two batches.
             // Claim and result files keep the existing concurrent protocol.
             let group_batches = if options.max_candidates.is_none() {
-                MAX_PACK_GROUP_BATCHES
+                self.pack_group_batches()
             } else {
                 2
             };
@@ -1485,6 +1494,7 @@ impl SweepRunner {
         mut record: bool,
     ) -> Result<PreparedPublication<'a>> {
         let (mut container, owned) = self.assemble_publication(group.into_iter(), record, None)?;
+        let had_pack = container.has_pending_commit();
         let inline = inline_draft_barriers(&self.root);
         let mut attempt = 1;
         let staged_results = loop {
@@ -1511,7 +1521,7 @@ impl SweepRunner {
                 Err(error) => return Err(error.context("preparing sweep publication")),
             }
         };
-        let digest = if record {
+        let digest = if record && had_pack {
             container.export_pack_digest().ok()
         } else {
             None
@@ -1520,6 +1530,7 @@ impl SweepRunner {
             owned,
             staged_results: staged_results.into(),
             linked: 0,
+            had_pack,
             digest,
         })
     }
@@ -1530,9 +1541,11 @@ impl SweepRunner {
         rows: &[(usize, SweepResult)],
         linked: usize,
     ) -> Result<Vec<sweep_results::StagedBatch>> {
-        rows.chunks(MAX_SWEEP_SLICE_CANDIDATES)
+        let chunks = sweep_results::plan_publication_chunks(rows);
+        chunks
+            .into_iter()
             .skip(linked)
-            .map(|batch| sweep_results::stage_compressed_batch(results, batch))
+            .map(|range| sweep_results::stage_publication_chunk(results, &rows[range]))
             .collect()
     }
 
@@ -1546,7 +1559,7 @@ impl SweepRunner {
         loop {
             let published = (|| -> Result<()> {
                 for group in groups.iter_mut() {
-                    let total = group.owned.rows.len().div_ceil(MAX_SWEEP_SLICE_CANDIDATES);
+                    let total = sweep_results::plan_publication_chunks(&group.owned.rows).len();
                     if group.staged_results.len() != total - group.linked {
                         // Drop the consume-on-link failure's other stages and
                         // retry only the suffix that has no published name.
@@ -1588,7 +1601,12 @@ impl SweepRunner {
         export: &mut Option<StagedPseudocodeExport>,
         fresh_export: &AtomicBool,
     ) -> PublishedRows {
-        let PreparedPublication { owned, digest, .. } = group;
+        let PreparedPublication {
+            owned,
+            had_pack,
+            digest,
+            ..
+        } = group;
         let PublicationRows {
             rows,
             claims,
@@ -1599,16 +1617,13 @@ impl SweepRunner {
             let committed = (!crate::capsule::owns_draft_store(&self.root))
                 .then_some((self.root.as_path(), self.summary.binary_id.as_str()));
             let appended = (|| -> Result<()> {
-                let digest = digest.context("prepared pack needs checked reread")?;
                 for ((index, row), text) in rows.iter().zip(fresh) {
-                    archive.push(
-                        *index,
-                        row,
-                        text.context("export row is not newly staged")?,
-                        committed,
-                    )?;
+                    archive.push(*index, row, text, committed)?;
                 }
-                archive.record_pack(digest)?;
+                if had_pack {
+                    let digest = digest.context("prepared pack needs checked reread")?;
+                    archive.record_pack(digest)?;
+                }
                 Ok(())
             })();
             if appended.is_err() {
@@ -1743,7 +1758,7 @@ impl SweepRunner {
                     .push(
                         *index,
                         row,
-                        text.context("private bulk row lost its text")?,
+                        Some(text.context("private bulk row lost its text")?),
                         None,
                     )
                     .context(crate::capsule::ColdCapsulePreinstallDecline(
@@ -1788,6 +1803,7 @@ impl SweepRunner {
                 mut fresh,
             },
         ) = self.assemble_publication(group, export.is_some(), None)?;
+        let had_pack = container.has_pending_commit();
         let mut claims = claims.into_iter();
         let publication_rows = if self.containers
             && self.batched
@@ -1839,7 +1855,6 @@ impl SweepRunner {
                     for (index, row) in batch {
                         let text = fresh_rows
                             .next()
-                            .flatten()
                             .context("export row is not newly staged")?;
                         archive.push(*index, row, text, committed)?;
                     }
@@ -1865,7 +1880,8 @@ impl SweepRunner {
                 on_published(*index, row.status);
             }
         }
-        if let Some(archive) = export
+        if had_pack
+            && let Some(archive) = export
             && container
                 .export_pack_digest()
                 .and_then(|pack| archive.record_pack(pack))
@@ -2468,10 +2484,11 @@ mod tests {
     -> Result<()> {
         use crate::store::SYNCED_DIRECTORIES;
 
-        let store = Store::new(270);
+        let row_count = 2 * MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
+        let store = Store::new(row_count + 16);
         let runner = store.runner(None);
         let results = runner.directory.join("results");
-        let row_count = 2 * MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
+        let expected_chunks = (row_count / 2).div_ceil(sweep_results::MAX_RUN_ROWS);
         let mut seen = Vec::new();
         let mut claims = runner
             .claim_pending(row_count, &mut seen, true)?
@@ -2527,10 +2544,7 @@ mod tests {
         let synced = SYNCED_DIRECTORIES.with(|trace| trace.replace(previous).unwrap());
         published?;
         assert_eq!(synced, [results.clone()]);
-        assert!(
-            wave.iter()
-                .all(|group| group.linked == MAX_PACK_GROUP_BATCHES)
-        );
+        assert!(wave.iter().all(|group| group.linked == expected_chunks));
         assert!(
             lock(&runner.local_claims)
                 .iter()
@@ -2670,7 +2684,7 @@ mod tests {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_gate = Arc::clone(&gate);
         let runner = store.runner(Some(Arc::new(move |index| {
-            if index >= MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES {
+            if index >= SMALL_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES {
                 let (released, ready) = &*worker_gate;
                 let (released, _) = ready
                     .wait_timeout_while(lock(released), Duration::from_secs(10), |flag| !*flag)
@@ -2799,7 +2813,19 @@ mod tests {
         assert_eq!(report.deadline_expired, 1);
         assert_eq!(report.progress.failed, 1);
         assert_eq!(report.published, store.candidates);
-        assert!(staged.is_none() && !output.exists());
+        let staged = staged.context("streaming export tee should survive a deadline row")?;
+        assert_eq!(staged.publish()?, Some(store.candidates));
+        let replay = store.root.join("replay-deadline.tsv");
+        assert_eq!(
+            super::super::export_pseudocode(
+                &store.root,
+                &store.binary_id,
+                &store.sweep_id,
+                &replay,
+            )?,
+            store.candidates
+        );
+        assert_eq!(fs::read(&output)?, fs::read(&replay)?);
         assert_only_failed(&store, 5, SweepFailureKind::Deadline);
         store.assert_claims_released(&runner);
         Ok(())
@@ -4543,5 +4569,110 @@ mod tests {
         assert!(format!("{error:#}").contains("snapshot temporarily unavailable"));
         assert!(store.rows().iter().all(|row| row == "null"));
         store.assert_claims_released(&runner);
+    }
+
+    #[test]
+    fn fresh_export_keeps_streaming_tee_when_a_candidate_fails() -> Result<()> {
+        let store = Store::new(40);
+        let runner = store.runner(fault_at(5, Fault::Panic));
+        let fresh_path = store.root.join("fresh-failed.tsv");
+        let replay_path = store.root.join("replay-failed.tsv");
+        let options = SweepRunOptions {
+            workers: Some(2),
+            ..SweepRunOptions::default()
+        };
+        let (report, staged) =
+            runner.run_to_completion_with_export(&options, &mut |_| {}, &fresh_path)?;
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!(report.progress.failed, 1);
+        let staged = staged.context("streaming tee should survive a failed candidate")?;
+        assert_eq!(staged.publish()?, Some(store.candidates));
+
+        let exported = super::super::export_pseudocode(
+            &store.root,
+            &store.binary_id,
+            &store.sweep_id,
+            &replay_path,
+        )?;
+        assert_eq!(exported, store.candidates);
+        assert_eq!(fs::read(&fresh_path)?, fs::read(&replay_path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_run_batches_preserve_integrity_and_resume() -> Result<()> {
+        let store = Store::new(300);
+        let runner = store.runner(None);
+        let partial = runner.run_to_completion(
+            &SweepRunOptions {
+                workers: Some(2),
+                max_candidates: Some(64),
+                ..SweepRunOptions::default()
+            },
+            store.image(),
+            &mut |_| {},
+        )?;
+        assert_eq!(partial.stop_reason, SweepStopReason::CandidateBudget);
+        assert_eq!(partial.published, 64);
+
+        let output = store.root.join("resumed.tsv");
+        let report = runner.run_to_completion(
+            &SweepRunOptions {
+                workers: Some(2),
+                ..SweepRunOptions::default()
+            },
+            store.image(),
+            &mut |_| {},
+        )?;
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!(report.progress.pending, 0);
+        assert_eq!(report.progress.failed, 0);
+
+        let results = runner.directory.join("results");
+        let run_files = fs::read_dir(&results)?
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("run-") && (name.ends_with(".crun") || name.ends_with(".zrun"))
+            })
+            .count();
+        assert!(
+            run_files >= 1,
+            "expected contiguous .crun/.zrun result files"
+        );
+
+        let mut offset = 0;
+        let mut verified = 0;
+        while offset < store.candidates {
+            let page = super::super::read_sweep_integrity(
+                &store.root,
+                &store.binary_id,
+                &store.sweep_id,
+                super::super::SweepKind::Native,
+                offset,
+                super::super::MAX_SWEEP_PAGE_ENTRIES,
+            )?;
+            for entry in &page.entries {
+                assert_eq!(entry.integrity, super::super::ResultIntegrity::Verified);
+                verified += 1;
+            }
+            offset = match page.next_offset {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        assert_eq!(verified, store.candidates);
+
+        let exported = super::super::export_pseudocode(
+            &store.root,
+            &store.binary_id,
+            &store.sweep_id,
+            &output,
+        )?;
+        assert_eq!(exported, store.candidates);
+        assert_eq!(store.rows(), store.reference_rows());
+        store.assert_claims_released(&runner);
+        Ok(())
     }
 }

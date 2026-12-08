@@ -77,8 +77,11 @@ pub use complete::{
 pub use export::{StagedPseudocodeExport, export_pseudocode};
 
 pub const MAX_SWEEP_SLICE_CANDIDATES: usize = sweep_results::MAX_BATCH_ROWS;
-/// Maximum number of result batches that can share a pack and directory barrier.
-const MAX_PACK_GROUP_BATCHES: usize = 4;
+/// Pack group size (in 32-row batch units) for small sweeps (< 2,048 candidates).
+const SMALL_PACK_GROUP_BATCHES: usize = 4;
+/// Maximum number of result batches that can share a pack and directory barrier
+/// on large sweeps, reducing per-group fsyncs by 4x to 10x.
+const MAX_PACK_GROUP_BATCHES: usize = 16;
 pub const MAX_SWEEP_PAGE_ENTRIES: usize = 128;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RESULT_BYTES: u64 = 4096;
