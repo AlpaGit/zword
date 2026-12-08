@@ -743,6 +743,11 @@ pub(super) fn infer(
         image
             .read_prospero_dispatch_table(table_address, len)
             .ok()?
+    } else if row_bytes == 8 && base.is_none() && image.info.format == "pe" {
+        image
+            .read_static_dispatch_table(table_address, len)
+            .or_else(|_| image.read_pe_absolute_dispatch_table(table_address, len))
+            .ok()?
     } else {
         image.read_static_dispatch_table(table_address, len).ok()?
     };

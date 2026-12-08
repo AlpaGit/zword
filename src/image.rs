@@ -186,6 +186,10 @@ struct ImageTables {
     capture_failure: OnceLock<String>,
 }
 
+type ProofCache =
+    std::collections::HashMap<(u64, u32), (Option<crate::analysis::NoReturnProof>, bool)>;
+type PeLoaderWriteSplit = (Vec<Range<u64>>, Vec<Range<u64>>);
+
 /// Evidence about function ends and calls that do not return, read from the
 /// image's own tables the first time an analysis asks for it.
 #[derive(Default)]
@@ -198,9 +202,7 @@ struct FunctionEvidence {
     /// shallower examination can fail where a deeper one succeeds: an answer
     /// remembered without it would make a function's graph depend on which
     /// other functions were analyzed first.
-    proofs: Mutex<
-        std::collections::HashMap<(u64, u32), (Option<crate::analysis::NoReturnProof>, bool)>,
-    >,
+    proofs: Mutex<ProofCache>,
     /// Conditional constant-argument noreturn proofs keyed by
     /// `(target, depth_key, arg_fingerprint)`.
     arg_proofs: Mutex<
@@ -367,6 +369,9 @@ struct ElfMetadata {
     dynamic_regions: Vec<ElfMetadataRegion>,
     /// Virtual address ranges covered by `PT_GNU_RELRO` program headers.
     relro_ranges: Vec<Range<u64>>,
+    /// Merged `SHF_ALLOC | SHF_EXECINSTR` section ranges when the ELF has a
+    /// valid section header table backed by executable `PT_LOAD` segments.
+    executable_section_ranges: Option<Vec<Range<u64>>>,
     linked_sections: bool,
     lifecycle_file_type: Option<elf::FileType>,
     little_endian_elf64: bool,
@@ -1773,7 +1778,7 @@ impl Image {
                     break;
                 };
                 let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
-                for entry in bytes.chunks_exact(RELA_BYTES as usize) {
+                for entry in bytes.as_chunks::<24>().0 {
                     let slot = u64_at(entry, 0, endian)?;
                     let info = u64_at(entry, 8, endian)?;
                     let symbol = info >> 32;
@@ -1880,7 +1885,7 @@ impl Image {
             return Ok(slots);
         };
         let mut tags = BTreeMap::new();
-        for row in dynamic.chunks_exact(16) {
+        for row in dynamic.as_chunks::<16>().0 {
             let tag = u64_at(row, 0, endian)?;
             if tag == 0 {
                 break;
@@ -1905,7 +1910,7 @@ impl Image {
                     break;
                 };
                 let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
-                for entry in bytes.chunks_exact(RELA_BYTES as usize) {
+                for entry in bytes.as_chunks::<24>().0 {
                     let info = u64_at(entry, 8, endian)?;
                     if info != relative {
                         continue;
@@ -4177,6 +4182,14 @@ impl Image {
     /// image may carry base relocations, imports, TLS and load
     /// configuration, provided none of the locations the loader writes
     /// overlaps the table.
+    /// Validated `SHF_ALLOC | SHF_EXECINSTR` section ranges of an ELF image,
+    /// when present and consistent with executable `PT_LOAD` segments.
+    /// Sectionless ELFs and ELFs with invalid section tables return `None` so
+    /// discovery falls back to executable `PT_LOAD` segments.
+    pub(crate) fn elf_executable_section_ranges(&self) -> Option<&[Range<u64>]> {
+        self.elf_metadata.executable_section_ranges.as_deref()
+    }
+
     pub(crate) fn read_static_dispatch_table(
         &self,
         address: u64,
@@ -4231,6 +4244,35 @@ impl Image {
         let mut bytes = vec![0; len];
         self.read_source(0, offset, &mut bytes)
             .map_err(|_| anyhow!("reading PE table bytes"))?;
+        Ok((offset, bytes))
+    }
+
+    /// Read a static 64-bit absolute pointer dispatch table from a read-only
+    /// PE32+ section (such as MinGW `.rdata`), allowing aligned
+    /// `IMAGE_REL_BASED_DIR64` base relocations whose preferred-base delta is 0.
+    pub(crate) fn read_pe_absolute_dispatch_table(
+        &self,
+        address: u64,
+        len: usize,
+    ) -> Result<(u64, Vec<u8>)> {
+        if self.info.format != "pe" || self.info.architecture != "x86_64" {
+            bail!("PE absolute dispatch table read requires a PE32+ x86-64 image");
+        }
+        if !(8..=MAX_STATIC_TABLE_BYTES).contains(&len) || !len.is_multiple_of(8) {
+            bail!("invalid PE absolute dispatch table size");
+        }
+        // Populate the shared layout cache via the same bounded reader.
+        let _ = self.read_static_dispatch_table(address, len);
+        let layout = self
+            .function_evidence
+            .pe_dispatch_tables
+            .get()
+            .and_then(|res| res.as_ref().ok())
+            .context("PE static table layout unavailable")?;
+        let offset = layout.verify_absolute_u64(address, len as u64)?;
+        let mut bytes = vec![0; len];
+        self.read_source(0, offset, &mut bytes)
+            .map_err(|_| anyhow!("reading PE absolute table bytes"))?;
         Ok((offset, bytes))
     }
 
@@ -5087,6 +5129,7 @@ fn verify_pe_static_table<'data, R: ReadRef<'data>>(
 /// module handle slots, the TLS index slot, and every in-image pointer slot
 /// of the load configuration (the security cookie and the control-flow
 /// guard function pointers among them). Bounded by `MAX_LOADER_WRITES`.
+#[cfg(test)]
 fn pe_loader_writes<'data, R: ReadRef<'data>>(
     image: &object::read::pe::PeFile64<'data, R>,
     data: R,
@@ -5099,6 +5142,14 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
     data: R,
     reserve_exception_directory: bool,
 ) -> Result<Vec<Range<u64>>> {
+    pe_loader_write_ranges_split(image, data, reserve_exception_directory).map(|(all, _)| all)
+}
+
+fn pe_loader_write_ranges_split<'data, R: ReadRef<'data>>(
+    image: &object::read::pe::PeFile64<'data, R>,
+    data: R,
+    reserve_exception_directory: bool,
+) -> Result<PeLoaderWriteSplit> {
     const MAX_LOADER_WRITES: usize = 4 << 20;
     const MAX_THUNKS: usize = 1 << 16;
     const MAX_IMPORT_DESCRIPTORS: u32 = 1 << 16;
@@ -5118,6 +5169,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
             .flatten()
     };
     let mut writes = Vec::new();
+    let mut non_dir64_writes = Vec::new();
     let push = |writes: &mut Vec<Range<u64>>, start: u64, len: u64| -> Result<()> {
         if writes.len() >= MAX_LOADER_WRITES {
             bail!("PE loader metadata exceeds static table limits");
@@ -5147,6 +5199,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
             && (rva != 0 || size != 0)
         {
             push(&mut writes, rva, size.max(1))?;
+            push(&mut non_dir64_writes, rva, size.max(1))?;
         }
     }
     if let Some(mut blocks) = directories.relocation_blocks(data, &sections)? {
@@ -5159,7 +5212,11 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
                     // DIR64 and every type this check does not size.
                     _ => 8,
                 };
-                push_coalesced(&mut writes, u64::from(relocation.virtual_address), width)?;
+                let rel_rva = u64::from(relocation.virtual_address);
+                push_coalesced(&mut writes, rel_rva, width)?;
+                if !(relocation.typ == pe::IMAGE_REL_BASED_DIR64 && rel_rva.is_multiple_of(8)) {
+                    push_coalesced(&mut non_dir64_writes, rel_rva, width)?;
+                }
             }
         }
     }
@@ -5208,6 +5265,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
             if first != 0 {
                 for slot in pointer_slots(first)? {
                     push(&mut writes, slot, 8)?;
+                    push(&mut non_dir64_writes, slot, 8)?;
                 }
             }
         }
@@ -5242,10 +5300,13 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
                     value
                 }
             };
-            push(&mut writes, rva(field(8)), 8)?;
+            let delay_mod = rva(field(8));
+            push(&mut writes, delay_mod, 8)?;
+            push(&mut non_dir64_writes, delay_mod, 8)?;
             if field(12) != 0 {
                 for slot in pointer_slots(rva(field(12)))? {
                     push(&mut writes, slot, 8)?;
+                    push(&mut non_dir64_writes, slot, 8)?;
                 }
             }
         }
@@ -5261,6 +5322,7 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
         let index = u64::from_le_bytes(fields[16..24].try_into().expect("eight bytes"));
         if let Some(rva) = in_image(index) {
             push(&mut writes, rva, 4)?;
+            push(&mut non_dir64_writes, rva, 4)?;
         }
     }
     let config = directories.get(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG);
@@ -5279,10 +5341,29 @@ fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
             let value = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight"));
             if let Some(rva) = in_image(value) {
                 push(&mut writes, rva, 8)?;
+                push(&mut non_dir64_writes, rva, 8)?;
             }
         }
     }
-    Ok(writes)
+    Ok((writes, non_dir64_writes))
+}
+
+fn coalesce_rva_ranges(mut writes: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    writes.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(writes.len());
+    for range in writes {
+        if range.start >= range.end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
 }
 
 #[derive(Debug)]
@@ -5301,6 +5382,10 @@ struct PeDispatchTableLayout {
     header_size: u64,
     /// Disjoint, sorted RVA ranges written by the PE loader.
     loader_writes: Vec<Range<u64>>,
+    /// Disjoint, sorted RVA ranges written by the PE loader excluding aligned
+    /// 8-byte `IMAGE_REL_BASED_DIR64` base relocations (whose preferred-base
+    /// delta is zero).
+    non_dir64_writes: Vec<Range<u64>>,
     sections: Vec<PeDispatchSection>,
 }
 
@@ -5323,21 +5408,9 @@ impl PeDispatchTableLayout {
         {
             bail!("static PE tables require a linked x86-64 or ARM64 image");
         }
-        let mut writes = pe_loader_writes(image, data)?;
-        writes.sort_unstable_by_key(|range| (range.start, range.end));
-        let mut loader_writes: Vec<Range<u64>> = Vec::with_capacity(writes.len());
-        for range in writes {
-            if range.start >= range.end {
-                continue;
-            }
-            if let Some(last) = loader_writes.last_mut()
-                && range.start <= last.end
-            {
-                last.end = last.end.max(range.end);
-            } else {
-                loader_writes.push(range);
-            }
-        }
+        let (writes, non_dir64) = pe_loader_write_ranges_split(image, data, true)?;
+        let loader_writes = coalesce_rva_ranges(writes);
+        let non_dir64_writes = coalesce_rva_ranges(non_dir64);
         let excluded = pe::IMAGE_SCN_MEM_WRITE
             | pe::IMAGE_SCN_MEM_DISCARDABLE
             | pe::IMAGE_SCN_MEM_SHARED
@@ -5371,13 +5444,12 @@ impl PeDispatchTableLayout {
             image_size: u64::from(optional.size_of_image.get(endian)),
             header_size: u64::from(optional.size_of_headers.get(endian)),
             loader_writes,
+            non_dir64_writes,
             sections,
         })
     }
 
-    /// The file offset of a static dispatch table in a PE32+ image whose loader
-    /// metadata does not write it. See [`Image::read_static_dispatch_table`].
-    fn verify(&self, address: u64, size: u64) -> Result<u64> {
+    fn verify_with_writes(&self, address: u64, size: u64, writes: &[Range<u64>]) -> Result<u64> {
         let start = address
             .checked_sub(self.image_base)
             .context("table precedes PE image base")?;
@@ -5385,14 +5457,8 @@ impl PeDispatchTableLayout {
         if start < self.header_size || end > self.image_size {
             bail!("table is outside PE section data");
         }
-        let pos = self
-            .loader_writes
-            .partition_point(|write| write.end <= start);
-        if self
-            .loader_writes
-            .get(pos)
-            .is_some_and(|write| write.start < end)
-        {
+        let pos = writes.partition_point(|write| write.end <= start);
+        if writes.get(pos).is_some_and(|write| write.start < end) {
             bail!("the PE loader writes bytes of the table");
         }
         let mut mapping = None;
@@ -5410,6 +5476,22 @@ impl PeDispatchTableLayout {
             mapping = Some(section.raw + (start - section.vm));
         }
         mapping.context("table lacks a PE section mapping")
+    }
+
+    /// The file offset of a static dispatch table in a PE32+ image whose loader
+    /// metadata does not write it. See [`Image::read_static_dispatch_table`].
+    fn verify(&self, address: u64, size: u64) -> Result<u64> {
+        self.verify_with_writes(address, size, &self.loader_writes)
+    }
+
+    /// The file offset of an aligned 64-bit absolute pointer dispatch table in
+    /// a read-only PE32+ section, allowing aligned `IMAGE_REL_BASED_DIR64`
+    /// base relocations whose preferred-base delta is zero.
+    fn verify_absolute_u64(&self, address: u64, size: u64) -> Result<u64> {
+        if !address.is_multiple_of(8) || !size.is_multiple_of(8) || size < 8 {
+            bail!("PE absolute u64 dispatch table must be 8-byte aligned");
+        }
+        self.verify_with_writes(address, size, &self.non_dir64_writes)
     }
 }
 
@@ -9523,6 +9605,32 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
     }
     segments.sort_by_key(|s| s.address);
     validate_elf_overlaps(&segments)?;
+    if section_offset != 0 && matches!(file_type, elf::ET_EXEC | elf::ET_DYN) {
+        let (sh_entsize, sh_count, expected_sh) = if class == 2 {
+            (
+                u16_at(&header, 58, endian)? as u64,
+                u16_at(&header, 60, endian)? as u64,
+                64_u64,
+            )
+        } else {
+            (
+                u16_at(&header, 46, endian)? as u64,
+                u16_at(&header, 48, endian)? as u64,
+                40_u64,
+            )
+        };
+        elf_metadata.executable_section_ranges = parse_elf_exec_section_ranges(
+            file,
+            length,
+            class,
+            endian,
+            section_offset,
+            sh_entsize,
+            sh_count,
+            expected_sh,
+            &segments,
+        );
+    }
     if elf_metadata
         .r5900_elf_flags
         .is_some_and(|flags| flags & crate::mips::R5900_ABI2 != 0)
@@ -9713,6 +9821,91 @@ fn merge_instruction_ranges(
 fn add_encoded_offset(base: u64, bytes: &[u8], offset: usize, endian: u8) -> Result<u64> {
     base.checked_add_signed(i64::from(u32_at(bytes, offset, endian)? as i32))
         .context("ELF unwind index offset overflow")
+}
+
+/// Extract validated `SHF_ALLOC | SHF_EXECINSTR` section address ranges from an
+/// ELF section header table. Returns `None` for sectionless ELFs or any
+/// malformed/inconsistent section table so discovery falls back safely to
+/// executable `PT_LOAD` segments.
+#[allow(clippy::too_many_arguments)]
+fn parse_elf_exec_section_ranges(
+    file: &mut ImageInput,
+    length: u64,
+    class: u8,
+    endian: u8,
+    section_offset: u64,
+    sh_entsize: u64,
+    sh_count: u64,
+    expected_sh: u64,
+    segments: &[Segment],
+) -> Option<Vec<Range<u64>>> {
+    const MAX_SECTIONS: u64 = 4096;
+    const SHT_NOBITS: u32 = 8;
+    const SHF_ALLOC_EXEC: u64 = 0x2 | 0x4;
+    const SHF_COMPRESSED: u64 = 0x800;
+    if section_offset == 0
+        || sh_count == 0
+        || sh_count == 0xffff
+        || sh_count > MAX_SECTIONS
+        || sh_entsize != expected_sh
+    {
+        return None;
+    }
+    let table_bytes = sh_count.checked_mul(sh_entsize)?;
+    if section_offset.checked_add(table_bytes)? > length {
+        return None;
+    }
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    let mut sh = [0_u8; 64];
+    let entry_len = expected_sh as usize;
+    for index in 0..sh_count {
+        let pos = section_offset.checked_add(index.checked_mul(sh_entsize)?)?;
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(&mut sh[..entry_len]).ok()?;
+        let (sh_type, sh_flags, sh_addr, sh_offset, sh_size) = if class == 2 {
+            (
+                u32_at(&sh, 4, endian).ok()?,
+                u64_at(&sh, 8, endian).ok()?,
+                u64_at(&sh, 16, endian).ok()?,
+                u64_at(&sh, 24, endian).ok()?,
+                u64_at(&sh, 32, endian).ok()?,
+            )
+        } else {
+            (
+                u32_at(&sh, 4, endian).ok()?,
+                u64::from(u32_at(&sh, 8, endian).ok()?),
+                u64::from(u32_at(&sh, 12, endian).ok()?),
+                u64::from(u32_at(&sh, 16, endian).ok()?),
+                u64::from(u32_at(&sh, 20, endian).ok()?),
+            )
+        };
+        if sh_type == SHT_NOBITS || sh_size == 0 || (sh_flags & SHF_ALLOC_EXEC) != SHF_ALLOC_EXEC {
+            continue;
+        }
+        if (sh_flags & SHF_COMPRESSED) != 0 || sh_offset.checked_add(sh_size)? > length {
+            return None;
+        }
+        let end = sh_addr.checked_add(sh_size)?;
+        if mapped_file_offset(segments, sh_addr, sh_size, true) != Some(sh_offset) {
+            return None;
+        }
+        ranges.push(sh_addr..end);
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    Some(merged)
 }
 
 fn validate_elf_overlaps(segments: &[Segment]) -> Result<()> {

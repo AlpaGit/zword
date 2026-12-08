@@ -2671,7 +2671,7 @@ fn callee_arity_layer_resolves_zero_arg_and_trims_spurious_writes() {
 #[test]
 fn extended_abi_arity_recovers_go_floats_runtime_stubs_and_noreturn_callees() {
     use crate::decompile::callee_reads::CalleeArity;
-    use crate::decompile::ssa_build::tests::{add, call, constant, read, write};
+    use crate::decompile::ssa_build::tests::{add, call, constant, read};
     use crate::ir::{ControlTarget, Effect};
 
     struct GoRuntimeStubs;
