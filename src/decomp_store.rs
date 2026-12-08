@@ -1320,9 +1320,14 @@ fn repair_cache_hint(
     if is_transient(&error) {
         return Err(error);
     }
-    let names = vec![index_path.to_owned(), index_path.with_extension("link")];
     #[cfg(windows)]
-    names.push(index_path.with_extension("packref"));
+    let names = [
+        index_path.to_owned(),
+        index_path.with_extension("link"),
+        index_path.with_extension("packref"),
+    ];
+    #[cfg(not(windows))]
+    let names = [index_path.to_owned(), index_path.with_extension("link")];
     for name in names {
         match fs::remove_file(&name) {
             Ok(()) => {}
