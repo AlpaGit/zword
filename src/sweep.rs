@@ -5343,6 +5343,11 @@ impl CapsulePlan {
         let inventory = manifest
             .inventory
             .context("capsule requires a candidate inventory")?;
+        ensure!(
+            inventory.candidate_count <= max_candidates,
+            "capsule sweep has {} candidates, exceeding the maximum of {max_candidates} candidates",
+            inventory.candidate_count
+        );
         inventory.validate(max_candidates)?;
         Ok(Self { inventory })
     }

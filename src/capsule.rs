@@ -3192,4 +3192,38 @@ mod run_and_private_bulk_tests {
         fs::remove_dir_all(dir)?;
         Ok(())
     }
+
+    #[test]
+    fn seal_store_reports_explicit_256_candidate_limit_error() -> Result<()> {
+        let dir = private_temp_dir("capsule-cap-260")?;
+        let store = dir.join("store");
+        fs::create_dir(&store)?;
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+        let binary_path = dir.join("synthetic-260.macho");
+        fs::write(&binary_path, synthetic_arm64_macho_functions(260))?;
+        let imported = crate::store::snapshot_input(&binary_path, &store, 1024 * 1024)?;
+        let (_runner, prepared) = crate::sweep::SweepRunner::prepare(
+            &store,
+            &imported.binary_id,
+            crate::discovery::DiscoveryLimits::default(),
+        )?;
+        assert_eq!(prepared.candidate_count, 260);
+        let err = match seal_store(
+            &store,
+            &imported.binary_id,
+            &prepared.sweep_id,
+            &dir.join("sealed.zcap"),
+            &dir.join("sealed.out"),
+        ) {
+            Ok(_) => anyhow::bail!("expected seal_store to reject 260 candidates"),
+            Err(err) => err,
+        };
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("260") && message.contains("256") && message.contains("candidates"),
+            "expected explicit 256-candidate cap diagnostic, got: {message}"
+        );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }
