@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Bounded native function analysis over a private, content-identified input.
 
 use std::{
@@ -640,6 +641,7 @@ fn analyze_image(
         let profile = decompile::profile::with_names(profile);
         let profile = decompile::profile::with_return_types(profile);
         let profile = decompile::profile::with_field_types(profile);
+        let profile = decompile::profile::with_callee_arity(profile);
         let context = decompile::pipeline::Context::for_profile(profile);
         decompile::pipeline::run_with(&graph, &context, callees)
     };

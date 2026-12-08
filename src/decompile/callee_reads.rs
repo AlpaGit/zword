@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Which argument registers a function of the image reads before it writes
 //! them: what call recovery may show at a call whose caller hands the
 //! callee registers it never set itself (a wrapper that forwards its own
@@ -28,15 +29,16 @@ use std::mem::Discriminant;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::analysis::Limits;
+use crate::analysis::{AnalysisStatus, Limits};
 use crate::image::{Image, OwnedSnapshot};
 use crate::ir::{BinaryOp, CallConvention, lift_function_for_schema};
 use crate::ssa::Variable;
 
-use super::calls::argument_registers;
-use super::hir::{ArgLoc, Function, Op, Target, Terminator, ValueId};
+use super::calls::{Callee, CalleeSource, argument_registers, stack_pointer};
+use super::hir::{ArgLoc, Function, IssueKind, Op, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
+use super::protos::{self, TypeKind};
 use super::return_uses::{CallerIndex, UnreadResult};
 use super::ssa_build::{self, BuildOptions};
 
@@ -70,6 +72,23 @@ pub struct BodyReads {
     pub forwarded: Vec<(u64, u32)>,
 }
 
+/// Summary of the argument registers a callee reads (`PassSet::CALLEE_ARITY`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CalleeArity {
+    /// Mask of integer argument registers read (bit `i` for register `i`).
+    pub reads: u32,
+    /// True when the callee's complete closed body proves it reads no other
+    /// integer, floating-point, or stack arguments.
+    pub exact: bool,
+}
+
+/// Per-body arity facts before resolving forwarded calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BodyArity {
+    pub reads: BodyReads,
+    pub exact: bool,
+}
+
 impl BodyReads {
     /// The registers the body reads, with each forwarded register counted
     /// when `reads` says its destination reads it.
@@ -99,6 +118,15 @@ pub fn body_reads(
     convention: CallConvention,
     tail_jumps: &[u64],
 ) -> BodyReads {
+    scan_reads(function, convention, tail_jumps, false).0
+}
+
+fn scan_reads(
+    function: &Function,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+    lazy_extract: bool,
+) -> (BodyReads, Vec<bool>, bool) {
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
         function.vars.iter().position(
@@ -191,6 +219,10 @@ pub fn body_reads(
                 Op::Insert { v, .. } => operands.push(*v),
                 // A join is read only when something reads it.
                 Op::Phi { .. } => {}
+                // Under `CALLEE_ARITY`, a pure sub-register extract (such as
+                // `ecx` extracted from `rcx` for `xor ecx, ecx`) is read only
+                // when something reads the extracted value.
+                Op::Extract { .. } if lazy_extract => {}
                 // `xor r, r` and `sub r, r` zero a register whatever it
                 // held: the idiom reads nothing.
                 Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b)
@@ -251,6 +283,25 @@ pub fn body_reads(
             mark(operand, &mut used, &mut work);
         }
     }
+    let drain_work = |used: &mut Vec<bool>, work: &mut Vec<ValueId>| {
+        while let Some(id) = work.pop() {
+            match &function.value(id).op {
+                Op::Phi { inputs, .. } => {
+                    for &(_, input) in inputs.iter() {
+                        mark(input, used, work);
+                    }
+                }
+                Op::Insert { into, .. } => mark(*into, used, work),
+                Op::Extract { v, .. } if lazy_extract => mark(*v, used, work),
+                _ => {}
+            }
+        }
+    };
+    if lazy_extract {
+        // Propagate through `Extract` (e.g. `test al, al` in a variadic
+        // prologue) before deciding whether `rax` was read at entry.
+        drain_work(&mut used, &mut work);
+    }
     // A System V function that reads AL at entry is variadic: AL holds the
     // number of vector registers its caller used, and the prologue stores
     // every argument register into its register save area for `va_arg`,
@@ -268,17 +319,7 @@ pub fn body_reads(
             mark(value, &mut used, &mut work);
         }
     }
-    while let Some(id) = work.pop() {
-        match &function.value(id).op {
-            Op::Phi { inputs, .. } => {
-                for &(_, input) in inputs.iter() {
-                    mark(input, &mut used, &mut work);
-                }
-            }
-            Op::Insert { into, .. } => mark(*into, &mut used, &mut work),
-            _ => {}
-        }
-    }
+    drain_work(&mut used, &mut work);
     for (id, used) in used.iter().enumerate() {
         if *used {
             result.direct |= entry_bit(id as ValueId);
@@ -286,7 +327,7 @@ pub fn body_reads(
     }
     forwarded.sort_unstable();
     result.forwarded = forwarded;
-    result
+    (result, used, variadic)
 }
 
 /// Whether two values are the same bits of one value: the same value, or
@@ -434,6 +475,367 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
     Some(body_reads(&build.function, convention, &tail_jumps))
 }
 
+/// The argument reads and exactness of the function at `entry` of `image`,
+/// under `convention`, without following what it forwards.
+pub fn analyze_arity(image: &Image, entry: u64, convention: CallConvention) -> Option<BodyArity> {
+    let graph = crate::analysis::analyze_function_with_profile(
+        image,
+        entry,
+        LIMITS,
+        pinned_analysis_profile(image),
+        None,
+    )
+    .ok()?;
+    let graph_complete = graph.status == AnalysisStatus::Complete
+        || (graph.status == AnalysisStatus::Partial
+            && graph.warnings.iter().all(|warning| {
+                warning.starts_with(crate::analysis::TAIL_JUMP_WARNING_PREFIX)
+                    || warning.starts_with(crate::analysis::NORETURN_WARNING_PREFIX)
+            }));
+    let ir_schema = super::profile::for_graph(super::profile::current(), &graph).ir_schema;
+    let ir = lift_function_for_schema(&graph, ir_schema);
+    let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
+    drop(graph);
+    let options = BuildOptions {
+        work_budget: WORK_BUDGET,
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    let build = ssa_build::build(&ir, &options).ok()?;
+    Some(body_arity(
+        &build.function,
+        convention,
+        &tail_jumps,
+        graph_complete,
+    ))
+}
+
+/// Entry argument register bits reachable from `value` through simple moves,
+/// joins, and width conversions (never through arithmetic or memory).
+fn reachable_entry_bits(function: &Function, value: ValueId, bit_of: &HashMap<usize, u32>) -> u32 {
+    let mut mask = 0u32;
+    let mut stack = [value; 16];
+    let mut len = 1usize;
+    let mut steps = 0usize;
+    while len > 0 && steps < 32 {
+        len -= 1;
+        steps += 1;
+        let id = stack[len];
+        let Some(node) = function.values.get(id as usize) else {
+            continue;
+        };
+        match &node.op {
+            Op::LiveIn(var) => {
+                mask |= bit_of.get(&usize::from(*var)).copied().unwrap_or(0);
+            }
+            Op::Phi { inputs, .. } => {
+                for &(_, input) in inputs.iter() {
+                    if len < stack.len() {
+                        stack[len] = input;
+                        len += 1;
+                    }
+                }
+            }
+            Op::Insert { v, .. } | Op::Extract { v, .. } | Op::Ext { v, .. }
+                if len < stack.len() =>
+            {
+                stack[len] = *v;
+                len += 1;
+            }
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// Whether `name` is a floating-point or vector register root.
+fn is_float_or_vector_register(root: &str) -> bool {
+    root.starts_with("xmm")
+        || root.starts_with("ymm")
+        || root.starts_with("zmm")
+        || root.starts_with("st")
+        || matches!(
+            root.as_bytes().first(),
+            Some(b'v' | b'd' | b's' | b'q' | b'f')
+        ) && root.len() >= 2
+            && root.as_bytes()[1].is_ascii_digit()
+}
+
+/// Minimum positive byte offset from entry stack pointer that holds a caller
+/// stack argument (above the return address and any mandatory home space).
+fn caller_stack_arg_offset(convention: CallConvention) -> i64 {
+    match convention {
+        CallConvention::MicrosoftX64 => 0x28,
+        CallConvention::SysvAmd64 => 8,
+        _ => 0,
+    }
+}
+
+/// Fold `id` into `entry_sp + offset` through constant add/sub chains.
+fn entry_sp_offset(function: &Function, id: ValueId, sp_var: usize, depth: u8) -> Option<i64> {
+    if depth > 12 {
+        return None;
+    }
+    let value = function.values.get(id as usize)?;
+    match &value.op {
+        Op::LiveIn(var) if usize::from(*var) == sp_var => Some(0),
+        Op::Bin(BinaryOp::Add, a, b) => {
+            if let Op::Const(c) = function.values.get(*b as usize)?.op {
+                entry_sp_offset(function, *a, sp_var, depth + 1)?.checked_add(c.get() as i64)
+            } else if let Op::Const(c) = function.values.get(*a as usize)?.op {
+                entry_sp_offset(function, *b, sp_var, depth + 1)?.checked_add(c.get() as i64)
+            } else {
+                None
+            }
+        }
+        Op::Bin(BinaryOp::Subtract, a, b) => {
+            if let Op::Const(c) = function.values.get(*b as usize)?.op {
+                entry_sp_offset(function, *a, sp_var, depth + 1)?.checked_sub(c.get() as i64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extended arity analysis for `PassSet::CALLEE_ARITY`:
+/// - Counts cross-register forwarding into a call or tail jump (e.g. moving
+///   `rdi` into `rsi` before calling `strcmp`) as a direct read of `rdi`.
+/// - Marks `exact = true` only when the complete, closed body proves no
+///   other integer, floating-point, or caller-stack argument is read.
+pub fn body_arity(
+    function: &Function,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+    graph_complete: bool,
+) -> BodyArity {
+    let (mut reads, used, variadic) = scan_reads(function, convention, tail_jumps, true);
+    let registers = argument_registers(convention);
+    let var_of = |root: &str| {
+        function.vars.iter().position(
+            |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+        )
+    };
+    let mut bit_of: HashMap<usize, u32> = HashMap::new();
+    for (index, root) in registers.iter().enumerate().take(32) {
+        if let Some(var) = var_of(root) {
+            bit_of.insert(var, 1 << index);
+        }
+    }
+    let sp_var = stack_pointer(convention).and_then(&var_of);
+    let min_stack_arg = caller_stack_arg_offset(convention);
+    let mut exact = graph_complete
+        && !variadic
+        && !function.blocks.is_empty()
+        && function.issues.iter().all(|issue| {
+            matches!(
+                issue.kind,
+                IssueKind::SourcePartial | IssueKind::InferredCallAbi
+            )
+        });
+    let is_float_var = |var: usize| -> bool {
+        function.vars.get(var).is_some_and(|info| {
+            matches!(&info.variable, Variable::Register { root } if is_float_or_vector_register(root))
+        })
+    };
+    let mut used_float_live_in = function.values.iter().enumerate().any(|(id, value)| {
+        used[id] && matches!(value.op, Op::LiveIn(var) if is_float_var(usize::from(var)))
+    });
+    for block in &function.blocks {
+        for &id in &block.body {
+            let Some(value) = function.values.get(id as usize) else {
+                continue;
+            };
+            match &value.op {
+                Op::OpaqueEffect { .. } => {
+                    exact = false;
+                }
+                Op::Call(site) => {
+                    if !matches!(site.target, Target::Direct { .. })
+                        || site.convention != Some(convention)
+                    {
+                        exact = false;
+                    }
+                    for arg in &site.args {
+                        let ArgLoc::Register(var) = arg.loc;
+                        if let Some(arg_val) = function.values.get(arg.value as usize)
+                            && matches!(arg_val.op, Op::LiveIn(v) if is_float_var(usize::from(v)))
+                        {
+                            used_float_live_in = true;
+                        }
+                        let target_bit = bit_of.get(&usize::from(var)).copied().unwrap_or(0);
+                        let src_bits = reachable_entry_bits(function, arg.value, &bit_of);
+                        // Moving an entry argument into a different argument
+                        // register for a call proves the source argument is read.
+                        reads.direct |= src_bits & !target_bit;
+                    }
+                }
+                Op::Load { addr, .. } => {
+                    if let Some(sp) = sp_var
+                        && let Some(offset) = entry_sp_offset(function, *addr, sp, 0)
+                        && offset >= min_stack_arg
+                    {
+                        exact = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &block.term {
+            Terminator::Jump(_)
+            | Terminator::Branch { .. }
+            | Terminator::Switch { .. }
+            | Terminator::Return { .. } => {}
+            Terminator::Unrecovered {
+                target: Some(_),
+                targets,
+                values,
+            } if targets.is_empty()
+                && block
+                    .insn_count
+                    .checked_sub(1)
+                    .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                    .is_some_and(|insn| tail_jumps.contains(&insn.address)) =>
+            {
+                for &(loc, value) in values {
+                    let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
+                    let src_bits = reachable_entry_bits(function, value, &bit_of);
+                    reads.direct |= src_bits & !target_bit;
+                }
+            }
+            _ => {
+                exact = false;
+            }
+        }
+    }
+    if used_float_live_in {
+        exact = false;
+    }
+    BodyArity { reads, exact }
+}
+
+/// If `address` has a known non-variadic prototype whose every parameter passes
+/// in an integer argument register of `convention`, return its exact arity.
+fn prototype_integer_arity(
+    callees: &dyn CalleeSource,
+    address: u64,
+    convention: CallConvention,
+) -> Option<BodyArity> {
+    let prototype = callees.prototype(&Callee::Address(address))?;
+    if prototype.variadic {
+        return None;
+    }
+    let row = protos::by_row_id(protos::RowId(prototype.row))?;
+    if row.is_unprototyped() || row.is_variadic() {
+        return None;
+    }
+    let max_regs = argument_registers(convention).len().min(32);
+    let count = row.param_count();
+    if count > max_regs {
+        return None;
+    }
+    for param in row.params() {
+        let mut ty = param.ty;
+        let mut depth = 0usize;
+        let kind = loop {
+            match ty.kind() {
+                TypeKind::Typedef { target, .. } if depth < 16 => {
+                    ty = target;
+                    depth += 1;
+                }
+                other => break other,
+            }
+        };
+        if !matches!(
+            kind,
+            TypeKind::Bool
+                | TypeKind::Int(_)
+                | TypeKind::Pointer { .. }
+                | TypeKind::Enum(_)
+                | TypeKind::Handle
+                | TypeKind::VaList
+        ) {
+            return None;
+        }
+    }
+    let direct = if count == 0 {
+        0
+    } else if count == 32 {
+        u32::MAX
+    } else {
+        (1u32 << count) - 1
+    };
+    Some(BodyArity {
+        reads: BodyReads {
+            direct,
+            forwarded: Vec::new(),
+        },
+        exact: true,
+    })
+}
+
+/// Resolve [`BodyArity`] across forwarded calls up to [`MAX_DEPTH`] and
+/// [`MAX_BODIES`]. `exact` stays true only when every forwarded call that
+/// could still add an unread register also resolves to an exact body.
+pub fn resolve_arity(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<BodyArity>,
+) -> Option<CalleeArity> {
+    let mut budget = MAX_BODIES;
+    let mut limited = |address: u64| {
+        budget = budget.checked_sub(1)?;
+        body(address)
+    };
+    fn visit(
+        entry: u64,
+        chain: &mut Vec<u64>,
+        body: &mut dyn FnMut(u64) -> Option<BodyArity>,
+    ) -> Option<CalleeArity> {
+        let info = body(entry)?;
+        let mut mask = info.reads.direct;
+        let mut exact = info.exact;
+        let has_unresolved_forward = info
+            .reads
+            .forwarded
+            .iter()
+            .any(|&(_, handed)| handed & !mask != 0);
+        if chain.len() >= MAX_DEPTH {
+            return Some(CalleeArity {
+                reads: mask,
+                exact: exact && !has_unresolved_forward,
+            });
+        }
+        chain.push(entry);
+        for &(destination, handed) in &info.reads.forwarded {
+            let needed = handed & !mask;
+            if needed == 0 {
+                continue;
+            }
+            if chain.contains(&destination) {
+                exact = false;
+                continue;
+            }
+            match visit(destination, chain, body) {
+                Some(child) => {
+                    mask |= handed & child.reads;
+                    if !child.exact && (handed & !mask) != 0 {
+                        exact = false;
+                    }
+                }
+                None => {
+                    exact = false;
+                }
+            }
+        }
+        chain.pop();
+        Some(CalleeArity { reads: mask, exact })
+    }
+    visit(entry, &mut Vec::new(), &mut limited)
+}
+
+type BodyArityMap = HashMap<(u64, Discriminant<CallConvention>), Option<BodyArity>>;
+
 /// The argument registers the functions of one stored binary read, opened
 /// lazily from the store and remembered for the process.
 pub struct StoredReads {
@@ -442,6 +844,8 @@ pub struct StoredReads {
     snapshot: Option<OwnedSnapshot>,
     image: OnceLock<Option<Box<Image>>>,
     bodies: Mutex<HashMap<(u64, Discriminant<CallConvention>), Option<BodyReads>>>,
+    /// Per-body arity facts (the callee-arity layer), by entry and convention.
+    arities: Mutex<BodyArityMap>,
     /// Callee signatures (the callee-types layer), by entry and profile.
     signatures: Mutex<HashMap<(u64, ProfileId), Option<Arc<BodySignature>>>>,
     /// The image's caller index (the return-types layer), built on first
@@ -467,6 +871,7 @@ impl StoredReads {
             snapshot: None,
             image: OnceLock::new(),
             bodies: Mutex::new(HashMap::new()),
+            arities: Mutex::new(HashMap::new()),
             signatures: Mutex::new(HashMap::new()),
             callers: Mutex::new(None),
             unread: Mutex::new(HashMap::new()),
@@ -606,6 +1011,43 @@ impl StoredReads {
     /// [`resolve_reads`].
     pub fn argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
         resolve_reads(entry, |address| self.body(address, convention))
+    }
+
+    fn arity_body(&self, entry: u64, convention: CallConvention) -> Option<BodyArity> {
+        let key = (entry, std::mem::discriminant(&convention));
+        if let Some(known) = self
+            .arities
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+        {
+            return known.clone();
+        }
+        let image = self.image()?;
+        let found = analyze_arity(image, entry, convention);
+        if image.capture_failure().is_some() {
+            return found;
+        }
+        let mut arities = self
+            .arities
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if arities.len() < MAX_CACHED {
+            arities.insert(key, found.clone());
+        }
+        found
+    }
+
+    pub fn callee_arity(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        callees: &dyn CalleeSource,
+    ) -> Option<CalleeArity> {
+        resolve_arity(entry, |address| {
+            prototype_integer_arity(callees, address, convention)
+                .or_else(|| self.arity_body(address, convention))
+        })
     }
 }
 

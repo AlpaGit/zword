@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Semantic profile table.
 //!
 //! A semantic profile freezes everything that decides the bytes of a saved
@@ -187,9 +188,15 @@ impl PassSet {
     /// data is never an element step of a typed pointer, and a structure
     /// pointer may step by its own size, take a field's address and keep
     /// accesses the layout cannot hold under their casts. Archived profiles
-    /// keep their old text. Applied last, over `RETURN_TYPES` (profile
-    /// bit 37).
+    /// keep their old text. Applied over `RETURN_TYPES` (profile bit 37).
     pub const FIELD_TYPES: Self = Self(1 << 30);
+    /// Internal-callee arity read from the callee's own body (`callee_reads`):
+    /// cross-register argument forwarding and known prototypes of forwarded
+    /// calls count as reads, and a complete closed callee fixes its exact
+    /// argument count (including zero-argument callees and trimming caller
+    /// register writes the callee never reads). Archived profiles keep their
+    /// old text. Applied last, over `FIELD_TYPES` (profile bit 38).
+    pub const CALLEE_ARITY: Self = Self(1 << 31);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -450,6 +457,12 @@ impl SemanticProfile {
     pub const fn has_field_types(&self) -> bool {
         self.passes.contains(PassSet::FIELD_TYPES)
     }
+
+    /// Whether this profile recovers internal-callee arity from complete
+    /// callee bodies and cross-register call forwarding (offset `1 << 38`).
+    pub const fn has_callee_arity(&self) -> bool {
+        self.passes.contains(PassSet::CALLEE_ARITY)
+    }
 }
 
 /// Pruned SSA document schema stored in the manifest's `ssa` slot.
@@ -638,16 +651,21 @@ const NAMES_PROFILE_OFFSET: ProfileId = 1 << 35;
 const RETURN_TYPES_PROFILE_OFFSET: ProfileId = 1 << 36;
 /// The field-types layer (`PassSet::FIELD_TYPES`), from the sweep semantic
 /// key after the return-types key: a twin of every row, for every format,
-/// applied last, over the return-types layer (bit 37).
+/// applied over the return-types layer (bit 37).
 const FIELD_TYPES_PROFILE_OFFSET: ProfileId = 1 << 37;
+/// The callee-arity layer (`PassSet::CALLEE_ARITY`), from the sweep semantic
+/// key after the field-types key: a twin of every row, for every format,
+/// applied last, over the field-types layer (bit 38).
+const CALLEE_ARITY_PROFILE_OFFSET: ProfileId = 1 << 38;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
-/// (`1 << 38`, then `1 << 39`, ...) here and its pass in `lazy_twin`.
+/// (`1 << 39`, then `1 << 40`, ...) here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
     | NAMES_PROFILE_OFFSET
     | RETURN_TYPES_PROFILE_OFFSET
-    | FIELD_TYPES_PROFILE_OFFSET;
+    | FIELD_TYPES_PROFILE_OFFSET
+    | CALLEE_ARITY_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1029,6 +1047,9 @@ fn lazy_twin(row: &'static SemanticProfile, lazy: ProfileId) -> &'static Semanti
         if lazy & FIELD_TYPES_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::FIELD_TYPES);
         }
+        if lazy & CALLEE_ARITY_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::CALLEE_ARITY);
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -1302,6 +1323,15 @@ pub(crate) fn with_field_types(base: &'static SemanticProfile) -> &'static Seman
 
 pub(crate) fn without_field_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, FIELD_TYPES_PROFILE_OFFSET)
+}
+
+/// The callee-arity twin of a native profile; any other profile as it is.
+pub(crate) fn with_callee_arity(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, CALLEE_ARITY_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_callee_arity(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, CALLEE_ARITY_PROFILE_OFFSET)
 }
 
 /// The Objective-C message twin of a selection for a Mach-O graph, the
@@ -1662,6 +1692,12 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_callee_arity(before_callee_arity())
+}
+
+/// The dispatcher of `current()` before the callee-arity layer: the
+/// field-types twin of the one before.
+pub(crate) fn before_callee_arity() -> &'static SemanticProfile {
     with_field_types(before_field_types())
 }
 
@@ -2049,6 +2085,13 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.has_callee_arity() {
+        return with_callee_arity(for_graph_with_callees(
+            without_callee_arity(requested),
+            graph,
+            callees,
+        ));
+    }
     if requested.has_field_types() {
         return with_field_types(for_graph_with_callees(
             without_field_types(requested),
@@ -2427,6 +2470,9 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.has_callee_arity() {
+        return with_callee_arity(for_graph(without_callee_arity(requested), graph));
+    }
     if requested.has_field_types() {
         return with_field_types(for_graph(without_field_types(requested), graph));
     }
@@ -2707,8 +2753,8 @@ mod tests {
         assert_eq!(probe, before_array_types());
         assert_eq!(
             super::current(),
-            with_field_types(with_return_types(with_names(with_cast_types(
-                with_array_types(probe)
+            with_callee_arity(with_field_types(with_return_types(with_names(
+                with_cast_types(with_array_types(probe))
             ))))
         );
         assert_eq!(probe.id, current.id | CALLEE_TYPES_PROFILE_OFFSET);
@@ -2745,13 +2791,14 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 38)), None);
+        assert_eq!(profile(current.id | (1 << 39)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
         assert_eq!(profile(1 << 35), None);
         assert_eq!(profile(1 << 36), None);
         assert_eq!(profile(1 << 37), None);
+        assert_eq!(profile(1 << 38), None);
     }
 
     #[test]
@@ -2759,7 +2806,10 @@ mod tests {
         let before = before_names();
         let now = with_names(before);
         assert_eq!(now, before_return_types());
-        assert_eq!(current(), with_field_types(with_return_types(now)));
+        assert_eq!(
+            current(),
+            with_callee_arity(with_field_types(with_return_types(now)))
+        );
         assert_eq!(now.id, before.id | NAMES_PROFILE_OFFSET);
         assert_eq!(before.id, 0x7_ffff_b052);
         assert_eq!(now.id, 0xf_ffff_b052);
@@ -2797,7 +2847,7 @@ mod tests {
         let before = before_return_types();
         let now = with_return_types(before);
         assert_eq!(now, before_field_types());
-        assert_eq!(current(), with_field_types(now));
+        assert_eq!(current(), with_callee_arity(with_field_types(now)));
         assert_eq!(now.id, before.id | RETURN_TYPES_PROFILE_OFFSET);
         assert_eq!(before.id, 0xf_ffff_b052);
         assert_eq!(now.id, 0x1f_ffff_b052);
@@ -2827,7 +2877,8 @@ mod tests {
     fn the_field_types_layer_is_bit_37_over_return_types() {
         let before = before_field_types();
         let now = with_field_types(before);
-        assert_eq!(now, current());
+        assert_eq!(now, before_callee_arity());
+        assert_eq!(current(), with_callee_arity(now));
         assert_eq!(now.id, before.id | FIELD_TYPES_PROFILE_OFFSET);
         assert_eq!(before.id, 0x1f_ffff_b052);
         assert_eq!(now.id, 0x3f_ffff_b052);
@@ -2845,6 +2896,29 @@ mod tests {
         assert!(!without_return_types(now).has_return_types());
         let text = serde_json::to_string(&now.id).unwrap();
         assert_eq!(text, "274877886546");
+        assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
+    }
+
+    #[test]
+    fn the_callee_arity_layer_is_bit_38_over_field_types() {
+        let before = before_callee_arity();
+        let now = with_callee_arity(before);
+        assert_eq!(now, current());
+        assert_eq!(now.id, before.id | CALLEE_ARITY_PROFILE_OFFSET);
+        assert_eq!(before.id, 0x3f_ffff_b052);
+        assert_eq!(now.id, 0x7f_ffff_b052);
+        assert_eq!(now.passes, before.passes.union(PassSet::CALLEE_ARITY));
+        assert!(now.has_callee_arity() && !before.has_callee_arity());
+        assert!(now.has_field_types() && now.has_return_types());
+        assert_eq!(profile(now.id), Some(now));
+        assert_eq!(without_callee_arity(now), before);
+        assert_eq!(
+            without_field_types(now).id,
+            before_field_types().id | CALLEE_ARITY_PROFILE_OFFSET
+        );
+        assert!(without_field_types(now).has_callee_arity());
+        assert!(!without_field_types(now).has_field_types());
+        let text = serde_json::to_string(&now.id).unwrap();
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
 
@@ -2878,7 +2952,7 @@ mod tests {
         assert_eq!(now, before_names());
         assert_eq!(
             current(),
-            with_field_types(with_return_types(with_names(now)))
+            with_callee_arity(with_field_types(with_return_types(with_names(now))))
         );
         assert_eq!(now.id, before.id | CAST_TYPES_PROFILE_OFFSET);
         assert_eq!(now.id, 0x7_ffff_b052);
@@ -3077,7 +3151,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b052);
         assert_eq!(
             current().id,
-            FIELD_TYPES_PROFILE_OFFSET
+            CALLEE_ARITY_PROFILE_OFFSET
+                + FIELD_TYPES_PROFILE_OFFSET
                 + RETURN_TYPES_PROFILE_OFFSET
                 + NAMES_PROFILE_OFFSET
                 + CAST_TYPES_PROFILE_OFFSET
@@ -3500,10 +3575,15 @@ mod tests {
             assert_eq!(returns, with_return_types(names));
             assert!(returns.has_return_types() && !names.has_return_types());
             assert_eq!(profile(returns.id), Some(returns));
-            // And today's: the field-types twin of that.
+            // The field-types twin of that.
+            let fields = for_graph(before_callee_arity(), &graph);
+            assert_eq!(fields, with_field_types(returns));
+            assert!(fields.has_field_types() && !returns.has_field_types());
+            assert_eq!(profile(fields.id), Some(fields));
+            // And today's: the callee-arity twin of that.
             let now = for_graph(current(), &graph);
-            assert_eq!(now, with_field_types(returns));
-            assert!(now.has_field_types() && !returns.has_field_types());
+            assert_eq!(now, with_callee_arity(fields));
+            assert!(now.has_callee_arity() && !fields.has_callee_arity());
             assert_eq!(profile(now.id), Some(now));
         }
         // Legacy rows have no twin; an unknown id stays unknown.
@@ -3535,6 +3615,7 @@ mod tests {
             NAMES_PROFILE_OFFSET,
             RETURN_TYPES_PROFILE_OFFSET,
             FIELD_TYPES_PROFILE_OFFSET,
+            CALLEE_ARITY_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -3623,25 +3704,28 @@ mod tests {
                     twin.has_field_types(),
                     lazy & FIELD_TYPES_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_callee_arity(),
+                    lazy & CALLEE_ARITY_PROFILE_OFFSET != 0
+                );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
         }
-        // Fixed order in current(): field types over return types over names
-        // over cast types over array types over callee types over
-        // propagated types over struct types over
-        // exact casts over named types over readable declarations over
-        // readable structure over inferred types over readable text over
-        // library types over literals over Objective-C messages; the ids do
-        // not depend on the order.
+        // Fixed order in current(): callee arity over field types over return
+        // types over names over cast types over array types over callee types
+        // over propagated types over struct types over exact casts over named
+        // types over readable declarations over readable structure over
+        // inferred types over readable text over library types over literals
+        // over Objective-C messages; the ids do not depend on the order.
         assert_eq!(
             current(),
-            with_field_types(with_return_types(with_names(with_cast_types(
-                with_array_types(with_callee_types(with_propagated_types(with_struct_types(
-                    with_exact_casts(with_named_types(with_readable_declarations(
-                        with_readable_structure(with_inferred_types(with_readable_text(
-                            with_library_types(with_constant_literals(with_objc_messages(
-                                before_objc_messages()
+            with_callee_arity(with_field_types(with_return_types(with_names(
+                with_cast_types(with_array_types(with_callee_types(with_propagated_types(
+                    with_struct_types(with_exact_casts(with_named_types(
+                        with_readable_declarations(with_readable_structure(with_inferred_types(
+                            with_readable_text(with_library_types(with_constant_literals(
+                                with_objc_messages(before_objc_messages())
                             )))
                         )))
                     )))
@@ -3654,7 +3738,7 @@ mod tests {
                     with_readable_declarations(with_named_types(with_exact_casts(
                         with_struct_types(with_propagated_types(with_callee_types(
                             with_array_types(with_cast_types(with_names(with_return_types(
-                                with_field_types(before_objc_messages())
+                                with_field_types(with_callee_arity(before_objc_messages()))
                             ))))
                         )))
                     )))
@@ -3677,7 +3761,8 @@ mod tests {
         assert_eq!(before_names().id, 0x7_ffff_b052);
         assert_eq!(before_return_types().id, 0xf_ffff_b052);
         assert_eq!(before_field_types().id, 0x1f_ffff_b052);
-        assert_eq!(current().id, 0x3f_ffff_b052);
+        assert_eq!(before_callee_arity().id, 0x3f_ffff_b052);
+        assert_eq!(current().id, 0x7f_ffff_b052);
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -3724,7 +3809,11 @@ mod tests {
             without_return_types(before_field_types()),
             before_return_types()
         );
-        assert_eq!(without_field_types(current()), before_field_types());
+        assert_eq!(
+            without_field_types(before_callee_arity()),
+            before_field_types()
+        );
+        assert_eq!(without_callee_arity(current()), before_callee_arity());
     }
 
     #[test]

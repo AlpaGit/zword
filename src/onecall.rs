@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! One-call agent tools: each answers from a file path or a binary ID alone,
 //! on a cold store, and prepares what it needs inside the call.
 //!
@@ -7916,7 +7917,10 @@ mod tests {
             decomp_store::read_decompilation_page(root, &binary_id, 0x400100, pin, 0, 1).unwrap();
         let confidence = saved.artifact.confidence.unwrap();
         assert_eq!(confidence.abi_assumed_calls, 1);
-        assert_eq!(confidence.heuristic_arity_calls, 1);
+        // Under `PassSet::CALLEE_ARITY`, the closed helper at 0x400110 proves
+        // its own arity from its body (`summary_calls`) instead of a heuristic.
+        assert_eq!(confidence.summary_calls, 1);
+        assert_eq!(confidence.heuristic_arity_calls, 0);
         assert_eq!(metadata["confidence"], json!(confidence));
         assert!(
             metadata["note"]

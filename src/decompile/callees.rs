@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Names and declared prototypes of call targets, read from the tables of
 //! the pinned binary.
 //!
@@ -117,6 +118,27 @@ fn arc_contract_source_digest() -> &'static str {
 /// (`entry_signature`) and the built-in rows of `library_types::known`;
 /// bump the suffix when either changes.
 pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_callee_arity(profile);
+    if !super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::has_callee_arity)
+    {
+        return digest;
+    }
+    static CALLEE_ARITY_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = CALLEE_ARITY_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0callee-arity/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+fn source_digest_before_callee_arity(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_return_types(profile);
     if !super::profile::profile(profile)
         .is_some_and(super::profile::SemanticProfile::has_return_types)
@@ -1504,6 +1526,14 @@ impl CalleeSource for CalleeNames {
 
     fn argument_reads(&self, address: u64, convention: crate::ir::CallConvention) -> Option<u32> {
         self.reads.as_ref()?.argument_reads(address, convention)
+    }
+
+    fn callee_arity(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.reads.as_ref()?.callee_arity(address, convention, self)
     }
 
     fn body_signature(

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The single driver from a recorded function graph to semantic artifacts.
 //!
 //! Every caller that turns a graph into IR, SSA and pseudocode goes through
@@ -822,6 +823,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_names)
         .map(profile::with_return_types)
         .map(profile::with_field_types)
+        .map(profile::with_callee_arity)
     })
 }
 
@@ -1273,6 +1275,7 @@ pub(crate) fn native(
                     profile.has_objc_arc_contracts(),
                     profile.carries_registers_through_loads(),
                     profile.dispatches_guard_targets(),
+                    profile.has_callee_arity(),
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.

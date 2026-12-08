@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Tests of call-site recovery and the local function summary.
 //!
 //! Expected argument lists, parameter places and return registers are
@@ -2563,5 +2564,84 @@ fn explicit_call_arguments_show_only_the_objc_stub_receiver() {
     assert!(
         listing.contains("/* inferred receiver */, ... /* argument count unknown */"),
         "{listing}"
+    );
+}
+
+#[test]
+fn callee_arity_layer_resolves_zero_arg_and_trims_spurious_writes() {
+    use crate::decompile::callee_reads::CalleeArity;
+    use crate::decompile::ssa_build::tests::{call, constant, write};
+    use crate::ir::Effect;
+
+    struct AritySource(CalleeArity);
+    impl CalleeSource for AritySource {
+        fn callee_arity(&self, address: u64, _convention: CallConvention) -> Option<CalleeArity> {
+            (address == 0x9000).then_some(self.0)
+        }
+    }
+
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+
+    // 1. Zero-argument exact callee: prints `sub_9000()` without `(?)`.
+    let zero_ir = program(vec![
+        call(CallConvention::SysvAmd64, None),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let zero_src = AritySource(CalleeArity {
+        reads: 0,
+        exact: true,
+    });
+    let after = crate::decompile::pipeline::native(
+        zero_ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &zero_src,
+    );
+    let printed = text(&after);
+    assert!(printed.contains("sub_9000()"), "{printed}");
+    assert!(!printed.contains("sub_9000(?)"), "{printed}");
+
+    // 2. Caller sets rdi and rsi, but callee's closed body only reads rdi:
+    // under current(), trims to 1 argument with Source::Summary; archived
+    // profile before_callee_arity() keeps the 2-argument heuristic.
+    let two_writes_ir = program(vec![
+        write("rdi", constant(1)),
+        write("rsi", constant(2)),
+        call(CallConvention::SysvAmd64, None),
+        Effect::Return { stack_pop_bytes: 0 },
+    ]);
+    let one_src = AritySource(CalleeArity {
+        reads: 0b1,
+        exact: true,
+    });
+    let before = crate::decompile::pipeline::native(
+        two_writes_ir.clone(),
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::before_callee_arity(),
+        &options,
+        &one_src,
+    );
+    assert!(
+        text(&before).contains("sub_9000(1, 2)"),
+        "{}",
+        text(&before)
+    );
+    let after = crate::decompile::pipeline::native(
+        two_writes_ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &one_src,
+    );
+    let printed = text(&after);
+    assert!(printed.contains("sub_9000(1)"), "{printed}");
+    assert!(!printed.contains("sub_9000(1, 2)"), "{printed}");
+    assert_eq!(
+        after.emitted.as_ref().unwrap().calls.calls[0].arity,
+        Source::Summary
     );
 }

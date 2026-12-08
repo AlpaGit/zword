@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Call-site recovery over HIR.
 //!
 //! Two steps bracket simplification. `prepare` runs on the HIR as built: a
@@ -283,6 +284,17 @@ pub trait CalleeSource {
     /// direct call under a C convention for which neither a prototype nor
     /// the caller's own writes give an argument.
     fn argument_reads(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+        None
+    }
+
+    /// The integer argument registers read by the internal function at
+    /// `address` under `convention`, and whether the callee's complete closed
+    /// body proves no other argument is read (`PassSet::CALLEE_ARITY`).
+    fn callee_arity(
+        &self,
+        _address: u64,
+        _convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
         None
     }
 
@@ -2789,7 +2801,7 @@ fn passed_through<'a>(
     };
     // The earlier call's own argument list, as recovered without further
     // results, must reach the register.
-    let (handed, _) = arguments(function, earlier, None, None, callees, 0, calls_at);
+    let (handed, _) = arguments(function, earlier, None, None, callees, 0, calls_at, false);
     handed
         .iter()
         .any(|handed| handed.place == ArgPlace::Register(result))
@@ -2807,6 +2819,7 @@ fn arguments(
     callees: &dyn CalleeSource,
     further: usize,
     calls_at: &BTreeSet<InsnIx>,
+    callee_arity: bool,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
         return (Vec::new(), Source::Unknown);
@@ -2860,6 +2873,75 @@ fn arguments(
             (set.max(float).max(declared), Source::Heuristic)
         }
     };
+    // Under `PassSet::CALLEE_ARITY`, ask the callee's own body for direct calls
+    // without a declared prototype: an exact closed callee fixes the count
+    // (including zero-argument callees and trimming caller writes the callee
+    // ignores), and a partial callee still supplies a lower bound for
+    // forwarded arguments.
+    if callee_arity
+        && source == Source::Heuristic
+        && prototype.is_none()
+        && let Target::Direct { address } = site.target
+        && reads_are_asked(convention)
+        && let Some(arity) = callees.callee_arity(address, convention)
+    {
+        let mask_count = (32 - arity.reads.leading_zeros()) as usize;
+        if arity.exact && floats.iter().all(Option::is_none) && mask_count <= state.len() {
+            let mut exact_args = Vec::with_capacity(mask_count);
+            let mut all_known = true;
+            for (index, entry) in state.iter().take(mask_count).enumerate() {
+                let Some((arg, _)) = *entry else {
+                    all_known = false;
+                    break;
+                };
+                let ArgLoc::Register(var) = arg.loc;
+                exact_args.push(RecoveredArg {
+                    place: ArgPlace::Register(var),
+                    float: None,
+                    value: narrow_argument(function, arg.value, calls_at),
+                    confidence: if arity.reads & (1 << index) != 0 {
+                        Confidence::Medium
+                    } else {
+                        Confidence::Low
+                    },
+                });
+            }
+            if all_known {
+                return (exact_args, Source::Summary);
+            }
+        } else if mask_count > count
+            && floats.iter().all(Option::is_none)
+            && mask_count <= state.len()
+        {
+            let mut bound_args = Vec::with_capacity(mask_count);
+            let mut all_known = true;
+            for (index, entry) in state.iter().take(mask_count).enumerate() {
+                let Some((arg, _)) = *entry else {
+                    all_known = false;
+                    break;
+                };
+                let ArgLoc::Register(var) = arg.loc;
+                bound_args.push(RecoveredArg {
+                    place: ArgPlace::Register(var),
+                    float: None,
+                    value: narrow_argument(function, arg.value, calls_at),
+                    confidence: if arity.reads & (1 << index) != 0 {
+                        Confidence::Medium
+                    } else {
+                        Confidence::Low
+                    },
+                });
+            }
+            if all_known {
+                let bound_source = if count == 0 {
+                    Source::Summary
+                } else {
+                    Source::Heuristic
+                };
+                return (bound_args, bound_source);
+            }
+        }
+    }
     // Nothing the caller wrote and no declaration shows an argument: the
     // callee's own reads may (a wrapper forwarding its arguments, a tail
     // jump).
@@ -3003,6 +3085,7 @@ fn arguments(
     (args, source)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn describe(
     function: &Function,
     site: &CallSite,
@@ -3016,6 +3099,7 @@ fn describe(
     explicit_call_arguments: bool,
     arc_contracts: bool,
     guard_dispatch: bool,
+    callee_arity: bool,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -3253,7 +3337,16 @@ fn describe(
             });
         (argument.into_iter().collect(), Source::Summary)
     } else {
-        arguments(function, site, frame, prototype, callees, further, calls_at)
+        arguments(
+            function,
+            site,
+            frame,
+            prototype,
+            callees,
+            further,
+            calls_at,
+            callee_arity,
+        )
     };
     // Keep the candidate ABI inputs for use analysis and the recovered
     // caller signature. The selector stub does not establish the argument
@@ -3569,6 +3662,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        false,
     )
 }
 
@@ -3576,7 +3670,10 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
 /// whose value is a load whatever the history of the memory it reads
 /// (`SemanticProfile::carries_registers_through_loads`). `guard_dispatch`:
 /// the profile shows a Control Flow Guard dispatch as a call through its
-/// target (`SemanticProfile::dispatches_guard_targets`).
+/// target (`SemanticProfile::dispatches_guard_targets`). `callee_arity`:
+/// the profile asks complete callee bodies for exact internal-call arity
+/// (`SemanticProfile::has_callee_arity`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn recover_with_objc_arc(
     function: &Function,
     callees: &dyn CalleeSource,
@@ -3585,6 +3682,7 @@ pub(super) fn recover_with_objc_arc(
     arc_contracts: bool,
     carry_through_loads: bool,
     guard_dispatch: bool,
+    callee_arity: bool,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -3654,6 +3752,7 @@ pub(super) fn recover_with_objc_arc(
             explicit_call_arguments,
             arc_contracts,
             guard_dispatch,
+            callee_arity,
         );
         let index = table.calls.len() as u32;
         match value {

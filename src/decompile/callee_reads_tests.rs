@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Tests of the argument registers a callee reads.
 //!
 //! Bit `i` stands for the `i`th integer argument register of the
@@ -350,4 +351,140 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
     assert!(reads.body(0x1000, convention).is_some());
     assert!(reads.argument_reads(0x1000, convention).is_some());
     assert!(!remembered(&reads));
+}
+
+#[test]
+fn cross_register_call_forwarding_marks_source_register_read() {
+    // find_item(name): moves rdi into rsi and passes a constant in rdi to
+    // strcmp(stock, name). Even without analyzing strcmp, moving rdi into
+    // another argument register proves rdi is read.
+    let ir = program(vec![
+        write("rsi", read("rdi")),
+        write("rdi", constant(0x4080)),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    let build = ssa_build::build(&ir, &options).expect("builds");
+    let arity = body_arity(&build.function, CallConvention::SysvAmd64, &[], true);
+    assert_eq!(arity.reads.direct, 0b1);
+    assert!(arity.exact);
+}
+
+#[test]
+fn zero_argument_closed_body_is_exact_and_stack_or_float_reads_are_not() {
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    // Pure zero-argument function with sub-register self-xor (`xor ecx, ecx`
+    // and `xor eax, eax`, which extract 32-bit slices before xoring): must
+    // neither mark `rcx` read nor flag System V variadic (`rax` read).
+    use crate::decompile::ssa_build::tests::read_bits;
+    let xor32 = |root: &str| crate::ir::Value::Binary {
+        op: crate::ir::BinaryOp::Xor,
+        left: Box::new(read_bits(root, 32)),
+        right: Box::new(read_bits(root, 32)),
+        bits: 32,
+    };
+    let zero_xor = program(vec![
+        write(
+            "rcx",
+            crate::ir::Value::Extend {
+                value: Box::new(xor32("rcx")),
+                bits: 64,
+                signed: false,
+            },
+        ),
+        write(
+            "rax",
+            crate::ir::Value::Extend {
+                value: Box::new(xor32("rax")),
+                bits: 64,
+                signed: false,
+            },
+        ),
+        ret(),
+    ]);
+    let build = ssa_build::build(&zero_xor, &options).expect("builds");
+    let arity = body_arity(&build.function, CallConvention::SysvAmd64, &[], true);
+    assert_eq!(arity.reads.direct, 0);
+    assert!(arity.exact);
+
+    // Pure zero-argument function: exact with mask 0.
+    let zero = program(vec![write("rax", constant(42)), ret()]);
+    let build = ssa_build::build(&zero, &options).expect("builds");
+    let arity = body_arity(&build.function, CallConvention::SysvAmd64, &[], true);
+    assert_eq!(arity.reads.direct, 0);
+    assert!(arity.exact);
+
+    // Reading a caller stack argument at [rsp + 8] clears `exact`.
+    let stack_arg = program(vec![write("rax", load(based("rsp", 8))), ret()]);
+    let build = ssa_build::build(&stack_arg, &options).expect("builds");
+    let arity = body_arity(&build.function, CallConvention::SysvAmd64, &[], true);
+    assert!(!arity.exact);
+
+    // Reading an entry XMM register clears `exact`.
+    let float_arg = program(vec![write("xmm0", add(read("xmm0"), constant(1))), ret()]);
+    let build = ssa_build::build(&float_arg, &options).expect("builds");
+    let arity = body_arity(&build.function, CallConvention::SysvAmd64, &[], true);
+    assert!(!arity.exact);
+}
+
+#[test]
+fn resolve_arity_tracks_exactness_across_forwarded_calls() {
+    let found = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x2000, 0b11)],
+            },
+            exact: true,
+        }),
+        0x2000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b01,
+                forwarded: Vec::new(),
+            },
+            exact: true,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        found,
+        Some(CalleeArity {
+            reads: 0b01,
+            exact: true
+        })
+    );
+
+    // If the forwarded target is not exact and leaves a forwarded bit unread,
+    // exactness drops to false while keeping the proved lower bound.
+    let partial = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x2000, 0b11)],
+            },
+            exact: true,
+        }),
+        0x2000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b01,
+                forwarded: Vec::new(),
+            },
+            exact: false,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        partial,
+        Some(CalleeArity {
+            reads: 0b01,
+            exact: false
+        })
+    );
 }
