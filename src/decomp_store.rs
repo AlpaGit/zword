@@ -1669,6 +1669,56 @@ pub fn read_decompilation_page_with_tokens(
     limit: usize,
     include_tokens: bool,
 ) -> Result<DecompilationPage> {
+    read_decompilation_page_bounded(
+        root,
+        binary_id,
+        address,
+        artifact_id,
+        offset,
+        limit,
+        include_tokens,
+        None,
+    )?
+    .context("pseudocode page unexpectedly skipped without a chunk budget")
+}
+
+/// Read a verified page unless its starting chunk is a single-line chunk whose
+/// stored size already exceeds `max_first_chunk_bytes`. Used by MCP pagination
+/// to stop joining before reading a multi-megabyte single-line chunk.
+#[allow(clippy::too_many_arguments)]
+pub fn read_decompilation_page_if_within_chunk_budget(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    artifact_id: &str,
+    offset: usize,
+    limit: usize,
+    include_tokens: bool,
+    max_first_chunk_bytes: usize,
+) -> Result<Option<DecompilationPage>> {
+    read_decompilation_page_bounded(
+        root,
+        binary_id,
+        address,
+        artifact_id,
+        offset,
+        limit,
+        include_tokens,
+        Some(max_first_chunk_bytes),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_decompilation_page_bounded(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    artifact_id: &str,
+    offset: usize,
+    limit: usize,
+    include_tokens: bool,
+    max_first_chunk_bytes: Option<usize>,
+) -> Result<Option<DecompilationPage>> {
     ensure!(
         (1..=MAX_DECOMPILATION_PAGE_LINES).contains(&limit),
         "line page limit must be between 1 and {MAX_DECOMPILATION_PAGE_LINES}"
@@ -1680,11 +1730,24 @@ pub fn read_decompilation_page_with_tokens(
     );
 
     let mut lines = Vec::with_capacity(limit.min(manifest.line_count - offset));
-    let mut encoded_bytes = 2;
+    let mut encoded_bytes: usize = 2;
     let chunk_index = manifest
         .chunks
         .partition_point(|chunk| chunk.offset + chunk.line_count <= offset);
+    if let Some(cap) = max_first_chunk_bytes
+        && let Some(first_chunk) = manifest.chunks.get(chunk_index)
+        && first_chunk.line_count == 1
+        && first_chunk.blob.bytes as usize > cap
+    {
+        return Ok(None);
+    }
     'chunks: for chunk in &manifest.chunks[chunk_index..] {
+        if !lines.is_empty()
+            && chunk.line_count == 1
+            && encoded_bytes.saturating_add(chunk.blob.bytes as usize) > MAX_CHUNK_BYTES
+        {
+            break 'chunks;
+        }
         let decoded = storage.read_line_chunk(&chunk.blob, manifest.line_encoding)?;
         ensure!(
             decoded.len() == chunk.line_count,
@@ -1721,12 +1784,12 @@ pub fn read_decompilation_page_with_tokens(
         end > offset || end == manifest.line_count,
         "pseudocode line exceeds page byte limit"
     );
-    Ok(DecompilationPage {
+    Ok(Some(DecompilationPage {
         artifact: manifest.summary(artifact_id),
         offset,
         lines,
         next_offset: (end < manifest.line_count).then_some(end),
-    })
+    }))
 }
 
 /// Stream text for a whole export from one verified manifest and one read of

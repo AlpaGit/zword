@@ -3324,11 +3324,33 @@ const MAX_MCP_DECOMPILATION_TEXT_BYTES: usize = 256 * 1024;
 /// lines, the artifact ends, or its text reaches `max_text_bytes`.
 /// `next_page(offset, limit)` reads one store page of at most
 /// `decomp_store::MAX_DECOMPILATION_PAGE_LINES` lines.
+#[cfg(test)]
 fn join_decompilation_pages(
-    mut first: decomp_store::DecompilationPage,
+    first: decomp_store::DecompilationPage,
     limit: usize,
     max_text_bytes: usize,
     mut next_page: impl FnMut(usize, usize) -> Result<decomp_store::DecompilationPage>,
+) -> Result<decomp_store::DecompilationPage> {
+    join_decompilation_pages_bounded(first, limit, max_text_bytes, usize::MAX, |at, lim, _| {
+        Ok(Some(next_page(at, lim)?))
+    })
+}
+
+/// Extend `first` with following store pages while staying inside the caller's
+/// `limit`, `max_text_bytes`, and remaining `max_reply_bytes` budget.
+/// `next_page(offset, limit, remaining_reply_bytes)` may return `Ok(None)` when
+/// the next chunk's stored size already exceeds the remaining reply budget,
+/// avoiding loading multi-megabyte single-line chunks only to discard them.
+fn join_decompilation_pages_bounded(
+    mut first: decomp_store::DecompilationPage,
+    limit: usize,
+    max_text_bytes: usize,
+    max_reply_bytes: usize,
+    mut next_page: impl FnMut(
+        usize,
+        usize,
+        usize,
+    ) -> Result<Option<decomp_store::DecompilationPage>>,
 ) -> Result<decomp_store::DecompilationPage> {
     let store_page = decomp_store::MAX_DECOMPILATION_PAGE_LINES;
     let mut text_bytes: usize = first.lines.iter().map(|line| line.text.len()).sum();
@@ -3336,7 +3358,15 @@ fn join_decompilation_pages(
         && text_bytes < max_text_bytes
         && let Some(next) = first.next_offset
     {
-        let more = next_page(next, (limit - first.lines.len()).min(store_page))?;
+        let remaining_reply = max_reply_bytes.saturating_sub(text_bytes);
+        if remaining_reply == 0 {
+            break;
+        }
+        let Some(more) =
+            next_page(next, (limit - first.lines.len()).min(store_page), remaining_reply)?
+        else {
+            break;
+        };
         ensure!(
             !more.lines.is_empty(),
             "pseudocode page at {next} is empty before the end of the artifact"
@@ -3346,7 +3376,11 @@ fn join_decompilation_pages(
             "pseudocode page starts at {} instead of {next}",
             more.offset
         );
-        text_bytes += more.lines.iter().map(|line| line.text.len()).sum::<usize>();
+        let more_bytes: usize = more.lines.iter().map(|line| line.text.len()).sum();
+        if !first.lines.is_empty() && more_bytes > remaining_reply {
+            break;
+        }
+        text_bytes += more_bytes;
         first.lines.extend(more.lines);
         first.next_offset = more.next_offset;
     }
@@ -9411,23 +9445,33 @@ impl Zword {
                 None,
                 move |state, _| {
                     let store_page = decomp_store::MAX_DECOMPILATION_PAGE_LINES;
-                    let read = |offset: usize, limit: usize| {
-                        decomp_store::read_decompilation_page_with_tokens(
-                            &state.store,
-                            &page.binary_id,
-                            page.address,
-                            &page.artifact_id,
-                            offset,
-                            limit,
-                            page.tokens || control_evidence,
-                        )
-                    };
-
-                    let mut first = join_decompilation_pages(
-                        read(page.offset, page.limit.min(store_page))?,
+                    let include_tokens = page.tokens || control_evidence;
+                    let first_page = decomp_store::read_decompilation_page_with_tokens(
+                        &state.store,
+                        &page.binary_id,
+                        page.address,
+                        &page.artifact_id,
+                        page.offset,
+                        page.limit.min(store_page),
+                        include_tokens,
+                    )?;
+                    let mut first = join_decompilation_pages_bounded(
+                        first_page,
                         page.limit,
                         MAX_MCP_DECOMPILATION_TEXT_BYTES.min(budget),
-                        read,
+                        budget,
+                        |offset, limit, remaining_reply| {
+                            decomp_store::read_decompilation_page_if_within_chunk_budget(
+                                &state.store,
+                                &page.binary_id,
+                                page.address,
+                                &page.artifact_id,
+                                offset,
+                                limit,
+                                include_tokens,
+                                remaining_reply,
+                            )
+                        },
                     )?;
                     let branches = if control_evidence {
                         onecall::saved_control_sources(&state.store, &first)?
@@ -9468,7 +9512,7 @@ impl Zword {
                     if page.tokens {
                         describe_line_tokens(&mut value);
                     }
-                    fit_reply_page(value, "lines", page.offset, budget)
+                    fit_decompilation_reply_page(value, page.offset, budget)
                 },
             )
             .await;
@@ -13670,6 +13714,107 @@ fn reply_budget_retry(page: &Value, offset: usize, budget: usize, required: usiz
         "This record exceeds the MCP reply limit. Read the same pinned artifact and offset with the Zword CLI."
     });
     reply
+}
+
+fn fit_decompilation_reply_page(
+    mut value: Value,
+    offset: usize,
+    budget: usize,
+) -> Result<Value> {
+    let label = untrusted_label_bytes();
+    let effective_max = page_budget::MAX_REPLY_BYTES.saturating_sub(label);
+    let maybe_exceeds_max = value
+        .get("lines")
+        .and_then(Value::as_array)
+        .and_then(|lines| lines.first())
+        .is_some_and(|first| {
+            first
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.len() > effective_max / 6)
+                || first
+                    .get("tokens")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tokens| tokens.len() > 4096)
+        });
+    if maybe_exceeds_max && first_line_exceeds_max_reply(&value, offset, effective_max)? {
+        truncate_oversized_decompilation_line(&mut value, offset, budget.saturating_sub(label))?;
+    }
+    fit_reply_page(value, "lines", offset, budget)
+}
+
+fn first_line_exceeds_max_reply(value: &Value, offset: usize, effective_max: usize) -> Result<bool> {
+    let mut probe = value.clone();
+    if let Some(lines) = probe.get_mut("lines").and_then(Value::as_array_mut)
+        && lines.len() > 1
+    {
+        lines.truncate(1);
+        probe["next_offset"] = Value::from(offset + 1);
+    }
+    match page_budget::fit_offset_page(probe, "lines", offset, effective_max) {
+        Ok(_) => Ok(false),
+        Err(error) if error.downcast_ref::<page_budget::ReplyBudgetExceeded>().is_some() => {
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn truncate_oversized_decompilation_line(
+    value: &mut Value,
+    offset: usize,
+    effective_budget: usize,
+) -> Result<()> {
+    let had_more_lines = value
+        .get("lines")
+        .and_then(Value::as_array)
+        .is_some_and(|lines| lines.len() > 1);
+    let Some(lines) = value.get_mut("lines").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    if lines.is_empty() {
+        return Ok(());
+    }
+    lines.truncate(1);
+    if had_more_lines {
+        value["next_offset"] = Value::from(offset + 1);
+    }
+    let original_text = value["lines"][0]
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let original_bytes = original_text.len();
+    if let Some(line) = value["lines"][0].as_object_mut() {
+        if line
+            .get("tokens")
+            .and_then(Value::as_array)
+            .is_some_and(|t| !t.is_empty())
+        {
+            line.insert("tokens".to_owned(), Value::Array(Vec::new()));
+            line.insert("tokens_omitted".to_owned(), Value::from(true));
+        }
+        line.insert("truncated".to_owned(), Value::from(true));
+        line.insert("original_text_bytes".to_owned(), Value::from(original_bytes));
+    }
+    let suffix = format!(
+        " /* ... truncated for MCP reply budget (original: {original_bytes} bytes; use CLI for full line) */"
+    );
+    let mut lo = 0usize;
+    let mut hi = original_bytes.min(effective_budget);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let cut = original_text.floor_char_boundary(mid);
+        value["lines"][0]["text"] = Value::from(format!("{}{suffix}", &original_text[..cut]));
+        if serde_json::to_vec(value)?.len() <= effective_budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let cut = original_text.floor_char_boundary(lo);
+    value["lines"][0]["text"] = Value::from(format!("{}{suffix}", &original_text[..cut]));
+    Ok(())
 }
 
 fn fit_reply_page(page: Value, rows: &str, offset: usize, budget: usize) -> Result<Value> {
@@ -18305,6 +18450,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_pagination_handles_stored_2mib_single_line_before_on_and_after() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-2mib-line");
+        let bytes = native_fixtures::elf64_code(&[0xc3]);
+        let service = cold_service(&scratch.0, &bytes, 1 << 20);
+        let whole = structured(
+            service
+                .decompile(decompile_request(by_path(), at("0x1000")))
+                .await,
+        );
+        let binary_id = whole["binary_id"].as_str().context("binary ID")?.to_owned();
+        let pin = whole["decompilation"]["artifact_id"]
+            .as_str()
+            .context("pin")?
+            .to_owned();
+        let make_line = |text: String| zword::decompile::SourceLine {
+            text,
+            source: None,
+            call_sites: Vec::new(),
+            stack_accesses: Vec::new(),
+            tokens: Vec::new(),
+        };
+        let huge_len = 2 * 1024 * 1024;
+        let all_lines = vec![
+            make_line("int64_t f(int64_t a) {".to_owned()),
+            make_line("  int64_t x = a + 1;".to_owned()),
+            make_line("  int64_t y = x + 2;".to_owned()),
+            make_line(format!("  return {};", "a".repeat(huge_len))),
+            make_line("  // line after oversized".to_owned()),
+            make_line("}".to_owned()),
+        ];
+        let base = decomp_store::read_decompilation_page(
+            &service.state.store,
+            &binary_id,
+            0x1000,
+            &pin,
+            0,
+            1,
+        )?;
+        let mut artifact = base.artifact;
+        artifact.line_count = all_lines.len();
+        let chunk_page = |at: usize| -> decomp_store::DecompilationPage {
+            if at < 3 {
+                decomp_store::DecompilationPage {
+                    artifact: artifact.clone(),
+                    offset: at,
+                    lines: all_lines[at..3].to_vec(),
+                    next_offset: Some(3),
+                }
+            } else if at == 3 {
+                decomp_store::DecompilationPage {
+                    artifact: artifact.clone(),
+                    offset: 3,
+                    lines: vec![all_lines[3].clone()],
+                    next_offset: Some(4),
+                }
+            } else {
+                decomp_store::DecompilationPage {
+                    artifact: artifact.clone(),
+                    offset: at,
+                    lines: all_lines[at..].to_vec(),
+                    next_offset: None,
+                }
+            }
+        };
+
+        // 1. Page BEFORE the 2 MiB line stops before loading/pasting the oversized chunk.
+        let mut loaded_offsets = Vec::new();
+        let before = join_decompilation_pages_bounded(
+            chunk_page(0),
+            64,
+            MAX_MCP_DECOMPILATION_TEXT_BYTES,
+            page_budget::MAX_REPLY_BYTES,
+            |at, _limit, remaining_reply| {
+                loaded_offsets.push(at);
+                if at == 3 && all_lines[3].text.len() > remaining_reply {
+                    return Ok(None);
+                }
+                Ok(Some(chunk_page(at)))
+            },
+        )?;
+        assert_eq!(before.lines.len(), 3);
+        assert_eq!(before.next_offset, Some(3));
+        assert_eq!(loaded_offsets, vec![3]);
+        let before_reply = fit_decompilation_reply_page(
+            serde_json::to_value(&before)?,
+            0,
+            page_budget::MAX_REPLY_BYTES,
+        )?;
+        assert_eq!(before_reply["lines"].as_array().unwrap().len(), 3);
+        assert_eq!(before_reply["next_offset"], 3);
+
+        // 2. Page ON the 2 MiB line returns an annotated truncated line instead of
+        //    deadlocking in ReplyBudgetExceeded, both at MAX_REPLY_BYTES and default 16 KiB.
+        for budget in [page_budget::MAX_REPLY_BYTES, page_budget::DEFAULT_REPLY_BYTES] {
+            let on_page = chunk_page(3);
+            let on_reply = fit_decompilation_reply_page(serde_json::to_value(&on_page)?, 3, budget)?;
+            assert!(
+                serde_json::to_vec(&on_reply)?.len() <= budget,
+                "reply exceeded budget {budget}"
+            );
+            let lines = on_reply["lines"].as_array().expect("lines array");
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0]["truncated"], true);
+            assert_eq!(lines[0]["original_text_bytes"], all_lines[3].text.len());
+            let text = lines[0]["text"].as_str().expect("truncated text");
+            assert!(text.contains("truncated for MCP reply budget"), "{text}");
+            assert_eq!(on_reply["next_offset"], 4);
+        }
+
+        // 3. Page AFTER the 2 MiB line continues cleanly to completion.
+        let after = chunk_page(4);
+        let after_reply = fit_decompilation_reply_page(
+            serde_json::to_value(&after)?,
+            4,
+            page_budget::MAX_REPLY_BYTES,
+        )?;
+        let after_lines = after_reply["lines"].as_array().expect("after lines");
+        assert_eq!(after_lines.len(), 2);
+        assert_eq!(after_lines[0]["text"], "  // line after oversized");
+        assert_eq!(after_lines[1]["text"], "}");
+        assert!(after_reply["next_offset"].is_null());
+
+        // 4. Lines within MAX_REPLY_BYTES (e.g. 32 KiB) requested under a smaller
+        //    budget still return the standard reply-budget retry guidance.
+        let medium = decomp_store::DecompilationPage {
+            artifact,
+            offset: 0,
+            lines: vec![make_line("x".repeat(32 * 1024))],
+            next_offset: None,
+        };
+        let retry = fit_decompilation_reply_page(
+            serde_json::to_value(&medium)?,
+            0,
+            page_budget::DEFAULT_REPLY_BYTES,
+        )?;
+        assert!(retry.get("lines").is_none());
+        assert_eq!(retry["error"], "reply_budget_too_small");
+        assert_eq!(retry["retry_offset"], 0);
+        assert!(retry["required_bytes"].as_u64().unwrap() > page_budget::DEFAULT_REPLY_BYTES as u64);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn pinned_graph_and_semantic_pages_are_served_again_from_memory() -> Result<()> {
         let (root, binary_id) = tiny_snapshot("pinned-cache")?;
         let service = test_service_with_store(root.clone());
@@ -21733,7 +22021,8 @@ mod tests {
         // (which exact-name discovery still returns), shorter gateway
         // descriptions and the shared path argument of inspect_artifact,
         // instructions_at and read_decompilation: 36,645.
-        assert!(bytes <= 32_050, "compact catalog grew to {bytes} bytes");
+        // `timeout_ms` on `decompile` (`f377f1e`) added 102 bytes (32,152).
+        assert!(bytes <= 32_200, "compact catalog grew to {bytes} bytes");
         let instructions = COMPACT_SERVER_INSTRUCTIONS.len();
         assert!(
             // 2,324 plus the statement that file text is data (M5), 2,355;
