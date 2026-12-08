@@ -1418,8 +1418,8 @@ fn open_batch_manifest(
 ) -> Result<(BlobStorage, Arc<Manifest>, String)> {
     let payload_bytes = located.payload_bytes();
     if located.is_derived() {
-        let artifact_id = located.artifact_id()?;
-        let (recipe, payload) = located.open(MAX_MANIFEST_BYTES as u64, paged)?;
+        let (artifact_id, recipe, payload) =
+            located.open_derived(MAX_MANIFEST_BYTES as u64, paged)?;
         let manifest =
             PACK_MANIFESTS.get_or_decode(&artifact_id, payload_bytes, recipe, |recipe| {
                 let mut manifest =
@@ -2133,7 +2133,12 @@ fn decode_manifest(
     address: u64,
 ) -> Result<Manifest> {
     let manifest: Manifest = decode_hashed_json(bytes, artifact_id)?;
-    validate_manifest_identity(&manifest, binary_id, address)?;
+    validate_manifest(&manifest, binary_id, address)?;
+    Ok(manifest)
+}
+
+fn validate_manifest(manifest: &Manifest, binary_id: &str, address: u64) -> Result<()> {
+    validate_manifest_identity(manifest, binary_id, address)?;
     validate_digest(&manifest.graph_artifact_id)?;
     // Derived documents carry no digest of their own; one digest of the
     // manifest covers them, and only then.
@@ -2231,7 +2236,7 @@ fn decode_manifest(
         manifest.line_count <= MAX_LINES,
         "invalid pseudocode line count"
     );
-    let mut line_count = 0;
+    let mut line_count: usize = 0;
     for chunk in &manifest.chunks {
         validate_digest(&chunk.blob.sha256)?;
         let max_bytes = if chunk.line_count == 1 {
@@ -2245,13 +2250,15 @@ fn decode_manifest(
                 && (1..=max_bytes).contains(&chunk.blob.bytes),
             "invalid pseudocode chunk index"
         );
-        line_count += chunk.line_count;
+        line_count = line_count
+            .checked_add(chunk.line_count)
+            .context("pseudocode chunk line count overflows")?;
     }
     ensure!(
         line_count == manifest.line_count,
         "pseudocode line count does not match its index"
     );
-    Ok(manifest)
+    Ok(())
 }
 
 /// Read exact bytes from a pinned semantic JSON document. New documents verify
@@ -2916,25 +2923,61 @@ fn return_digest_scratch(mut buf: Vec<u8>) {
 struct ScratchSha256Writer {
     hash: Sha256,
     buf: Vec<u8>,
-    bytes: u64,
+    flushed_bytes: u64,
     limit: u64,
+    /// Maximum `buf.len()` allowed before flushing or hitting `limit`.
+    buf_limit: usize,
 }
 
 impl ScratchSha256Writer {
     fn new(limit: u64) -> Self {
+        let buf_limit = DIGEST_BUFFER_BYTES.min(limit.min(usize::MAX as u64) as usize);
         Self {
             hash: Sha256::new(),
             buf: take_digest_scratch(),
-            bytes: 0,
+            flushed_bytes: 0,
             limit,
+            buf_limit,
         }
+    }
+
+    fn update_buf_limit(&mut self) {
+        let remaining = self.limit.saturating_sub(self.flushed_bytes);
+        self.buf_limit = DIGEST_BUFFER_BYTES.min(remaining.min(usize::MAX as u64) as usize);
     }
 
     fn flush_buf(&mut self) {
         if !self.buf.is_empty() {
             self.hash.update(&self.buf);
+            self.flushed_bytes = self.flushed_bytes.saturating_add(self.buf.len() as u64);
             self.buf.clear();
+            self.update_buf_limit();
         }
+    }
+
+    fn take_document_bytes(&mut self) -> u64 {
+        self.flush_buf();
+        let bytes = std::mem::take(&mut self.flushed_bytes);
+        self.update_buf_limit();
+        bytes
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_slow(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.flush_buf();
+        let next = self.flushed_bytes.saturating_add(bytes.len() as u64);
+        if next > self.limit {
+            return Err(io::Error::other("serialized artifact exceeds storage limit"));
+        }
+        if bytes.len() >= DIGEST_BUFFER_BYTES {
+            self.hash.update(bytes);
+            self.flushed_bytes = next;
+            self.update_buf_limit();
+        } else {
+            self.buf.extend_from_slice(bytes);
+        }
+        Ok(())
     }
 
     fn finish(mut self) -> [u8; 32] {
@@ -2956,21 +2999,18 @@ impl Drop for ScratchSha256Writer {
 }
 
 impl Write for ScratchSha256Writer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let next = self.bytes.saturating_add(bytes.len() as u64);
-        if next > self.limit {
-            return Err(io::Error::other("serialized artifact exceeds storage limit"));
-        }
-        self.bytes = next;
-        if bytes.len() >= DIGEST_BUFFER_BYTES {
-            self.flush_buf();
-            self.hash.update(bytes);
-        } else {
-            if self.buf.len() + bytes.len() > DIGEST_BUFFER_BYTES {
-                self.flush_buf();
-            }
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() <= self.buf_limit - self.buf.len() {
             self.buf.extend_from_slice(bytes);
+            return Ok(());
         }
+        self.write_slow(bytes)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_all(bytes)?;
         Ok(bytes.len())
     }
 
@@ -3006,8 +3046,7 @@ impl DerivedDocuments {
     fn write<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<SemanticBlob> {
         serde_json::to_writer(&mut self.writer, value)?;
         // Count and hash all buffered bytes before resetting the next document's limit.
-        self.writer.flush_buf();
-        let bytes = std::mem::take(&mut self.writer.bytes);
+        let bytes = self.writer.take_document_bytes();
         ensure!(bytes > 0, "a derived document is empty");
         Ok(SemanticBlob {
             sha256: String::new(),
@@ -3036,7 +3075,8 @@ mod compact_manifest {
 
     use super::{
         LineChunk, MAX_DECOMPILATION_PAGE_LINES, MAX_LINES, MAX_MANIFEST_BYTES, Manifest,
-        SemanticBlob, encode_sha256_hex, hash_manifest, native_dependencies,
+        SemanticBlob, UNFROZEN_PROFILES, encode_sha256_hex, hash_manifest, native_dependencies,
+        validate_manifest,
     };
     use crate::analysis::{AnalysisStatus, BoundaryConfidence};
     use crate::decompile::confidence::Confidence;
@@ -3138,6 +3178,7 @@ mod compact_manifest {
             || manifest.types.is_some()
             || manifest.names.is_some()
             || manifest.summary.is_some()
+            || UNFROZEN_PROFILES.contains(&manifest.semantic_profile)
             || manifest.analyzer_version.len() > 128
             || manifest.graph_artifact_id.len() != 64
             || !manifest
@@ -3347,6 +3388,10 @@ mod compact_manifest {
                 );
                 value |= bits << shift;
                 if byte & 0x80 == 0 {
+                    ensure!(
+                        byte != 0 || shift == 0,
+                        "compact semantic manifest varint is not minimal"
+                    );
                     return Ok(value);
                 }
             }
@@ -3400,6 +3445,10 @@ mod compact_manifest {
             "compact semantic manifest has unknown flags"
         );
         let flags = flags_raw as u16;
+        ensure!(
+            flags & FLAG_HIR_DERIVED == 0 || flags & FLAG_HAS_HIR != 0,
+            "compact semantic manifest marks absent HIR as derived"
+        );
         let store_version = cursor.varint_u32()?;
         let version_len = usize::from(cursor.byte()?);
         ensure!(
@@ -3621,6 +3670,7 @@ mod compact_manifest {
             actual == artifact_id,
             "SHA-256 verification failed for semantic manifest {artifact_id}"
         );
+        validate_manifest(&manifest, binary_id, address)?;
         Ok(manifest)
     }
 }
@@ -8344,6 +8394,76 @@ mod tests {
             compact_manifest::decode(&flipped, BINARY_ID, graph.entry, &encoded.artifact_id)
                 .is_err()
         );
+
+        // Non-minimal LEB128 varint rejected (e.g. store_version = 1 encoded as [0x81, 0x00]).
+        let mut non_minimal = Vec::with_capacity(recipe.len() + 1);
+        let mut pos = 1; // skip version byte
+        while pos < recipe.len() && (recipe[pos] & 0x80) != 0 {
+            pos += 1;
+        }
+        pos += 1; // end of flags varint, now at store_version
+        non_minimal.extend_from_slice(&recipe[..pos]);
+        non_minimal.push(recipe[pos] | 0x80);
+        non_minimal.push(0x00);
+        non_minimal.extend_from_slice(&recipe[pos + 1..]);
+        assert!(
+            compact_manifest::decode(&non_minimal, BINARY_ID, graph.entry, &encoded.artifact_id)
+                .is_err()
+        );
+
+        // Forged compact manifests whose SHA-256 matches their attacker-chosen ID
+        // must still be rejected by full structural validation (B1).
+        let encode_forged = |mutated: &Manifest| -> Result<Manifest> {
+            let forged_id = encode_sha256_hex(&hash_manifest(mutated)?);
+            let forged_recipe = compact_manifest::encode(mutated)
+                .context("forged manifest unexpectedly refused by encoder")?;
+            compact_manifest::decode(&forged_recipe, BINARY_ID, graph.entry, &forged_id)
+        };
+        // 1. Overlapping / non-monotonic chunk offsets.
+        let mut bad_offset = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        if !bad_offset.chunks.is_empty() {
+            bad_offset.chunks[0].offset = 1;
+            assert!(encode_forged(&bad_offset).is_err());
+        }
+        // 2. Chunk line_count sum disagrees with manifest.line_count.
+        let mut bad_lines = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        bad_lines.line_count += 5;
+        assert!(encode_forged(&bad_lines).is_err());
+        // 3. Oversized multi-line chunk blob (> MAX_CHUNK_BYTES).
+        let mut bad_chunk_size = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        if let Some(chunk) = bad_chunk_size.chunks.first_mut() {
+            chunk.line_count = 2;
+            bad_chunk_size.line_count = 2;
+            chunk.blob.bytes = MAX_CHUNK_BYTES as u64 + 1;
+            assert!(encode_forged(&bad_chunk_size).is_err());
+        }
+        // 4. Derived document without documents_sha256.
+        let mut missing_doc_hash = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        missing_doc_hash.documents_sha256 = None;
+        assert!(encode_forged(&missing_doc_hash).is_err());
+        // 5. Unsupported line_encoding.
+        let mut bad_encoding = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        bad_encoding.line_encoding = Some(99);
+        assert!(encode_forged(&bad_encoding).is_err());
+        // 6. Unfrozen profiles fall back to JSON instead of compact_manifest (I7).
+        let mut unfrozen = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        unfrozen.semantic_profile = UNFROZEN_PROFILES[0];
+        unfrozen.dependencies = native_dependencies(unfrozen.semantic_profile);
+        assert!(compact_manifest::encode(&unfrozen).is_none());
+        // 7. Oversized derived manifest rejected by open_derived before 32 MiB allocation.
+        let oversized_store = TestStore::new()?;
+        let big_recipe = vec![0u8; 4096];
+        let mut writer = batch_pack::BatchWriter::new(&oversized_store.0, BINARY_ID)?;
+        writer.append(batch_pack::EntryEncoder::derived(
+            graph.entry,
+            batch_pack::Kind::Semantic,
+            [0x11; 32],
+            &big_recipe,
+        ))?;
+        writer.commit()?;
+        let packs = batch_pack::directory(&oversized_store.0, BINARY_ID)?;
+        let located = batch_pack::find(&packs, graph.entry, batch_pack::Kind::Semantic, None)?;
+        assert!(located[0].open_derived(1024, true).is_err());
         Ok(())
     }
 }

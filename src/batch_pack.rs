@@ -1643,7 +1643,6 @@ impl ContainerIndex {
             ensure!(
                 (column as usize) < COLUMNS
                     && (1..=segment_bytes).contains(&raw)
-                    && raw as usize <= segment_bound(column)
                     && (1..=raw as usize).contains(&section.stored_len()),
                 "batch container segment is inconsistent"
             );
@@ -2289,6 +2288,32 @@ impl Located {
         } else {
             sha256_hex(manifest)
         })
+    }
+
+    /// Read a derived entry's pinned artifact ID and recipe together, honoring
+    /// `max_manifest_bytes` and the `paged` segment cache on the first read.
+    pub(crate) fn open_derived(
+        &self,
+        max_manifest_bytes: u64,
+        paged: bool,
+    ) -> Result<(String, Vec<u8>, PayloadReader)> {
+        ensure!(
+            self.is_derived(),
+            "open_derived requires a derived batch container entry"
+        );
+        let mut reader = self.take_reader(paged)?;
+        let manifest = self.read_manifest(&mut reader, max_manifest_bytes)?;
+        let artifact_id = std::str::from_utf8(&manifest[..DERIVED_ID_BYTES])?.to_owned();
+        let recipe = manifest[DERIVED_ID_BYTES..].to_vec();
+        Ok((
+            artifact_id,
+            recipe,
+            PayloadReader {
+                reader,
+                entry: self.entry,
+                position: 0,
+            },
+        ))
     }
 
     /// Read the manifest and open the payload. The manifest is verified

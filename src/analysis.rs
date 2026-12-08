@@ -6146,10 +6146,10 @@ fn finalize(
     if call_targets.len() > crate::store::MAX_CALL_TARGETS {
         call_targets.truncate(crate::store::MAX_CALL_TARGETS);
         partial = true;
-        push_warning(
-            &mut warnings,
-            crate::store::CALL_TARGETS_TRUNCATED_WARNING.to_owned(),
-        );
+        // Push directly rather than through `push_warning` so the 128-warning
+        // cap cannot silently evict the truncation sentinel that `store.rs`
+        // inspects to record `call_targets_truncated: true` (store allows 256).
+        warnings.push(crate::store::CALL_TARGETS_TRUNCATED_WARNING.to_owned());
     }
     warnings.sort();
     warnings.dedup();
@@ -8038,6 +8038,60 @@ mod table_proposal_tests {
                 .any(|w| w == crate::store::CALL_TARGETS_TRUNCATED_WARNING),
             "expected truncation warning, got {:?}",
             capped.warnings
+        );
+
+        // Even when MAX_WARNINGS (128) warnings are already accumulated before
+        // finalization, CALL_TARGETS_TRUNCATED_WARNING must not be evicted (I8).
+        let mut many_warnings = Vec::new();
+        for i in 0..(MAX_WARNINGS + 4) {
+            push_warning(&mut many_warnings, format!("synthetic warning {i}"));
+        }
+        assert_eq!(many_warnings.len(), MAX_WARNINGS + 1);
+        let mut decoded = Vec::with_capacity(overflow_count);
+        let mut calls = std::collections::BTreeMap::new();
+        let mut pc = base;
+        for i in 0..overflow_count {
+            let target = base + 0x20000 + (i as u64) * 4;
+            decoded.push((
+                pc,
+                InstructionRecord {
+                    address: pc,
+                    size: 5,
+                    bytes: "e800000000".to_owned(),
+                    text: format!("call 0x{target:x}"),
+                    flow: "call".to_owned(),
+                    successors: vec![pc + 5],
+                    thumb_it: None,
+                    jump_table: None,
+                    go_call: None,
+                    pe_import: None,
+                    xbe_kernel_import: None,
+                },
+            ));
+            calls.insert(pc, target);
+            pc += 5;
+        }
+        let capped_many = finalize(
+            base,
+            &[],
+            decoded,
+            std::collections::BTreeSet::from([base]),
+            calls,
+            many_warnings,
+            false,
+            Limits {
+                max_instructions: overflow_count + 16,
+                max_blocks: 64,
+            },
+        );
+        assert_eq!(capped_many.status, AnalysisStatus::Partial);
+        assert_eq!(capped_many.call_targets.len(), crate::store::MAX_CALL_TARGETS);
+        assert!(
+            capped_many
+                .warnings
+                .iter()
+                .any(|w| w == crate::store::CALL_TARGETS_TRUNCATED_WARNING),
+            "CALL_TARGETS_TRUNCATED_WARNING was evicted after MAX_WARNINGS"
         );
     }
 
