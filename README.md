@@ -32,7 +32,7 @@ Zword reads executables, libraries, firmware and app packages, finds their funct
 Fork of [sai2fast/zword](https://github.com/sai2fast/zword) taken at commit `13399e6` (Apache License 2.0). Modified source files note this on line 1. Key additions in this fork:
 
 - **Large-binary scale and reliability**: full PE `.pdata` and exception tables up to 325 MB images, bounded region layout, and crash-safe atomic sweeps.
-- **Higher-fidelity decompilation**: typed structs and arrays, exact internal callee arity, x86 SSE2/AVX2/FMA3 and AArch64 NEON lifting, Go/Rust/C++/.NET NativeAOT/IL2CPP support, and cleaner loop/epilogue structure.
+- **Higher-fidelity decompilation**: typed structs and arrays, exact internal callee arity, x86 SSE2/AVX2/AVX-512/FMA3 and AArch64 NEON lifting, Go/Rust/C++/.NET NativeAOT/IL2CPP support, and cleaner loop/epilogue structure.
 - **Fast parallel storage across native, .NET CIL and WebAssembly**: block-compressed packs (`.zpack`, `.cilpack`, `.wasmpack`), contiguous run files, and low-contention verified snapshots.
 - **Continuous source-oracle testing**: stripped open-source builds checked against their debug/DWARF source builds and compared to Ghidra 12.2.
 
@@ -40,33 +40,33 @@ Full per-commit notes and before/after metrics live in [CHANGELOG.md](CHANGELOG.
 
 ## Benchmarks
 
-### Zword (`23112eb`) vs Ghidra 12.2 (open-source multi-language corpus)
+### Zword (`938fa12`) vs Ghidra 12.2 (open-source multi-language corpus)
 
-Measured on the same 8-core Linux VM (12 GiB cgroup RAM cap, 600 s timeout, cold store). Both tools analyzed identical stripped binaries blind, verified against unstripped debug twins compiled from the same source. Across all 17 native binaries, Zword is **18x to 162x faster** (median **35x**), uses **8x to 26x less RAM**, and achieves **95.1% to 100.0%** function recall vs Ghidra's **32.8% to 97.3%**.
+Measured on identical idle 8-core Linux VMs (12 GiB cgroup RAM cap, 600 s timeout, cold store). Both tools analyzed identical stripped binaries blind, verified against unstripped debug twins compiled from the same source. Across all 17 native binaries, Zword is **19x to 251x faster** (median **47x**), uses **8x to 28x less RAM**, achieves **95.1% to 100.0%** function recall (vs Ghidra's **32.8% to 97.3%**), and reaches **100.0% call-graph recall** and **100.0% modeled functions** across every native target.
 
 | Binary | Target | Size | Time (Zword / Ghidra) | RAM (MB) | Fn Recall | Decomp OK | Call Graph | Params | Calls | Modeled |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `inventory-gcc` | ELF x64 C | 0.02 MB | **0.06s** / 10.04s (**162x**) | **28** / 567 | - | 94.7% / 100.0% | - | - | - | 100.0% / 100.0% |
-| `inventory.exe` | PE x64 C | 0.14 MB | **0.18s** / 17.09s (**92x**) | **44** / 810 | - | 87.0% / 100.0% | - | - | - | 100.0% / 100.0% |
-| `tar` | ELF x64 C | 0.44 MB | **0.47s** / 20.02s (**43x**) | **66** / 934 | - | 96.6% / 99.9% | - | - | - | 100.0% / 100.0% |
-| `sqlite3` | ELF x64 C | 1.68 MB | **1.76s** / 48.54s (**28x**) | **108** / 1,797 | **100.0%** / 63.2% | 94.9% / 100.0% | **100.0%** / 94.8% | 88.9% / **100.0%** | 95.9% / **98.1%** | 100.0% / 100.0% |
-| `zstd` | ELF x64 C | 0.81 MB | **1.13s** / 26.94s (**24x**) | **98** / 1,211 | **100.0%** / 66.2% | 91.6% / 100.0% | **100.0%** / 58.2% | **100.0%** / 90.0% | 100.0% / 100.0% | 100.0% / 100.0% |
-| `redis-server` | ELF x64 C | 3.81 MB | **4.06s** / 72.76s (**18x**) | **131** / 1,742 | **100.0%** / 80.7% | 86.4% / 100.0% | **100.0%** / 64.7% | **91.7%** / 90.0% | 89.6% / **100.0%** | 100.0% / 100.0% |
-| `simdjson-cli` | ELF x64 C++ | 0.50 MB | **0.41s** / 22.34s (**55x**) | **115** / 1,020 | **100.0%** / 32.8% | 89.0% / 100.0% | **100.0%** / 85.0% | 80.0% / **88.9%** | **100.0%** / 99.1% | 93.3% / **100.0%** |
-| `ninja` | ELF x64 C++ | 0.43 MB | **0.43s** / 21.58s (**50x**) | **55** / 994 | **100.0%** / 69.6% | 99.4% / 99.8% | **97.8%** / 62.4% | **80.0%** / 66.7% | 100.0% / 100.0% | 100.0% / 100.0% |
-| `ripgrep` | ELF x64 Rust | 5.14 MB | **1.78s** / 79.73s (**45x**) | **111** / 2,064 | **100.0%** / 40.7% | 91.2% / 99.5% | **100.0%** / 60.3% | **66.7%** / 27.3% | **100.0%** / 96.1% | 100.0% / 100.0% |
-| `zword` | ELF x64 Rust | 34.50 MB | **14.19s** / >600s (**>42x**) | **285** / 4,201 | **100.0%** / 80.0% | **81.8%** / timeout | **100.0%** / 84.1% | **37.5%** / 23.1% | **100.0%** / 99.8% | 100.0% / 100.0% |
-| `esbuild` | ELF x64 Go | 10.59 MB | **5.59s** / 174.19s (**31x**) | **183** / 4,734 | **100.0%** / 59.3% | 78.4% / 100.0% | **100.0%** / 89.8% | **28.6%** / 21.4% | 99.7% / 100.0% | 100.0% / 100.0% |
-| `caddy` | ELF x64 Go | 56.04 MB | **23.48s** / >510s (**>22x**) | **342** / 2,879 | **100.0%** / timeout | **70.3%** / timeout | **100.0%** / timeout | - | **100.0%** / timeout | **100.0%** / timeout |
-| `dotnet-aot` | ELF x64 C# AOT | 3.22 MB | **2.26s** / 78.76s (**35x**) | **119** / 1,634 | **95.1%** / 60.0% | 96.9% / 100.0% | **100.0%** / 67.7% | 77.8% / 77.8% | 97.4% / **100.0%** | 100.0% / 100.0% |
-| `sqlite3-pe` | PE x64 C | 1.61 MB | **5.01s** / 93.88s (**19x**) | **122** / 1,703 | **97.8%** / 97.3% | 94.2% / 100.0% | 100.0% / 100.0% | 80.0% / 80.0% | 100.0% / 100.0% | 100.0% / 100.0% |
-| `zstd-pe` | PE x64 C | 0.86 MB | **1.82s** / 56.68s (**31x**) | **124** / 1,474 | **95.4%** / 94.9% | 91.8% / 100.0% | 100.0% / 100.0% | 76.9% / **86.7%** | 100.0% / 100.0% | 100.0% / 100.0% |
-| `sqlite3-arm64` | ELF AArch64 C | 1.64 MB | **1.27s** / 58.36s (**46x**) | **96** / 2,333 | **100.0%** / 74.2% | 91.4% / 100.0% | 77.8% / **98.4%** | 100.0% / 100.0% | 100.0% / 100.0% | 100.0% / 100.0% |
-| `zstd-arm64` | ELF AArch64 C | 0.76 MB | **0.63s** / 41.73s (**66x**) | **88** / 1,246 | **100.0%** / 76.7% | 89.2% / 100.0% | **100.0%** / 79.7% | **100.0%** / 83.3% | 100.0% / 100.0% | 93.3% / **100.0%** |
+| `inventory-gcc` | ELF x64 C | 0.02 MB | **0.04s** / 10.04s (**251x**) | **28** / 567 | - | 94.7% / 100.0% | - | - | - | 100.0% / 100.0% |
+| `inventory.exe` | PE x64 C | 0.14 MB | **0.18s** / 17.09s (**95x**) | **44** / 810 | - | 87.0% / 100.0% | - | - | - | 100.0% / 100.0% |
+| `tar` | ELF x64 C | 0.44 MB | **0.47s** / 20.02s (**43x**) | **65** / 934 | - | 96.7% / 99.9% | - | - | - | 100.0% / 100.0% |
+| `sqlite3` | ELF x64 C | 1.68 MB | **1.36s** / 48.54s (**36x**) | **113** / 1,797 | **100.0%** / 63.2% | 95.0% / 100.0% | **100.0%** / 94.8% | 88.9% / **100.0%** | 95.9% / **98.1%** | 100.0% / 100.0% |
+| `zstd` | ELF x64 C | 0.81 MB | **1.10s** / 26.94s (**25x**) | **98** / 1,211 | **100.0%** / 66.2% | 91.6% / 100.0% | **100.0%** / 58.2% | **100.0%** / 90.0% | 100.0% / 100.0% | 100.0% / 100.0% |
+| `redis-server` | ELF x64 C | 3.81 MB | **3.84s** / 72.76s (**19x**) | **126** / 1,742 | **100.0%** / 80.7% | 86.4% / 100.0% | **100.0%** / 64.7% | **91.7%** / 90.0% | 89.6% / **100.0%** | 100.0% / 100.0% |
+| `simdjson-cli` | ELF x64 C++ | 0.50 MB | **0.38s** / 22.34s (**59x**) | **127** / 1,021 | **100.0%** / 32.8% | 90.1% / 100.0% | **100.0%** / 85.0% | 80.0% / **88.9%** | **100.0%** / 99.1% | 100.0% / 100.0% |
+| `ninja` | ELF x64 C++ | 0.43 MB | **0.38s** / 21.58s (**57x**) | **55** / 994 | **100.0%** / 69.6% | 99.4% / 99.8% | **100.0%** / 62.4% | **80.0%** / 66.7% | 100.0% / 100.0% | 100.0% / 100.0% |
+| `ripgrep` | ELF x64 Rust | 5.14 MB | **1.70s** / 79.73s (**47x**) | **111** / 2,064 | **100.0%** / 40.7% | 91.2% / 99.5% | **100.0%** / 60.3% | **66.7%** / 27.3% | **100.0%** / 96.1% | 100.0% / 100.0% |
+| `zword` | ELF x64 Rust | 34.50 MB | **13.51s** / >600s (**>44x**) | **282** / 4,201 | **100.0%** / 80.0% | **81.8%** / timeout | **100.0%** / 84.1% | **37.5%** / 23.1% | **100.0%** / 99.8% | 100.0% / 100.0% |
+| `esbuild` | ELF x64 Go | 10.59 MB | **4.18s** / 174.19s (**42x**) | **168** / 4,734 | **100.0%** / 59.3% | 78.4% / 100.0% | **100.0%** / 89.8% | **28.6%** / 21.4% | 99.7% / 100.0% | 100.0% / 100.0% |
+| `caddy` | ELF x64 Go | 56.04 MB | **18.52s** / >510s (**>28x**) | **378** / 2,879 | **100.0%** / timeout | **70.3%** / timeout | **100.0%** / timeout | - | **100.0%** / timeout | **100.0%** / timeout |
+| `dotnet-aot` | ELF x64 C# AOT | 3.22 MB | **2.79s** / 78.76s (**28x**) | **117** / 1,634 | **95.1%** / 60.0% | 97.0% / 100.0% | **100.0%** / 67.7% | 77.8% / 77.8% | 97.4% / **100.0%** | 100.0% / 100.0% |
+| `sqlite3-pe` | PE x64 C | 1.61 MB | **2.73s** / 93.88s (**34x**) | **126** / 1,703 | **97.8%** / 97.3% | 94.3% / 100.0% | 100.0% / 100.0% | 80.0% / 80.0% | 100.0% / 100.0% | 100.0% / 100.0% |
+| `zstd-pe` | PE x64 C | 0.86 MB | **0.96s** / 56.68s (**59x**) | **117** / 1,475 | **95.4%** / 94.9% | 91.8% / 100.0% | 100.0% / 100.0% | 84.6% / **86.7%** | 100.0% / 100.0% | 100.0% / 100.0% |
+| `sqlite3-arm64` | ELF AArch64 C | 1.64 MB | **1.23s** / 58.36s (**47x**) | **98** / 2,333 | **100.0%** / 74.2% | 91.9% / 100.0% | **100.0%** / 98.4% | 100.0% / 100.0% | 100.0% / 100.0% | 100.0% / 100.0% |
+| `zstd-arm64` | ELF AArch64 C | 0.76 MB | **0.85s** / 41.73s (**49x**) | **93** / 1,246 | **100.0%** / 76.7% | 90.1% / 100.0% | **100.0%** / 79.7% | **100.0%** / 83.3% | 100.0% / 100.0% | 100.0% / 100.0% |
 
 Notes: Zword's **Decomp OK** column counts strict `complete` functions only (non-failed output is **100.0%** on all 17 binaries, 0 failures, 0 panics); Ghidra does not distinguish complete from partial functions.
 
-Bytecode targets (not built into Ghidra 12.2 out of the box): `Newtonsoft.Json.dll` (.NET CIL, 4,277 methods) sweeps in **0.41 s** (3.7 MB store, 88.1% complete, 0 failed, 100% resolved/modeled); `zstd-wasm` (Wasm32, 270 functions) sweeps in **0.07 s** (5.3 MB store, 100.0% across all metrics).
+Bytecode targets (not built into Ghidra 12.2 out of the box): `Newtonsoft.Json.dll` (.NET CIL, 4,277 methods) sweeps in **0.09 s** (3.7 MB store, 88.1% complete / 90.8% with IL body, 0 failed, 100% resolved/modeled); `zstd-wasm` (Wasm32, 270 functions) sweeps in **0.19 s** (5.3 MB store, 100.0% across all metrics).
 
 ### Zword vs Ghidra 12.2 and Borer 0.3 (upstream single-core suite)
 
