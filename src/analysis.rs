@@ -5494,16 +5494,25 @@ fn finalize(
             ),
         );
     }
-    warnings.sort();
-    warnings.dedup();
     let instruction_count = blocks.iter().map(|block| block.instructions.len()).sum();
-    let call_targets = blocks
+    // Single contiguous allocation instead of BTreeSet node allocations.
+    let mut call_targets: Vec<u64> = blocks
         .iter()
         .flat_map(|block| block.instructions.iter())
         .filter_map(|instruction| calls.get(&instruction.address).copied())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .collect();
+    call_targets.sort_unstable();
+    call_targets.dedup();
+    if call_targets.len() > crate::store::MAX_CALL_TARGETS {
+        call_targets.truncate(crate::store::MAX_CALL_TARGETS);
+        partial = true;
+        push_warning(
+            &mut warnings,
+            crate::store::CALL_TARGETS_TRUNCATED_WARNING.to_owned(),
+        );
+    }
+    warnings.sort();
+    warnings.dedup();
     FunctionGraph {
         schema_version: 2,
         exception_cleanup: None,
@@ -7315,5 +7324,80 @@ mod table_proposal_tests {
         }
         assert!(quiet.may_try());
         assert_eq!(quiet.warning(), None);
+    }
+
+    #[test]
+    fn high_fanout_call_targets_analyze_and_cap_gracefully() {
+        struct FlatCode {
+            base: u64,
+            bytes: Vec<u8>,
+        }
+        impl CodeSource for FlatCode {
+            fn is_executable_address(&self, address: u64) -> bool {
+                address >= self.base && (address - self.base) < self.bytes.len() as u64
+            }
+            fn read_code(&self, address: u64, max_len: usize) -> Result<Vec<u8>> {
+                let offset = (address - self.base) as usize;
+                Ok(self.bytes[offset..(offset + max_len).min(self.bytes.len())].to_vec())
+            }
+        }
+        // Synthetic x86-64 function with 1100 distinct direct call targets (> legacy 1024).
+        let base = 0x10000_u64;
+        let target_base = 0x20_0000_u64;
+        let build_fanout = |count: usize| -> Vec<u8> {
+            let mut code = Vec::with_capacity(count * 5 + 1);
+            for i in 0..count {
+                let pc = base + (i * 5) as u64;
+                let target = target_base + (i as u64) * 0x10;
+                let rel = (target as i64 - (pc + 5) as i64) as i32;
+                code.push(0xe8);
+                code.extend_from_slice(&rel.to_le_bytes());
+            }
+            code.push(0xc3);
+            code
+        };
+
+        let code_1100 = build_fanout(1100);
+        let graph = analyze_with_source(
+            &FlatCode {
+                base,
+                bytes: code_1100,
+            },
+            base,
+            Limits {
+                max_instructions: 2048,
+                max_blocks: 64,
+            },
+        )
+        .expect("1100-callee graph should analyze");
+        assert_eq!(graph.status, AnalysisStatus::Complete);
+        assert_eq!(graph.call_targets.len(), 1100);
+        assert!(graph.warnings.is_empty());
+
+        // Exceeding MAX_CALL_TARGETS degrades to Partial with bounded targets instead of failing.
+        let overflow_count = crate::store::MAX_CALL_TARGETS + 5;
+        let code_overflow = build_fanout(overflow_count);
+        let capped = analyze_with_source(
+            &FlatCode {
+                base,
+                bytes: code_overflow,
+            },
+            base,
+            Limits {
+                max_instructions: overflow_count + 16,
+                max_blocks: 64,
+            },
+        )
+        .expect("overflow-callee graph should degrade gracefully");
+        assert_eq!(capped.status, AnalysisStatus::Partial);
+        assert_eq!(capped.call_targets.len(), crate::store::MAX_CALL_TARGETS);
+        assert!(
+            capped
+                .warnings
+                .iter()
+                .any(|w| w == crate::store::CALL_TARGETS_TRUNCATED_WARNING),
+            "expected truncation warning, got {:?}",
+            capped.warnings
+        );
     }
 }

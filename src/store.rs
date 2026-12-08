@@ -48,7 +48,9 @@ const MAX_GRAPH_LOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CHILD_ORIGIN_BYTES: u64 = 64 * 1024;
 const MAX_WARNINGS: usize = 256;
 const MAX_WARNING_BYTES: usize = 512;
-pub(crate) const MAX_CALL_TARGETS: usize = 1024;
+pub(crate) const MAX_CALL_TARGETS: usize = 8192;
+pub(crate) const CALL_TARGETS_TRUNCATED_WARNING: &str =
+    "call targets exceed the store metadata limit";
 const LOOKUP_SLOTS: u8 = 128;
 const MAX_LOOKUP_BYTES: u64 = 4096;
 const LOADER_PROFILE: &str = "default-loader-v1";
@@ -3830,7 +3832,11 @@ fn encode_graph(
         instruction_count: graph.instruction_count,
         block_count: graph.block_count(),
         call_targets: graph.call_targets.clone(),
-        call_targets_truncated: false,
+        call_targets_truncated: graph.call_targets.len() == MAX_CALL_TARGETS
+            && graph
+                .warnings
+                .iter()
+                .any(|warning| warning == CALL_TARGETS_TRUNCATED_WARNING),
         warnings: graph.warnings.clone(),
         warnings_truncated: false,
         block_file,
@@ -7288,6 +7294,66 @@ mod tests {
         assert_eq!(cached.artifact_id, own.artifact_id);
         read_function_page_artifact(&local, &binary_id, 0x5000, 0, 1, Some(&own.artifact_id))?;
         drop(guard);
+        let _ = fs::remove_dir_all(&scratch);
+        Ok(())
+    }
+
+    #[test]
+    fn stores_and_reads_back_over_1024_distinct_call_targets() -> Result<()> {
+        let scratch = trust::tests::scratch("many-call-targets");
+        let root = scratch.join("store");
+        let binary_id = "2".repeat(64);
+        let mut graph = small_graph(0x1000, 0x2000);
+        // More than the legacy 1024 limit, within MAX_CALL_TARGETS (8192).
+        graph.call_targets = (0..1200_u64).map(|i| 0x10_0000 + i * 0x10).collect();
+
+        let saved = save_function(&root, &binary_id, &graph)?;
+        let page = read_function_page_artifact(
+            &root,
+            &binary_id,
+            0x1000,
+            0,
+            4,
+            Some(&saved.artifact_id),
+        )?;
+        assert_eq!(page.call_targets.len(), 1200);
+        assert!(!page.call_targets_truncated);
+        assert_eq!(page.call_targets[0], 0x10_0000);
+        assert_eq!(page.call_targets[1199], 0x10_0000 + 1199 * 0x10);
+
+        let (loaded, loaded_id) =
+            load_function_graph(&root, &binary_id, 0x1000, Some(&saved.artifact_id), 100, 100)?;
+        assert_eq!(loaded_id, saved.artifact_id);
+        assert_eq!(loaded.call_targets, graph.call_targets);
+
+        // Truncated graph with MAX_CALL_TARGETS + warning records call_targets_truncated.
+        let mut truncated = small_graph(0x3000, 0x4000);
+        truncated.status = AnalysisStatus::Partial;
+        truncated.call_targets = (0..MAX_CALL_TARGETS as u64)
+            .map(|i| 0x20_0000 + i * 0x10)
+            .collect();
+        truncated
+            .warnings
+            .push(CALL_TARGETS_TRUNCATED_WARNING.to_owned());
+        let saved_trunc = save_function(&root, &binary_id, &truncated)?;
+        let trunc_page = read_function_page_artifact(
+            &root,
+            &binary_id,
+            0x3000,
+            0,
+            4,
+            Some(&saved_trunc.artifact_id),
+        )?;
+        assert_eq!(trunc_page.call_targets.len(), MAX_CALL_TARGETS);
+        assert!(trunc_page.call_targets_truncated);
+
+        // Unvalidated graph exceeding MAX_CALL_TARGETS is still rejected at the store boundary.
+        let mut oversized = small_graph(0x5000, 0x6000);
+        oversized.call_targets = (0..(MAX_CALL_TARGETS as u64 + 1))
+            .map(|i| 0x30_0000 + i * 0x10)
+            .collect();
+        assert!(save_function(&root, &binary_id, &oversized).is_err());
+
         let _ = fs::remove_dir_all(&scratch);
         Ok(())
     }
