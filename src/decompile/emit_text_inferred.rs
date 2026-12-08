@@ -361,9 +361,15 @@ impl Printer<'_> {
             return plain;
         }
         // The exact-casts layer: the address of a named frame slot and a
-        // step of a typed pointer print as themselves.
+        // step of a typed pointer print as themselves; under the field-types
+        // layer, field addresses, global struct-array addresses and unscaled
+        // index variables do too.
         if self.exact_casts
-            && (self.decls.taken_slot(id).is_some() || self.decls.step(id).is_some())
+            && (self.decls.taken_slot(id).is_some()
+                || self.decls.step(id).is_some()
+                || self.decls.field_addr(id).is_some()
+                || self.decls.struct_array_at.contains_key(&id)
+                || self.decls.unscaled_var(id).is_some())
         {
             return plain;
         }
@@ -925,7 +931,8 @@ impl Printer<'_> {
             }) || self
                 .decls
                 .field_addr(id)
-                .is_some_and(|(base, index, _)| self.struct_pointer(base) == Some(index as u16)))
+                .is_some_and(|(base, index, _)| self.struct_pointer(base) == Some(index as u16))
+                || self.decls.struct_array_at.contains_key(&id))
     }
 
     /// An access of `bits` at `address` through a typed pointer: `*p` at

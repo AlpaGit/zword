@@ -126,6 +126,9 @@ pub struct Constants {
     /// compute in a mapped section that is not executable, however they
     /// are used (the field-types layer: such a constant is no offset).
     data: HashSet<ValueId>,
+    /// Data symbols resolved by `LiteralSource::data_symbol`: each value's
+    /// symbol start address and identifier name (the field-types layer).
+    symbols: HashMap<ValueId, (u64, String)>,
 }
 
 impl Constants {
@@ -161,6 +164,13 @@ impl Constants {
     /// section that is not executable (the names layer).
     pub fn image_address(&self, value: ValueId) -> bool {
         self.data.contains(&value) || self.shown.contains_key(&value)
+    }
+
+    /// The data symbol (`start`, `name`) that `value` resolved to, if any.
+    pub fn symbol(&self, value: ValueId) -> Option<(u64, &str)> {
+        self.symbols
+            .get(&value)
+            .map(|(start, name)| (*start, name.as_str()))
     }
 
     pub fn len(&self) -> usize {
@@ -358,6 +368,7 @@ pub(crate) fn resolve_hooked(
             format!("(uint{bits}_t)&{name}")
         };
         out.stats.names += 1;
+        out.symbols.insert(id, (start, name));
         out.shown.insert(
             id,
             Shown {

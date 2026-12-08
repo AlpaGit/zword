@@ -7,7 +7,7 @@
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
 
-use super::calls::CalleeSource;
+use super::calls::{Callee, CalleeSource, Prototype};
 use super::literals::{LiteralSource, StringWindow};
 use super::names::AddressName;
 use super::pipeline::{self, Context};
@@ -20,8 +20,30 @@ const ENTRY: u64 = 0x1_4000_1000;
 /// The image's writable data, `[start, end)`.
 const DATA: (u64, u64) = (0x1_4000_3000, 0x1_4000_4000);
 
-/// An image whose only facts are a mapped data section.
-struct Image;
+/// An image with a mapped data section, optional data symbols `[start, end)`
+/// and optional library functions resolved through the embedded prototype table.
+#[derive(Default)]
+struct Image {
+    format: &'static str,
+    data_symbols: Vec<(u64, u64, &'static str)>,
+    functions: Vec<(u64, &'static str)>,
+}
+
+impl Image {
+    fn pe() -> Self {
+        Self {
+            format: "pe",
+            ..Self::default()
+        }
+    }
+
+    fn elf() -> Self {
+        Self {
+            format: "elf",
+            ..Self::default()
+        }
+    }
+}
 
 impl CalleeSource for Image {
     fn constant_literals(&self) -> Option<&dyn LiteralSource> {
@@ -33,6 +55,26 @@ impl CalleeSource for Image {
             .contains(&address)
             .then_some(AddressName::Data)
     }
+
+    fn name(&self, address: u64) -> Option<String> {
+        self.functions
+            .iter()
+            .find(|&&(start, _)| start == address)
+            .map(|&(_, name)| name.to_owned())
+    }
+
+    fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+        let Callee::Address(address) = *callee else {
+            return None;
+        };
+        let &(_, name) = self
+            .functions
+            .iter()
+            .find(|&&(start, _)| start == address)?;
+        let family = super::protos::Family::for_format(self.format)?;
+        let found = super::protos::lookup(family, None, name)?;
+        super::callees::convert(found.prototype, self.format, "x86_64")
+    }
 }
 
 impl LiteralSource for Image {
@@ -40,14 +82,21 @@ impl LiteralSource for Image {
         None
     }
 
-    fn data_symbol(&self, _address: u64) -> Option<(u64, String)> {
-        None
+    fn data_symbol(&self, address: u64) -> Option<(u64, String)> {
+        self.data_symbols
+            .iter()
+            .find(|&&(start, end, _)| (start..end).contains(&address))
+            .map(|&(start, _, name)| (start, name.to_owned()))
     }
 }
 
-/// A complete PE32+ x86-64 graph: each block is its start, its code and
+/// A complete x86-64 graph: each block is its start, its code and
 /// its successors, the first block the entry.
-fn graph(blocks: &[(u64, &[u8], &[u64])]) -> FunctionGraph {
+fn graph_with(
+    format: &str,
+    blocks: &[(u64, &[u8], &[u64])],
+    call_targets: &[u64],
+) -> FunctionGraph {
     let mut decoded = Vec::new();
     for &(start, code, successors) in blocks {
         let mut decoder = Decoder::with_ip(64, code, start, DecoderOptions::NONE);
@@ -94,7 +143,7 @@ fn graph(blocks: &[(u64, &[u8], &[u64])]) -> FunctionGraph {
     FunctionGraph {
         schema_version: 1,
         stage: "reachable_disassembly".to_owned(),
-        format: "pe".to_owned(),
+        format: format.to_owned(),
         architecture: "x86_64".to_owned(),
         arm_mode: None,
         entry: decoded[0].start,
@@ -107,15 +156,23 @@ fn graph(blocks: &[(u64, &[u8], &[u64])]) -> FunctionGraph {
         instruction_count: decoded.iter().map(|block| block.instructions.len()).sum(),
         blocks: decoded,
         exception_cleanup: None,
-        call_targets: Vec::new(),
+        call_targets: call_targets.to_vec(),
         warnings: Vec::new(),
     }
 }
 
-fn text(graph: &FunctionGraph, profile: &'static SemanticProfile) -> String {
-    pipeline::run_with(graph, &Context::for_profile(profile), &Image)
+fn graph(blocks: &[(u64, &[u8], &[u64])]) -> FunctionGraph {
+    graph_with("pe", blocks, &[])
+}
+
+fn text_with(graph: &FunctionGraph, image: &Image, profile: &'static SemanticProfile) -> String {
+    pipeline::run_with(graph, &Context::for_profile(profile), image)
         .decompilation
         .text()
+}
+
+fn text(graph: &FunctionGraph, profile: &'static SemanticProfile) -> String {
+    text_with(graph, &Image::pe(), profile)
 }
 
 /// The text before the layer and with it.
@@ -139,14 +196,19 @@ fn has(text: &str, line: &str) {
 #[test]
 fn an_address_of_data_is_no_element_step() {
     // movsxd rcx, edx; lea rsi, [rip+0x2016] (0x140003020, mapped data);
-    // shl rcx, 5; mov [rcx+rsi+0x18], r8d; mov [rcx+rsi+0x1c], r9d; ret.
-    // The scaled index is kept in a variable read by both stores.
+    // shl rcx, 5; mov [rcx+rsi+0x14], r8d; mov [rcx+rsi+0x18], r8d;
+    // mov [rcx+rsi+0x1c], r9d; mov rax, rcx; ret.
+    // The scaled index is also returned (`mov rax, rcx`), so it stays a
+    // scaled variable rather than a struct-array index, verifying the mapped
+    // data address never becomes a bogus element step (`[0x50000c0e]`).
     let code: &[u8] = &[
         0x48, 0x63, 0xca, // movsxd rcx, edx
         0x48, 0x8d, 0x35, 0x16, 0x20, 0x00, 0x00, // lea rsi, [rip+0x2016]
         0x48, 0xc1, 0xe1, 0x05, // shl rcx, 5
+        0x44, 0x89, 0x44, 0x31, 0x14, // mov [rcx+rsi+0x14], r8d
         0x44, 0x89, 0x44, 0x31, 0x18, // mov [rcx+rsi+0x18], r8d
         0x44, 0x89, 0x4c, 0x31, 0x1c, // mov [rcx+rsi+0x1c], r9d
+        0x48, 0x89, 0xc8, // mov rax, rcx
         0xc3, // ret
     ];
     let (before, after) = texts(&[(ENTRY, code, &[])]);
@@ -243,5 +305,96 @@ fn an_inline_phi_stride_steps_a_structure_pointer() {
     assert!(after.contains("->field_18"), "{after}");
     assert!(after.contains("->field_1c"), "{after}");
     assert!(after.contains("+ 1 /* 0x20 bytes */;"), "{after}");
+    assert!(!after.contains("*(uint"), "{after}");
+}
+
+#[test]
+fn a_named_data_symbol_scalar_is_printed_by_name() {
+    // ELF x86-64: mov eax, [rip+0x1ffa] (0x140003000 = `counter`);
+    // lea ecx, [rax+1]; mov [rip+0x1ff1], ecx; ret.
+    let code: &[u8] = &[
+        0x8b, 0x05, 0xfa, 0x1f, 0x00, 0x00, // mov eax, [rip+0x1ffa] -> 0x140003000
+        0x8d, 0x48, 0x01, // lea ecx, [rax+1]
+        0x89, 0x0d, 0xf1, 0x1f, 0x00, 0x00, // mov [rip+0x1ff1], ecx -> 0x140003000
+        0xc3, // ret
+    ];
+    let graph = graph_with("elf", &[(ENTRY, code, &[])], &[]);
+    let image = Image {
+        data_symbols: vec![(0x1_4000_3000, 0x1_4000_3004, "counter")],
+        ..Image::elf()
+    };
+    let before = text_with(&graph, &image, profile::before_field_types());
+    let after = text_with(&graph, &image, profile::current());
+    assert!(before.contains("*(uint32_t*)&counter"), "{before}");
+    has(&after, "extern uint32_t counter;");
+    assert!(!after.contains("*(uint32_t*)&counter"), "{after}");
+    assert!(after.contains("counter = "), "{after}");
+}
+
+#[test]
+fn a_global_struct_array_prints_subscripts_and_fields() {
+    // movsxd rcx, edx; lea rsi, [rip+0x2016] (0x140003020, mapped data);
+    // shl rcx, 5; mov [rcx+rsi+0x18], r8d; mov [rcx+rsi+0x1c], r9d; ret.
+    // The scaled index is kept in a variable unscaled for the struct array.
+    let code: &[u8] = &[
+        0x48, 0x63, 0xca, // movsxd rcx, edx
+        0x48, 0x8d, 0x35, 0x16, 0x20, 0x00, 0x00, // lea rsi, [rip+0x2016]
+        0x48, 0xc1, 0xe1, 0x05, // shl rcx, 5
+        0x44, 0x89, 0x44, 0x31, 0x18, // mov [rcx+rsi+0x18], r8d
+        0x44, 0x89, 0x4c, 0x31, 0x1c, // mov [rcx+rsi+0x1c], r9d
+        0xc3, // ret
+    ];
+    let image = Image {
+        data_symbols: vec![(0x1_4000_3020, 0x1_4000_3120, "entries")],
+        ..Image::pe()
+    };
+    let graph = graph(&[(ENTRY, code, &[])]);
+    let after = text_with(&graph, &image, profile::current());
+    assert!(after.contains("struct s_140001000_1 {"), "{after}");
+    has(&after, "uint8_t pad_0[0x18];");
+    has(&after, "uint32_t field_18;");
+    has(&after, "uint32_t field_1c;");
+    has(&after, "extern struct s_140001000_1 entries[];");
+    assert!(after.contains("entries["), "{after}");
+    assert!(after.contains("].field_18 = r8;"), "{after}");
+    assert!(after.contains("].field_1c = r9;"), "{after}");
+    assert!(!after.contains("<< 5"), "{after}");
+    assert!(!after.contains("*(uint"), "{after}");
+}
+
+#[test]
+fn a_generic_pointer_from_library_call_refines_to_struct() {
+    // ELF x86-64: sub rsp, 8; mov r12d, esi; mov r13d, edx;
+    // mov edx, 0x17; mov rsi, rdi; lea rdi, [rip+0x2007] (0x140003020 = entries);
+    // call 0x140002000 (strncpy); mov [rax+0x18], r12d; mov [rax+0x1c], r13d;
+    // xor eax, eax; add rsp, 8; ret.
+    let code: &[u8] = &[
+        0x48, 0x83, 0xec, 0x08, // sub rsp, 8
+        0x41, 0x89, 0xf4, // mov r12d, esi
+        0x41, 0x89, 0xd5, // mov r13d, edx
+        0xba, 0x17, 0x00, 0x00, 0x00, // mov edx, 0x17
+        0x48, 0x89, 0xfe, // mov rsi, rdi
+        0x48, 0x8d, 0x3d, 0x07, 0x20, 0x00, 0x00, // lea rdi, [rip+0x2007] -> 0x140003020
+        0xe8, 0xe2, 0x0f, 0x00, 0x00, // call 0x140002000
+        0x44, 0x89, 0x60, 0x18, // mov [rax+0x18], r12d
+        0x44, 0x89, 0x68, 0x1c, // mov [rax+0x1c], r13d
+        0x31, 0xc0, // xor eax, eax
+        0x48, 0x83, 0xc4, 0x08, // add rsp, 8
+        0xc3, // ret
+    ];
+    let graph = graph_with("elf", &[(ENTRY, code, &[])], &[0x1_4000_2000]);
+    let image = Image {
+        data_symbols: vec![(0x1_4000_3020, 0x1_4000_3120, "entries")],
+        functions: vec![(0x1_4000_2000, "strncpy")],
+        ..Image::elf()
+    };
+    let before = text_with(&graph, &image, profile::before_field_types());
+    let after = text_with(&graph, &image, profile::current());
+    assert!(before.contains("char *v"), "{before}");
+    assert!(before.contains("*(uint32_t*)(v"), "{before}");
+    assert!(after.contains("struct s_140001000_1 {"), "{after}");
+    assert!(after.contains("struct s_140001000_1 *v"), "{after}");
+    assert!(after.contains("->field_18 = "), "{after}");
+    assert!(after.contains("->field_1c = "), "{after}");
     assert!(!after.contains("*(uint"), "{after}");
 }

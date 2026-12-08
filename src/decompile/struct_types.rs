@@ -40,10 +40,16 @@
 //! from the accesses of one function; it says nothing about the bytes no
 //! access reads, and two functions' structures are never merged.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{Decl, Inferred, Owner, Pass, Step, Stepped, User, find};
+use super::{
+    Decl, GlobalStructArray, Inferred, MIN_GLOBAL, Owner, Pass, Place, Step, Stepped,
+    StructArrayRef, User, find,
+};
+use crate::decompile::calls::CallTable;
+use crate::decompile::emit::VarIx;
 use crate::decompile::hir::{Class, Op, Pred, RetLoc, ValueId};
+use crate::ir::BinaryOp;
 
 /// Structures per function.
 pub const MAX_STRUCTS: usize = 32;
@@ -568,6 +574,7 @@ impl Pass<'_> {
     pub(super) fn structs(
         &self,
         nodes: &[(Owner, Vec<ValueId>)],
+        refined: &[bool],
         entry: u64,
         inferred: &mut Inferred,
     ) -> Vec<(Owner, Decl)> {
@@ -596,6 +603,7 @@ impl Pass<'_> {
         // Groups in the order of their first node.
         let mut roots: Vec<usize> = Vec::new();
         let mut groups: HashMap<usize, Evidence> = HashMap::new();
+        let mut group_refined: HashMap<usize, bool> = HashMap::new();
         for (index, ev) in evidence.into_iter().enumerate() {
             let root = find(&mut parent, index);
             if !roots.contains(&root) {
@@ -609,6 +617,9 @@ impl Pass<'_> {
             group.field_addrs.extend(ev.field_addrs);
             group.costs += ev.costs;
             group.refused = group.refused.or(ev.refused);
+            if refined.get(index).copied().unwrap_or(false) {
+                group_refined.insert(root, true);
+            }
         }
         let names = |parent: &[usize], root: usize| -> Vec<String> {
             let mut parent = parent.to_vec();
@@ -628,9 +639,13 @@ impl Pass<'_> {
             let Some(group) = groups.remove(&root) else {
                 continue;
             };
+            let is_refined = group_refined.get(&root).copied().unwrap_or(false);
             let laid = match group.refused {
                 Some(reason) => Err(reason),
                 None => Self::layout(&group.accesses, &group.field_addrs).and_then(|fields| {
+                    if is_refined && fields.iter().any(|field| field.bits <= 8) {
+                        return Err("refining a generic pointer needs non-byte fields");
+                    }
                     Self::stride(&group.strides, &fields).map(|size| (fields, size))
                 }),
             };
@@ -830,6 +845,619 @@ impl Pass<'_> {
             }
         }
         typed
+    }
+
+    /// The field-types layer: decompose a 64-bit integer scaling operation
+    /// (`i << k`, `i * c`, or strength-reduced `(i + i * k) << m`) into its
+    /// unscaled index and byte stride (at most `0x1000`). Intermediate nodes
+    /// (`depth > 0`) must be inline with a single printed reader.
+    fn scale_op(&self, value: ValueId, depth: usize) -> Option<(ValueId, u64)> {
+        const MAX_STRIDE: u64 = 0x1000;
+        let shown = self.function.value(value);
+        if shown.class != Class::Int || shown.bits != 64 {
+            return None;
+        }
+        if depth > 0 {
+            if self.tree.var(value).is_some() {
+                return None;
+            }
+            if !matches!(
+                self.printed.get(&value).map(Vec::as_slice),
+                Some([User::Value(_)])
+            ) {
+                return None;
+            }
+        }
+        match shown.op {
+            Op::Bin(BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft, a, b) => {
+                let k = self.constant(b)?;
+                if !(1..=12).contains(&k) {
+                    return None;
+                }
+                let factor = 1u64 << k;
+                if depth < 2
+                    && let Some((inner, scale)) = self.scale_op(a, depth + 1)
+                    && let Some(total) = scale.checked_mul(factor)
+                    && total <= MAX_STRIDE
+                {
+                    return Some((inner, total));
+                }
+                (self.function.value(a).bits == 64 && factor <= MAX_STRIDE).then_some((a, factor))
+            }
+            Op::Bin(BinaryOp::Multiply, a, b) => {
+                let (other, factor) = match (self.constant(a), self.constant(b)) {
+                    (None, Some(c)) if c >= 2 => (a, c as u64),
+                    (Some(c), None) if c >= 2 => (b, c as u64),
+                    _ => return None,
+                };
+                (self.function.value(other).bits == 64 && factor <= MAX_STRIDE)
+                    .then_some((other, factor))
+            }
+            Op::Bin(BinaryOp::Add, a, b) if depth < 2 => {
+                let (ia, sa) = self.scale_op(a, depth + 1).unwrap_or((a, 1));
+                let (ib, sb) = self.scale_op(b, depth + 1).unwrap_or((b, 1));
+                let total = sa.checked_add(sb)?;
+                (ia == ib && self.function.value(ia).bits == 64 && total <= MAX_STRIDE)
+                    .then_some((ia, total))
+            }
+            Op::Bin(BinaryOp::Subtract, a, b) if depth < 2 => {
+                let (ia, sa) = self.scale_op(a, depth + 1).unwrap_or((a, 1));
+                let (ib, sb) = self.scale_op(b, depth + 1).unwrap_or((b, 1));
+                (ia == ib && sa > sb && self.function.value(ia).bits == 64 && sa - sb <= MAX_STRIDE)
+                    .then_some((ia, sa - sb))
+            }
+            _ => None,
+        }
+    }
+
+    /// The field-types layer: fixed-address arrays of structures
+    /// (`extern struct s_<entry>_<n> <name>[];`). Recognises `C + scaled_i`
+    /// where `scaled_i` is either an inline stride expression (`i << 5`,
+    /// `i * 24`, `(i + i * 2) << 3`) or a single-definition scaled index
+    /// variable whose every printed reader indexes the same array, and
+    /// clusters constants within one element stride around a symbol start
+    /// or the lowest base address.
+    pub(super) fn global_struct_arrays(
+        &self,
+        calls: &CallTable,
+        entry: u64,
+        typed: &impl Fn(VarIx) -> bool,
+        var_defs: &[u32],
+        inferred: &mut Inferred,
+    ) {
+        struct Candidate {
+            add_id: ValueId,
+            const_addr: u64,
+            symbol: Option<(u64, String)>,
+            stride: u64,
+            index_expr: ValueId,
+            scaled_var: Option<(ValueId, ValueId)>,
+            bits: Option<u16>,
+            field_ptr_var: Option<VarIx>,
+        }
+
+        let function = self.function;
+        let mut all_constants: Vec<u64> = Vec::new();
+        for (index, value) in function.values.iter().enumerate() {
+            let id = index as ValueId;
+            if let Op::Const(constant) = value.op
+                && value.bits == 64
+                && !self
+                    .printed
+                    .get(&id)
+                    .map_or(&[][..], Vec::as_slice)
+                    .is_empty()
+            {
+                let constant = constant.get();
+                if constant >= MIN_GLOBAL && constant <= u128::from(u64::MAX) {
+                    let is_string = calls
+                        .constants
+                        .get(id)
+                        .is_some_and(|shown| shown.shape == super::super::literals::Shape::String);
+                    if !is_string {
+                        all_constants.push(constant as u64);
+                    }
+                }
+            }
+        }
+        for named in &inferred.named {
+            if let Place::Global(address) = named.place {
+                all_constants.push(address);
+            }
+        }
+        all_constants.sort_unstable();
+        all_constants.dedup();
+
+        // Values that are bases of an inferred pointer step cannot be
+        // treated as single-field address variables (`v2[k]` steps past).
+        let step_bases: HashSet<ValueId> = inferred.steps.values().map(|&(base, _)| base).collect();
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for (index, value) in function.values.iter().enumerate() {
+            let id = index as ValueId;
+            let Op::Bin(BinaryOp::Add, a, b) = value.op else {
+                continue;
+            };
+            if value.class != Class::Int
+                || value.bits != 64
+                || inferred.array_at.contains_key(&id)
+                || inferred.named_at.contains_key(&id)
+                || inferred.steps.contains_key(&id)
+                || inferred.fields.contains_key(&id)
+                || inferred.field_addrs.contains_key(&id)
+            {
+                continue;
+            }
+            let (const_id, const_addr, other) = match (self.constant(a), self.constant(b)) {
+                (Some(c), None) if u128::from(c as u64) >= MIN_GLOBAL => (a, c as u64, b),
+                (None, Some(c)) if u128::from(c as u64) >= MIN_GLOBAL => (b, c as u64, a),
+                _ => continue,
+            };
+            let symbol = calls
+                .constants
+                .symbol(const_id)
+                .map(|(start, name)| (start, name.to_owned()));
+            // Reject string literals and function names; accept data symbols
+            // and unnamed mapped data constants.
+            if symbol.is_none() && calls.constants.get(const_id).is_some() {
+                continue;
+            }
+            let (index_expr, stride, scaled_var) = match self.tree.var(other) {
+                None => {
+                    if !matches!(
+                        self.printed.get(&other).map(Vec::as_slice),
+                        Some([User::Value(reader)]) if *reader == id
+                    ) {
+                        continue;
+                    }
+                    let Some((idx, stride)) = self.scale_op(other, 0) else {
+                        continue;
+                    };
+                    if stride < 8 {
+                        continue;
+                    }
+                    (idx, stride, None)
+                }
+                Some(var) => {
+                    let info = self.tree.vars[var as usize];
+                    if var_defs.get(var as usize).copied().unwrap_or(0) != 1
+                        || info.class != Class::Int
+                        || info.bits != 64
+                        || inferred.vars.get(var as usize).copied().flatten().is_some()
+                        || typed(var)
+                    {
+                        continue;
+                    }
+                    let Some((unscaled, stride)) = self.scale_op(other, 0) else {
+                        continue;
+                    };
+                    if stride < 8 {
+                        continue;
+                    }
+                    (other, stride, Some((other, unscaled)))
+                }
+            };
+
+            let readers = self.printed.get(&id).map_or(&[][..], Vec::as_slice);
+            if readers.is_empty() {
+                continue;
+            }
+            let (bits, field_ptr_var) = match self.tree.var(id) {
+                None => {
+                    let mut widths: Vec<u16> = Vec::new();
+                    let mut all_access = true;
+                    let mut all_arg = true;
+                    for &user in readers {
+                        match user {
+                            User::Argument => all_access = false,
+                            User::Whole(_) => {
+                                all_access = false;
+                                all_arg = false;
+                            }
+                            User::Value(reader) => {
+                                if let Some(w) = self.field_width(reader, id)
+                                    && !inferred.pointer_loads.contains_key(&reader)
+                                {
+                                    widths.push(w);
+                                    all_arg = false;
+                                } else if matches!(function.value(reader).op, Op::Call(_))
+                                    && self.passes(reader, id)
+                                {
+                                    all_access = false;
+                                } else {
+                                    all_access = false;
+                                    all_arg = false;
+                                }
+                            }
+                        }
+                    }
+                    widths.sort_unstable();
+                    widths.dedup();
+                    if all_access && let [w] = widths[..] {
+                        (Some(w), None)
+                    } else if all_arg {
+                        (None, None)
+                    } else {
+                        continue;
+                    }
+                }
+                Some(var) => {
+                    let info = self.tree.vars[var as usize];
+                    if var_defs.get(var as usize).copied().unwrap_or(0) != 1
+                        || info.class != Class::Int
+                        || info.bits != 64
+                        || typed(var)
+                        || step_bases.contains(&id)
+                    {
+                        continue;
+                    }
+                    let existing_decl = inferred.vars.get(var as usize).copied().flatten();
+                    let expected_bits = match existing_decl {
+                        Some(Decl::Pointer(w)) if matches!(w, 8 | 16 | 32 | 64) => Some(w),
+                        None => None,
+                        _ => continue,
+                    };
+                    let mut width: Option<u16> = expected_bits;
+                    let mut accesses = 0usize;
+                    let mut ok = true;
+                    for &user in readers {
+                        match user {
+                            User::Argument => {}
+                            User::Whole(_) => ok = false,
+                            User::Value(reader) => {
+                                if let Some(w) = self.field_width(reader, id) {
+                                    if width.is_some_and(|known| known != w) {
+                                        ok = false;
+                                    } else {
+                                        width = Some(w);
+                                        accesses += 1;
+                                    }
+                                } else if matches!(function.value(reader).op, Op::Call(_))
+                                    && self.passes(reader, id)
+                                {
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                        }
+                    }
+                    let Some(w) = width.filter(|_| ok && accesses > 0) else {
+                        continue;
+                    };
+                    (Some(w), Some(var))
+                }
+            };
+            candidates.push(Candidate {
+                add_id: id,
+                const_addr,
+                symbol,
+                stride,
+                index_expr,
+                scaled_var,
+                bits,
+                field_ptr_var,
+            });
+        }
+
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_by_key(|c| {
+            let anchor = c.symbol.as_ref().map_or(c.const_addr, |(s, _)| *s);
+            (c.stride, anchor, c.const_addr, c.add_id)
+        });
+
+        // Cluster candidates sharing one stride whose constants lie within one
+        // element of the cluster anchor.
+        let mut clusters: Vec<Vec<Candidate>> = Vec::new();
+        for cand in candidates {
+            let cand_anchor = cand.symbol.as_ref().map_or(cand.const_addr, |(s, _)| *s);
+            let fits = clusters.last().is_some_and(|cluster| {
+                let first = &cluster[0];
+                if first.stride != cand.stride {
+                    return false;
+                }
+                let base = first
+                    .symbol
+                    .as_ref()
+                    .map_or(first.const_addr, |(s, _)| *s)
+                    .min(cand_anchor);
+                let max_addr = cluster
+                    .iter()
+                    .map(|c| c.const_addr)
+                    .max()
+                    .unwrap_or(first.const_addr)
+                    .max(cand.const_addr);
+                max_addr >= base && max_addr - base < cand.stride
+            });
+            if fits {
+                if let Some(last) = clusters.last_mut() {
+                    last.push(cand);
+                }
+            } else {
+                clusters.push(vec![cand]);
+            }
+        }
+
+        for mut cluster in clusters {
+            if inferred.structs.len() >= MAX_STRUCTS {
+                break;
+            }
+            let stride = cluster[0].stride;
+            // Every single-def scaled variable used in this cluster must have
+            // all its printed readers inside this cluster; otherwise drop its
+            // entries from the cluster.
+            let cluster_adds: HashSet<ValueId> = cluster.iter().map(|c| c.add_id).collect();
+            let bad_vars: HashSet<ValueId> = cluster
+                .iter()
+                .filter_map(|c| c.scaled_var.map(|(v, _)| v))
+                .filter(|var_id| {
+                    let readers = self.printed.get(var_id).map_or(&[][..], Vec::as_slice);
+                    readers.is_empty()
+                        || !readers.iter().all(|user| {
+                            matches!(user, User::Value(reader) if cluster_adds.contains(reader))
+                        })
+                })
+                .collect();
+            if !bad_vars.is_empty() {
+                cluster.retain(|c| {
+                    c.scaled_var
+                        .is_none_or(|(var_id, _)| !bad_vars.contains(&var_id))
+                });
+            }
+            if cluster.is_empty() {
+                continue;
+            }
+
+            let min_addr = cluster
+                .iter()
+                .map(|c| c.const_addr)
+                .min()
+                .unwrap_or(u64::MAX);
+            let max_addr = cluster.iter().map(|c| c.const_addr).max().unwrap_or(0);
+            let symbol_anchor = cluster
+                .iter()
+                .find_map(|c| c.symbol.as_ref())
+                .filter(|(start, _)| {
+                    min_addr >= *start && max_addr >= *start && max_addr - *start < stride
+                })
+                .cloned();
+            let (base, sym_name) = match symbol_anchor {
+                Some((start, name)) => (start, Some(name)),
+                None => (min_addr, None),
+            };
+
+            // Lay out the fields within `[0, stride)`.
+            let mut layout: BTreeMap<u64, u16> = BTreeMap::new();
+            let mut layout_ok = true;
+            let mut field_accesses = 0usize;
+            let mut has_base_arg = false;
+            for cand in &cluster {
+                let Some(offset) = cand.const_addr.checked_sub(base) else {
+                    layout_ok = false;
+                    break;
+                };
+                if let Some(bits) = cand.bits {
+                    let bytes = u64::from(bits / 8);
+                    if offset + bytes > stride || offset % bytes != 0 {
+                        layout_ok = false;
+                        break;
+                    }
+                    if layout
+                        .insert(offset, bits)
+                        .is_some_and(|known| known != bits)
+                    {
+                        layout_ok = false;
+                        break;
+                    }
+                    field_accesses += 1;
+                } else if offset == 0 {
+                    has_base_arg = true;
+                }
+            }
+            if !layout_ok || layout.is_empty() || layout.len() > MAX_FIELDS {
+                continue;
+            }
+            // Any non-zero base arg must point to a laid-out field.
+            if cluster.iter().any(|c| {
+                c.bits.is_none()
+                    && c.const_addr > base
+                    && !layout.contains_key(&(c.const_addr - base))
+            }) {
+                continue;
+            }
+            let mut fields = Vec::with_capacity(layout.len());
+            let mut end = 0u64;
+            let mut max_align = 1u64;
+            for (&offset, &bits) in &layout {
+                if offset < end {
+                    layout_ok = false;
+                    break;
+                }
+                let bytes = u64::from(bits / 8);
+                end = offset + bytes;
+                max_align = max_align.max(bytes);
+                fields.push(StructField {
+                    offset,
+                    bits,
+                    pointee: None,
+                });
+            }
+            if !layout_ok || end > stride || stride % max_align != 0 {
+                continue;
+            }
+            // Require clear structure evidence: at least two fields, an
+            // element-base argument alongside a field, or an interior offset
+            // of a named symbol.
+            let clearly_struct =
+                fields.len() >= 2 || has_base_arg || (fields[0].offset > 0 && sym_name.is_some());
+            if !clearly_struct {
+                continue;
+            }
+            // No foreign constant or named global may fall inside element 0.
+            let cluster_consts: HashSet<u64> = cluster.iter().map(|c| c.const_addr).collect();
+            let foreign_const = all_constants.iter().any(|&c| {
+                c >= base && c < base + stride && c != base && !cluster_consts.contains(&c)
+            });
+            let foreign_global = inferred.named.iter().any(|named| {
+                matches!(named.place, Place::Global(addr) if addr >= base && addr < base + stride)
+            });
+            if foreign_const || foreign_global {
+                continue;
+            }
+
+            // If an element-base argument feeds `strncpy`/`strcpy`/`memcpy`/
+            // `memmove` whose return variable already recovered a compatible
+            // structure, merge into that structure instead of emitting two.
+            let base_args: Vec<ValueId> = cluster
+                .iter()
+                .filter(|c| c.bits.is_none() && c.const_addr == base)
+                .map(|c| c.add_id)
+                .collect();
+            let merged_struct =
+                self.merge_dst_returning_struct(calls, &base_args, &fields, stride, inferred);
+            let structure = match merged_struct {
+                Some(existing) => existing,
+                None => {
+                    let idx = inferred.structs.len();
+                    inferred.structs.push(StructDef {
+                        name: format!("s_{entry:x}_{}", idx + 1),
+                        fields,
+                        accesses: field_accesses,
+                        size: Some(stride),
+                    });
+                    idx
+                }
+            };
+
+            let array_idx = inferred.struct_arrays.len();
+            inferred.struct_arrays.push(GlobalStructArray {
+                base,
+                name: sym_name,
+                structure,
+            });
+            for cand in cluster {
+                let offset = cand.const_addr - base;
+                let field = cand.bits.is_some() || offset > 0;
+                inferred.struct_array_at.insert(
+                    cand.add_id,
+                    StructArrayRef {
+                        array: array_idx,
+                        index: cand.index_expr,
+                        offset,
+                        field,
+                    },
+                );
+                if let (Some(var), Some(bits)) = (cand.field_ptr_var, cand.bits)
+                    && inferred.vars.get(var as usize).copied().flatten().is_none()
+                {
+                    inferred.vars[var as usize] = Some(Decl::Pointer(bits));
+                }
+                if let Some((var_val, unscaled_rhs)) = cand.scaled_var {
+                    inferred.unscaled_vars.insert(var_val, unscaled_rhs);
+                }
+            }
+        }
+    }
+
+    /// When a global struct array's element address (`&arr[i]`) is passed as
+    /// argument 0 to a C memory/string copy that returns its first argument
+    /// (`strncpy`, `strcpy`, `memcpy`, `memmove`), and the returned variable
+    /// already recovered a compatible structure, merge the array's fields and
+    /// stride into that structure and return its index.
+    fn merge_dst_returning_struct(
+        &self,
+        calls: &CallTable,
+        base_args: &[ValueId],
+        fields: &[StructField],
+        stride: u64,
+        inferred: &mut Inferred,
+    ) -> Option<usize> {
+        if base_args.is_empty() {
+            return None;
+        }
+        for (ix, v) in self.function.values.iter().enumerate() {
+            let Op::CallResult {
+                call: call_val,
+                loc: RetLoc::Integer(_),
+            } = v.op
+            else {
+                continue;
+            };
+            let Some(call) = calls.of_value(call_val) else {
+                continue;
+            };
+            let Some(name) = call.name.as_deref() else {
+                continue;
+            };
+            let bare = name.strip_prefix('_').unwrap_or(name);
+            let bare = bare.split('@').next().unwrap_or(bare);
+            if !matches!(bare, "strncpy" | "strcpy" | "memcpy" | "memmove") {
+                continue;
+            }
+            if !call
+                .args
+                .first()
+                .is_some_and(|arg| base_args.contains(&arg.value))
+            {
+                continue;
+            }
+            let Some(var) = self.tree.var(ix as ValueId) else {
+                continue;
+            };
+            let Some(Decl::Struct(idx)) = inferred.vars.get(var as usize).copied().flatten() else {
+                continue;
+            };
+            let existing_idx = usize::from(idx);
+            let Some(existing) = inferred.structs.get_mut(existing_idx) else {
+                continue;
+            };
+            if existing.size.is_some_and(|s| s != stride) {
+                continue;
+            }
+            // Merge fields without conflicts or overlaps.
+            let mut merged: BTreeMap<u64, StructField> = existing
+                .fields
+                .iter()
+                .copied()
+                .map(|f| (f.offset, f))
+                .collect();
+            let mut ok = true;
+            for &field in fields {
+                match merged.get(&field.offset) {
+                    Some(known) if known.bits == field.bits => {}
+                    Some(_) => {
+                        ok = false;
+                        break;
+                    }
+                    None => {
+                        merged.insert(field.offset, field);
+                    }
+                }
+            }
+            if !ok || merged.len() > MAX_FIELDS {
+                continue;
+            }
+            let mut end = 0u64;
+            let mut max_align = 1u64;
+            let mut out = Vec::with_capacity(merged.len());
+            for (_, field) in merged {
+                if field.offset < end {
+                    ok = false;
+                    break;
+                }
+                let bytes = u64::from(field.bits / 8);
+                end = field.offset + bytes;
+                max_align = max_align.max(bytes);
+                out.push(field);
+            }
+            if ok && end <= stride && stride.is_multiple_of(max_align) {
+                existing.fields = out;
+                existing.size = Some(stride);
+                return Some(existing_idx);
+            }
+        }
+        None
     }
 }
 

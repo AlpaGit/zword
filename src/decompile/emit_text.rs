@@ -434,6 +434,10 @@ struct Printer<'a> {
     named_used: Vec<bool>,
     /// Which arrays at fixed addresses the text printed (array-types).
     arrays_used: Vec<bool>,
+    /// Which global struct arrays the text printed (field-types).
+    struct_arrays_used: Vec<bool>,
+    /// The field-types layer (`PassSet::FIELD_TYPES`).
+    field_types: bool,
     /// The array-types layer: a library field is read only through a
     /// pointer the text holds (a variable or a leaf), never through
     /// address arithmetic printed in place (`(rsp - 0x1d8)->st_dev`).
@@ -697,11 +701,17 @@ impl Printer<'_> {
         if !std::mem::replace(&mut self.declared[var as usize], true) {
             self.declared_in[var as usize] = self.open_blocks.last().copied().unwrap_or(0);
             let typed = self.types.and_then(|types| types.var_type(var));
-            let inferred = self.decls.var(var).map(|decl| self.decls.spelling(decl));
-            let name = typed
-                .map(str::to_owned)
-                .or(inferred.clone())
-                .unwrap_or_else(|| self.type_of(info.bits, info.class));
+            let decl = self.decls.var(var);
+            let inferred = decl.map(|decl| self.decls.spelling(decl));
+            let name = match decl {
+                Some(super::inferred_types::Decl::Struct(_)) => inferred
+                    .clone()
+                    .unwrap_or_else(|| self.type_of(info.bits, info.class)),
+                _ => typed
+                    .map(str::to_owned)
+                    .or(inferred.clone())
+                    .unwrap_or_else(|| self.type_of(info.bits, info.class)),
+            };
             let basis = if typed.is_some() || inferred.is_some() {
                 Basis::Assumed
             } else {
@@ -994,6 +1004,22 @@ impl Printer<'_> {
         self.token(line, "", TokenKind::Type, value.origin, value.basis);
     }
 
+    /// Cite `id` and any inline binary operands inside it except `stop` (which
+    /// is printed itself), so provenance covers elided scaling arithmetic.
+    fn cite_until(&mut self, line: &mut Line, id: ValueId, stop: ValueId, depth: usize) {
+        if id == stop {
+            return;
+        }
+        self.cite(line, id);
+        if depth >= 4 || (depth > 0 && self.tree.var(id).is_some()) {
+            return;
+        }
+        if let Op::Bin(_, a, b) = self.function.value(id).op {
+            self.cite_until(line, a, stop, depth + 1);
+            self.cite_until(line, b, stop, depth + 1);
+        }
+    }
+
     /// The operand of a signed comparison at `bits`, after its `(intN_t)`
     /// cast. Under the readable-text layer the low bits of a wider value
     /// are the value itself there: `(int32_t)(uint32_t)v` is `(int32_t)v`.
@@ -1151,7 +1177,13 @@ impl Printer<'_> {
                     || self
                         .decls
                         .step(id)
-                        .is_some_and(|(base, _)| self.struct_pointer(base) == Some(index)))
+                        .is_some_and(|(base, _)| self.struct_pointer(base) == Some(index))
+                    || self
+                        .decls
+                        .struct_array_addr(id)
+                        .is_some_and(|(entry, array, _)| {
+                            !entry.field && array.structure == usize::from(index)
+                        }))
             {
                 self.operation(line, id, min);
                 return;
@@ -1206,7 +1238,13 @@ impl Printer<'_> {
                         self.struct_pointer(base) == Some(index as u16)
                             && field.pointee.is_none()
                             && field.bits == bits
-                    });
+                    })
+                    || self
+                        .decls
+                        .struct_array_addr(id)
+                        .is_some_and(|(_, _, field)| {
+                            field.is_some_and(|f| f.pointee.is_none() && f.bits == bits)
+                        });
             let pointer = if operation {
                 self.decls.pointer_loads.contains_key(&id)
                     || self.pointer_step_of(id)
@@ -1715,6 +1753,59 @@ impl Printer<'_> {
         if self.inferred() && self.pointer_step(line, id, min) {
             return;
         }
+        // The field-types layer: an unscaled index variable's RHS prints its
+        // unscaled index expression (`v4 = v3 - 0x80000000;`).
+        if self.inferred()
+            && let Some(unscaled) = self.decls.unscaled_var(id)
+        {
+            self.cite_until(line, id, unscaled, 0);
+            self.operand(line, unscaled, min);
+            return;
+        }
+        // The field-types layer: the address of a global struct-array element
+        // or field (`&arr[i]`, `&arr[i].field_18`).
+        if self.inferred()
+            && let Some((entry, array, field)) = self.decls.struct_array_addr(id)
+        {
+            let name = array.display_name();
+            let base = array.base;
+            let parens = UNARY < min;
+            if parens {
+                line.text.push('(');
+            }
+            self.token(line, "&", TokenKind::Operator, value.origin, value.basis);
+            self.token_with(
+                line,
+                &name,
+                TokenKind::Global,
+                value.origin,
+                value.basis,
+                Some(EntityRef::Address { address: base }),
+                None,
+            );
+            if let Op::Bin(_, a, b) = value.op {
+                self.cite_until(line, a, entry.index, 0);
+                self.cite_until(line, b, entry.index, 0);
+            }
+            line.text.push('[');
+            self.give(line, entry.index, Dest::Unsigned(64), TOP, false);
+            self.token(line, "]", TokenKind::Operator, value.origin, value.basis);
+            if let Some(field) = field {
+                self.token(line, ".", TokenKind::Operator, value.origin, value.basis);
+                self.token(
+                    line,
+                    &field.name(),
+                    TokenKind::Field,
+                    value.origin,
+                    Basis::Assumed,
+                );
+            }
+            if parens {
+                line.text.push(')');
+            }
+            self.struct_arrays_used[entry.array] = true;
+            return;
+        }
         // The field-types layer: the address of a structure field
         // (`&p->field_18`).
         if self.inferred()
@@ -2165,6 +2256,41 @@ impl Printer<'_> {
             );
             return;
         }
+        // An element of a global struct array (field-types layer).
+        if self.inferred()
+            && self.tree.var(address).is_none()
+            && let Some((entry, array, field)) = self.decls.struct_array_field(address, bits)
+        {
+            let computed = self.function.value(address);
+            let name = array.display_name();
+            let base = array.base;
+            self.token_with(
+                line,
+                &name,
+                TokenKind::Global,
+                computed.origin,
+                computed.basis,
+                Some(EntityRef::Address { address: base }),
+                None,
+            );
+            if let Op::Bin(_, a, b) = computed.op {
+                self.cite_until(line, a, entry.index, 0);
+                self.cite_until(line, b, entry.index, 0);
+            }
+            line.text.push('[');
+            self.give(line, entry.index, Dest::Unsigned(64), TOP, false);
+            self.token(line, "]", TokenKind::Operator, value.origin, value.basis);
+            self.token(line, ".", TokenKind::Operator, value.origin, value.basis);
+            self.token(
+                line,
+                &field.name(),
+                TokenKind::Field,
+                value.origin,
+                Basis::Assumed,
+            );
+            self.struct_arrays_used[entry.array] = true;
+            return;
+        }
         // An element of an array at a fixed address (array-types layer).
         if self.inferred()
             && let Some(&(array, element)) = self.decls.array_at.get(&address)
@@ -2195,13 +2321,17 @@ impl Printer<'_> {
                 || self.decls.named_pointers.contains(&id))
             && let Some((index, named)) = self.decls.named_access(address, bits)
         {
-            let name = named.name();
-            let kind = match named.place {
-                super::inferred_types::Place::Frame(_) => TokenKind::Local,
-                super::inferred_types::Place::Global(_) => TokenKind::Global,
+            let name = self.decls.named_name(index);
+            let (kind, entity) = match named.place {
+                super::inferred_types::Place::Frame(_) => (TokenKind::Local, None),
+                super::inferred_types::Place::Global(addr) => (
+                    TokenKind::Global,
+                    self.field_types
+                        .then_some(EntityRef::Address { address: addr }),
+                ),
             };
             self.cite(line, address);
-            self.token(line, &name, kind, value.origin, value.basis);
+            self.token_with(line, &name, kind, value.origin, value.basis, entity, None);
             self.named_used[index] = true;
             return;
         }
@@ -5239,10 +5369,14 @@ impl Printer<'_> {
         // A pointer the inferred-types layer declares is declared on a line
         // of its own, as a library type is.
         let typed = |var: usize| -> Option<String> {
+            let decl = decls.var(var as VarIx);
+            if let Some(decl @ super::inferred_types::Decl::Struct(_)) = decl {
+                return Some(decls.spelling(decl));
+            }
             types
                 .and_then(|types| types.var_type(var as VarIx))
                 .map(str::to_owned)
-                .or_else(|| match decls.var(var as VarIx) {
+                .or_else(|| match decl {
                     Some(
                         decl @ (super::inferred_types::Decl::Pointer(_)
                         | super::inferred_types::Decl::Struct(_)
@@ -5294,7 +5428,7 @@ impl Printer<'_> {
                             && matches!(named.place, super::inferred_types::Place::Global(_))
                                 == global
                     })
-                    .map(|(_, named)| named.name())
+                    .map(|(index, _)| self.decls.named_name(index))
                     .collect();
                 if names.is_empty() {
                     continue;
@@ -5337,6 +5471,34 @@ impl Printer<'_> {
             line.text.push_str("[];");
             lines.push(line);
         }
+        // The field-types layer: arrays of structures at fixed addresses
+        // (`extern struct s_1270_1 stock[];`).
+        for (index, array) in self.decls.struct_arrays.iter().enumerate() {
+            if !self.struct_arrays_used[index] {
+                continue;
+            }
+            let Some(structure) = self.decls.structs.get(array.structure) else {
+                continue;
+            };
+            let mut line = Line::new(1);
+            line.text.push_str("extern struct ");
+            line.text.push_str(&structure.name);
+            line.text.push(' ');
+            let name = array.display_name();
+            self.token_with(
+                &mut line,
+                &name,
+                TokenKind::Global,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+                Some(EntityRef::Address {
+                    address: array.base,
+                }),
+                None,
+            );
+            line.text.push_str("[];");
+            lines.push(line);
+        }
         // The propagated-types layer: the slots and globals of a library
         // type or `const char *`, by type; a pointer spelled with `*` on a
         // line of its own (`T *a, b` would not make `b` a pointer).
@@ -5351,12 +5513,13 @@ impl Printer<'_> {
                 {
                     continue;
                 }
+                let name = self.decls.named_name(index);
                 match groups
                     .iter_mut()
                     .find(|(known, _)| *known == ty.as_str() && !ty.ends_with('*'))
                 {
-                    Some((_, names)) => names.push(named.name()),
-                    None => groups.push((ty.as_str(), vec![named.name()])),
+                    Some((_, names)) => names.push(name),
+                    None => groups.push((ty.as_str(), vec![name])),
                 }
             }
             for (ty, names) in groups {
@@ -5789,6 +5952,20 @@ fn emit_with(
                     .as_ref()
                     .is_some_and(|rendered| rendered.var_type(var).is_some())
             },
+            |var| {
+                rendered.as_ref().is_some_and(|rendered| {
+                    matches!(
+                        rendered.var_type(var),
+                        Some(
+                            "char *"
+                                | "const char *"
+                                | "unsigned char *"
+                                | "void *"
+                                | "const void *"
+                        )
+                    )
+                })
+            },
             // Only a parameter the header declares can take a type: any
             // other register is the entry value `include/zword.h` declares.
             |register| {
@@ -5803,38 +5980,40 @@ fn emit_with(
                             || rendered.param_name(register).is_some()
                     })
             },
-            // A pointer of big-endian code would read in the target's byte
-            // order, which the text's loads do not.
-            !emit::big_endian_memory(summary.convention),
-            Some(super::inferred_types::FrameInputs {
-                in_buffer: &in_buffer,
-                buffers: rendered
-                    .as_ref()
-                    .map(|rendered| rendered.buffer_extents())
-                    .unwrap_or_default(),
-                typed_slot: &typed_slot,
-            }),
-            profile.has_exact_casts(),
-            // The struct-types layer names its structures after the entry.
-            profile.has_struct_types().then_some(ir.entry),
-            // The propagated-types layer reads the fold plan the text is
-            // printed with (a second printing only folds less).
-            (profile.has_exact_casts() && profile.has_propagated_types()).then_some(
-                super::inferred_types::PropagateInputs {
-                    folded: &folded,
-                    var_type: &var_type,
-                    var_unsigned: &var_unsigned,
-                    var_word_type: &var_word_type,
-                    integer_argument: &integer_argument,
-                },
-            ),
-            // The array-types layer: scaled indexes print as subscripts.
-            profile.has_exact_casts() && profile.has_array_types(),
-            // The cast-types layer: 64-bit signed variables.
-            profile.has_exact_casts() && profile.has_cast_types(),
-            // The field-types layer: addresses are no steps; structures
-            // step by their size.
-            profile.has_exact_casts() && profile.has_field_types(),
+            super::inferred_types::InferOptions {
+                // A pointer of big-endian code would read in the target's byte
+                // order, which the text's loads do not.
+                pointers: !emit::big_endian_memory(summary.convention),
+                frame: Some(super::inferred_types::FrameInputs {
+                    in_buffer: &in_buffer,
+                    buffers: rendered
+                        .as_ref()
+                        .map(|rendered| rendered.buffer_extents())
+                        .unwrap_or_default(),
+                    typed_slot: &typed_slot,
+                }),
+                exact: profile.has_exact_casts(),
+                // The struct-types layer names its structures after the entry.
+                structs: profile.has_struct_types().then_some(ir.entry),
+                // The propagated-types layer reads the fold plan the text is
+                // printed with (a second printing only folds less).
+                propagate: (profile.has_exact_casts() && profile.has_propagated_types()).then_some(
+                    super::inferred_types::PropagateInputs {
+                        folded: &folded,
+                        var_type: &var_type,
+                        var_unsigned: &var_unsigned,
+                        var_word_type: &var_word_type,
+                        integer_argument: &integer_argument,
+                    },
+                ),
+                // The array-types layer: scaled indexes print as subscripts.
+                arrays: profile.has_exact_casts() && profile.has_array_types(),
+                // The cast-types layer: 64-bit signed variables.
+                casts: profile.has_exact_casts() && profile.has_cast_types(),
+                // The field-types layer: addresses are no steps; structures
+                // step by their size; global struct arrays and named scalars.
+                fields: profile.has_exact_casts() && profile.has_field_types(),
+            },
         )
     } else {
         super::inferred_types::Inferred::default()
@@ -5897,8 +6076,10 @@ fn emit_with(
                 && profile.has_propagated_types(),
             named_used: vec![false; decls.named.len()],
             arrays_used: vec![false; decls.global_arrays.len()],
+            struct_arrays_used: vec![false; decls.struct_arrays.len()],
             array_types: profile.has_array_types(),
             cast_types: profile.has_exact_casts() && profile.has_cast_types(),
+            field_types: profile.has_exact_casts() && profile.has_field_types(),
         };
         printer.number_all(&tree.nodes);
         printer.header();
@@ -5960,7 +6141,22 @@ fn emit_with(
     let mut inferred = Vec::new();
     for (var, &number) in names.iter().enumerate() {
         if let Some(decl) = decls.var(var as VarIx).filter(|_| number != 0) {
-            inferred.push((format!("v{number}"), "local", decl));
+            let local_name = format!("v{number}");
+            // When the field-types layer refined a generic library pointer
+            // (`char *`, `void *`) into a structure pointer, drop the stale
+            // library entry so metadata reports one consistent type.
+            if matches!(decl, super::inferred_types::Decl::Struct(_))
+                && let Some(report) = library_types.as_mut()
+            {
+                let before = report.variables.len();
+                report
+                    .variables
+                    .retain(|v| !(v.kind == "local" && v.name == local_name));
+                let removed = before - report.variables.len();
+                report.counts.typed_variables =
+                    report.counts.typed_variables.saturating_sub(removed);
+            }
+            inferred.push((local_name, "local", decl));
         }
     }
     for param in &summary.params {
@@ -6187,17 +6383,43 @@ fn emit_with(
             tokens: Vec::new(),
         });
     }
-    // The struct-types layer: the structures the text names, defined
-    // above the function. The lines cite nothing; the mechanised check
+    // The struct-types layer: the structures the text names (as pointers,
+    // arrays, or values, plus any transitively referenced by pointer fields),
+    // defined above the function. The lines cite nothing; the mechanised check
     // compares the text after them (`type_definition_lines`).
+    let mut needed = vec![false; decls.structs.len()];
+    for (index, structure) in decls.structs.iter().enumerate() {
+        let spelled = format!("struct {} ", structure.name);
+        if lines.iter().any(|line| line.text.contains(&spelled)) {
+            needed[index] = true;
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (index, structure) in decls.structs.iter().enumerate() {
+            if !needed[index] {
+                continue;
+            }
+            for field in &structure.fields {
+                if let Some(target) = field.pointee
+                    && let Some(slot) = needed.get_mut(usize::from(target))
+                    && !*slot
+                {
+                    *slot = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     let definitions: Vec<SourceLine> = decls
         .structs
         .iter()
-        .filter(|structure| {
-            let spelled = format!("struct {} *", structure.name);
-            lines.iter().any(|line| line.text.contains(&spelled))
-        })
-        .flat_map(|structure| decls.definition(structure))
+        .enumerate()
+        .filter(|&(index, _)| needed[index])
+        .flat_map(|(_, structure)| decls.definition(structure))
         .map(|text| SourceLine {
             text,
             source: None,

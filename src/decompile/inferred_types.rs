@@ -113,6 +113,54 @@ pub enum Step {
     Index(ValueId),
 }
 
+/// A fixed-address array of structures recovered by the field-types layer
+/// (`extern struct s_<entry>_<n> <name>[];`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalStructArray {
+    /// Start address of element 0.
+    pub base: u64,
+    /// Symbol name when the image gives one; otherwise `g_<base>`.
+    pub name: Option<String>,
+    /// Index of the element structure in `Inferred::structs`.
+    pub structure: usize,
+}
+
+impl GlobalStructArray {
+    pub fn display_name(&self) -> String {
+        match &self.name {
+            Some(name) => name.clone(),
+            None => format!("g_{:x}", self.base),
+        }
+    }
+}
+
+/// How an address expression indexes a [`GlobalStructArray`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructArrayRef {
+    /// Index in `Inferred::struct_arrays`.
+    pub array: usize,
+    /// Element index expression printed inside `[...]`.
+    pub index: ValueId,
+    /// Byte offset inside the element (`0` for element base or a field offset).
+    pub offset: u64,
+    /// When true, `offset` names a field of the element structure
+    /// (`arr[i].field_k` on deref, `&arr[i].field_k` as an address).
+    /// When false, `offset == 0` and this is the element address (`&arr[i]`).
+    pub field: bool,
+}
+
+/// Layer switches and callbacks for [`infer`].
+pub struct InferOptions<'a> {
+    pub pointers: bool,
+    pub frame: Option<FrameInputs<'a>>,
+    pub exact: bool,
+    pub structs: Option<u64>,
+    pub propagate: Option<PropagateInputs<'a>>,
+    pub arrays: bool,
+    pub casts: bool,
+    pub fields: bool,
+}
+
 /// What the layer infers for one function's tree.
 #[derive(Debug, Clone, Default)]
 pub struct Inferred {
@@ -128,6 +176,9 @@ pub struct Inferred {
     pub pointer_loads: HashMap<ValueId, u16>,
     /// The frame slots and globals the text names (`local_28`, `g_6b094`).
     pub named: Vec<Named>,
+    /// Symbol names for named scalar globals when the image provides one
+    /// (the field-types layer, keyed by index in `named`).
+    pub named_symbols: HashMap<usize, String>,
     /// The address values of their accesses, with the slot.
     pub named_at: HashMap<ValueId, usize>,
     /// The exact-casts layer: accesses of a frame slot reused at several
@@ -147,6 +198,14 @@ pub struct Inferred {
     /// either a field-address variable (`uint32_t *v3 = &v2->field_18;`) or
     /// an inline field address passed to a call (`f(&p->field_18)`).
     pub field_addrs: HashMap<ValueId, (ValueId, usize, u64)>,
+    /// The field-types layer: fixed-address arrays of structures.
+    pub struct_arrays: Vec<GlobalStructArray>,
+    /// The field-types layer: addresses indexing a [`GlobalStructArray`].
+    pub struct_array_at: HashMap<ValueId, StructArrayRef>,
+    /// The field-types layer: single-definition scaled index variables whose
+    /// RHS (`idx << k` or `idx * S`) prints unscaled (`idx`) because every
+    /// printed use indexes one [`GlobalStructArray`].
+    pub unscaled_vars: HashMap<ValueId, ValueId>,
     /// The propagated-types layer: the declared types of named slots and
     /// globals that hold only strings or values of one library type, by
     /// slot.
@@ -206,6 +265,63 @@ impl Inferred {
             Some(ty) => ty.clone(),
             None => self.named[index].spelling(),
         }
+    }
+
+    /// The printed identifier of a named slot or global: its symbol name
+    /// when the image provides one (field-types layer), else `local_<hex>`
+    /// or `g_<hex>`.
+    pub fn named_name(&self, index: usize) -> String {
+        match self.named_symbols.get(&index) {
+            Some(name) => name.clone(),
+            None => self.named[index].name(),
+        }
+    }
+
+    /// The global struct-array field accessed at `address` with `bits`.
+    pub fn struct_array_field(
+        &self,
+        address: ValueId,
+        bits: u16,
+    ) -> Option<(StructArrayRef, &GlobalStructArray, StructField)> {
+        let entry = *self.struct_array_at.get(&address)?;
+        if !entry.field {
+            return None;
+        }
+        let array = self.struct_arrays.get(entry.array)?;
+        let structure = self.structs.get(array.structure)?;
+        let field = structure
+            .fields
+            .iter()
+            .copied()
+            .find(|f| f.offset == entry.offset && f.bits == bits)?;
+        Some((entry, array, field))
+    }
+
+    /// The global struct-array element or field whose address `id` computes.
+    pub fn struct_array_addr(
+        &self,
+        id: ValueId,
+    ) -> Option<(StructArrayRef, &GlobalStructArray, Option<StructField>)> {
+        let entry = *self.struct_array_at.get(&id)?;
+        let array = self.struct_arrays.get(entry.array)?;
+        let field = if entry.field {
+            let structure = self.structs.get(array.structure)?;
+            Some(
+                structure
+                    .fields
+                    .iter()
+                    .copied()
+                    .find(|f| f.offset == entry.offset)?,
+            )
+        } else {
+            None
+        };
+        Some((entry, array, field))
+    }
+
+    /// The unscaled index expression of a single-def scaled index variable.
+    pub fn unscaled_var(&self, id: ValueId) -> Option<ValueId> {
+        self.unscaled_vars.get(&id).copied()
     }
 }
 
@@ -269,25 +385,32 @@ struct Evidence {
 }
 
 /// Infer the declarations of `tree`. `typed(var)` says whether a library
-/// type already types a variable; `typed_param(register)` whether a
-/// register's entry value cannot take a type: a library type types it, or
-/// the header does not declare it as a parameter (any other entry value is
-/// the register `include/zword.h` declares, whatever the text says).
+/// type already types a variable; `refinable(var)` says whether a variable's
+/// library type is an untyped or byte pointer (`char *`, `void *`) that the
+/// field-types layer may refine into a structure pointer when every field is
+/// wider than a byte; `typed_param(register)` whether a register's entry
+/// value cannot take a type: a library type types it, or the header does not
+/// declare it as a parameter (any other entry value is the register
+/// `include/zword.h` declares, whatever the text says).
 pub fn infer(
     function: &Function,
     calls: &CallTable,
     tree: &Tree,
     typed: impl Fn(VarIx) -> bool,
+    refinable: impl Fn(VarIx) -> bool,
     typed_param: impl Fn(VarId) -> bool,
-    pointers: bool,
-    frame: Option<FrameInputs<'_>>,
-    exact: bool,
-    structs: Option<u64>,
-    propagate: Option<PropagateInputs<'_>>,
-    arrays: bool,
-    casts: bool,
-    fields: bool,
+    options: InferOptions<'_>,
 ) -> Inferred {
+    let InferOptions {
+        pointers,
+        frame,
+        exact,
+        structs,
+        propagate,
+        arrays,
+        casts,
+        fields,
+    } = options;
     let mut pass = Pass {
         function,
         tree,
@@ -308,6 +431,7 @@ pub fn infer(
             slot.push(id as ValueId);
         }
     }
+    let var_defs: Vec<u32> = members.iter().map(|values| values.len() as u32).collect();
     let mut vars: Vec<Option<Decl>> = members
         .iter()
         .enumerate()
@@ -376,16 +500,24 @@ pub fn infer(
         }
     }
     // Pointers, among the variables and parameters no rule above typed.
+    // Under the field-types layer, generic/byte pointers from library types
+    // (`char *`, `void *`) also enter struct recovery so non-byte field
+    // layouts refine them; any that do not become structures are dropped
+    // before the plain pointer rule so their library type stays untouched.
     let mut nodes: Vec<(Owner, Vec<ValueId>)> = Vec::new();
+    let mut refined: Vec<bool> = Vec::new();
     for (var, values) in members.into_iter().enumerate() {
         let info = tree.vars[var];
-        if info.class == Class::Int
-            && info.bits == 64
-            && vars[var].is_none()
-            && !values.is_empty()
-            && !typed(var as VarIx)
+        if info.class == Class::Int && info.bits == 64 && vars[var].is_none() && !values.is_empty()
         {
-            nodes.push((Owner::Var(var as VarIx), values));
+            let is_typed = typed(var as VarIx);
+            if !is_typed {
+                nodes.push((Owner::Var(var as VarIx), values));
+                refined.push(false);
+            } else if fields && structs.is_some() && refinable(var as VarIx) {
+                nodes.push((Owner::Var(var as VarIx), values));
+                refined.push(true);
+            }
         }
     }
     for (register, values) in entry {
@@ -394,16 +526,18 @@ pub fn infer(
             && values.iter().all(|&id| function.value(id).bits == 64)
         {
             nodes.push((Owner::Param(register), values));
+            refined.push(false);
         }
     }
     if !pointers {
         nodes.clear();
+        refined.clear();
     }
     // Pointers to structures (struct-types layer), before the pointer rule,
     // which then skips them. `structs` is the function's entry address,
     // which names them.
     if let Some(entry) = structs {
-        let typed = pass.structs(&nodes, entry, &mut inferred);
+        let typed = pass.structs(&nodes, &refined, entry, &mut inferred);
         for &(owner, decl) in &typed {
             match owner {
                 Owner::Var(var) => vars[var as usize] = Some(decl),
@@ -412,7 +546,11 @@ pub fn infer(
                 }
             }
         }
-        nodes.retain(|(owner, _)| !typed.iter().any(|(typed, _)| typed == owner));
+        let mut keep = refined.into_iter();
+        nodes.retain(|(owner, _)| {
+            let is_refined = keep.next().unwrap_or(false);
+            !is_refined && !typed.iter().any(|(typed, _)| typed == owner)
+        });
     }
     for (owner, bits) in pass.pointers(calls, &nodes, &mut inferred) {
         match owner {
@@ -436,6 +574,12 @@ pub fn infer(
     if arrays {
         pass.pointer_globals(&mut inferred);
         pass.global_arrays(calls, &mut inferred);
+    }
+    if fields
+        && arrays
+        && let Some(entry) = structs
+    {
+        pass.global_struct_arrays(calls, entry, &typed, &var_defs, &mut inferred);
     }
     if casts && pointers {
         pass.pointer_slots(&mut inferred);
@@ -1524,10 +1668,17 @@ impl Pass<'_> {
                 }
                 if let Op::Const(constant) = function.value(address).op
                     && self.tree.var(address).is_none()
-                    && calls.constants.get(address).is_none()
                 {
                     let constant = constant.get();
-                    if constant >= MIN_GLOBAL && constant <= u128::from(u64::MAX) {
+                    let ok = match calls.constants.get(address) {
+                        None => true,
+                        Some(_) if self.fields => calls
+                            .constants
+                            .symbol(address)
+                            .is_some_and(|(start, _)| u128::from(start) == constant),
+                        Some(_) => false,
+                    };
+                    if ok && constant >= MIN_GLOBAL && constant <= u128::from(u64::MAX) {
                         accesses.push((Place::Global(constant as u64), bits, address));
                     }
                 }
@@ -1733,6 +1884,32 @@ impl Pass<'_> {
                 refused.push((i128::from(offset), i128::from(offset) + i128::from(size)));
             }
         }
+        // The field-types layer: a data symbol addressed at an interior
+        // offset or used as an arithmetic base is an aggregate or array,
+        // never a scalar global.
+        if self.fields {
+            for (index, value) in function.values.iter().enumerate() {
+                let id = index as ValueId;
+                let Some((start, _)) = calls.constants.symbol(id) else {
+                    continue;
+                };
+                let interior = matches!(value.op, Op::Const(c) if c.get() != u128::from(start));
+                let stepped = self
+                    .printed
+                    .get(&id)
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .any(|&user| {
+                        matches!(
+                            user,
+                            User::Value(reader) if matches!(function.value(reader).op, Op::Bin(..))
+                        )
+                    });
+                if interior || stepped {
+                    refused.push((i128::from(start), i128::from(start) + 1));
+                }
+            }
+        }
         let overlaps = |a: (i128, i128), b: (i128, i128)| a.0 < b.1 && b.0 < a.1;
         let frame_part = |named: &Named| matches!(named.place, Place::Frame(_));
         let all = named.clone();
@@ -1766,6 +1943,14 @@ impl Pass<'_> {
                         inferred.split_at.insert((address, bits), index);
                     } else {
                         inferred.named_at.insert(address, index);
+                    }
+                    if self.fields
+                        && let Place::Global(global) = place
+                        && !inferred.named_symbols.contains_key(&index)
+                        && let Some((start, name)) = calls.constants.symbol(address)
+                        && start == global
+                    {
+                        inferred.named_symbols.insert(index, name.to_owned());
                     }
                 }
             }

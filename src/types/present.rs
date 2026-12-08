@@ -293,9 +293,16 @@ fn named_widths<'l>(
     lines: impl Iterator<Item = &'l str>,
     pointer_size: u64,
 ) -> HashMap<String, u64> {
-    let named = |name: &str| {
+    let named = |name: &str, is_extern: bool| {
         let hex =
             |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if is_extern {
+            return !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && !name.as_bytes()[0].is_ascii_digit();
+        }
         match name.strip_prefix("local_") {
             Some(rest) => match rest.split_once('_') {
                 Some((offset, bits)) => {
@@ -311,7 +318,10 @@ fn named_widths<'l>(
         let Some(declaration) = line.trim().strip_suffix(';') else {
             continue;
         };
-        let declaration = declaration.strip_prefix("extern ").unwrap_or(declaration);
+        let (is_extern, declaration) = match declaration.strip_prefix("extern ") {
+            Some(rest) => (true, rest),
+            None => (false, declaration),
+        };
         let (bytes, names): (u64, Vec<&str>) = match declaration.split_once(' ') {
             Some(("uint8_t", names)) => (1, names.split(", ").collect()),
             Some(("uint16_t", names)) => (2, names.split(", ").collect()),
@@ -323,7 +333,7 @@ fn named_widths<'l>(
             },
         };
         for name in names {
-            if !named(name) {
+            if !named(name, is_extern) {
                 continue;
             }
             widths
@@ -769,7 +779,7 @@ impl Context<'_> {
             }
             // A frame slot or a global the inferred-types layer names.
             if matches!(token.kind, TokenKind::Local | TokenKind::Global)
-                && let Some(edit) = self.named_place(original, start, token.kind)
+                && let Some(edit) = self.named_place(original, start, token.kind, token.entity)
             {
                 covered = edit.end;
                 edits.push(edit);
@@ -847,7 +857,13 @@ impl Context<'_> {
     /// declaration on the page gives its width: the local or parameter
     /// placed at the slot with that size, the global (or its member)
     /// at the address with that size.
-    fn named_place(&mut self, original: &str, start: usize, kind: TokenKind) -> Option<LineEdit> {
+    fn named_place(
+        &mut self,
+        original: &str,
+        start: usize,
+        kind: TokenKind,
+        entity: Option<EntityRef>,
+    ) -> Option<LineEdit> {
         let (taken, name) = match original.strip_prefix('&') {
             Some(name) => (true, name),
             None => (false, original),
@@ -869,7 +885,10 @@ impl Context<'_> {
                 if self.globals.is_empty() {
                     return None;
                 }
-                let address = u64::from_str_radix(name.strip_prefix("g_")?, 16).ok()?;
+                let address = match entity {
+                    Some(EntityRef::Address { address }) => address,
+                    _ => u64::from_str_radix(name.strip_prefix("g_")?, 16).ok()?,
+                };
                 (self.global(address, size)?.0, "global")
             }
             _ => return None,
