@@ -765,3 +765,84 @@ fn clean_loops_preserves_ir_semantics_on_random_programs() {
     }
     assert!(compared >= 400, "only {compared} runs compared");
 }
+
+#[test]
+fn copied_region_does_not_jump_to_an_unreached_outer_postdominator() {
+    // Nested loops where a copied branch R inside the inner loop exits both
+    // arms via `region_stops` (`continue` to inner header 0x20 and `break` to
+    // inner exit 0x50). Another exit path from the inner loop (0x2c to 0x54,
+    // too long to inline as a loop-exit stub) also meets 0x50 at the outer
+    // latch M (0x60 to 0x10), making M the plain post-dominator of R even
+    // though neither arm of R reaches M inside the copied region. `region_join`
+    // must require M to be reached before `region_stops` instead of letting
+    // `copy_region` jump out to M and recurse through the outer loop.
+    let mut long_exit_stub = Vec::new();
+    for slot in 0..10u64 {
+        long_exit_stub.push(store(absolute(0x8800 + slot * 8), read("rdx")));
+    }
+    long_exit_stub.push(branch(0x60, None));
+    let ir = function(vec![
+        block(0, &[0x10], vec![branch(0x10, None)]),
+        // Outer loop header (fallthrough 0x12 is inner loop header).
+        block(
+            0x10,
+            &[0x90, 0x12],
+            vec![compare(read("r8"), constant(0)), branch(0x90, Some("e"))],
+        ),
+        // Inner loop header (`while (rcx != 0)`, fallthrough 0x14).
+        block(
+            0x12,
+            &[0x33, 0x14],
+            vec![compare(read("rcx"), constant(0)), branch(0x33, Some("e"))],
+        ),
+        // Split inside inner loop so 0x30 (R) has two predecessors and is
+        // copied via `copy_region`, while 0x2c can take a second exit 0x54.
+        block(
+            0x14,
+            &[0x2c, 0x16],
+            vec![compare(read("rdx"), constant(0)), branch(0x2c, Some("e"))],
+        ),
+        block(
+            0x16,
+            &[0x30],
+            vec![store(absolute(0x7000), read("rdx")), branch(0x30, None)],
+        ),
+        block(
+            0x2c,
+            &[0x54, 0x2e],
+            vec![compare(read("r10"), constant(0)), branch(0x54, Some("e"))],
+        ),
+        block(0x2e, &[0x30], vec![branch(0x30, None)]),
+        // Shared region R: both arms leave via `region_stops` (0x12 or 0x33).
+        block(
+            0x30,
+            &[0x12, 0x33],
+            vec![
+                decrement("rcx"),
+                compare(read("r9"), constant(0)),
+                branch(0x12, Some("e")),
+            ],
+        ),
+        // Inner exit 1.
+        block(
+            0x33,
+            &[0x60],
+            vec![store(absolute(0x7008), constant(1)), branch(0x60, None)],
+        ),
+        // Inner exit 2 (long stub so `exits_meet` leaves `ctx.exit = 0x33`).
+        block(0x54, &[0x60], long_exit_stub),
+        // Outer loop latch M = ipdom(0x30), loops back to outer header 0x10.
+        block(
+            0x60,
+            &[0x10],
+            vec![
+                store(absolute(0x7010), read("r8")),
+                decrement("r8"),
+                branch(0x10, None),
+            ],
+        ),
+        block(0x90, &[], vec![write("rax", read("rcx")), ret()]),
+    ]);
+    let (_, printed) = checked("copied_region_unreached_outer_postdominator", &ir);
+    assert!(!printed.contains("__unknown_continuation"), "{printed}");
+}

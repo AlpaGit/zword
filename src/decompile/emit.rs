@@ -2610,6 +2610,9 @@ impl Builder<'_> {
         end: BlockId,
         out: &mut Vec<Node>,
     ) -> Result<(), EmitError> {
+        if self.depth >= MAX_NESTING * 2 {
+            return Err(EmitError::Internal("copied region exceeded nesting limit"));
+        }
         let function = self.function;
         let mut block = block;
         loop {
@@ -2652,13 +2655,19 @@ impl Builder<'_> {
                     // and the copy goes on from there once.
                     let join = self.region_join(block, then_, else_, end);
                     let arm_end = join.unwrap_or(end);
-                    for (arm, target) in [(&mut then_arm, then_), (&mut else_arm, else_)] {
-                        if self.region_stops(target, arm_end) {
-                            self.region_leave(block, target, arm_end, arm)?;
-                        } else {
-                            self.copy_region(target, arm_end, arm)?;
+                    self.depth += 1;
+                    let copied = (|| -> Result<(), EmitError> {
+                        for (arm, target) in [(&mut then_arm, then_), (&mut else_arm, else_)] {
+                            if self.region_stops(target, arm_end) {
+                                self.region_leave(block, target, arm_end, arm)?;
+                            } else {
+                                self.copy_region(target, arm_end, arm)?;
+                            }
                         }
-                    }
+                        Ok(())
+                    })();
+                    self.depth -= 1;
+                    copied?;
                     self.stats.ifs += 1;
                     if let Some(join) = join {
                         let (negate, then_arm, else_arm) =
@@ -2746,11 +2755,13 @@ impl Builder<'_> {
         }
         let mut work = vec![then_, else_];
         let mut seen = vec![then_, else_];
+        let mut reached_join = false;
         while let Some(at) = work.pop() {
             if at == join {
+                reached_join = true;
                 continue;
             }
-            if at == end || seen.len() > MAX_JOIN_WALK {
+            if at == end || at == block || seen.len() > MAX_JOIN_WALK {
                 return None;
             }
             if self.region_stops(at, end) {
@@ -2763,7 +2774,7 @@ impl Builder<'_> {
                 }
             }
         }
-        Some(join)
+        reached_join.then_some(join)
     }
 
     /// The end of one path of a copied region.
