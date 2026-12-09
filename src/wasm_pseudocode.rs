@@ -613,8 +613,9 @@ impl Control {
                 };
                 let (prefix, vals) = if arity > 0 {
                     let vals = self.pop_args(arity);
-                    let prefix = self.emit_br_table_bindings(&target_depths, default_depth, &vals)?;
-                    (prefix, Some(vals))
+                    let (prefix, bound_vals) =
+                        self.emit_br_table_bindings(&target_depths, default_depth, &vals)?;
+                    (prefix, Some(bound_vals))
                 } else {
                     (String::new(), None)
                 };
@@ -653,6 +654,7 @@ impl Control {
                 let prefix = if arity > 0 {
                     let vals = self.pop_args(arity);
                     self.emit_br_table_bindings(&target_depths, default_depth, &vals)?
+                        .0
                 } else {
                     String::new()
                 };
@@ -888,7 +890,7 @@ impl Control {
         target_depths: &[u32],
         default_depth: u32,
         vals: &[String],
-    ) -> Result<String> {
+    ) -> Result<(String, Vec<String>)> {
         // Collect unique branch_vars lists across all non-Function targets.
         let mut seen_depths = Vec::new();
         let mut unique_vars: Vec<(Kind, Vec<String>)> = Vec::new();
@@ -904,7 +906,7 @@ impl Control {
             }
         }
         if unique_vars.is_empty() {
-            return Ok(String::new());
+            return Ok((String::new(), vals.to_vec()));
         }
         let mut prefix = String::new();
         // When multiple targets receive the same values, or a multi-param loop
@@ -919,13 +921,14 @@ impl Control {
             for _ in 0..vals.len() {
                 temps.push(self.alloc_temp());
             }
-            append_bounded_assignments(
+            let shown = append_bounded_assignments(
                 &mut prefix,
                 &temps,
                 vals,
                 MAX_INLINE_LIST_ITEMS,
                 MAX_INLINE_LIST_BYTES / 2,
             );
+            temps.truncate(shown);
             temps
         } else {
             vals.to_vec()
@@ -938,15 +941,20 @@ impl Control {
                 break;
             }
             let remaining = MAX_INLINE_LIST_BYTES.saturating_sub(prefix.len());
-            append_bounded_assignments(
+            let bound_len = vars.len().min(bound_vals.len());
+            let shown = append_bounded_assignments(
                 &mut prefix,
-                vars,
-                &bound_vals,
+                &vars[..bound_len],
+                &bound_vals[..bound_len],
                 MAX_INLINE_LIST_ITEMS,
                 remaining,
             );
+            if shown == bound_len && bound_len < vars.len() {
+                let omitted = vars.len() - bound_len;
+                let _ = write!(prefix, "/* ... {omitted} more */ ");
+            }
         }
-        Ok(prefix)
+        Ok((prefix, bound_vals))
     }
 
     fn folded_branch(&mut self, depth: u32) -> Result<String> {
@@ -964,20 +972,24 @@ impl Control {
                     for _ in 0..vars.len() {
                         temps.push(self.alloc_temp());
                     }
-                    append_bounded_assignments(
+                    let shown = append_bounded_assignments(
                         &mut stmt,
                         &temps,
                         &vals,
                         MAX_INLINE_LIST_ITEMS,
                         MAX_INLINE_LIST_BYTES / 2,
                     );
-                    append_bounded_assignments(
+                    let shown2 = append_bounded_assignments(
                         &mut stmt,
-                        &vars,
-                        &temps,
+                        &vars[..shown],
+                        &temps[..shown],
                         MAX_INLINE_LIST_ITEMS,
                         MAX_INLINE_LIST_BYTES / 2,
                     );
+                    if shown2 == shown && shown < vars.len() {
+                        let omitted = vars.len() - shown;
+                        let _ = write!(stmt, "/* ... {omitted} more */ ");
+                    }
                 } else {
                     append_bounded_assignments(
                         &mut stmt,
@@ -1020,20 +1032,24 @@ impl Control {
                         for _ in 0..vars.len() {
                             temps.push(self.alloc_temp());
                         }
-                        append_bounded_assignments(
+                        let shown = append_bounded_assignments(
                             &mut body,
                             &temps,
                             &vals,
                             MAX_INLINE_LIST_ITEMS,
                             MAX_INLINE_LIST_BYTES / 2,
                         );
-                        append_bounded_assignments(
+                        let shown2 = append_bounded_assignments(
                             &mut body,
-                            &vars,
-                            &temps,
+                            &vars[..shown],
+                            &temps[..shown],
                             MAX_INLINE_LIST_ITEMS,
                             MAX_INLINE_LIST_BYTES / 2,
                         );
+                        if shown2 == shown && shown < vars.len() {
+                            let omitted = vars.len() - shown;
+                            let _ = write!(body, "/* ... {omitted} more */ ");
+                        }
                     } else {
                         append_bounded_assignments(
                             &mut body,
@@ -1389,7 +1405,7 @@ fn append_bounded_assignments(
     vals: &[String],
     max_items: usize,
     max_bytes: usize,
-) {
+) -> usize {
     let total = vars.len().min(vals.len());
     let start_len = out.len();
     let mut shown = 0usize;
@@ -1400,11 +1416,12 @@ fn append_bounded_assignments(
         {
             let omitted = total - shown;
             let _ = write!(out, "/* ... {omitted} more */ ");
-            return;
+            return shown;
         }
         let _ = write!(out, "{var} = {val}; ");
         shown += 1;
     }
+    shown
 }
 
 #[cfg(test)]
@@ -1911,6 +1928,141 @@ mod tests {
         assert!(
             call_lines.iter().any(|l| l.text.contains("/* ... 32 more */")),
             "expected truncation comment on 64-arg call"
+        );
+    }
+
+    #[test]
+    fn v4_parallel_loop_truncation_is_symmetric_and_br_table_prints_bound_vals() {
+        // I6: BrTable targeting a 2-param loop with swapped args must print
+        // the fresh parallel temp names (`bound_vals`) inside `branch_table(...)`,
+        // not the already-overwritten loop variables.
+        // Function (i32, i32, i32) -> (i32, i32):
+        //   local.get 0; local.get 1;
+        //   loop (type 1: (i32, i32) -> (i32, i32))
+        //     local.get 1; local.get 0; local.get 2;
+        //     br_table 0 1 (targets loop L0 and function return)
+        //   end; end
+        let br_table_body = vec![
+            0,          // 0 local groups
+            0x20, 0,    // local.get 0
+            0x20, 1,    // local.get 1
+            0x03, 0x01, // loop (type 1: (i32, i32) -> (i32, i32))
+            0x20, 1,    // local.get 1
+            0x20, 0,    // local.get 0
+            0x20, 2,    // selector = local.get 2
+            0x0e, 0x01, 0x00, 0x01, // br_table [0], default 1
+            0x0b,       // end loop
+            0x0b,       // end fn
+        ];
+        let br_mod = build_single_func_module(
+            &[(&[0x7f, 0x7f, 0x7f], &[0x7f, 0x7f]), (&[0x7f, 0x7f], &[0x7f, 0x7f])],
+            &[],
+            &[0],
+            &[&br_table_body],
+        );
+        let br_lines = collect_v4_lines(&br_mod, 0);
+        let bt_line = br_lines
+            .iter()
+            .find(|l| l.text.contains("branch_table("))
+            .unwrap_or_else(|| panic!("expected branch_table line in {br_lines:?}"));
+        // Loop params are v0, v1; loop results are v2, v3; parallel temps are v4, v5.
+        assert!(
+            bt_line.text.contains("v4 = ") && bt_line.text.contains("v5 = "),
+            "expected parallel temps v4 and v5 in {bt_line:?}"
+        );
+        assert!(
+            bt_line.text.contains("[v4, v5]"),
+            "branch_table must print bound_vals [v4, v5], not overwritten vars: {}",
+            bt_line.text
+        );
+
+        // I5a: Direct check of symmetric truncation when pass 1 (`temps = long_vals`)
+        // hits `MAX_INLINE_LIST_BYTES / 2` well before `MAX_INLINE_LIST_ITEMS`.
+        let temps: Vec<String> = (20..40).map(|i| format!("v{i}")).collect();
+        let vars: Vec<String> = (0..20).map(|i| format!("v{i}")).collect();
+        let long_vals: Vec<String> = (0..20)
+            .map(|i| format!("((((local[{i}] + 100000) + 200000) + 300000) + 400000)"))
+            .collect();
+        let mut parallel = String::new();
+        let shown = super::append_bounded_assignments(
+            &mut parallel,
+            &temps,
+            &long_vals,
+            super::MAX_INLINE_LIST_ITEMS,
+            super::MAX_INLINE_LIST_BYTES / 2,
+        );
+        assert!(shown > 0 && shown < temps.len(), "expected byte cutoff: {shown}");
+        let shown2 = super::append_bounded_assignments(
+            &mut parallel,
+            &vars[..shown],
+            &temps[..shown],
+            super::MAX_INLINE_LIST_ITEMS,
+            super::MAX_INLINE_LIST_BYTES / 2,
+        );
+        assert_eq!(shown2, shown);
+        assert!(
+            !parallel.contains(&format!("v{}", 20 + shown)),
+            "second pass must not reference undefined temp v{}: {parallel}",
+            20 + shown
+        );
+
+        // I5b: End-to-end 40-param loop (> MAX_INLINE_LIST_ITEMS = 32) truncates
+        // both passes symmetrically and never references an undefined temp.
+        let n_params = 40usize;
+        let many_i32 = vec![0x7f; n_params];
+        let mut loop_body = Vec::new();
+        loop_body.push(0); // 0 local groups
+        for _ in 0..n_params {
+            loop_body.extend_from_slice(&[0x41, 1]); // initial loop params
+        }
+        loop_body.extend_from_slice(&[0x03, 0x01]); // loop (type 1: 40 -> 0)
+        for i in 0..n_params {
+            loop_body.extend_from_slice(&[0x20, i as u8]); // local.get i
+        }
+        loop_body.extend_from_slice(&[0x0c, 0x00]); // br 0
+        loop_body.push(0x0b); // end loop
+        loop_body.push(0x0b); // end fn
+        let loop_mod = build_single_func_module(
+            &[(&many_i32, &[]), (&many_i32, &[])],
+            &[],
+            &[0],
+            &[&loop_body],
+        );
+        let loop_lines = collect_v4_lines(&loop_mod, 0);
+        let cont_line = loop_lines
+            .iter()
+            .find(|l| l.text.contains("continue_at("))
+            .unwrap_or_else(|| panic!("expected continue_at line in {loop_lines:?}"));
+        let mut defined = std::collections::BTreeSet::new();
+        let mut loop_assigns = 0usize;
+        for stmt in cont_line.text.split(';') {
+            let s = stmt.trim();
+            if let Some((lhs, rhs)) = s.split_once(" = ") {
+                let lhs = lhs.trim();
+                let rhs = rhs.trim();
+                if lhs.starts_with('v')
+                    && lhs[1..].chars().all(|c| c.is_ascii_digit())
+                    && lhs[1..].parse::<usize>().unwrap() < n_params
+                {
+                    loop_assigns += 1;
+                    assert!(
+                        defined.contains(rhs),
+                        "loop param {lhs} referenced undefined temp {rhs} in `{}`",
+                        cont_line.text
+                    );
+                }
+                defined.insert(lhs.to_string());
+            }
+        }
+        assert!(
+            loop_assigns > 0 && loop_assigns < n_params,
+            "expected truncated parallel loop assignments (0 < {loop_assigns} < {n_params}) in `{}`",
+            cont_line.text
+        );
+        assert!(
+            cont_line.text.contains("/* ... "),
+            "expected truncation comment in `{}`",
+            cont_line.text
         );
     }
 }

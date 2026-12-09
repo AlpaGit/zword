@@ -34,6 +34,14 @@ pub(crate) fn candidate(word: u32) -> bool {
         || pairwise_extreme_shape(word).is_some()
         || is_advsimd_fp_convert(word)
         || is_extra_fmov(word)
+        || is_fccmp(word)
+        || super::simd::is_scalar_shift_immediate(word)
+}
+
+fn is_fccmp(word: u32) -> bool {
+    word & 0x7e00_0000 == 0x1e00_0000
+        && matches!((word >> 22) & 3, 0 | 1)
+        && word & 0xff20_0c00 == 0x1e20_0400
 }
 
 pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {

@@ -3826,9 +3826,9 @@ pub(crate) fn graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
             })
 }
 
-/// Whether IR schema 50 lifts any SIMD or AVX instruction of this x86-64
-/// graph (`x86_simd_vector`). Applies to every x86-64 format (PE, ELF,
-/// Mach-O).
+/// Whether IR schema 50 lifts any SIMD, AVX, memory-shift-by-CL, `CMPXCHG16B`,
+/// `XGETBV`, or register-indexed memory bit-test instruction of this x86-64
+/// graph. Applies to every x86-64 format (PE, ELF, Mach-O).
 pub(crate) fn graph_has_x86_simd(graph: &FunctionGraph) -> bool {
     graph.architecture == "x86_64"
         && graph
@@ -3842,17 +3842,21 @@ pub(crate) fn graph_has_x86_simd(graph: &FunctionGraph) -> bool {
                 {
                     return false;
                 }
+                let raw_hex = record.bytes.as_bytes();
                 let is_simd = record.size >= 3
-                    && x86_simd_vector::candidate_hex(record.bytes.as_bytes());
-                let is_mem_shift_cl = !is_simd
-                    && record
-                        .bytes
-                        .as_bytes()
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .take(4)
-                        .any(|b| b.eq_ignore_ascii_case(b"d2") || b.eq_ignore_ascii_case(b"d3"));
+                    && (x86_simd_vector::candidate_hex(raw_hex)
+                        || raw_hex
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .take(6)
+                            .any(|b| b.eq_ignore_ascii_case(b"0f")));
+                let is_mem_shift_cl = raw_hex
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .take(5)
+                    .any(|b| b.eq_ignore_ascii_case(b"d2") || b.eq_ignore_ascii_case(b"d3"));
                 if !is_simd && !is_mem_shift_cl {
                     return false;
                 }
@@ -3869,15 +3873,33 @@ pub(crate) fn graph_has_x86_simd(graph: &FunctionGraph) -> bool {
                 if instruction.is_invalid() || instruction.len() != length {
                     return false;
                 }
-                if is_mem_shift_cl {
-                    return instruction.op_count() == 2
+                if is_mem_shift_cl
+                    && instruction.op_count() == 2
+                    && instruction.op0_kind() == OpKind::Memory
+                    && instruction.op1_kind() == OpKind::Register
+                    && instruction.op1_register() == Register::CL
+                    && matches!(
+                        instruction.mnemonic(),
+                        Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar
+                    )
+                {
+                    return true;
+                }
+                if !is_simd {
+                    return false;
+                }
+                if (instruction.mnemonic() == Mnemonic::Cmpxchg16b
+                    && instruction.op_count() == 1
+                    && instruction.op0_kind() == OpKind::Memory)
+                    || instruction.mnemonic() == Mnemonic::Xgetbv
+                    || (matches!(
+                        instruction.mnemonic(),
+                        Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+                    ) && instruction.op_count() == 2
                         && instruction.op0_kind() == OpKind::Memory
-                        && instruction.op1_kind() == OpKind::Register
-                        && instruction.op1_register() == Register::CL
-                        && matches!(
-                            instruction.mnemonic(),
-                            Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar
-                        );
+                        && instruction.op1_kind() == OpKind::Register)
+                {
+                    return true;
                 }
                 if graph.format == "pe"
                     && vex_extract_candidate(record)

@@ -1836,6 +1836,10 @@ fn lift_vex_convert(instruction: &Instruction) -> Option<Vec<Effect>> {
         2
     };
     let source = read_narrow(instruction, src_idx, source_bits)?;
+    let zero = Value::Constant {
+        value: 0,
+        bits: 128,
+    };
     Some(vec![
         Effect::X86Float {
             op,
@@ -1845,6 +1849,8 @@ fn lift_vex_convert(instruction: &Instruction) -> Option<Vec<Effect>> {
             source,
         },
         zero_ymmh(dst),
+        write_loc(zmm2_loc(dst), zero.clone(), false),
+        write_loc(zmm3_loc(dst), zero, false),
     ])
 }
 

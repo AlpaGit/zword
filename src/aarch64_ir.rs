@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! A64 semantics derived from the Arm A-profile A64 ISA encodings.
 //! Exact effects describe successful execution of the modeled instructions.
 //! Fault behavior and optional state such as memory tags and the guarded control
@@ -8,7 +9,8 @@ use crate::aarch64::INSTRUCTION_BYTES;
 use super::{
     AARCH64_AES_IR_SCHEMA_VERSION, AARCH64_ARITHMETIC_IR_SCHEMA_VERSION,
     AARCH64_MULTI_VECTOR_IR_SCHEMA_VERSION, AARCH64_PACKED_FP_IR_SCHEMA_VERSION,
-    AARCH64_ROUNDING_IR_SCHEMA_VERSION, AARCH64_SCALAR_FP_IR_SCHEMA_VERSION,
+    AARCH64_PE_GAPS_IR_SCHEMA_VERSION, AARCH64_ROUNDING_IR_SCHEMA_VERSION,
+    AARCH64_SCALAR_FP_IR_SCHEMA_VERSION,
     AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION, AARCH64_VECTOR_IR_SCHEMA_VERSION,
     Aarch64BtiTarget, Aarch64Condition, Aarch64PacKey, Aarch64PacOp, Aarch64TrapKind,
     Aarch64VectorFloatOp, BITFIELD_IR_SCHEMA_VERSION, BinaryOp, ControlTarget, Effect,
@@ -46,9 +48,10 @@ pub(super) fn lift_gaps(word: u32, pc: u64) -> Option<(LiftStatus, Vec<Effect>)>
     gaps::lift(word, pc).or_else(|| simd::lift(word))
 }
 
-/// IR schema 60: what schema 47 leaves opaque in Windows ARM64 code.
+/// IR schema 60: what schema 47 leaves opaque in Windows ARM64 code, plus
+/// schema 60 scalar 64-bit AdvSIMD shift-by-immediate encodings.
 pub(super) fn lift_pe_gaps(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
-    pe_gaps::lift(word)
+    pe_gaps::lift(word).or_else(|| simd::lift_scalar_shift_immediate(word))
 }
 
 pub(super) use pe_gaps::candidate as is_pe_gaps_candidate;
@@ -143,8 +146,9 @@ pub(super) fn lift_record(
     } else {
         None
     };
+    let pe_gaps = ir_schema_version >= AARCH64_PE_GAPS_IR_SCHEMA_VERSION;
     let scalar_fp_or_bti = if ir_schema_version >= AARCH64_SCALAR_FP_IR_SCHEMA_VERSION {
-        aarch64_fp_ir::lift(word)
+        aarch64_fp_ir::lift(word, pe_gaps)
             .or_else(|| {
                 if packed_fp {
                     aarch64_fp_ir::lift_extrema(word)
@@ -157,7 +161,7 @@ pub(super) fn lift_record(
         None
     };
     let scalar_rounding = if ir_schema_version >= AARCH64_ROUNDING_IR_SCHEMA_VERSION {
-        aarch64_fp_ir::lift_rounding_and_conversion(word)
+        aarch64_fp_ir::lift_rounding_and_conversion(word, pe_gaps)
     } else {
         None
     };

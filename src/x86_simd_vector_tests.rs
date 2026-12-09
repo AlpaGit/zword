@@ -368,6 +368,50 @@ fn lifts_vpmaskmov_vpcompress_knot_evex_shifts_and_schema50_mem_shift_cl() {
     let current_ir = lift_function_for_schema(&shift_only, X86_SIMD_IR_SCHEMA_VERSION);
     assert_eq!(current_ir.blocks[0].instructions[0].status, LiftStatus::Exact);
 
+    // I12: `graph_has_x86_simd` must select schema 50 for standalone
+    // CMPXCHG16B, XGETBV, BT* [mem], reg, and SHL [mem], cl with 0x0f disp or 4 prefixes.
+    for (label, insn_bytes) in [
+        ("lock cmpxchg16b [rdi]", &[0xf0, 0x48, 0x0f, 0xc7, 0x0f][..]),
+        ("xgetbv", &[0x0f, 0x01, 0xd0][..]),
+        ("bt [rdi], rax", &[0x48, 0x0f, 0xa3, 0x07][..]),
+        ("shl qword ptr [rax+0xf], cl", &[0x48, 0xd3, 0x60, 0x0f][..]),
+        ("shl qword ptr fs:[eax], cl", &[0x64, 0x67, 0x48, 0xd3, 0x20][..]),
+    ] {
+        let g = graph_from_insns("elf", &[(insn_bytes, "next"), (&[0xc3], "return")]);
+        assert!(
+            graph_has_x86_simd(&g),
+            "graph_has_x86_simd must select schema 50 for {label}"
+        );
+    }
+
+    // I14: VEX float conversions (`vcvtsi2sd xmm0, xmm0, eax` = c5 fb 2a c0)
+    // must zero `zmm2_0` and `zmm3_0` in addition to `ymmh0`.
+    let mut dec = Decoder::with_ip(64, &[0xc5, 0xfb, 0x2a, 0xc0], 0x1000, DecoderOptions::NONE);
+    let cvt_insn = dec.decode();
+    let cvt_effects = super::lift(&cvt_insn).expect("vcvtsi2sd lifts");
+    assert!(
+        cvt_effects.iter().any(|e| matches!(
+            e,
+            Effect::Write {
+                destination: crate::ir::Location::Register { slice },
+                value: crate::ir::Value::Constant { value: 0, bits: 128 },
+                ..
+            } if slice.root == "zmm2_0"
+        )),
+        "expected zmm2_0 zeroing in {cvt_effects:?}"
+    );
+    assert!(
+        cvt_effects.iter().any(|e| matches!(
+            e,
+            Effect::Write {
+                destination: crate::ir::Location::Register { slice },
+                value: crate::ir::Value::Constant { value: 0, bits: 128 },
+                ..
+            } if slice.root == "zmm3_0"
+        )),
+        "expected zmm3_0 zeroing in {cvt_effects:?}"
+    );
+
     // Exact evaluation of MaskLoad, MaskStore, and Compress (256-bit, zeroing & merging).
     let mask = (1u128 << 63) | 0u128; // lane 0 active, lane 1 inactive
     let mem = 0x1111_2222_3333_4444u128 | (0x5555_6666_7777_8888u128 << 64);

@@ -7,7 +7,7 @@ use super::{Effect, LiftStatus, Location, RegisterSlice, SelectCondition, Value}
 
 const VECTOR_BITS: u8 = 128;
 
-pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+pub(super) fn lift(word: u32, pe_gaps: bool) -> Option<(LiftStatus, Vec<Effect>)> {
     use Aarch64FloatOp::*;
 
     // Scalar FP data processing and FP/general register transfers.
@@ -18,6 +18,7 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
     let rd = word & 31;
     let rn = (word >> 5) & 31;
     let rm = (word >> 16) & 31;
+    let unary_merge = (!pe_gaps).then_some(rd);
     let left = || read_vector(rn, bits);
     let right = || read_vector(rm, bits);
 
@@ -56,12 +57,12 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
         _ => None,
     };
     if let Some(op) = op {
-        return Some(fp(op, bits, vec![left()], Some((rd, None))));
+        return Some(fp(op, bits, vec![left()], Some((rd, unary_merge))));
     }
 
     match word & 0xffff_fc00 {
-        0x1e22_c000 => return Some(fp(Convert, 64, vec![left()], Some((rd, None)))),
-        0x1e62_4000 => return Some(fp(Convert, 32, vec![left()], Some((rd, None)))),
+        0x1e22_c000 => return Some(fp(Convert, 64, vec![left()], Some((rd, unary_merge)))),
+        0x1e62_4000 => return Some(fp(Convert, 32, vec![left()], Some((rd, unary_merge)))),
         0x1e26_0000 | 0x9e66_0000 => {
             return Some(super::exact_write(rd, bits, false, left()));
         }
@@ -71,7 +72,7 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
         _ => {}
     }
 
-    if word & 0xff20_0c00 == 0x1e20_0400 {
+    if pe_gaps && word & 0xff20_0c00 == 0x1e20_0400 {
         let code = ((word >> 12) & 15) as u8;
         let signaling = word & 0x10 != 0;
         let fallback = (word & 15) as u8;
@@ -149,7 +150,10 @@ pub(super) fn lift_extrema(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
     ))
 }
 
-pub(super) fn lift_rounding_and_conversion(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+pub(super) fn lift_rounding_and_conversion(
+    word: u32,
+    pe_gaps: bool,
+) -> Option<(LiftStatus, Vec<Effect>)> {
     use Aarch64FloatFixedOp::*;
     use Aarch64RoundingMode::*;
 
@@ -160,6 +164,7 @@ pub(super) fn lift_rounding_and_conversion(word: u32) -> Option<(LiftStatus, Vec
     };
     let rd = word & 31;
     let rn = (word >> 5) & 31;
+    let unary_merge = (!pe_gaps).then_some(rd);
     let rounding = match word & 0xff3f_fc00 {
         0x1e24_4000 => Some((NearestEven, false)),
         0x1e24_c000 => Some((PositiveInfinity, false)),
@@ -175,7 +180,7 @@ pub(super) fn lift_rounding_and_conversion(word: u32) -> Option<(LiftStatus, Vec
             Aarch64FloatOp::RoundToIntegral { round, exact },
             floating_bits,
             vec![read_vector(rn, floating_bits)],
-            Some((rd, None)),
+            Some((rd, unary_merge)),
         ));
     }
 
@@ -196,12 +201,14 @@ pub(super) fn lift_rounding_and_conversion(word: u32) -> Option<(LiftStatus, Vec
     let (op, source, destination, merge_from) = if matches!(opcode, 0x1e02_0000 | 0x1e22_0000) {
         let destination = vector(rd, VECTOR_BITS);
         // Under FPCR.AH=0 / FPCR.NEP=0 (standard AAPCS64), scalar SCVTF/UCVTF
-        // zero-extends the 128-bit destination and never reads old Rd.
+        // zero-extends the 128-bit destination and never reads old Rd (schema 60+).
+        // Archived schemas (< 60) keep `merge_from: Some(destination)` bit-identically.
+        let merge_from = (!pe_gaps).then(|| destination.clone());
         (
             if unsigned { FromUnsigned } else { FromSigned },
             super::read(rn, integer_bits, false),
             Some(destination),
-            None,
+            merge_from,
         )
     } else {
         let round = match opcode {
@@ -327,6 +334,14 @@ mod tests {
     use Aarch64FloatFixedOp::*;
     use Aarch64FloatOp::*;
     use Aarch64RoundingMode::*;
+
+    fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+        super::lift(word, true)
+    }
+
+    fn lift_rounding_and_conversion(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+        super::lift_rounding_and_conversion(word, true)
+    }
 
     #[test]
     fn scalar_frint_preserves_width_rounding_exactness_and_destination_merge() {
@@ -671,7 +686,8 @@ mod tests {
                 }]
             ))
         );
-        // fcvt d0, s1 does not merge from prior d0 under FPCR.AH=0.
+        // fcvt d0, s1 does not merge from prior d0 under schema 60 (FPCR.AH=0),
+        // while archived schemas (< 60) keep FCCMP opaque and preserve legacy merge_from (I11).
         assert!(matches!(
             lift(0x1e22_c020),
             Some((
@@ -683,6 +699,30 @@ mod tests {
                     op: Aarch64FloatOp::Convert,
                     bits: 64,
                     merge_from: None,
+                    ..
+                }]
+            )
+        ));
+        assert_eq!(super::lift(0x1e62_1424, false), None);
+        assert_eq!(super::lift(0x1e24_b47a, false), None);
+        assert!(matches!(
+            super::lift(0x1e22_c020, false),
+            Some((LiftStatus::Exact, ref effects)) if matches!(
+                effects.as_slice(),
+                [Effect::Aarch64Float {
+                    op: Aarch64FloatOp::Convert,
+                    bits: 64,
+                    merge_from: Some(_),
+                    ..
+                }]
+            )
+        ));
+        assert!(matches!(
+            super::lift_rounding_and_conversion(0x1e62_03ff, false),
+            Some((LiftStatus::Exact, ref effects)) if matches!(
+                effects.as_slice(),
+                [Effect::Aarch64FloatFixed {
+                    merge_from: Some(_),
                     ..
                 }]
             )

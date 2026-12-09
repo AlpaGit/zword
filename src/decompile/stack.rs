@@ -154,6 +154,7 @@ impl<'a> Resolver<'a> {
             }
             Effect::X86BitTest {
                 target: Location::Memory { address, bits },
+                index: Value::Constant { .. },
                 update,
                 ..
             } => {
@@ -495,5 +496,60 @@ fn constant(value: &Value) -> Option<i64> {
             Some((value & ((1u64 << bits) - 1)) as i64)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decompile::ssa_build::tests::{based, constant as c64, instruction, read, straight_line};
+    use crate::ir::{LiftStatus, Location, X86BitUpdate, X86_SIMD_IR_SCHEMA_VERSION};
+
+    #[test]
+    fn x86_bit_test_records_fixed_stack_access_only_for_constant_index() {
+        let const_bt = Effect::X86BitTest {
+            target: Location::Memory {
+                address: based("rsp", -8),
+                bits: 64,
+            },
+            index: c64(3),
+            bits: 64,
+            update: Some(X86BitUpdate::Set),
+        };
+        let dynamic_bt = Effect::X86BitTest {
+            target: Location::Memory {
+                address: based("rsp", -16),
+                bits: 64,
+            },
+            index: read("rcx"),
+            bits: 64,
+            update: Some(X86BitUpdate::Set),
+        };
+        let mut ir = straight_line(vec![
+            instruction(0x1000, LiftStatus::Exact, vec![const_bt.clone()]),
+            instruction(0x1004, LiftStatus::Exact, vec![dynamic_bt.clone()]),
+            instruction(
+                0x1008,
+                LiftStatus::Exact,
+                vec![Effect::Return { stack_pop_bytes: 0 }],
+            ),
+        ]);
+        ir.schema_version = X86_SIMD_IR_SCHEMA_VERSION;
+        let ssa = crate::ssa::build_ssa(&ir);
+        let blocks: BTreeMap<u64, &IrBlock> = ir.blocks.iter().map(|b| (b.start, b)).collect();
+        let ssa_blocks: BTreeMap<u64, &SsaBlock> =
+            ssa.blocks.iter().map(|b| (b.start, b)).collect();
+        let mut resolver = Resolver::new(&blocks, &ssa_blocks, &ssa, ir.schema_version);
+        let b0 = &ssa.blocks[0];
+        let const_accesses = resolver.accesses(&const_bt, &b0.instructions[0].effects[0]);
+        let dynamic_accesses = resolver.accesses(&dynamic_bt, &b0.instructions[1].effects[0]);
+        assert!(
+            !const_accesses.is_empty(),
+            "constant-index BT [rsp-8], 3 should record fixed stack access"
+        );
+        assert!(
+            dynamic_accesses.is_empty(),
+            "register-indexed BT [rsp-16], rcx must not record fixed stack access: {dynamic_accesses:?}"
+        );
     }
 }

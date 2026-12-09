@@ -520,7 +520,9 @@ fn infer_general(
         if inclusive_limit
             && instruction == (0xf100_001f | (limit << 10) | ((selector as u32) << 5))
         {
-            if computed.is_some_and(|(target, _, _)| target == selector) {
+            if loaded.is_some_and(|(_, _, row)| row == selector)
+                || computed.is_some_and(|(target, _, _)| target == selector)
+            {
                 return None;
             }
             let next = word(instructions.next()?, address)?;
@@ -1500,6 +1502,35 @@ mod gcc_signed_dispatch_tests {
                 .flat_map(|b| &b.instructions)
                 .all(|i| i.jump_table.is_none()),
             "overwritten target register must invalidate jump table recovery"
+        );
+
+        // Regression for I16: when `loaded` resides in `selector` (`x1`) and a
+        // subsequent `cmp x1, #2; csel x1, x1, xzr, ls` overwrites `x1` before
+        // `br x1`, `infer_general` must invalidate `loaded` and return None.
+        let code_csel = [
+            0xf100_083f,                // cmp x1, #2
+            0x5400_0128,                // b.hi +36
+            0x9000_0003u32 | (1 << 29), // adrp x3, 0x5000
+            0x9100_0063,                // add x3, x3, #0
+            0xf861_7861,                // ldr x1, [x3, x1, lsl #3] -> loaded into selector x1!
+            0xf100_083f,                // cmp x1, #2
+            0x9a9f_9021,                // csel x1, x1, xzr, ls -> overwrites loaded x1!
+            0xd61f_0020,                // br x1
+            0xd65f_03c0,                // ret
+        ];
+        let mut rodata64 = Vec::new();
+        for target in [0x4020u64, 0x4020, 0x4020] {
+            rodata64.extend_from_slice(&target.to_le_bytes());
+        }
+        let image_csel = synthetic_aarch64_elf(&code_csel, &rodata64);
+        let graph_csel = analyze_function(&image_csel, 0x4000, TEST_LIMITS).expect("analyze");
+        assert!(
+            graph_csel
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .all(|i| i.jump_table.is_none()),
+            "CMP; CSEL overwriting loaded register must invalidate jump table recovery"
         );
     }
 }

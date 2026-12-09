@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::{AnalysisStatus, BoundaryConfidence};
 use crate::ir::{
     AARCH64_ARITHMETIC_IR_SCHEMA_VERSION, AARCH64_PACKED_FP_IR_SCHEMA_VERSION,
-    AARCH64_ROUNDING_IR_SCHEMA_VERSION, AARCH64_SCALAR_FP_IR_SCHEMA_VERSION,
+    AARCH64_PE_GAPS_IR_SCHEMA_VERSION, AARCH64_ROUNDING_IR_SCHEMA_VERSION,
+    AARCH64_SCALAR_FP_IR_SCHEMA_VERSION,
     AARCH64_VECTOR_IR_SCHEMA_VERSION, ARM32_TRANSFERS_IR_SCHEMA_VERSION,
     ARM32_WIDE_IR_SCHEMA_VERSION, Aarch64Condition, Aarch64FloatOp, Aarch64RoundingMode,
     Aarch64VectorFloatOp, Arm32Condition, BinaryOp, CallConvention, ControlTarget, Effect,
@@ -976,7 +977,10 @@ fn effect_access(
                     schema_version >= AARCH64_PACKED_FP_IR_SCHEMA_VERSION && matches!(bits, 32 | 64)
                 }
                 Aarch64FloatOp::ConditionalCompare { code, fallback, .. } => {
-                    matches!(bits, 32 | 64) && *code < 16 && *fallback < 16
+                    schema_version >= AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+                        && matches!(bits, 32 | 64)
+                        && *code < 16
+                        && *fallback < 16
                 }
                 _ => matches!(bits, 32 | 64),
             };

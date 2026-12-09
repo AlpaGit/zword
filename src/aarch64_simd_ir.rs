@@ -11,6 +11,26 @@ use super::{Effect, LiftStatus, Location, RegisterSlice, Value};
 use crate::ir::{Aarch64IntrinsicOp, Aarch64Permute, Aarch64Reduction, Aarch64VectorCompare};
 
 pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    lift_with_scalar_shifts(word, false)
+}
+
+/// Schema 60 addition: scalar 64-bit AdvSIMD shift-by-immediate ops
+/// (`SSHR`, `USHR`, `SSRA`, `USRA`, `SRI`, `SLI` on D registers).
+pub(super) fn lift_scalar_shift_immediate(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    if !is_scalar_shift_immediate(word) {
+        return None;
+    }
+    lift_with_scalar_shifts(word, true)
+}
+
+pub(super) fn is_scalar_shift_immediate(word: u32) -> bool {
+    word & 0xdf80_0400 == 0x5f00_0400 && ((word >> 19) & 15) >= 8
+}
+
+fn lift_with_scalar_shifts(
+    word: u32,
+    allow_scalar_shift_imm: bool,
+) -> Option<(LiftStatus, Vec<Effect>)> {
     if let Some((op, operands)) = sha3(word) {
         return Some((
             LiftStatus::Exact,
@@ -33,7 +53,7 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
         .or_else(|| two_register(word))
         .or_else(|| scalar_two_register(word))
         .or_else(|| across(word))
-        .or_else(|| shift_immediate(word))
+        .or_else(|| shift_immediate(word, allow_scalar_shift_imm))
         .or_else(|| permute(word))
         .or_else(|| extract(word))
         .or_else(|| table(word))
@@ -276,8 +296,8 @@ fn across(word: u32) -> Option<Lifted> {
     ))
 }
 
-fn shift_immediate(word: u32) -> Option<Lifted> {
-    let scalar = word & 0xdf80_0400 == 0x5f00_0400;
+fn shift_immediate(word: u32, allow_scalar: bool) -> Option<Lifted> {
+    let scalar = allow_scalar && word & 0xdf80_0400 == 0x5f00_0400;
     if !scalar && word & 0x9f80_0400 != 0x0f00_0400 {
         return None;
     }
@@ -703,9 +723,21 @@ mod tests {
                 lane: 64
             }
         );
-        // Scalar 64-bit AdvSIMD shift-by-immediate (SSHR/USHR/SSRA/USRA/SRI/SLI).
+        // Scalar 64-bit AdvSIMD shift-by-immediate (SSHR/USHR/SSRA/USRA/SRI/SLI):
+        // gated on schema 60 (`lift_scalar_shift_immediate`), opaque at schema 47 (`lift`).
+        let scalar_op = |word: u32| -> Aarch64IntrinsicOp {
+            assert!(
+                lift(word).is_none(),
+                "schema 47 must leave scalar shift-imm opaque: {word:#x}"
+            );
+            let (_, effects) = lift_scalar_shift_immediate(word).expect("lifts at schema 60");
+            match effects.as_slice() {
+                [Effect::Write { value: Value::Aarch64Intrinsic { op, .. }, .. }] => *op,
+                other => panic!("unexpected effects: {other:?}"),
+            }
+        };
         assert_eq!(
-            op(0x5f41_0420), // sshr d0, d1, #63
+            scalar_op(0x5f41_0420), // sshr d0, d1, #63
             O::ShiftRight {
                 signed: true,
                 accumulate: false,
@@ -716,7 +748,7 @@ mod tests {
             }
         );
         assert_eq!(
-            op(0x7f7c_0420), // ushr d0, d1, #4
+            scalar_op(0x7f7c_0420), // ushr d0, d1, #4
             O::ShiftRight {
                 signed: false,
                 accumulate: false,
@@ -727,7 +759,7 @@ mod tests {
             }
         );
         assert_eq!(
-            op(0x5f78_1420), // ssra d0, d1, #8
+            scalar_op(0x5f78_1420), // ssra d0, d1, #8
             O::ShiftRight {
                 signed: true,
                 accumulate: true,
@@ -738,7 +770,7 @@ mod tests {
             }
         );
         assert_eq!(
-            op(0x7f78_1420), // usra d0, d1, #8
+            scalar_op(0x7f78_1420), // usra d0, d1, #8
             O::ShiftRight {
                 signed: false,
                 accumulate: true,
@@ -749,7 +781,7 @@ mod tests {
             }
         );
         assert_eq!(
-            op(0x7f78_4420), // sri d0, d1, #8
+            scalar_op(0x7f78_4420), // sri d0, d1, #8
             O::ShiftRight {
                 signed: false,
                 accumulate: false,
@@ -760,7 +792,7 @@ mod tests {
             }
         );
         assert_eq!(
-            op(0x7f44_5420), // sli d0, d1, #4
+            scalar_op(0x7f44_5420), // sli d0, d1, #4
             O::ShiftLeftInsert {
                 bits: 64,
                 lane: 64,
@@ -768,7 +800,7 @@ mod tests {
             }
         );
         // Scalar shift-by-immediate rejects immh < 8 (not 64-bit D form).
-        assert!(lift(0x7f20_0420).is_none());
+        assert!(lift_scalar_shift_immediate(0x7f20_0420).is_none());
         // Reserved arrangements stay out: cmhi .1d (Q = 0, size 3), addv .2s.
         assert!(lift(0x2ee4_3425).is_none());
         assert!(lift(0x0eb1_b800).is_none());

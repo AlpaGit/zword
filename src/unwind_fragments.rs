@@ -250,7 +250,13 @@ fn parse_fde_range(bytes: &[u8], address: u64, encoding: u8, ptr_bytes: usize) -
     cursor.skip(size)?;
     let begin = match encoding & 0x70 {
         0x00 => value as u64,
-        0x10 => field.checked_add_signed(value)?,
+        0x10 => {
+            if ptr_bytes == 4 {
+                u64::from((field as u32).wrapping_add(value as u32))
+            } else {
+                field.wrapping_add_signed(value)
+            }
+        }
         _ => return None,
     };
     let raw = cursor.bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
@@ -442,7 +448,7 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
     cursor.skip(size)?;
     let begin = match encoding & 0x70 {
         0x00 => value as u64,
-        0x10 => field.checked_add_signed(value)?,
+        0x10 => field.wrapping_add_signed(value),
         _ => return None,
     };
     let raw = bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
@@ -758,6 +764,30 @@ mod tests {
         assert_eq!(
             parse_fde_range(&pcrel32_fde, 0x1100, 0x10, 4),
             Some((0x1000, 0x50))
+        );
+
+        // I7: 32-bit ELF `DW_EH_PE_pcrel | DW_EH_PE_udata4` (0x13) wraps modulo 2^32
+        // (field 0x2008 + 0xffff_eff8u32 == 0x1000).
+        let mut pcrel_udata4 = Vec::new();
+        pcrel_udata4.extend_from_slice(&12u32.to_le_bytes());
+        pcrel_udata4.extend_from_slice(&0x104u32.to_le_bytes());
+        pcrel_udata4.extend_from_slice(&0xffff_eff8u32.to_le_bytes());
+        pcrel_udata4.extend_from_slice(&0x40u32.to_le_bytes());
+        assert_eq!(
+            parse_fde_range(&pcrel_udata4, 0x2000, 0x13, 4),
+            Some((0x1000, 0x40))
+        );
+
+        // I7: 64-bit ELF `DW_EH_PE_pcrel | DW_EH_PE_udata8` (0x14) with negative
+        // two's-complement offset (>= 2^63) wraps modulo 2^64 cleanly.
+        let mut pcrel_udata8 = Vec::new();
+        pcrel_udata8.extend_from_slice(&20u32.to_le_bytes());
+        pcrel_udata8.extend_from_slice(&0x104u32.to_le_bytes());
+        pcrel_udata8.extend_from_slice(&((-0x1008i64) as u64).to_le_bytes());
+        pcrel_udata8.extend_from_slice(&0x60u64.to_le_bytes());
+        assert_eq!(
+            parse_fde_range(&pcrel_udata8, 0x2000, 0x14, 8),
+            Some((0x1000, 0x60))
         );
     }
 }
