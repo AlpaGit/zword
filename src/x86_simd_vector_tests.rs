@@ -593,11 +593,73 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
     );
     assert_eq!(
         evaluate(
-            X86IntrinsicOp::X87ToInt { truncate: true },
+            X86IntrinsicOp::X87ToInt {
+                truncate: true,
+                bits: 64,
+            },
             &[u128::from((-17.9_f64).to_bits())],
         ),
         Some((-17_i64 as u64).into())
     );
+    // I3 + M2: FIST/FISTP/FISTTP width-specific indefinite value on overflow/NaN/Inf
+    // and FCW.RC rounding mode selection.
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::X87ToInt {
+                truncate: true,
+                bits: 16,
+            },
+            &[u128::from(100_000.0_f64.to_bits())],
+        ),
+        Some(0x8000)
+    );
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::X87ToInt {
+                truncate: true,
+                bits: 32,
+            },
+            &[u128::from(f64::NAN.to_bits())],
+        ),
+        Some(0x8000_0000)
+    );
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::X87ToInt {
+                truncate: false,
+                bits: 16,
+            },
+            &[u128::from(1.25_f64.to_bits()), 0x0800], // RC=2 (round toward +inf)
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::X87ToInt {
+                truncate: false,
+                bits: 16,
+            },
+            &[u128::from(1.25_f64.to_bits()), 0x0400], // RC=1 (round toward -inf)
+        ),
+        Some(1)
+    );
+    // M3: f80_to_f64_bits RNE rounding (exact midpoint rounds to even) and pseudo-infinity -> NaN.
+    let one_plus_half_ulp: u128 = (u128::from(0x3fff_u16) << 64) | u128::from((1_u64 << 63) | 0x400);
+    assert_eq!(
+        evaluate(X86IntrinsicOp::X87Load80, &[one_plus_half_ulp]),
+        Some(u128::from(1.0_f64.to_bits()))
+    );
+    let one_odd_plus_half_ulp: u128 =
+        (u128::from(0x3fff_u16) << 64) | u128::from((1_u64 << 63) | 0x800 | 0x400);
+    assert_eq!(
+        evaluate(X86IntrinsicOp::X87Load80, &[one_odd_plus_half_ulp]),
+        Some(u128::from(1.0_f64.to_bits() + 2))
+    );
+    let pseudo_inf: u128 = u128::from(0x7fff_u16) << 64; // exp=0x7fff, explicit bit 63 == 0
+    let pseudo_out = f64::from_bits(evaluate(X86IntrinsicOp::X87Load80, &[pseudo_inf]).unwrap() as u64);
+    assert!(pseudo_out.is_nan(), "pseudo-infinity must decode as NaN, not Inf");
+    // M4: x87_cw root width is 16 bits.
+    assert_eq!(crate::ir::register_root_bits("x87_cw"), 16);
 
     // 3. End-to-end x87 function (no SSE/AVX): schema 50 stays partial/opaque,
     //    schema 51 (selected automatically via `graph_has_x86_avx512_or_x87`)
@@ -670,5 +732,72 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
         cmp_out.decompilation.status,
         DecompilationStatus::Complete,
         "expected Complete x87 fucomip decompilation"
+    );
+    // M1: fucomip must not reference phantom mxcsr/mxcsr_status variables.
+    assert!(
+        cmp_out
+            .decompilation
+            .lines
+            .iter()
+            .all(|l| !l.text.contains("mxcsr")),
+        "x87 fucomip should not touch mxcsr"
+    );
+
+    // 5. B1: EVEX 512-bit RIP-relative memory operand must offset absolute addresses
+    //    across quarters (+0, +16, +32, +48 for vpminsd; +0, +8, +16, +24 for vpmovsxdq).
+    fn collect_mem_absolutes(value: &Value, out: &mut Vec<u64>) {
+        match value {
+            Value::Read { location } => {
+                if let Location::Memory { address, .. } = location.as_ref()
+                    && let Some(abs) = address.absolute
+                {
+                    out.push(abs);
+                }
+            }
+            Value::X86Intrinsic { operands, .. } => {
+                for op in operands {
+                    collect_mem_absolutes(op, out);
+                }
+            }
+            Value::Binary { left, right, .. } => {
+                collect_mem_absolutes(left, out);
+                collect_mem_absolutes(right, out);
+            }
+            _ => {}
+        }
+    }
+    // vpminsd zmm0, zmm1, [rip + 0x100] at ip=0x401000 (len=10 -> base=0x40110a)
+    let vpminsd_rip: &[u8] = &[0x62, 0xf2, 0x75, 0x48, 0x39, 0x05, 0x00, 0x01, 0x00, 0x00];
+    let insn = Decoder::with_ip(64, vpminsd_rip, 0x401000, DecoderOptions::NONE).decode();
+    let effects = lift_for_schema(&insn, X86_AVX512_X87_IR_SCHEMA_VERSION)
+        .expect("vpminsd zmm [rip+disp32] must lift");
+    let mut addrs = Vec::new();
+    for eff in &effects {
+        if let Effect::Write { value, .. } = eff {
+            collect_mem_absolutes(value, &mut addrs);
+        }
+    }
+    assert_eq!(addrs, vec![0x40110a, 0x40111a, 0x40112a, 0x40113a]);
+
+    // vpmovsxdq zmm0, [rip + 0x100] at ip=0x401000 (len=10 -> base=0x40110a)
+    let vpmovsxdq_rip: &[u8] = &[0x62, 0xf2, 0x7d, 0x48, 0x25, 0x05, 0x00, 0x01, 0x00, 0x00];
+    let insn2 = Decoder::with_ip(64, vpmovsxdq_rip, 0x401000, DecoderOptions::NONE).decode();
+    let effects2 = lift_for_schema(&insn2, X86_AVX512_X87_IR_SCHEMA_VERSION)
+        .expect("vpmovsxdq zmm [rip+disp32] must lift");
+    let mut addrs2 = Vec::new();
+    for eff in &effects2 {
+        if let Effect::Write { value, .. } = eff {
+            collect_mem_absolutes(value, &mut addrs2);
+        }
+    }
+    assert_eq!(addrs2, vec![0x40110a, 0x401112, 0x40111a, 0x401122]);
+
+    // 6. M5: segment-prefixed EVEX instruction detected by graph_has_x86_avx512_or_x87.
+    // fs: vpminsd zmm0, zmm1, [rax] ; 64 62 f2 75 48 39 00 ; ret ; c3
+    let seg_evex: &[u8] = &[0x64, 0x62, 0xf2, 0x75, 0x48, 0x39, 0x00, 0xc3];
+    let seg_graph = crate::analysis::test_x64_graph(seg_evex, 0x403000, 0x403000);
+    assert!(
+        graph_has_x86_avx512_or_x87(&seg_graph),
+        "segment-prefixed EVEX must select schema 51"
     );
 }

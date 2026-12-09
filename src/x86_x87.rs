@@ -179,29 +179,21 @@ fn write_fp_memory(instruction: &Instruction, val: Value) -> Option<Vec<Effect>>
 }
 
 fn write_int_memory(instruction: &Instruction, val: Value, truncate: bool) -> Option<Vec<Effect>> {
-    let bits: u16 = match instruction.memory_size() {
+    let bits: u8 = match instruction.memory_size() {
         MemorySize::Int16 => 16,
         MemorySize::Int32 => 32,
         MemorySize::Int64 => 64,
         _ => return None,
     };
-    let as_i64 = intrinsic(X86IntrinsicOp::X87ToInt { truncate }, vec![val]);
-    let narrowed = if bits == 64 {
-        as_i64
+    let operands = if truncate {
+        vec![val]
     } else {
-        binary(
-            BinaryOp::And,
-            as_i64,
-            Value::Constant {
-                value: (1u64 << bits) - 1,
-                bits,
-            },
-            bits,
-        )
+        vec![val, read(cw_loc())]
     };
+    let converted = intrinsic(X86IntrinsicOp::X87ToInt { truncate, bits }, operands);
     Some(vec![Effect::Write {
-        destination: mem_loc_at(instruction, bits, 0)?,
-        value: narrowed,
+        destination: mem_loc_at(instruction, u16::from(bits), 0)?,
+        value: converted,
         zero_extend_upper: false,
     }])
 }

@@ -3104,14 +3104,19 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             if !op.to_integer() && !op.is_packed() {
                 reads.insert(root.clone());
             }
-            reads.insert(register("mxcsr"));
-            reads.insert(register("mxcsr_status"));
+            let x87_compare = op.is_comparison() && slice.root == "st0";
+            if !x87_compare {
+                reads.insert(register("mxcsr"));
+                reads.insert(register("mxcsr_status"));
+            }
             writes.push(if op.is_comparison() {
                 Variable::Flags
             } else {
                 root
             });
-            writes.push(register("mxcsr_status"));
+            if !x87_compare {
+                writes.push(register("mxcsr_status"));
+            }
         }
         Effect::X86WideMultiply {
             multiplier, bits, ..

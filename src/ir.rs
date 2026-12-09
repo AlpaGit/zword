@@ -633,7 +633,7 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     {
         return 1;
     }
-    if crate::avr_ir::is_word_root(root) {
+    if crate::avr_ir::is_word_root(root) || root == "x87_cw" {
         return 16;
     }
     if root.starts_with("xmm")
@@ -3974,9 +3974,30 @@ pub(crate) fn graph_has_x86_avx512_or_x87(graph: &FunctionGraph) -> bool {
                     return false;
                 }
                 let raw_hex = record.bytes.as_bytes();
+                // Skip legacy segment (26/2e/36/3e/64/65) and address-size (67)
+                // prefixes before checking the EVEX lead byte (62).
+                let mut lead = raw_hex;
+                for _ in 0..4 {
+                    if lead.len() < 4 {
+                        break;
+                    }
+                    let hi = lead[0].to_ascii_lowercase();
+                    let lo = lead[1].to_ascii_lowercase();
+                    let is_prefix = matches!(
+                        (hi, lo),
+                        (b'2', b'6' | b'e')
+                            | (b'3', b'6' | b'e')
+                            | (b'6', b'4' | b'5' | b'7')
+                    );
+                    if is_prefix {
+                        lead = &lead[2..];
+                    } else {
+                        break;
+                    }
+                }
                 let is_evex = record.size >= 4
-                    && raw_hex.len() >= 2
-                    && raw_hex[..2].eq_ignore_ascii_case(b"62");
+                    && lead.len() >= 8
+                    && lead[..2].eq_ignore_ascii_case(b"62");
                 let is_x87 = x86_x87::candidate_hex(raw_hex);
                 if !is_evex && !is_x87 {
                     return false;

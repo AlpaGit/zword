@@ -935,14 +935,19 @@ fn effect_access(
             if !op.to_integer() && !op.is_packed() {
                 access.reads.insert(root.clone());
             }
-            access.reads.insert(register("mxcsr"));
-            access.reads.insert(register("mxcsr_status"));
-            let status = register("mxcsr_status");
-            access.writes = if op.is_comparison() {
-                Writes::Many(Box::new([Variable::Flags, status]))
+            let x87_compare = op.is_comparison() && slice.root == "st0";
+            if x87_compare {
+                access.writes = Writes::One(Variable::Flags);
             } else {
-                Writes::Many(Box::new([root, status]))
-            };
+                access.reads.insert(register("mxcsr"));
+                access.reads.insert(register("mxcsr_status"));
+                let status = register("mxcsr_status");
+                access.writes = if op.is_comparison() {
+                    Writes::Many(Box::new([Variable::Flags, status]))
+                } else {
+                    Writes::Many(Box::new([root, status]))
+                };
+            }
         }
         Effect::X86WideMultiply {
             multiplier, bits, ..

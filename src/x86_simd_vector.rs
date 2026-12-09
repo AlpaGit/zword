@@ -692,7 +692,11 @@ fn vec_reg(instruction: &Instruction, op_index: u32) -> Option<(usize, bool)> {
 
 fn offset_address(address: &EffectiveAddress, offset: i64) -> Option<EffectiveAddress> {
     let mut parts = address.clone().into_parts();
-    parts.displacement = parts.displacement.checked_add(offset)?;
+    if let Some(abs) = parts.absolute {
+        parts.absolute = Some(abs.checked_add_signed(offset)?);
+    } else {
+        parts.displacement = parts.displacement.checked_add(offset)?;
+    }
     Some(EffectiveAddress::from(parts))
 }
 
