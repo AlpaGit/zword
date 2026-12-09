@@ -3598,19 +3598,30 @@ fn pe_switch_targets_for(
     is_code: impl Fn(u64) -> bool,
     recent: &[iced_x86::Instruction],
 ) -> Option<Vec<u64>> {
-    use iced_x86::{Code, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
+    use iced_x86::{
+        Code, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+    };
     const MAX_DISCOVERY_SWITCH_ENTRIES: usize = 512;
     let jump = *recent.last()?;
     if jump.code() != Code::Jmp_rm64 {
         return None;
     }
-    // Find the most recent `cmp reg, imm` immediately followed by `ja` in `recent`.
-    let mut guard: Option<(usize, Register, usize)> = None;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GuardSource {
+        Register(Register),
+        Memory {
+            base: Register,
+            index: Register,
+            scale: u32,
+            disp: u64,
+        },
+    }
+    // Find the most recent `cmp reg/[mem], imm` immediately followed by `ja` in `recent`.
+    let mut guard: Option<(usize, GuardSource, usize)> = None;
     for i in (0..recent.len().saturating_sub(2)).rev() {
         let cmp = recent[i];
         let br = recent[i + 1];
         if cmp.mnemonic() == Mnemonic::Cmp
-            && cmp.op0_kind() == OpKind::Register
             && matches!(br.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
             && cmp.next_ip() == br.ip()
             && matches!(
@@ -3629,24 +3640,46 @@ fn pe_switch_targets_for(
                 _ => u64::from(cmp.immediate(1) as u32),
             };
             let c = usize::try_from(upper.checked_add(1)?).ok()?;
-            let cmp_reg = cmp.op0_register().full_register();
-            if cmp_reg != Register::None && (2..=MAX_DISCOVERY_SWITCH_ENTRIES).contains(&c) {
-                guard = Some((c, cmp_reg, i + 2));
-                break;
+            if !(2..=MAX_DISCOVERY_SWITCH_ENTRIES).contains(&c) {
+                continue;
+            }
+            match cmp.op0_kind() {
+                OpKind::Register => {
+                    let cmp_reg = cmp.op0_register().full_register();
+                    if cmp_reg != Register::None {
+                        guard = Some((c, GuardSource::Register(cmp_reg), i + 2));
+                        break;
+                    }
+                }
+                OpKind::Memory => {
+                    guard = Some((
+                        c,
+                        GuardSource::Memory {
+                            base: cmp.memory_base().full_register(),
+                            index: cmp.memory_index().full_register(),
+                            scale: cmp.memory_index_scale(),
+                            disp: cmp.memory_displacement64(),
+                        },
+                        i + 2,
+                    ));
+                    break;
+                }
+                _ => {}
             }
         }
     }
-    let (count, cmp_reg, guard_end) = guard?;
+    let (count, guard_source, guard_end) = guard?;
     let dispatch = &recent[guard_end..];
 
-    // Track live RIP-relative LEA base registers and registers known to
-    // hold the guarded index `0..count` across `dispatch`, invalidating any
-    // register overwritten by intervening instructions (I15).
+    // Track live RIP-relative LEA base registers (including ones hoisted
+    // before `cmp; ja` within `recent` and `mov` copies of them) and registers
+    // known to hold the guarded index `0..count` across `dispatch`,
+    // invalidating overwritten registers, memory stores, and calls (I15).
     let eval_prefix = |slice: &[iced_x86::Instruction]| -> ([(Register, u64); 4], [Register; 4]) {
         let mut factory = InstructionInfoFactory::new();
         let mut lea_bases = [(Register::None, 0u64); 4];
         let mut index_regs = [Register::None; 4];
-        index_regs[0] = cmp_reg;
+        let mut live_guard_mem: Option<(Register, Register, u32, u64)> = None;
         let clear_reg = |reg: Register, bases: &mut [(Register, u64); 4], idxs: &mut [Register; 4]| {
             for slot in bases.iter_mut() {
                 if slot.0 == reg {
@@ -3659,38 +3692,164 @@ fn pe_switch_targets_for(
                 }
             }
         };
-        for insn in slice {
-            let is_rip_lea = insn.code() == Code::Lea_r64_m && insn.is_ip_rel_memory_operand();
-            let is_index_copy = matches!(
-                insn.code(),
-                Code::Mov_r64_rm64
-                    | Code::Mov_rm64_r64
-                    | Code::Mov_r32_rm32
-                    | Code::Mov_rm32_r32
-                    | Code::Movzx_r32_rm8
-                    | Code::Movzx_r64_rm8
-                    | Code::Movzx_r32_rm16
-                    | Code::Movzx_r64_rm16
-            ) && insn.op0_kind() == OpKind::Register
-                && insn.op1_kind() == OpKind::Register
-                && index_regs.contains(&insn.op1_register().full_register());
-            if is_rip_lea {
+        let lookup_base_inner = |bases: &[(Register, u64); 4], reg: Register| -> Option<u64> {
+            bases
+                .iter()
+                .find_map(|&(r, addr)| (r != Register::None && r == reg).then_some(addr))
+        };
+        let step_insn = |insn: &iced_x86::Instruction,
+                         track_index: bool,
+                         factory: &mut InstructionInfoFactory,
+                         lea_bases: &mut [(Register, u64); 4],
+                         index_regs: &mut [Register; 4],
+                         live_guard_mem: &mut Option<(Register, Register, u32, u64)>| {
+            match insn.flow_control() {
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    for vol in [
+                        Register::RAX,
+                        Register::RCX,
+                        Register::RDX,
+                        Register::R8,
+                        Register::R9,
+                        Register::R10,
+                        Register::R11,
+                    ] {
+                        clear_reg(vol, lea_bases, index_regs);
+                    }
+                    *live_guard_mem = None;
+                    return;
+                }
+                FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch
+                | FlowControl::Return
+                | FlowControl::Exception => {
+                    *lea_bases = [(Register::None, 0); 4];
+                    *index_regs = [Register::None; 4];
+                    *live_guard_mem = None;
+                    return;
+                }
+                _ => {}
+            }
+            if insn.code() == Code::Lea_r64_m && insn.is_ip_rel_memory_operand() {
                 let dst = insn.op0_register().full_register();
-                clear_reg(dst, &mut lea_bases, &mut index_regs);
+                clear_reg(dst, lea_bases, index_regs);
+                if let Some((b, idx, _, _)) = *live_guard_mem
+                    && (dst == b || dst == idx)
+                {
+                    *live_guard_mem = None;
+                }
                 if let Some(slot) = lea_bases.iter_mut().find(|s| s.0 == Register::None) {
                     *slot = (dst, insn.ip_rel_memory_address());
                 }
-                continue;
+                return;
             }
-            if is_index_copy {
+            if track_index && insn.code() == Code::Cdqe && index_regs.contains(&Register::RAX) {
+                // `count <= MAX_DISCOVERY_SWITCH_ENTRIES < 0x8000_0000`, so
+                // sign-extending a guarded 32-bit index in EAX keeps `0..count`.
+                for slot in lea_bases.iter_mut() {
+                    if slot.0 == Register::RAX {
+                        *slot = (Register::None, 0);
+                    }
+                }
+                if let Some((b, idx, _, _)) = *live_guard_mem
+                    && (Register::RAX == b || Register::RAX == idx)
+                {
+                    *live_guard_mem = None;
+                }
+                return;
+            }
+            let is_reg_to_reg_index_copy = track_index
+                && matches!(
+                    insn.code(),
+                    Code::Mov_r64_rm64
+                        | Code::Mov_rm64_r64
+                        | Code::Mov_r32_rm32
+                        | Code::Mov_rm32_r32
+                        | Code::Movzx_r32_rm8
+                        | Code::Movzx_r64_rm8
+                        | Code::Movzx_r32_rm16
+                        | Code::Movzx_r64_rm16
+                        | Code::Movsxd_r64_rm32
+                )
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register
+                && index_regs.contains(&insn.op1_register().full_register());
+            if is_reg_to_reg_index_copy {
                 let dst = insn.op0_register().full_register();
-                clear_reg(dst, &mut lea_bases, &mut index_regs);
+                clear_reg(dst, lea_bases, index_regs);
+                if let Some((b, idx, _, _)) = *live_guard_mem
+                    && (dst == b || dst == idx)
+                {
+                    *live_guard_mem = None;
+                }
                 if let Some(slot) = index_regs.iter_mut().find(|s| **s == Register::None) {
                     *slot = dst;
                 }
-                continue;
+                return;
+            }
+            let is_mem_index_reload = track_index
+                && live_guard_mem.is_some_and(|(b, idx, scale, disp)| {
+                    matches!(
+                        insn.code(),
+                        Code::Mov_r64_rm64
+                            | Code::Mov_r32_rm32
+                            | Code::Movzx_r32_rm8
+                            | Code::Movzx_r64_rm8
+                            | Code::Movzx_r32_rm16
+                            | Code::Movzx_r64_rm16
+                            | Code::Movsxd_r64_rm32
+                    ) && insn.op0_kind() == OpKind::Register
+                        && insn.op1_kind() == OpKind::Memory
+                        && insn.memory_base().full_register() == b
+                        && insn.memory_index().full_register() == idx
+                        && insn.memory_index_scale() == scale
+                        && insn.memory_displacement64() == disp
+                });
+            if is_mem_index_reload {
+                let dst = insn.op0_register().full_register();
+                clear_reg(dst, lea_bases, index_regs);
+                if let Some((b, idx, _, _)) = *live_guard_mem
+                    && (dst == b || dst == idx)
+                {
+                    *live_guard_mem = None;
+                }
+                if let Some(slot) = index_regs.iter_mut().find(|s| **s == Register::None) {
+                    *slot = dst;
+                }
+                return;
+            }
+            if matches!(insn.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register
+                && let Some(addr) =
+                    lookup_base_inner(lea_bases, insn.op1_register().full_register())
+            {
+                let dst = insn.op0_register().full_register();
+                clear_reg(dst, lea_bases, index_regs);
+                if let Some((b, idx, _, _)) = *live_guard_mem
+                    && (dst == b || dst == idx)
+                {
+                    *live_guard_mem = None;
+                }
+                if let Some(slot) = lea_bases.iter_mut().find(|s| s.0 == Register::None) {
+                    *slot = (dst, addr);
+                }
+                return;
             }
             let info = factory.info(insn);
+            if live_guard_mem.is_some()
+                && info.used_memory().iter().any(|mem| {
+                    matches!(
+                        mem.access(),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    )
+                })
+            {
+                *live_guard_mem = None;
+            }
             for used in info.used_registers() {
                 if matches!(
                     used.access(),
@@ -3701,10 +3860,46 @@ fn pe_switch_targets_for(
                 ) {
                     let written = used.register().full_register();
                     if written != Register::None {
-                        clear_reg(written, &mut lea_bases, &mut index_regs);
+                        clear_reg(written, lea_bases, index_regs);
+                        if let Some((b, idx, _, _)) = *live_guard_mem
+                            && (written == b || written == idx)
+                        {
+                            *live_guard_mem = None;
+                        }
                     }
                 }
             }
+        };
+        for insn in &recent[..guard_end] {
+            step_insn(
+                insn,
+                false,
+                &mut factory,
+                &mut lea_bases,
+                &mut index_regs,
+                &mut live_guard_mem,
+            );
+        }
+        match guard_source {
+            GuardSource::Register(cmp_reg) => index_regs[0] = cmp_reg,
+            GuardSource::Memory {
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                live_guard_mem = Some((base, index, scale, disp));
+            }
+        }
+        for insn in slice {
+            step_insn(
+                insn,
+                true,
+                &mut factory,
+                &mut lea_bases,
+                &mut index_regs,
+                &mut live_guard_mem,
+            );
         }
         (lea_bases, index_regs)
     };
@@ -4980,6 +5175,100 @@ mod tests {
         assert!(
             pe_switch_targets_for(&image, is_code, &mismatched_idx).is_none(),
             "mismatched index register must be rejected"
+        );
+    }
+
+    #[test]
+    fn pe_switch_targets_recovers_spilled_guard_hoisted_lea_and_cdqe() {
+        use iced_x86::{Decoder, DecoderOptions};
+        // Build a minimal 2-segment ELF (.text R+X at 0x1000, .rodata R at 0x2000)
+        // holding a 2-entry i32 relative jump table pointing to 0x1028 and 0x102c.
+        const TEXT_VA: u64 = 0x1000;
+        const RODATA_VA: u64 = 0x2000;
+        let mut code = vec![0x90_u8; 0x80];
+        code[0x28] = 0xc3;
+        code[0x2c] = 0xc3;
+        let mut rodata = Vec::new();
+        rodata.extend_from_slice(&((0x1028_i64 - RODATA_VA as i64) as i32).to_le_bytes());
+        rodata.extend_from_slice(&((0x102c_i64 - RODATA_VA as i64) as i32).to_le_bytes());
+        let text_off = 0x100usize;
+        let rodata_off = 0x200usize;
+        let mut elf = vec![0u8; 0x240];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let write_ph = |buf: &mut [u8], idx: usize, flags: u32, off: usize, va: u64, sz: usize| {
+            let p = &mut buf[64 + idx * 56..64 + (idx + 1) * 56];
+            p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            p[4..8].copy_from_slice(&flags.to_le_bytes());
+            p[8..16].copy_from_slice(&(off as u64).to_le_bytes());
+            p[16..24].copy_from_slice(&va.to_le_bytes());
+            p[24..32].copy_from_slice(&va.to_le_bytes());
+            p[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            p[40..48].copy_from_slice(&(sz as u64).to_le_bytes());
+            p[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+        };
+        write_ph(&mut elf, 0, 5, text_off, TEXT_VA, code.len());
+        write_ph(&mut elf, 1, 4, rodata_off, RODATA_VA, rodata.len());
+        elf[text_off..text_off + code.len()].copy_from_slice(&code);
+        elf[rodata_off..rodata_off + rodata.len()].copy_from_slice(&rodata);
+        let path = std::env::temp_dir().join(format!(
+            "zword-discovery-spilled-switch-{}",
+            std::process::id()
+        ));
+        fs::write(&path, &elf).expect("write test elf");
+        let image = Image::open(&path).expect("open test elf");
+        let _ = fs::remove_file(&path);
+        let is_code = |addr: u64| image.is_executable_code_address(addr);
+        let decode_seq = |bytes: &[u8], start_ip: u64| -> Vec<iced_x86::Instruction> {
+            let mut dec = Decoder::with_ip(64, bytes, start_ip, DecoderOptions::NONE);
+            let mut out = Vec::new();
+            while dec.can_decode() {
+                out.push(dec.decode());
+            }
+            out
+        };
+
+        // Hoisted `lea rdx, [rip + (0x2000 - 0x1007)]` BEFORE `cmp dword ptr [rsp+0x10], 1; ja +0x20`,
+        // followed by reload `mov eax, [rsp+0x10]; cdqe; movsxd rax, dword ptr [rdx+rax*4]; add rax, rdx; jmp rax`.
+        let disp = (RODATA_VA as i64 - (TEXT_VA + 7) as i64) as i32;
+        let mut seq = Vec::new();
+        seq.extend_from_slice(&[0x48, 0x8d, 0x15]); // lea rdx, [rip + disp] (7 bytes)
+        seq.extend_from_slice(&disp.to_le_bytes());
+        seq.extend_from_slice(&[0x83, 0x7c, 0x24, 0x10, 0x01]); // cmp dword ptr [rsp+0x10], 1
+        seq.extend_from_slice(&[0x77, 0x20]); // ja +0x20
+        seq.extend_from_slice(&[0x8b, 0x44, 0x24, 0x10]); // mov eax, dword ptr [rsp+0x10]
+        seq.extend_from_slice(&[0x48, 0x98]); // cdqe
+        seq.extend_from_slice(&[0x48, 0x63, 0x04, 0x82]); // movsxd rax, dword ptr [rdx+rax*4]
+        seq.extend_from_slice(&[0x48, 0x01, 0xd0]); // add rax, rdx
+        seq.extend_from_slice(&[0xff, 0xe0]); // jmp rax
+
+        let targets = pe_switch_targets_for(&image, is_code, &decode_seq(&seq, TEXT_VA))
+            .expect("spilled guard + hoisted lea + cdqe switch should recover");
+        assert_eq!(targets, vec![0x1028, 0x102c]);
+
+        // Negative control: intervening store invalidates the spilled memory guard.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&[0x48, 0x8d, 0x15]);
+        bad.extend_from_slice(&disp.to_le_bytes());
+        bad.extend_from_slice(&[0x83, 0x7c, 0x24, 0x10, 0x01]);
+        bad.extend_from_slice(&[0x77, 0x20]);
+        bad.extend_from_slice(&[0xc7, 0x44, 0x24, 0x10, 0x09, 0x00, 0x00, 0x00]); // mov dword ptr [rsp+0x10], 9
+        bad.extend_from_slice(&[0x8b, 0x44, 0x24, 0x10]);
+        bad.extend_from_slice(&[0x48, 0x63, 0x04, 0x82]);
+        bad.extend_from_slice(&[0x48, 0x01, 0xd0]);
+        bad.extend_from_slice(&[0xff, 0xe0]);
+        assert!(
+            pe_switch_targets_for(&image, is_code, &decode_seq(&bad, TEXT_VA)).is_none(),
+            "store before reload must invalidate spilled memory guard"
         );
     }
 }

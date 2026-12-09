@@ -246,7 +246,11 @@ pub(crate) fn infer_all(
             {
                 continue;
             }
-            if let Some(dispatch) = unguarded::infer(image, graph, block, &mut lea_targets) {
+            let facts_ref = facts
+                .get_or_insert_with(|| general::Facts::compute(image, graph, prospero, pe_profile));
+            if let Some(dispatch) =
+                unguarded::infer(image, graph, block, Some(facts_ref), &mut lea_targets)
+            {
                 dispatches.push(dispatch);
             }
         }

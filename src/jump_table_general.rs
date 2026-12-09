@@ -316,6 +316,24 @@ impl Facts {
         }
         Some(state)
     }
+
+    /// The RIP-relative address `register` holds right before
+    /// `block.instructions[end]`, together with whether that address survived
+    /// a call under the image's calling convention.
+    pub(super) fn address_at(
+        &self,
+        format: &str,
+        block: &crate::analysis::Block,
+        end: usize,
+        register: Register,
+    ) -> Option<(u64, bool)> {
+        let slot = gpr(register)?;
+        let state = self.at(format, block, end)?;
+        match state[slot] {
+            Fact::Address { address, assumed } => Some((address, assumed)),
+            _ => None,
+        }
+    }
 }
 
 fn transfer(

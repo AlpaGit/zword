@@ -2020,6 +2020,14 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
             // the function set could not be placed. After a call or an
             // unmodeled instruction it is not known to (see
             // `unnamed_may_change`).
+            //
+            // Adding a previously-unnamed register (notably the stack pointer)
+            // to `function.vars` makes `in_tail_position` and
+            // `structure_tail::indirect_tail_calls` look it up in `values` on
+            // subsequent blocks. Propagate each synthesized entry value to
+            // every other unresolved jump block that cannot have clobbered it
+            // so multi-arm leaf switches convert every arm, not only the first.
+            let mut synthesized: Vec<(VarId, ValueId)> = Vec::new();
             for root in convention.input_registers() {
                 if register(function, root).is_none() {
                     let (var, value) = entry_value(
@@ -2032,6 +2040,28 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
                     );
                     values.push((RetLoc::Live(var), value));
                     inputs.push(var);
+                    synthesized.push((var, value));
+                }
+            }
+            if !synthesized.is_empty() {
+                for other in 0..function.blocks.len() {
+                    if other == index || unnamed_may_change(function, other) {
+                        continue;
+                    }
+                    let other_values = match &mut function.blocks[other].term {
+                        Terminator::IndirectJump {
+                            targets, values, ..
+                        }
+                        | Terminator::Unrecovered {
+                            targets, values, ..
+                        } if targets.is_empty() => values,
+                        _ => continue,
+                    };
+                    for &(var, value) in &synthesized {
+                        if !other_values.iter().any(|(loc, _)| loc.var() == var) {
+                            other_values.push((RetLoc::Live(var), value));
+                        }
+                    }
                 }
             }
         }

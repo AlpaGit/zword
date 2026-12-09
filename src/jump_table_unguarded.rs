@@ -45,6 +45,7 @@ pub(super) fn infer(
     image: &Image,
     graph: &FunctionGraph,
     block: &Block,
+    facts: Option<&super::general::Facts>,
     lea_targets: &mut Option<BTreeSet<u64>>,
 ) -> Option<Dispatch> {
     let [setup @ .., before_jump, jump_record] = block.instructions.as_slice() else {
@@ -67,9 +68,17 @@ pub(super) fn infer(
     let mut base = Register::None;
     let mut selector = Register::None;
     let mut load_address = 0;
+    let mut load_idx = None;
     let mut table = None;
+    let mut base_assumed = false;
     let window = setup.len().saturating_sub(MAX_SETUP - 1);
-    for record in std::iter::once(before_jump).chain(setup[window..].iter().rev()) {
+    for (idx, record) in std::iter::once((setup.len(), before_jump)).chain(
+        setup[window..]
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(offset, record)| (window + offset, record)),
+    ) {
         let instruction = decode_any(record)?;
         match step {
             Step::Add if is_add(&instruction, destination) => {
@@ -80,6 +89,7 @@ pub(super) fn infer(
             Step::Load if is_row_load(&instruction, destination, base) => {
                 selector = instruction.memory_index().full_register();
                 load_address = instruction.ip();
+                load_idx = Some(idx);
                 step = Step::Lea;
                 continue;
             }
@@ -102,6 +112,15 @@ pub(super) fn infer(
         if writes_any(&mut info, &instruction, traced) {
             return None;
         }
+    }
+    if table.is_none()
+        && step == Step::Lea
+        && let Some(idx) = load_idx
+        && let Some((address, assumed)) =
+            facts.and_then(|facts| facts.address_at(&image.info.format, block, idx, base))
+    {
+        table = Some(address);
+        base_assumed = assumed;
     }
     let table = table?;
     // Built once per function on the first candidate whose setup matches.
@@ -161,6 +180,22 @@ pub(super) fn infer(
     if entries.len() < 2 {
         return None;
     }
+    let mut assumptions = vec![format!(
+        "no guard bounds the selector: rows are read while their destinations stay \
+         inside the function extent {extent_source} declares, up to another \
+         table the function addresses"
+    )];
+    if base_assumed {
+        assumptions.push(format!(
+            "{} keeps its value across a call, as the {} calling convention requires",
+            format!("{base:?}").to_ascii_lowercase(),
+            if image.info.format == "pe" {
+                "Microsoft x64"
+            } else {
+                "System V AMD64"
+            }
+        ));
+    }
     Some(Dispatch {
         jump_address: jump.ip(),
         protected_start: jump.ip(),
@@ -179,11 +214,7 @@ pub(super) fn infer(
             index_remap: None,
             selector_proof: None,
             entries,
-            assumptions: vec![format!(
-                "no guard bounds the selector: rows are read while their destinations stay \
-                 inside the function extent {extent_source} declares, up to another \
-                 table the function addresses"
-            )],
+            assumptions,
         },
     })
 }
@@ -606,6 +637,180 @@ mod tests {
             let table = jump.jump_table.as_ref().expect("recovered ELF table");
             let targets: Vec<u64> = table.entries.iter().map(|row| row.target_address).collect();
             assert_eq!(targets, [TEXT_VA + 0x10, TEXT_VA + 0x16, TEXT_VA + 0x1c]);
+            Ok(())
+        })();
+        std::fs::remove_file(&path)?;
+        result
+    }
+
+    #[test]
+    fn recovers_elf_unguarded_switch_with_hoisted_base_register() -> anyhow::Result<()> {
+        const TEXT_VA: u64 = 0x1000;
+        const RODATA_VA: u64 = 0x2000;
+        // Entry block hoists `lea rbx, [rip + table]`, branches over a
+        // short block, then dispatches via `movsxd rax, dword ptr [rbx+rax*4];
+        // add rax, rbx; jmp rax` in a separate block without a local `lea`.
+        let mut code = Vec::new();
+        // 0x1000: lea rbx, [rip + (0x2000 - 0x1007)] (7 bytes)
+        let disp = (RODATA_VA as i64 - (TEXT_VA + 7) as i64) as i32;
+        code.extend_from_slice(&[0x48, 0x8d, 0x1d]);
+        code.extend_from_slice(&disp.to_le_bytes());
+        // 0x1007: test edi, edi; je 0x100d (4 bytes: 85 ff 74 02)
+        code.extend_from_slice(&[0x85, 0xff, 0x74, 0x02]);
+        // 0x100b: xor edi, edi (2 bytes) -> falls through to 0x100d
+        code.extend_from_slice(&[0x31, 0xff]);
+        // 0x100d (separate block!): movsxd rax, dword ptr [rbx + rax*4] (4 bytes)
+        code.extend_from_slice(&[0x48, 0x63, 0x04, 0x83]);
+        // 0x1011: add rax, rbx (3 bytes)
+        code.extend_from_slice(&[0x48, 0x01, 0xd8]);
+        // 0x1014: jmp rax (2 bytes)
+        code.extend_from_slice(&[0xff, 0xe0]);
+        // 0x1016: case 0 (6 bytes)
+        code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+        // 0x101c: case 1 (6 bytes)
+        code.extend_from_slice(&[0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]);
+        // 0x1022: case 2 (6 bytes)
+        code.extend_from_slice(&[0xb8, 0x03, 0x00, 0x00, 0x00, 0xc3]);
+        let func_size = code.len() as u64;
+
+        let mut rodata = Vec::new();
+        for target in [TEXT_VA + 0x16, TEXT_VA + 0x1c, TEXT_VA + 0x22] {
+            let rel = (target as i64 - RODATA_VA as i64) as i32;
+            rodata.extend_from_slice(&rel.to_le_bytes());
+        }
+        rodata.extend_from_slice(&0i32.to_le_bytes());
+
+        let strtab = b"\0hoisted_sw\0";
+        let shstrtab = b"\0.text\0.rodata\0.symtab\0.strtab\0.shstrtab\0";
+        let mut symtab = vec![0u8; 48];
+        symtab[24..28].copy_from_slice(&1u32.to_le_bytes());
+        symtab[28] = (1 << 4) | 2;
+        symtab[30..32].copy_from_slice(&1u16.to_le_bytes());
+        symtab[32..40].copy_from_slice(&TEXT_VA.to_le_bytes());
+        symtab[40..48].copy_from_slice(&func_size.to_le_bytes());
+
+        let text_off = 0x100usize;
+        let rodata_off = 0x200usize;
+        let symtab_off = 0x300usize;
+        let strtab_off = 0x340usize;
+        let shstrtab_off = 0x380usize;
+        let shdr_off = 0x400usize;
+        let mut elf = vec![0u8; shdr_off + 6 * 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[40..48].copy_from_slice(&(shdr_off as u64).to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&6u16.to_le_bytes());
+        elf[62..64].copy_from_slice(&5u16.to_le_bytes());
+
+        let write_ph = |buf: &mut [u8], idx: usize, flags: u32, off: usize, va: u64, sz: usize| {
+            let p = &mut buf[64 + idx * 56..64 + (idx + 1) * 56];
+            p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            p[4..8].copy_from_slice(&flags.to_le_bytes());
+            p[8..16].copy_from_slice(&(off as u64).to_le_bytes());
+            p[16..24].copy_from_slice(&va.to_le_bytes());
+            p[24..32].copy_from_slice(&va.to_le_bytes());
+            p[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            p[40..48].copy_from_slice(&(sz as u64).to_le_bytes());
+            p[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+        };
+        write_ph(&mut elf, 0, 5, text_off, TEXT_VA, code.len());
+        write_ph(&mut elf, 1, 4, rodata_off, RODATA_VA, rodata.len());
+        elf[text_off..text_off + code.len()].copy_from_slice(&code);
+        elf[rodata_off..rodata_off + rodata.len()].copy_from_slice(&rodata);
+        elf[symtab_off..symtab_off + symtab.len()].copy_from_slice(&symtab);
+        elf[strtab_off..strtab_off + strtab.len()].copy_from_slice(strtab);
+        elf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+
+        let write_sh = |buf: &mut [u8],
+                        idx: usize,
+                        name: u32,
+                        ty: u32,
+                        flags: u64,
+                        va: u64,
+                        off: usize,
+                        sz: usize,
+                        link: u32,
+                        info: u32,
+                        ent: u64| {
+            let s = &mut buf[shdr_off + idx * 64..shdr_off + (idx + 1) * 64];
+            s[0..4].copy_from_slice(&name.to_le_bytes());
+            s[4..8].copy_from_slice(&ty.to_le_bytes());
+            s[8..16].copy_from_slice(&flags.to_le_bytes());
+            s[16..24].copy_from_slice(&va.to_le_bytes());
+            s[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+            s[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            s[40..44].copy_from_slice(&link.to_le_bytes());
+            s[44..48].copy_from_slice(&info.to_le_bytes());
+            s[48..56].copy_from_slice(&8u64.to_le_bytes());
+            s[56..64].copy_from_slice(&ent.to_le_bytes());
+        };
+        write_sh(&mut elf, 1, 1, 1, 6, TEXT_VA, text_off, code.len(), 0, 0, 0);
+        write_sh(
+            &mut elf,
+            2,
+            7,
+            1,
+            2,
+            RODATA_VA,
+            rodata_off,
+            rodata.len(),
+            0,
+            0,
+            0,
+        );
+        write_sh(&mut elf, 3, 15, 2, 0, 0, symtab_off, symtab.len(), 4, 1, 24);
+        write_sh(&mut elf, 4, 23, 3, 0, 0, strtab_off, strtab.len(), 0, 0, 0);
+        write_sh(
+            &mut elf,
+            5,
+            31,
+            3,
+            0,
+            0,
+            shstrtab_off,
+            shstrtab.len(),
+            0,
+            0,
+            0,
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "zword-elf-unguarded-hoisted-jt-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, elf)?;
+        let result = (|| -> anyhow::Result<()> {
+            let image = Image::open(&path)?;
+            let graph = analyze_function(
+                &image,
+                TEXT_VA,
+                Limits {
+                    max_instructions: 256,
+                    max_blocks: 64,
+                },
+            )?;
+            let jump = graph
+                .blocks
+                .iter()
+                .filter_map(|block| block.instructions.last())
+                .find(|record| record.address == TEXT_VA + 0x14)
+                .expect("the hoisted-base dispatch jump");
+            let table = jump
+                .jump_table
+                .as_ref()
+                .expect("recovered ELF table with hoisted base");
+            let targets: Vec<u64> = table.entries.iter().map(|row| row.target_address).collect();
+            assert_eq!(targets, [TEXT_VA + 0x16, TEXT_VA + 0x1c, TEXT_VA + 0x22]);
             Ok(())
         })();
         std::fs::remove_file(&path)?;

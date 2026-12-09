@@ -2047,7 +2047,7 @@ fn analyze_function_as(
                 go,
                 decode_profile,
             )
-            && verified_dispatch(&candidate, &dispatch, false, None).is_some()
+            && verified_dispatch(&candidate, &dispatch, false, false, None).is_some()
         {
             graph = candidate;
         }
@@ -2883,7 +2883,7 @@ fn refine(
 ) -> Result<FunctionGraph> {
     let profile = analysis_profile.decoding();
     let analyze = |tables: &[crate::jump_table::Dispatch], noreturn: &BTreeMap<u64, String>| {
-        traverse_for_refinement(
+        traverse_for_refinement_tracked(
             image,
             entry,
             limits,
@@ -2905,6 +2905,7 @@ fn refine(
     ) && image.info.format == "pe"
         && isa == InstructionSet::X86)
         .then_some(image);
+    let mut omitted_non_relaxed = false;
     let mut noreturn = BTreeMap::new();
     let mut tables: Vec<crate::jump_table::Dispatch> = Vec::new();
     let mut proposals = TableProposals::default();
@@ -2914,7 +2915,7 @@ fn refine(
             changed |= noreturn.insert(address, evidence).is_none();
         }
         if changed {
-            graph = analyze(&tables, &noreturn)?;
+            (graph, omitted_non_relaxed) = analyze(&tables, &noreturn)?;
         }
         // The table readers of an image follow its machine: an x64 range
         // of an ARM64X image recovers no tables.
@@ -2936,18 +2937,29 @@ fn refine(
                 break;
             }
             tables.push(dispatch);
-            let proposed = analyze(&tables, &noreturn).ok().and_then(|candidate| {
-                let guards = tables
-                    .iter()
-                    .map(|table| verified_dispatch(&candidate, table, true, reentry_image))
-                    .collect::<Option<Vec<_>>>()?;
-                Some((candidate, guards))
-            });
-            if let Some((candidate, guards)) = proposed {
+            let proposed = analyze(&tables, &noreturn)
+                .ok()
+                .and_then(|(candidate, candidate_omitted)| {
+                    let guards = tables
+                        .iter()
+                        .map(|table| {
+                            verified_dispatch(
+                                &candidate,
+                                table,
+                                true,
+                                candidate_omitted,
+                                reentry_image,
+                            )
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    Some((candidate, candidate_omitted, guards))
+                });
+            if let Some((candidate, candidate_omitted, guards)) = proposed {
                 for (table, guards) in tables.iter_mut().zip(guards) {
                     table.evidence.reentry_guards = guards;
                 }
                 graph = candidate;
+                omitted_non_relaxed = candidate_omitted;
                 changed = true;
             } else {
                 tables.pop();
@@ -2990,7 +3002,7 @@ fn refine(
             },
         );
         if changed {
-            graph = analyze(&tables, &noreturn)?;
+            (graph, omitted_non_relaxed) = analyze(&tables, &noreturn)?;
         }
         settled = !changed || tables.is_empty();
     }
@@ -2998,12 +3010,12 @@ fn refine(
         // Not settled within the bound: keep no table rather than one that
         // was not confirmed on the graph it completes.
         tables.clear();
-        graph = analyze(&tables, &noreturn)?;
+        (graph, omitted_non_relaxed) = analyze(&tables, &noreturn)?;
     }
     let tail = tail_jumps(image, &graph, isa, profile);
     if !tail.is_empty() {
         noreturn.extend(tail);
-        graph = analyze(&tables, &noreturn)?;
+        (graph, omitted_non_relaxed) = analyze(&tables, &noreturn)?;
     }
     // A compiler-split part is followed into the function it belongs to,
     // as any jump is. Where that function's code, entered in its middle,
@@ -3021,7 +3033,7 @@ fn refine(
     };
     if !exits.is_empty() {
         noreturn.extend(exits);
-        graph = analyze(&tables, &noreturn)?;
+        (graph, omitted_non_relaxed) = analyze(&tables, &noreturn)?;
     }
     if reentry_image.is_some()
         && tables
@@ -3033,7 +3045,9 @@ fn refine(
         loop {
             let count = tables.len();
             tables.retain_mut(|table| {
-                let Some(guards) = verified_dispatch(&graph, table, true, reentry_image) else {
+                let Some(guards) =
+                    verified_dispatch(&graph, table, true, omitted_non_relaxed, reentry_image)
+                else {
                     return false;
                 };
                 table.evidence.reentry_guards = guards;
@@ -3042,7 +3056,7 @@ fn refine(
             if count == tables.len() {
                 break;
             }
-            graph = analyze(&tables, &noreturn)?;
+            (graph, omitted_non_relaxed) = analyze(&tables, &noreturn)?;
         }
         for record in graph
             .blocks
@@ -4711,6 +4725,7 @@ fn proves_no_return_inner(
                 AnalysisProfile::Current,
                 None,
             )
+            .map(|(graph, _)| graph)
         };
         let mut graph = analyze(&BTreeMap::new()).ok()?;
         let strengths = noreturn_calls_with_strength(image, &graph, isa, depth);
@@ -4926,22 +4941,31 @@ impl FunctionGraph {
     }
 }
 
+fn is_relaxed_warning(warning: &str) -> bool {
+    warning.starts_with(NORETURN_WARNING_PREFIX)
+        || warning.starts_with("unresolved indirect call at")
+        || warning.starts_with("unresolved indirect branch at")
+        || warning.starts_with("interrupt or exception at")
+}
+
 /// Reject reachable transfers that can bypass the guard, including ones found
 /// only after traversing the inferred successors. `relaxed` accepts a graph
-/// that is partial only because other indirect transfers stay unresolved.
+/// that is partial only because other indirect transfers stay unresolved
+/// (including when > `MAX_WARNINGS` relaxed warnings overflowed the cap,
+/// provided no non-relaxed warning was omitted).
 fn verified_dispatch(
     graph: &FunctionGraph,
     dispatch: &crate::jump_table::Dispatch,
     relaxed: bool,
+    omitted_non_relaxed: bool,
     reentry_image: Option<&Image>,
 ) -> Option<Vec<crate::jump_table::ReentryGuardEvidence>> {
     let acceptable = graph.status == AnalysisStatus::Complete
         || (relaxed
+            && !omitted_non_relaxed
             && graph.warnings.iter().all(|warning| {
-                warning.starts_with(NORETURN_WARNING_PREFIX)
-                    || warning.starts_with("unresolved indirect call at")
-                    || warning.starts_with("unresolved indirect branch at")
-                    || warning.starts_with("interrupt or exception at")
+                is_relaxed_warning(warning)
+                    || warning == "additional warnings omitted after limit"
             }));
     if !acceptable {
         return None;
@@ -5112,6 +5136,34 @@ fn traverse_for_refinement(
     defer_x86_text: bool,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
 ) -> Result<FunctionGraph> {
+    traverse_for_refinement_tracked(
+        source,
+        entry,
+        limits,
+        isa,
+        tables,
+        noreturn,
+        go,
+        profile,
+        defer_x86_text,
+        early_stack_failure,
+    )
+    .map(|(graph, _)| graph)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traverse_for_refinement_tracked(
+    source: &impl CodeSource,
+    entry: u64,
+    limits: Limits,
+    isa: InstructionSet,
+    tables: &[crate::jump_table::Dispatch],
+    noreturn: &BTreeMap<u64, String>,
+    go: Option<&GoImageFunctions>,
+    profile: AnalysisProfile,
+    defer_x86_text: bool,
+    early_stack_failure: Option<&BTreeMap<u64, u64>>,
+) -> Result<(FunctionGraph, bool)> {
     if defer_x86_text {
         analyze_seeded_with_text::<true, true>(
             source,
@@ -5192,6 +5244,7 @@ fn analyze_seeded(
         profile,
         None,
     )
+    .map(|(graph, _)| graph)
 }
 
 /// Fast hash index over decoded instruction slots with an O(1) ascending
@@ -5319,7 +5372,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
     go: Option<&GoImageFunctions>,
     profile: AnalysisProfile,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
-) -> Result<FunctionGraph> {
+) -> Result<(FunctionGraph, bool)> {
     if limits.max_instructions == 0 || limits.max_blocks == 0 {
         bail!("analysis limits must be positive");
     }
@@ -5356,7 +5409,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
     // Instructions starting above this byte cannot intersect an existing record.
     let mut highest_decoded_byte = 0;
     let mut calls = BTreeMap::<u64, u64>::new();
-    let mut warnings = Vec::new();
+    let mut warnings = TrackedWarnings::default();
     let mut partial = false;
     // Iced initializes its x86 formatting tables on first use.
     let mut formatter = None;
@@ -5935,7 +5988,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
     if saw_thumb_it {
         partial |= remove_illegal_it_entries(entry, &mut decoded, &mut calls, &mut warnings);
     }
-    Ok(finalize(
+    Ok(finalize_tracked(
         entry,
         extra_entries,
         decoded.into_sorted(),
@@ -5952,7 +6005,7 @@ fn mark_thumb_it_conflict(
     calls: &mut BTreeMap<u64, u64>,
     address: u64,
     slot: ThumbItSlot,
-    warnings: &mut Vec<String>,
+    warnings: &mut TrackedWarnings,
 ) {
     if let Some(instruction) = decoded.get_mut(&address) {
         instruction.flow = "thumb_it_conflict".to_owned();
@@ -5970,7 +6023,7 @@ fn remove_illegal_it_entries(
     entry: u64,
     decoded: &mut DecodedInstructions,
     calls: &mut BTreeMap<u64, u64>,
-    warnings: &mut Vec<String>,
+    warnings: &mut TrackedWarnings,
 ) -> bool {
     let slots: BTreeMap<_, _> = decoded
         .slots
@@ -6058,10 +6111,36 @@ fn finalize(
     decoded: impl IntoIterator<Item = (u64, InstructionRecord)>,
     leaders: BTreeSet<u64>,
     calls: BTreeMap<u64, u64>,
-    mut warnings: Vec<String>,
-    mut partial: bool,
+    warnings: Vec<String>,
+    partial: bool,
     limits: Limits,
 ) -> FunctionGraph {
+    finalize_tracked(
+        entry,
+        extra_entries,
+        decoded,
+        leaders,
+        calls,
+        TrackedWarnings {
+            list: warnings,
+            omitted_non_relaxed: false,
+        },
+        partial,
+        limits,
+    )
+    .0
+}
+
+fn finalize_tracked(
+    entry: u64,
+    extra_entries: &[u64],
+    decoded: impl IntoIterator<Item = (u64, InstructionRecord)>,
+    leaders: BTreeSet<u64>,
+    calls: BTreeMap<u64, u64>,
+    mut warnings: TrackedWarnings,
+    mut partial: bool,
+    limits: Limits,
+) -> (FunctionGraph, bool) {
     let mut blocks = Vec::new();
     let mut current = Vec::new();
     let mut expected_next = None;
@@ -6149,30 +6228,34 @@ fn finalize(
         // Push directly rather than through `push_warning` so the 128-warning
         // cap cannot silently evict the truncation sentinel that `store.rs`
         // inspects to record `call_targets_truncated: true` (store allows 256).
-        warnings.push(crate::store::CALL_TARGETS_TRUNCATED_WARNING.to_owned());
+        warnings.list.push(crate::store::CALL_TARGETS_TRUNCATED_WARNING.to_owned());
     }
-    warnings.sort();
-    warnings.dedup();
-    FunctionGraph {
-        schema_version: 2,
-        exception_cleanup: None,
-        stage: "reachable_disassembly".to_owned(),
-        format: String::new(),
-        architecture: "x86_64".to_owned(),
-        arm_mode: None,
-        entry,
-        limits,
-        status: if partial {
-            AnalysisStatus::Partial
-        } else {
-            AnalysisStatus::Complete
+    warnings.list.sort();
+    warnings.list.dedup();
+    let omitted_non_relaxed = warnings.omitted_non_relaxed;
+    (
+        FunctionGraph {
+            schema_version: 2,
+            exception_cleanup: None,
+            stage: "reachable_disassembly".to_owned(),
+            format: String::new(),
+            architecture: "x86_64".to_owned(),
+            arm_mode: None,
+            entry,
+            limits,
+            status: if partial {
+                AnalysisStatus::Partial
+            } else {
+                AnalysisStatus::Complete
+            },
+            boundary_confidence: BoundaryConfidence::Unknown,
+            instruction_count,
+            blocks,
+            call_targets,
+            warnings: warnings.list,
         },
-        boundary_confidence: BoundaryConfidence::Unknown,
-        instruction_count,
-        blocks,
-        call_targets,
-        warnings,
-    }
+        omitted_non_relaxed,
+    )
 }
 
 fn covering_instruction(decoded: &DecodedInstructions, address: u64) -> Option<u64> {
@@ -6191,12 +6274,44 @@ fn covering_instruction(decoded: &DecodedInstructions, address: u64) -> Option<u
     None
 }
 
-fn push_warning(warnings: &mut Vec<String>, message: String) {
-    if warnings.len() < MAX_WARNINGS {
-        warnings.push(message);
-    } else if warnings.len() == MAX_WARNINGS {
-        warnings.push("additional warnings omitted after limit".to_owned());
+#[derive(Default)]
+struct TrackedWarnings {
+    list: Vec<String>,
+    omitted_non_relaxed: bool,
+}
+
+trait WarningSink {
+    fn push_msg(&mut self, message: String);
+}
+
+impl WarningSink for Vec<String> {
+    fn push_msg(&mut self, message: String) {
+        if self.len() < MAX_WARNINGS {
+            self.push(message);
+        } else if self.len() == MAX_WARNINGS {
+            self.push("additional warnings omitted after limit".to_owned());
+        }
     }
+}
+
+impl WarningSink for TrackedWarnings {
+    fn push_msg(&mut self, message: String) {
+        if self.list.len() < MAX_WARNINGS {
+            self.list.push(message);
+        } else {
+            if !is_relaxed_warning(&message) {
+                self.omitted_non_relaxed = true;
+            }
+            if self.list.len() == MAX_WARNINGS {
+                self.list
+                    .push("additional warnings omitted after limit".to_owned());
+            }
+        }
+    }
+}
+
+fn push_warning(warnings: &mut impl WarningSink, message: String) {
+    warnings.push_msg(message);
 }
 
 fn push_block(blocks: &mut Vec<Block>, current: &mut Vec<InstructionRecord>) {
@@ -6896,7 +7011,7 @@ mod tests {
                     AnalysisProfile::Current,
                 )
                 .unwrap();
-                let private = analyze_seeded_with_text::<false, false>(
+                let (private, _) = analyze_seeded_with_text::<false, false>(
                     &source,
                     0x1000,
                     &[],
@@ -7366,14 +7481,47 @@ mod tests {
                 &run(vec![0x90, 0xff, 0xe0, 0xc3, 0xc3]),
                 &dispatch,
                 false,
+                false,
                 None,
             )
             .is_some()
         );
         let bypass = run(vec![0x90, 0xff, 0xe0, 0xc3, 0xeb, 0xfb]);
         assert_eq!(bypass.status, AnalysisStatus::Complete);
-        assert!(verified_dispatch(&bypass, &dispatch, false, None).is_none());
-        assert!(verified_dispatch(&bypass, &dispatch, true, None).is_none());
+        assert!(verified_dispatch(&bypass, &dispatch, false, false, None).is_none());
+        assert!(verified_dispatch(&bypass, &dispatch, true, false, None).is_none());
+
+        // A large function overflowing MAX_WARNINGS with only relaxed
+        // warnings ("unresolved indirect call at ...") still verifies its
+        // jump table, whereas omitting any non-relaxed warning rejects it.
+        let mut overflow_graph = run(vec![0x90, 0xff, 0xe0, 0xc3, 0xc3]);
+        overflow_graph.status = AnalysisStatus::Partial;
+        let mut tracked = TrackedWarnings::default();
+        for i in 0..(MAX_WARNINGS + 8) {
+            push_warning(
+                &mut tracked,
+                format!("unresolved indirect call at 0x{:x}", 0x3000 + i),
+            );
+        }
+        assert!(!tracked.omitted_non_relaxed);
+        overflow_graph.warnings = tracked.list;
+        assert!(
+            verified_dispatch(&overflow_graph, &dispatch, true, false, None).is_some(),
+            "relaxed warning overflow must not reject verified jump tables"
+        );
+        assert!(
+            verified_dispatch(&overflow_graph, &dispatch, true, true, None).is_none(),
+            "omitting a non-relaxed warning past MAX_WARNINGS must still reject jump tables"
+        );
+        let mut tracked_bad = TrackedWarnings::default();
+        for i in 0..MAX_WARNINGS {
+            push_warning(
+                &mut tracked_bad,
+                format!("unresolved indirect call at 0x{:x}", 0x3000 + i),
+            );
+        }
+        push_warning(&mut tracked_bad, "decoder stopped at 0x4000".to_owned());
+        assert!(tracked_bad.omitted_non_relaxed);
     }
 
     fn analyze_aarch64(words: &[u32]) -> FunctionGraph {

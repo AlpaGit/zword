@@ -2989,3 +2989,71 @@ fn go_indirect_tail_jump_uses_go_internal_convention() {
         );
     }
 }
+
+#[test]
+fn multi_arm_leaf_switch_promotes_all_indirect_tail_jumps() {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+
+    // A leaf function that never touches `rsp` branches between two arms,
+    // both ending in indirect tail jumps through fixed GOT slots (one
+    // passing a constant in `rsi`, the other a different constant).
+    // Synthesizing `rsp` for the first converted arm must not leave the
+    // second arm missing `rsp` in its live `values` and stuck as
+    // `__jump_indirect`.
+    let mut ir = function(vec![
+        block(
+            0x1000,
+            &[0x1010, 0x1002],
+            vec![compare(read("rdi"), constant(0)), branch(0x1010, Some("e"))],
+        ),
+        block(
+            0x1002,
+            &[],
+            vec![
+                write("rsi", constant(2)),
+                Effect::Branch {
+                    target: ControlTarget::Indirect {
+                        value: load(absolute(0x3008)),
+                    },
+                    condition: None,
+                },
+            ],
+        ),
+        block(
+            0x1010,
+            &[],
+            vec![
+                write("rsi", constant(1)),
+                Effect::Branch {
+                    target: ControlTarget::Indirect {
+                        value: load(absolute(0x3000)),
+                    },
+                    condition: None,
+                },
+            ],
+        ),
+    ]);
+    ir.entry = 0x1000;
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..crate::decompile::ssa_build::BuildOptions::default()
+    };
+    let output = crate::decompile::pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &crate::decompile::calls::NoCallees,
+    );
+    let rendered = text(&output);
+    let emitted = output.emitted.as_ref().expect("emitted output");
+    let tail_count = emitted.calls.calls.iter().filter(|call| call.tail).count();
+    assert_eq!(
+        tail_count, 2,
+        "every arm of a leaf switch must promote to a tail call (no __jump_indirect):\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("__jump_indirect"),
+        "leaf switch must not leave __jump_indirect:\n{rendered}"
+    );
+}
