@@ -3712,7 +3712,13 @@ pub(crate) fn stage_function_in_batch(
         }
     }
     if compact {
+        // Route small/medium exception-cleanup graphs (<= 256 blocks) through
+        // `derived::stage`, which already encodes `exception_cleanup` in
+        // `graph_codec` v3 without a per-block SHA-256 index. Keep `indexed_graph`
+        // (binary v5 metadata) for large > 256-block graphs needing paged block access.
+        const INDEXED_GRAPH_MIN_BLOCKS: usize = 257;
         if graph.exception_cleanup.is_some()
+            && graph.block_count() >= INDEXED_GRAPH_MIN_BLOCKS
             && derived::within_limits(graph)
             && let Some(staged) = indexed_graph::stage(graph, &encoded)?
         {
@@ -4827,7 +4833,7 @@ mod derived {
                     .context("batch container is outside an object directory")?;
                 validate_binary_id(binary_id)?;
                 let (header, mut payload) = located.open(64, false)?;
-                if header.first() == Some(&indexed_graph::VERSION) {
+                if header.first().copied().is_some_and(indexed_graph::is_version) {
                     payload.enable_indexed_reads(use_cache);
                     let (manifest, source) =
                         indexed_graph::open(located, &artifact_id, &header, payload, use_cache)?;
@@ -6287,7 +6293,10 @@ mod tests {
         assert_eq!(located.len(), 1);
         assert!(located[0].is_derived());
         let (header, _) = located[0].open(64, false)?;
-        assert_eq!(header[0], indexed_graph::VERSION);
+        // Small FH4 exception-cleanup graphs (<= 256 blocks) now route through
+        // derived::stage (graph_codec v3) instead of indexed_graph.
+        assert!(!indexed_graph::is_version(header[0]));
+        assert!(crate::graph_codec::parse_header(&header, located[0].payload_bytes()).is_ok());
 
         let snapshot = open_snapshot(&batch.0, &binary_id)?;
         let mut permissions = fs::metadata(&snapshot)?.permissions();
@@ -7381,6 +7390,78 @@ mod tests {
             blocks: Vec::new(),
         }));
         assert!(save_function(&root, &binary_id, &oversized_cleanup).is_err());
+
+        // Large (> 256-block) exception-cleanup graph routes through indexed_graph v5
+        // and round-trips identically to the standalone pack.
+        let mut large_eh = small_graph(0x9000, 0x9001);
+        large_eh.limits = Limits {
+            max_instructions: 4096,
+            max_blocks: 512,
+        };
+        large_eh.blocks.clear();
+        for i in 0..260u64 {
+            let addr = 0x9000 + i * 2;
+            large_eh.blocks.push(Block {
+                start: addr,
+                instructions: vec![crate::analysis::InstructionRecord {
+                    address: addr,
+                    size: 1,
+                    bytes: "c3".to_owned(),
+                    text: "ret".to_owned(),
+                    flow: "return".to_owned(),
+                    successors: Vec::new(),
+                    jump_table: None,
+                    thumb_it: None,
+                    go_call: None,
+                    pe_import: None,
+                    xbe_kernel_import: None,
+                }],
+                successors: Vec::new(),
+            });
+        }
+        large_eh.instruction_count = 260;
+        large_eh.exception_cleanup = Some(Box::new(crate::analysis::ExceptionCleanup {
+            evidence: crate::analysis::ExceptionCleanupEvidence {
+                ordinary_block_count: 260,
+                code_end: 0x9000 + 260 * 2,
+                descriptor_file_offset: 0x80,
+                descriptor_bytes: "0123456789abcdef".to_owned(),
+                lsda_address: Some(0x1_0000),
+                lsda_file_offset: Some(0x100),
+                macho_lsda_type_table: None,
+                pe_scope_table: None,
+                go_recovery: None,
+                call_sites: Vec::new(),
+                status: AnalysisStatus::Complete,
+                call_targets: Vec::new(),
+            },
+            blocks: Vec::new(),
+        }));
+        let ref_saved = save_function(&root, &binary_id, &large_eh)?;
+        let ref_pack = export_function_pack(&root, &binary_id, 0x9000, &ref_saved.artifact_id, 1 << 24)?;
+        let batch_root = scratch.join("batch-v5");
+        fs::create_dir_all(&batch_root)?;
+        let mut snap_copy = vec![0u8; 64];
+        snap_copy[..4].copy_from_slice(b"\x7fELF");
+        let (staged_id, staged) =
+            stage_function_batch(&batch_root, &binary_id, &large_eh, AnalysisProfile::Current)?;
+        assert_eq!(staged_id, ref_saved.artifact_id);
+        let mut writer = batch_pack::BatchWriter::new(&batch_root, &binary_id)?;
+        writer.append(staged.context("large EH graph staged")?)?;
+        writer.commit()?;
+        let pack_dir = batch_pack::directory(&batch_root, &binary_id)?;
+        let located = batch_pack::find(&pack_dir, 0x9000, batch_pack::Kind::Graph, Some(&staged_id))?;
+        assert_eq!(located.len(), 1);
+        let (hdr, _) = located[0].open(64, false)?;
+        assert_eq!(hdr[0], indexed_graph::VERSION);
+        assert_eq!(
+            export_function_pack(&batch_root, &binary_id, 0x9000, &staged_id, 1 << 24)?,
+            ref_pack
+        );
+        let (reloaded, reloaded_id) =
+            load_function_graph(&batch_root, &binary_id, 0x9000, Some(&staged_id), 4096, 512)?;
+        assert_eq!(reloaded_id, staged_id);
+        assert_eq!(reloaded.block_count(), 260);
 
         let _ = fs::remove_dir_all(&scratch);
         Ok(())
