@@ -631,7 +631,7 @@ impl ConfinedOutput {
             // Always create-if-absent, even when overwrite was requested.
             // renameat could replace an original inserted after existing().
             // There is no atomic rename conditioned on the target's inode.
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(any(zword_linux, zword_android))]
             let linked = {
                 let empty = CString::new("")?;
                 let mut result = unsafe {
@@ -665,7 +665,7 @@ impl ConfinedOutput {
             // which have no descriptor link): a staged name swapped before
             // this call is reported as a failure by the identity check
             // below, never as the verified bytes.
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            #[cfg(not(any(zword_linux, zword_android)))]
             let linked = unsafe {
                 libc::linkat(
                     self.parent.as_raw_fd(),
@@ -2232,12 +2232,12 @@ mod confined_tests {
             std::fs::write(&staged, b"attacker bytes")?;
             Ok(())
         });
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(zword_linux, zword_android))]
         {
             assert_eq!(result?, Some(digest(b"verified patch")));
             assert_eq!(std::fs::read(&out)?, b"verified patch");
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(zword_linux, zword_android)))]
         {
             assert!(result.is_err(), "swapped stage must not report written");
             assert_eq!(std::fs::read(&out)?, b"attacker bytes");

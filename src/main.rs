@@ -3,10 +3,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 use clap::builder::{PathBufValueParser, TypedValueParser};
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 use zword::capsule::bootstrap;
 use zword::{
     analysis, apfs, artifact, cil_pseudocode_store, cil_store, cil_sweep, decomp_store, decompile,
@@ -1767,8 +1767,16 @@ enum Command {
         target: OneCallTarget,
         #[command(flatten)]
         detail: DetailArgument,
-        #[command(flatten)]
-        function: FunctionArgument,
+        /// A name, or an address written with 0x. An address may be anywhere
+        /// inside the function. Omit with --entry or --export.
+        function: Option<String>,
+        /// Decompile the image's entry point instead of a named function.
+        #[arg(long, conflicts_with_all = ["function", "export"])]
+        entry: bool,
+        /// Decompile the PE export with this exact, case-sensitive name from a
+        /// linked PE image instead of a named function.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["function", "entry"])]
+        export: Option<String>,
         /// First pseudocode line to return.
         #[arg(long, default_value_t = 0)]
         offset: usize,
@@ -2324,7 +2332,7 @@ fn parse_full_command(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn parse_native_store_command(args: &[OsString], root: &Path) -> (Command, Option<PathBuf>) {
     let root = root.to_owned();
     parse_full_command(args, move || native_store_command(Cli::command(), &root))
@@ -2353,7 +2361,7 @@ fn selected_store(matches: &ArgMatches) -> Option<&PathBuf> {
         .or_else(|| matches.try_get_one::<PathBuf>("store").ok().flatten())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn native_store_command(cli: clap::Command, root: &Path) -> clap::Command {
     cli.mut_args(|arg| {
         if arg.get_id().as_str() == "store" {
@@ -2495,7 +2503,7 @@ fn run_with_store(
     // Windows: the folder at the store path must be the one recorded for
     // it when other accounts can change its parents.
     zword::store::trust::admit_store_location(requested)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     if let Some(bootstrap) = bootstrap::probe(requested)? {
         return run_bootstrap_store(command, bootstrap, _args);
     }
@@ -2514,7 +2522,7 @@ fn run_with_store(
     run(command)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn run_bootstrap_store(
     command: Command,
     bootstrap: bootstrap::Bootstrap,
@@ -2541,14 +2549,14 @@ fn run_bootstrap_store(
 /// The environment variable that lets a command write into a received
 /// bootstrap wrapper (Bootstrap::hydrate_received). The user's explicit
 /// choice: what the wrapper holds never makes it writable.
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 const HYDRATE_RECEIVED_ENV: &str = "ZWORD_HYDRATE_RECEIVED";
 
 /// A writable native store for a command that changes the store: a wrapper
 /// this installation made is hydrated; a received one only when the user
 /// set [HYDRATE_RECEIVED_ENV] to 1, otherwise the command is refused (its
 /// readers still work read-only).
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn hydrate_for_writing(bootstrap: bootstrap::Bootstrap) -> Result<bootstrap::NativeLease> {
     if bootstrap.session_mode()? == bootstrap::SessionMode::Mutable {
         return bootstrap.hydrate();
@@ -2560,7 +2568,7 @@ fn hydrate_for_writing(bootstrap: bootstrap::Bootstrap) -> Result<bootstrap::Nat
     bootstrap.hydrate_received()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn export_bootstrap_store(
     mut args: SweepExportArgs,
     mut bootstrap: bootstrap::Bootstrap,
@@ -3922,7 +3930,7 @@ fn run(command: Command) -> Result<()> {
                 max_instructions,
                 max_scan_bytes,
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(zword_linux)]
             if !std::env::var_os("ZWORD_BENCH_AUTO_CAPSULE_STORE").is_some_and(|value| value == "1")
                 && let Some(receipt) =
                     try_automatic_bootstrap(&binary_id, &store, &output, limits, &options)?
@@ -4369,17 +4377,27 @@ fn run(command: Command) -> Result<()> {
             offset,
             max_bytes,
             evidence,
+            entry,
+            export,
             assume_entry,
             timeout_ms,
             text,
         } => {
-            let subject = onecall::parse_subject(&function.function)?;
+            let special = entry || export.is_some();
+            anyhow::ensure!(
+                special != function.is_some(),
+                "--entry or --export takes no function argument, and a function is required otherwise"
+            );
+            let subject = function
+                .as_deref()
+                .map(onecall::parse_subject)
+                .transpose()?;
             let options = onecall::DecompileOptions {
                 offset,
                 max_bytes,
                 with_evidence: evidence,
                 compact_evidence: false,
-                assume_entry,
+                assume_entry: assume_entry || special,
                 // A brief answer shows no function row or index summary,
                 // so a declared start needs no function index.
                 tables_first: detail.detail()? == onecall::Detail::Brief,
@@ -4388,7 +4406,16 @@ fn run(command: Command) -> Result<()> {
             target.annotated_bytes = Some(max_bytes);
             let annotated = !target.no_annotations;
             let task = |session: &onecall::Session<'_>| {
-                zword::annotations::present::by_name(session, &subject, annotated, |subject| {
+                if entry {
+                    return onecall::decompile_image_entry(session, options);
+                }
+                if let Some(export) = export.as_deref() {
+                    return onecall::decompile_pe_export(session, export, options);
+                }
+                let Some(subject) = subject.as_ref() else {
+                    anyhow::bail!("a function argument is required");
+                };
+                zword::annotations::present::by_name(session, subject, annotated, |subject| {
                     onecall::decompile(session, subject, options)
                 })
             };
@@ -4894,7 +4921,7 @@ fn validate_sweep_export_output(output: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn try_automatic_bootstrap(
     source: &str,
     root: &Path,
@@ -4952,7 +4979,7 @@ fn benchmark_cold_capsule(
     let workers = options.workers.unwrap_or_else(sweep::default_sweep_workers);
     let two_worker = workers == 2
         && std::env::var_os("ZWORD_BENCH_TWO_WORKER_CAPSULE").is_some_and(|value| value == "1");
-    if !cfg!(target_os = "linux")
+    if !cfg!(zword_linux)
         || std::env::var_os("ZWORD_BENCH_AUTO_CAPSULE_STORE").as_deref()
             != Some(std::ffi::OsStr::new("1"))
         || onecall::is_binary_id(source)
@@ -5255,7 +5282,7 @@ fn analyze_saved(
     )?))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, zword_linux))]
 mod bootstrap_dispatch_tests {
     use super::*;
 

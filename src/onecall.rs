@@ -2199,6 +2199,9 @@ fn ordinal_json(
 fn pe_thunk_jump(image: &Image, address: u64) -> Option<(u64, crate::image::MappedBytes)> {
     use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
 
+    if image.info.architecture == "i386" {
+        return pe32_thunk_jump(image, address);
+    }
     if image.info.architecture != "x86_64" {
         return None;
     }
@@ -2232,6 +2235,38 @@ fn pe_thunk_jump(image: &Image, address: u64) -> Option<(u64, crate::image::Mapp
         && code.file_offset.checked_add(start as u64) == Some(byte_evidence.file_offset))
     .then_some((slot, byte_evidence))
 }
+
+/// The i386 form of [`pe_thunk_jump`]: an optional ENDBR32, then `jmp
+/// dword ptr [slot]` with an absolute address and no segment override.
+fn pe32_thunk_jump(image: &Image, address: u64) -> Option<(u64, crate::image::MappedBytes)> {
+    use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
+
+    let code = image.read_code_evidence(address, 10).ok()?;
+    let mut decoder = Decoder::with_ip(32, &code.bytes, address, DecoderOptions::NONE);
+    let mut jump = decoder.decode();
+    if jump.code() == Code::Endbr32 {
+        jump = decoder.decode();
+    }
+    if jump.code() != Code::Jmp_rm32
+        || jump.op0_kind() != OpKind::Memory
+        || jump.memory_base() != Register::None
+        || jump.memory_index() != Register::None
+        || jump.memory_displ_size() != 4
+        || jump.segment_prefix() != Register::None
+        || jump.has_lock_prefix()
+        || jump.has_rep_prefix()
+    {
+        return None;
+    }
+    let start = jump.ip().checked_sub(address)? as usize;
+    let bytes = code.bytes.get(start..decoder.position())?;
+    let byte_evidence = image.read_mapped_bytes(jump.ip(), jump.len()).ok()?;
+    (byte_evidence.bytes == bytes
+        && code.file_offset.checked_add(start as u64) == Some(byte_evidence.file_offset))
+    .then_some((u64::from(jump.memory_displacement32()), byte_evidence))
+}
+
+
 
 fn row_address(row: &Value, key: &str) -> Option<u64> {
     let digits = row.get(key)?.as_str()?.strip_prefix("0x")?;
@@ -2269,8 +2304,18 @@ fn mark_pe_delay_load(session: &Session<'_>, index: &FunctionIndex, row: &mut Va
         }
         return;
     };
-    let Ok(Some(imports)) = image.pe_import_index() else {
-        if import || thunk || jump.is_some() && image.pe_import_index().is_err() {
+    // A PE32 i386 image's 4-byte import table is read by its own reader
+    // (`pe_import_index` is PE32+ only); an unreadable one is unverified.
+    let pe32 = (image.info.architecture == "i386").then(|| {
+        crate::x86_32_abi::pe32_imports(image, crate::callee_effects::image_key(image))
+            .ok_or("PE32 import table was not read")
+    });
+    let imports = match &pe32 {
+        Some(read) => read.as_deref().map(Some).map_err(|error| *error),
+        None => image.pe_import_index(),
+    };
+    let Ok(Some(imports)) = imports else {
+        if import || thunk || jump.is_some() && imports.is_err() {
             row["delay_load_status"] = json!("unverified");
         }
         return;
@@ -7743,7 +7788,7 @@ mod tests {
         assert!(resolve_cli_target(&store, "", 1 << 20).is_err());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     #[test]
     fn an_open_import_keeps_its_admitted_bytes_after_a_path_swap() {
         use std::os::unix::fs::symlink;

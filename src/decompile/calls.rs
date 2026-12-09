@@ -297,6 +297,15 @@ pub trait CalleeSource {
         false
     }
 
+    /// The import a PE32 i386 thunk at `address` reaches: the thunk is one
+    /// `jmp dword ptr [slot]` (`FF 25` with the slot's absolute address)
+    /// through a slot of the image's 4-byte import address table, ordinary
+    /// or delay-load. Only the PE32 import thunk row asks
+    /// (`super::pe32_thunks::Pe32ImportThunks`).
+    fn pe32_import_thunk(&self, _address: u64) -> Option<Pe32ImportThunk> {
+        None
+    }
+
     /// The routine of the Microsoft x64 C runtime that the code at
     /// `address` of a PE x86-64 image is, when its code shows exactly that
     /// (`callees::Builder::msvc_x64_helpers`): the stack probe by its whole
@@ -492,6 +501,20 @@ pub trait CalleeSource {
     fn resource_note(&self, _query: u64) -> Option<String> {
         None
     }
+}
+
+/// The import a PE32 i386 jump thunk reaches
+/// (`CalleeSource::pe32_import_thunk`). Cloned out of the callee table and
+/// the callee log for each answer, which owns it: a call asks once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pe32ImportThunk {
+    /// The import address table slot the thunk jumps through (observed).
+    pub slot: u64,
+    /// The library the slot's descriptor names (observed).
+    pub library: String,
+    /// The import's name; absent for an import by ordinal.
+    pub name: Option<String>,
+    pub ordinal: Option<u16>,
 }
 
 /// What a name table says starts at an address.

@@ -512,10 +512,10 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
         )))
     );
     // Every published profile keeps its id and passes.
-    assert_eq!(profile::before_objc_messages().id, 0x1fb055);
+    assert_eq!(profile::before_objc_messages().id, 0x1fb056);
     assert_eq!(
         profile::with_objc_messages(profile::before_objc_messages()).id,
-        0x3fb055
+        0x3fb056
     );
     for id in [
         0x3046, 0xb046, 0x1b046, 0x1fb048, 0x1fb049, 0x1fb04b, 0x1fb050, 0x1fb052, 0x1fb053,

@@ -89,13 +89,13 @@ mod unix {
     // O_RDONLY, which also needs read permission on every directory of the
     // walk: an ancestor that is search-only there fails the import with
     // EACCES rather than being skipped.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(zword_linux, zword_android))]
     const DIRECTORY_TRAVERSE: libc::c_int = libc::O_PATH;
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
     const DIRECTORY_TRAVERSE: libc::c_int = libc::O_SEARCH;
     #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
+        zword_linux,
+        zword_android,
         target_os = "macos",
         target_os = "freebsd",
         target_os = "netbsd"
@@ -186,7 +186,7 @@ mod unix {
         Err(error)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(zword_linux, zword_android))]
     fn open_leaf(parent: &File, name: &CStr) -> Result<File> {
         // O_PATH pins the object without opening a device or FIFO for I/O.
         let held = open_at(
@@ -253,7 +253,7 @@ mod unix {
     /// opened no-follow and nonblocking (a FIFO or device swapped in cannot
     /// block the walk), and admitted only if the opened object is the
     /// regular file that was classified.
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[cfg(not(any(zword_linux, zword_android, target_os = "macos")))]
     fn open_leaf(parent: &File, name: &CStr) -> Result<File> {
         let mut before = std::mem::MaybeUninit::<libc::stat>::uninit();
         let result = unsafe {
@@ -932,8 +932,8 @@ mod tests {
     #[cfg(unix)]
     #[cfg_attr(
         not(any(
-            target_os = "linux",
-            target_os = "android",
+            zword_linux,
+            zword_android,
             target_os = "macos",
             target_os = "freebsd",
             target_os = "netbsd"

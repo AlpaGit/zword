@@ -263,10 +263,41 @@ fn source_digest_before_callee_types(profile: super::profile::ProfileId) -> &'st
 /// data names, library types and resource notes of the profiles that read
 /// them.
 fn source_digest_before_structure(profile: super::profile::ProfileId) -> &'static str {
+    let thunks = super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::names_pe32_import_thunks);
+    let digest = source_digest_with_resources(profile);
+    // Row 86 also asks which import a PE32 i386 thunk reaches.
+    if thunks {
+        pe32_thunk_digest(digest)
+    } else {
+        digest
+    }
+}
+
+/// The digest of the PE32 i386 import thunk row (86), over `digest`.
+fn pe32_thunk_digest(digest: &'static str) -> &'static str {
+    static DIGESTS: Mutex<Vec<(&'static str, &'static str)>> = Mutex::new(Vec::new());
+    let mut digests = DIGESTS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, derived)) = digests.iter().find(|(base, _)| *base == digest) {
+        return derived;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(digest.as_bytes());
+    hasher.update(b"\0pe32-import-thunks/v1");
+    // At most one per base digest, of which there are a handful.
+    let derived: &'static str = Box::leak(format!("sha256:{:x}", hasher.finalize()).into());
+    digests.push((digest, derived));
+    derived
+}
+
+/// The digest with resource notes for the profiles that ask for them: row
+/// 82 and the dispatchers over it, row 86 included, whose selection for a
+/// PE32+ x86-64 graph can be row 82.
+fn source_digest_with_resources(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_resources(profile);
-    if !super::profile::profile(profile)
-        .is_some_and(super::profile::SemanticProfile::annotates_pe_resource_calls)
-    {
+    if !super::profile::profile(profile).is_some_and(|profile| {
+        profile.annotates_pe_resource_calls() || profile.names_pe32_import_thunks()
+    }) {
         return digest;
     }
     // Row 82 also asks for the image's resources (`resource_calls`).
@@ -491,6 +522,9 @@ pub struct CalleeNames {
     /// (`Builder::msvc_x64_helpers`). Only the use-types layer reads them
     /// (`CalleeSource::msvc_x64_helper`); the names every other profile
     /// prints stay as they were.
+    /// PE32 i386 import thunks (`Builder::pe32_thunks`). Only semantic row
+    /// 86 reads them; earlier rows keep the names they printed.
+    pe32_thunks: HashMap<u64, calls::Pe32ImportThunk>,
     msvc_x64_helpers: HashMap<u64, calls::MsvcX64Helper>,
     /// Import slots of data objects (ELF `STT_OBJECT` imports): the slot
     /// holds the variable's address, so a call through the pointer the
@@ -1236,6 +1270,7 @@ impl CalleeNames {
             delay_thunks: Vec::new(),
             guard_dispatch_starts: BTreeSet::new(),
             guard_dispatch_slots: BTreeSet::new(),
+            pe32_thunks: Vec::new(),
             msvc_x64_helpers: Vec::new(),
         };
         builder.go(image);
@@ -1253,6 +1288,7 @@ impl CalleeNames {
                     },
                 );
                 builder.pe_thunks(image);
+                builder.pe32_thunks(image);
                 builder.msvc_x64_helpers(image);
                 builder.pe_delay_thunks(image);
                 builder.library_routines(image);
@@ -1593,6 +1629,10 @@ impl CalleeSource for CalleeNames {
 
     fn guard_dispatch_slot(&self, slot: u64) -> bool {
         self.guard_dispatch_slots.contains(&slot)
+    }
+
+    fn pe32_import_thunk(&self, address: u64) -> Option<calls::Pe32ImportThunk> {
+        self.pe32_thunks.get(&address).cloned()
     }
 
     fn msvc_x64_helper(&self, address: u64) -> Option<calls::MsvcX64Helper> {
@@ -2625,6 +2665,8 @@ struct Builder {
     guard_dispatch_starts: BTreeSet<u64>,
     guard_dispatch_slots: BTreeSet<u64>,
     /// Recognised Microsoft x64 run-time routines, by address.
+    /// PE32 i386 import thunks, by thunk address.
+    pe32_thunks: Vec<(u64, calls::Pe32ImportThunk)>,
     msvc_x64_helpers: Vec<(u64, calls::MsvcX64Helper)>,
 }
 
@@ -3062,6 +3104,67 @@ impl Builder {
     /// (ntdll.dll exports its own `__chkstk`): what it is follows from its
     /// body, whatever it is called. They are kept apart from the names
     /// every profile reads: only the use-types layer asks for them.
+    /// The PE32 i386 import thunks of an image: every `jmp dword ptr
+    /// [slot]` (`FF 25` and the slot's absolute address) in executable
+    /// segments whose slot is a row of the image's 4-byte import address
+    /// table, ordinary or delay-load (`CalleeSource::pe32_import_thunk`).
+    fn pe32_thunks(&mut self, image: &Image) {
+        if image.info.architecture != "i386" {
+            return;
+        }
+        let Ok(Some(imports)) = image.read_pe32_import_index() else {
+            return;
+        };
+        let mut scanned = 0_usize;
+        // Overlapping scan windows see a thunk twice: sorted and deduped
+        // below, which a hash table would only do with more memory.
+        let mut thunks: Vec<(u64, u64)> = Vec::new();
+        for segment in image.info.segments.iter().filter(|segment| segment.executable) {
+            let length = segment.file_size.min(segment.memory_size);
+            let complete =
+                scan_windows(image, segment.address, length, &mut scanned, |address, bytes| {
+                    for at in 0..bytes.len().saturating_sub(5) {
+                        if bytes[at] != 0xff || bytes[at + 1] != 0x25 {
+                            continue;
+                        }
+                        let slot = u64::from(u32::from_le_bytes([
+                            bytes[at + 2],
+                            bytes[at + 3],
+                            bytes[at + 4],
+                            bytes[at + 5],
+                        ]));
+                        if imports.contains_key(&slot) {
+                            thunks.push((address + at as u64, slot));
+                        }
+                    }
+                });
+            if !complete {
+                break;
+            }
+        }
+        thunks.sort_unstable();
+        thunks.dedup_by_key(|&mut (thunk, _)| thunk);
+        self.pe32_thunks.reserve(thunks.len());
+        for (thunk, slot) in thunks {
+            let Some(target) = imports.get(&slot) else {
+                continue;
+            };
+            self.pe32_thunks.push((
+                thunk,
+                calls::Pe32ImportThunk {
+                    slot,
+                    library: target.library.text.clone(),
+                    name: target
+                        .name
+                        .as_ref()
+                        .map(|name| name.text.clone())
+                        .filter(|name| !name.is_empty()),
+                    ordinal: target.ordinal,
+                },
+            ));
+        }
+    }
+
     fn msvc_x64_helpers(&mut self, image: &Image) {
         if image.info.architecture != "x86_64" {
             return;
@@ -3943,6 +4046,7 @@ impl Builder {
             delay_thunks: self.delay_thunks.into_iter().collect(),
             guard_dispatch_starts: self.guard_dispatch_starts,
             guard_dispatch_slots: self.guard_dispatch_slots,
+            pe32_thunks: self.pe32_thunks.into_iter().collect(),
             msvc_x64_helpers: self.msvc_x64_helpers.into_iter().collect(),
             data_slots: self
                 .data_slots

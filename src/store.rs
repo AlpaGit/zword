@@ -185,7 +185,16 @@ fn analyzer_version(
     architecture: &str,
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
-    if matches!(profile, AnalysisProfile::I386Abi) {
+    // `Current` analyzes a PE i386 function as `I386Abi` does (one-function
+    // commands; `PrePeUnwindInCode` is `Current` outside PE x64);
+    // `PreXbeKernelImports` keeps the v70 graphs and their name.
+    if matches!(profile, AnalysisProfile::I386Abi)
+        || (matches!(
+            profile,
+            AnalysisProfile::Current | AnalysisProfile::PrePeUnwindInCode
+        ) && format == "pe"
+            && architecture == "i386")
+    {
         return PE_I386_ABI_ANALYZER;
     }
     let pe_x64 = format == "pe" && architecture == "x86_64";
@@ -800,9 +809,9 @@ pub fn transient_input_under_root(
 /// stop at a fixed count and share the file offset of the descriptor.
 pub struct PinnedInput {
     path: PathBuf,
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[cfg(any(zword_linux, zword_android, target_os = "macos"))]
     _file: File,
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[cfg(not(any(zword_linux, zword_android, target_os = "macos")))]
     _captured: TransientInput,
 }
 
@@ -824,18 +833,18 @@ pub fn pin_input_under_root(
 
 pub fn pin_input_from_file(file: File, store_root: &Path, max_bytes: u64) -> Result<PinnedInput> {
     validate_bounded_input(&file, max_bytes)?;
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[cfg(any(zword_linux, zword_android, target_os = "macos"))]
     {
         use std::os::fd::AsRawFd;
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(zword_linux, zword_android))]
         let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
         #[cfg(target_os = "macos")]
         let path = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
         let _ = store_root;
         Ok(PinnedInput { path, _file: file })
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[cfg(not(any(zword_linux, zword_android, target_os = "macos")))]
     {
         let captured = transient_input_from_file(file, store_root, max_bytes)?;
         Ok(PinnedInput {
@@ -5148,7 +5157,10 @@ mod derived {
                 | ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
-                | PE_DISPATCH_REENTRY_ANALYZER => &[
+                | PE_DISPATCH_REENTRY_ANALYZER
+                // `Current` names a PE i386 graph with the i386 ABI analyzer;
+                // a v70 graph of it keeps the function-bounds name.
+                | PE_I386_ABI_ANALYZER => &[
                     AnalysisProfile::PreAarch64CalleeEffectsV2,
                     AnalysisProfile::PreAarch64CalleeEffects,
                     AnalysisProfile::PrePeUnwindInCode,
@@ -5466,7 +5478,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn import_root_walk_uses_this_architectures_openat_flags() -> Result<()> {
         use crate::strings::fixtures::Scratch;

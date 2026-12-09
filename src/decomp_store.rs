@@ -4507,7 +4507,7 @@ mod callee_log {
 
     use crate::decompile::callee_reads::CalleeArity;
     use crate::decompile::calls::{
-        Callee, CalleeSource, MsvcX64Helper, ObjcArcRegister, Prototype, Start,
+        Callee, CalleeSource, MsvcX64Helper, ObjcArcRegister, Pe32ImportThunk, Prototype, Start,
     };
     use crate::decompile::library_types::BodySignature;
     use crate::decompile::literals::{LiteralSource, StringWindow};
@@ -5012,6 +5012,11 @@ mod callee_log {
         /// `slot_local_targets`, which is then written even when empty, only
         /// when there is one.
         msvc_x64_helpers: BTreeMap<u64, MsvcX64Helper>,
+        /// `CalleeSource::pe32_import_thunk` answers (semantic row 86), by
+        /// thunk address: the slot, the library, the name and the ordinal.
+        /// Encoded after `msvc_x64_helpers`, which is then written even when
+        /// empty, only when there is one.
+        pe32_thunks: BTreeMap<u64, Pe32ImportThunk>,
     }
 
     impl Extension {
@@ -5029,6 +5034,7 @@ mod callee_log {
                 && self.callee_arities.is_empty()
                 && self.slot_local_targets.is_empty()
                 && self.msvc_x64_helpers.is_empty()
+                && self.pe32_thunks.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -5051,7 +5057,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let has_helpers = !self.msvc_x64_helpers.is_empty();
+            let has_thunks = !self.pe32_thunks.is_empty();
+            let has_helpers = !self.msvc_x64_helpers.is_empty() || has_thunks;
             let has_slot_local = !self.slot_local_targets.is_empty() || has_helpers;
             let has_arities = !self.callee_arities.is_empty() || has_slot_local;
             let later = !self.unread_results.is_empty() || has_arities;
@@ -5143,6 +5150,26 @@ mod callee_log {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
                     out.push(helper.code());
                     previous = address;
+                }
+            }
+            if has_thunks {
+                push_varint(out, self.pe32_thunks.len() as u64);
+                let mut previous = entry;
+                for (&thunk, answer) in &self.pe32_thunks {
+                    push_varint(out, zigzag(thunk.wrapping_sub(previous) as i64));
+                    push_varint(out, zigzag(answer.slot.wrapping_sub(entry) as i64));
+                    push_str(out, &answer.library);
+                    // Bit 0: a name follows; bit 1: an ordinal follows.
+                    let flags =
+                        u8::from(answer.name.is_some()) | (u8::from(answer.ordinal.is_some()) << 1);
+                    out.push(flags);
+                    if let Some(name) = &answer.name {
+                        push_str(out, name);
+                    }
+                    if let Some(ordinal) = answer.ordinal {
+                        push_varint(out, u64::from(ordinal));
+                    }
+                    previous = thunk;
                 }
             }
         }
@@ -5333,9 +5360,38 @@ mod callee_log {
                     MsvcX64Helper::of_code(code)
                         .context("callee answer has an unknown run-time routine")
                 })?;
+                // Empty only when the PE32 import thunks follow: one encoding.
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty run-time routine section"
+                );
+                answers
+            };
+            let pe32_thunks = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    let slot = entry.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let library = input.string()?;
+                    let flags = input.byte()?;
+                    ensure!(flags <= 0b11, "callee answer has invalid thunk flags");
+                    let name = (flags & 1 != 0).then(|| input.string()).transpose()?;
+                    let ordinal = (flags & 2 != 0)
+                        .then(|| {
+                            u16::try_from(input.varint()?)
+                                .context("callee answer thunk ordinal is too large")
+                        })
+                        .transpose()?;
+                    Ok(Pe32ImportThunk {
+                        slot,
+                        library,
+                        name,
+                        ordinal,
+                    })
+                })?;
                 ensure!(
                     !answers.is_empty(),
-                    "callee answers have an empty run-time routine section"
+                    "callee answers have an empty PE32 import thunk section"
                 );
                 answers
             };
@@ -5353,6 +5409,7 @@ mod callee_log {
                 callee_arities,
                 slot_local_targets,
                 msvc_x64_helpers,
+                pe32_thunks,
             };
             ensure!(
                 !extension.is_empty(),
@@ -5683,7 +5740,8 @@ mod callee_log {
                 || !self.extension.unread_results.is_empty();
             let has_arities = !self.extension.callee_arities.is_empty()
                 || !self.extension.slot_local_targets.is_empty()
-                || !self.extension.msvc_x64_helpers.is_empty();
+                || !self.extension.msvc_x64_helpers.is_empty()
+                || !self.extension.pe32_thunks.is_empty();
             let version = if self.darwin_stack_checks.is_empty() {
                 if has_binary_sigs {
                     BINARY_SIG_VERSION
@@ -5868,7 +5926,8 @@ mod callee_log {
                 ensure!(
                     !extension.callee_arities.is_empty()
                         || !extension.slot_local_targets.is_empty()
-                        || !extension.msvc_x64_helpers.is_empty(),
+                        || !extension.msvc_x64_helpers.is_empty()
+                        || !extension.pe32_thunks.is_empty(),
                     "callee answers declare arity version with empty arity tables"
                 );
             }
@@ -5917,6 +5976,10 @@ mod callee_log {
 
         fn slot_local_target(&self, slot: u64) -> Option<u64> {
             self.extension.slot_local_targets.get(&slot).copied()
+        }
+
+        fn pe32_import_thunk(&self, address: u64) -> Option<Pe32ImportThunk> {
+            self.extension.pe32_thunks.get(&address).cloned()
         }
 
         fn msvc_x64_helper(&self, address: u64) -> Option<MsvcX64Helper> {
@@ -6201,6 +6264,18 @@ mod callee_log {
                     .extension
                     .slot_local_targets
                     .insert(slot, target);
+            }
+            answer
+        }
+
+        fn pe32_import_thunk(&self, address: u64) -> Option<Pe32ImportThunk> {
+            let answer = self.inner.pe32_import_thunk(address);
+            if let Some(thunk) = &answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .pe32_thunks
+                    .insert(address, thunk.clone());
             }
             answer
         }
@@ -6508,6 +6583,70 @@ pub(crate) fn artifact_contents(
 
 #[cfg(test)]
 mod callee_log_tests {
+    /// Row 86's PE32 import thunk answers replay from the log, after the
+    /// run-time routines, written empty when none were asked; a log with
+    /// only run-time routines keeps its bytes.
+    #[test]
+    fn pe32_thunk_answers_round_trip_after_the_run_time_routines() -> anyhow::Result<()> {
+        use crate::decompile::calls::{MsvcX64Helper, Pe32ImportThunk};
+        struct Thunks;
+        impl CalleeSource for Thunks {
+            fn pe32_import_thunk(&self, address: u64) -> Option<Pe32ImportThunk> {
+                match address {
+                    0x401040 => Some(Pe32ImportThunk {
+                        slot: 0x402064,
+                        library: "KERNEL32.dll".to_owned(),
+                        name: Some("CloseHandle".to_owned()),
+                        ordinal: None,
+                    }),
+                    0x401050 => Some(Pe32ImportThunk {
+                        slot: 0x402068,
+                        library: "WS2_32.dll".to_owned(),
+                        name: None,
+                        ordinal: Some(115),
+                    }),
+                    _ => None,
+                }
+            }
+            fn msvc_x64_helper(&self, address: u64) -> Option<MsvcX64Helper> {
+                (address == 0x401200).then_some(MsvcX64Helper::StackProbe)
+            }
+        }
+        let recording = Recording::new(&Thunks);
+        for address in [0x401050, 0x401040] {
+            assert!(recording.pe32_import_thunk(address).is_some());
+        }
+        assert!(recording.pe32_import_thunk(0x401000).is_none());
+        let log = recording.into_log();
+        let bytes = log.encode(0x401000)?;
+        let replay = CalleeLog::decode(&bytes, 0x401000)?;
+        assert_eq!(replay, log);
+        for address in [0x401040, 0x401050, 0x401000] {
+            assert_eq!(
+                replay.pe32_import_thunk(address),
+                Thunks.pe32_import_thunk(address)
+            );
+        }
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x401000).is_err());
+        // With a run-time routine too, both sections replay.
+        let both = Recording::new(&Thunks);
+        let _ = both.msvc_x64_helper(0x401200);
+        let _ = both.pe32_import_thunk(0x401040);
+        let both = both.into_log();
+        let replay = CalleeLog::decode(&both.encode(0x401000)?, 0x401000)?;
+        assert_eq!(replay, both);
+        assert_eq!(
+            replay.msvc_x64_helper(0x401200),
+            Some(MsvcX64Helper::StackProbe)
+        );
+        // A log of run-time routines alone is encoded as before the thunks.
+        let helpers = Recording::new(&Thunks);
+        let _ = helpers.msvc_x64_helper(0x401200);
+        let helpers = helpers.into_log().encode(0x401000)?;
+        assert_eq!(helpers.last(), Some(&MsvcX64Helper::StackProbe.code()));
+        Ok(())
+    }
+
     /// The use-types layer's run-time routine answers replay from the log,
     /// after every earlier optional section; a log without them keeps its
     /// bytes.

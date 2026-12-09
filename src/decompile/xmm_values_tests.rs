@@ -1266,7 +1266,11 @@ fn win64_variadic_float_duplicate_and_tail_call_xmm_forward_discharge_cleanly() 
         CALL,
         RET,
     ]);
-    let variadic = run_with(&variadic_graph, profile::current());
+    // The profile the pipeline selects for the graph under `current()`.
+    let variadic = run_with(
+        &variadic_graph,
+        profile::for_graph(profile::current(), &variadic_graph),
+    );
     assert_eq!(
         variadic.status(),
         DecompilationStatus::Complete,
@@ -1290,7 +1294,7 @@ fn win64_variadic_float_duplicate_and_tail_call_xmm_forward_discharge_cleanly() 
         crate::analysis::TAIL_JUMP_WARNING_PREFIX,
         tail_addr + 5 + 0x2000
     ));
-    let tail = run_with(&tail_graph, profile::current());
+    let tail = run_with(&tail_graph, profile::for_graph(profile::current(), &tail_graph));
     assert_eq!(
         tail.status(),
         DecompilationStatus::Complete,

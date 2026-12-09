@@ -539,6 +539,12 @@ pub fn run(graph: &FunctionGraph, context: &Context) -> Output {
 pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSource) -> Output {
     super::cancel::scoped(context.token(), || {
         let profile = profile::for_graph_with_callees(context.profile, graph, callees);
+        // Row 86 names the PE32 import thunks a direct call reaches.
+        let thunks = super::pe32_thunks::Pe32ImportThunks::for_profile(profile, callees);
+        let callees: &dyn CalleeSource = match &thunks {
+            Some(thunks) => thunks,
+            None => callees,
+        };
         let ir = lift_function_for_schema(graph, profile.ir_schema);
         let side = GraphSideInfo::for_semantics(graph, profile, callees);
         let expected =
@@ -589,6 +595,12 @@ pub(crate) fn run_owned_with_scratch(
 ) -> Output {
     super::cancel::scoped(context.token(), || {
         let profile = profile::for_graph_with_callees(context.profile, &graph, callees);
+        // Row 86 names the PE32 import thunks a direct call reaches.
+        let thunks = super::pe32_thunks::Pe32ImportThunks::for_profile(profile, callees);
+        let callees: &dyn CalleeSource = match &thunks {
+            Some(thunks) => thunks,
+            None => callees,
+        };
         let ir = lift_function_for_schema(&graph, profile.ir_schema);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         let expected =

@@ -386,11 +386,14 @@ pub(crate) fn observed_arm_mode(image: &Image, address: u64) -> Option<ArmMode> 
     match image.arm32_location(address) {
         Some(ArmLocation::Code(mode)) => Some(mode),
         Some(ArmLocation::Data) => None,
-        None => image.arm32_symbol_mode(address).or_else(|| {
-            (image.info.entry == Some(address))
-                .then(|| image.arm32_entry_mode())
-                .flatten()
-        }),
+        None => image
+            .arm32_symbol_mode(address)
+            .or_else(|| image.arm32_core_mode(address))
+            .or_else(|| {
+                (image.info.entry == Some(address))
+                    .then(|| image.arm32_entry_mode())
+                    .flatten()
+            }),
     }
 }
 
@@ -1730,6 +1733,27 @@ pub(crate) fn analyze_function_with_profile_scratch(
     inferred_arm_mode: Option<ArmMode>,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
+    // One-function commands analyze a PE i386 function as sweeps v120 and
+    // v134 do (tester report H6): `Current` and `PreXbeKernelImports` build
+    // the same PE i386 graph, and `I386Abi` adds its import slots and callee
+    // stack evidence. No sweep analyzes a PE i386 image under `Current` or
+    // `PrePeUnwindInCode` (which is `Current` outside PE x64), and
+    // `store::analyzer_version` names such a graph as `I386Abi`'s.
+    if matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::PrePeUnwindInCode
+    ) && image.info.format == "pe"
+        && image.info.architecture == "i386"
+    {
+        return analyze_function_with_profile_scratch(
+            image,
+            entry,
+            limits,
+            AnalysisProfile::I386Abi,
+            inferred_arm_mode,
+            scratch,
+        );
+    }
     let elf_aarch64 =
         image.info.format == "elf" && crate::aarch64::is_aarch64(&image.info.architecture);
     // Select the ELF AArch64 callee-effects summary mode matching

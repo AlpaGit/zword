@@ -321,6 +321,13 @@ const PE_AARCH64_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+imag
 /// dispatcher that models 32-bit x86 calls (semantic row 79). v70 and
 /// earlier sweeps keep their keys.
 const PE_I386_ABI_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v120");
+/// From v134: new sweeps of PE32 i386 inputs (v120 before), with v120's
+/// graphs (`AnalysisProfile::I386Abi`) and IR schema, and the readable twin
+/// of semantic row 86, which shows a direct call of a 32-bit import thunk
+/// under the import's name and prototype (upstream sweep v128). v120 and
+/// earlier sweeps keep their keys.
+const PE_I386_IMPORT_THUNKS_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v134");
 /// From v122: new sweeps of PE32+ x64 inputs (v116 before),
 /// with v116's graphs and the
 /// readable twin of the dispatcher that shows a Control Flow Guard
@@ -436,6 +443,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | PE_X64_CARRIED_LOAD_SWEEP_PROFILE
             | PE_AARCH64_SWEEP_PROFILE
             | PE_I386_ABI_SWEEP_PROFILE
+            | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE
             | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
             | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
             | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
@@ -716,6 +724,7 @@ impl Manifest {
                     | PE_X64_CARRIED_LOAD_SWEEP_PROFILE
                     | PE_AARCH64_SWEEP_PROFILE
                     | PE_I386_ABI_SWEEP_PROFILE
+                    | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE
                     | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
                     | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
                     | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
@@ -1635,7 +1644,9 @@ fn profile(name: &str) -> ProfileKey {
         ELF_AARCH64_BOUNDED_SWEEP_PROFILE | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE => {
             crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
         }
-        PE_I386_ABI_SWEEP_PROFILE => crate::ir::I386_ABI_IR_SCHEMA_VERSION,
+        PE_I386_ABI_SWEEP_PROFILE | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE => {
+            crate::ir::I386_ABI_IR_SCHEMA_VERSION
+        }
         MACHO_READABLE_SWEEP_PROFILE => crate::ir::AARCH64_AES_IR_SCHEMA_VERSION,
         PPU_SWEEP_PROFILE => crate::ir::PPU_CONDITION_IR_SCHEMA_VERSION,
         SPU_SWEEP_PROFILE => crate::ir::SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
@@ -1754,6 +1765,9 @@ fn profile(name: &str) -> ProfileKey {
         PE_I386_ABI_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::i386_abi())
         }
+        PE_I386_IMPORT_THUNKS_SWEEP_PROFILE => {
+            semantic_profiles::with_readable(semantic_profiles::pe_i386_import_thunks())
+        }
         PE_X64_GUARD_DISPATCH_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::x86_guard_dispatch())
         }
@@ -1862,6 +1876,7 @@ fn profile(name: &str) -> ProfileKey {
                 | PE_X64_CARRIED_LOAD_SWEEP_PROFILE
                 | PE_AARCH64_SWEEP_PROFILE
                 | PE_I386_ABI_SWEEP_PROFILE
+                | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE
                 | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
                 | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
                 | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
@@ -2315,6 +2330,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(PE_X64_RESOURCE_CALLS_SWEEP_PROFILE),
         profile(PE_X64_GUARD_DISPATCH_SWEEP_PROFILE),
         profile(PE_AARCH64_SWEEP_PROFILE),
+        profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE),
         profile(PE_I386_ABI_SWEEP_PROFILE),
         profile(PE_X64_CARRIED_LOAD_SWEEP_PROFILE),
         profile(PE_X64_FLOAT_VALUES_SWEEP_PROFILE),
@@ -2577,7 +2593,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             match snapshot_pe32_plus_machine(&mut file) {
                 Some(0x8664) => PE_X64_AVX512_X87_SWEEP_PROFILE,
                 Some(0xaa64) => PE_AARCH64_SWEEP_PROFILE,
-                _ if snapshot_is_pe32_i386(&mut file) => PE_I386_ABI_SWEEP_PROFILE,
+                _ if snapshot_is_pe32_i386(&mut file) => PE_I386_IMPORT_THUNKS_SWEEP_PROFILE,
                 _ => SWEEP_PROFILE,
             },
             false,
@@ -3782,6 +3798,7 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(PE_X64_FLOAT_VALUES_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_CARRIED_LOAD_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_I386_ABI_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_AARCH64_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_PACKED_CONVERT_SWEEP_PROFILE))
@@ -3992,7 +4009,9 @@ impl SweepRunner {
                 | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE,
             ) => AnalysisProfile::PrePeUnwindInCode,
             Some(PE_X64_HANDLER_KIND_SWEEP_PROFILE) => AnalysisProfile::PrePeFh4Rethrows,
-            Some(PE_I386_ABI_SWEEP_PROFILE) => AnalysisProfile::I386Abi,
+            Some(PE_I386_ABI_SWEEP_PROFILE | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE) => {
+                AnalysisProfile::I386Abi
+            }
             Some(LEGACY_V53_SWEEP_PROFILE) => AnalysisProfile::PreMipsO32,
             Some(
                 SWEEP_PROFILE
@@ -7785,7 +7804,7 @@ mod tests {
     }
 
     #[test]
-    fn v120_is_the_default_for_pe32_i386_and_v70_keeps_its_key() -> Result<()> {
+    fn v134_is_the_default_for_pe32_i386_and_v120_and_v70_keep_their_keys() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "zword-sweep-v120-{}-{}",
             std::process::id(),
@@ -7806,7 +7825,17 @@ mod tests {
         fs::write(&path, &bytes)?;
         let other = snapshot_sweep_profile(&path).0;
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(picked, PE_I386_ABI_SWEEP_PROFILE);
+        assert_eq!(picked, PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
+        // New PE32 i386 plans select v134 (semantic row 86, PE32 import
+        // thunks named), with v120's graphs and IR schema.
+        assert!(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE.ends_with("+image-sweep-v134"));
+        assert!(is_sealed_profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE));
+        let v134 = profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
+        assert_eq!(v134.ir_schema_version, 49);
+        assert_eq!(
+            v134.semantic_profile,
+            semantic_profiles::with_readable(semantic_profiles::pe_i386_import_thunks()).id
+        );
         assert_eq!(other, SWEEP_PROFILE);
         assert!(PE_I386_ABI_SWEEP_PROFILE.ends_with("+image-sweep-v120"));
         assert!(is_sealed_profile(PE_I386_ABI_SWEEP_PROFILE));

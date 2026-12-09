@@ -39,7 +39,7 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 use zword::capsule::bootstrap;
 use zword::mcp_json::{encode_address, encode_addresses};
 use zword::{
@@ -1371,7 +1371,7 @@ struct State {
     /// lock only so tests can set it; the server never changes it.
     policy: std::sync::RwLock<security::Policy>,
     store: PathBuf,
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     bootstrap_lease: Option<bootstrap::NativeLease>,
     import_root: PathBuf,
     import_root_alias: Option<PathBuf>,
@@ -1449,7 +1449,7 @@ struct State {
     capsule_lease: Option<capsule::CapsuleReadLease>,
     /// A received bootstrap wrapper served read-only (Linux): the same
     /// capsule readers and no import root as a capsule store.
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     bootstrap_read: Option<bootstrap::ReadLease>,
     /// What replies say about the store's records when this installation
     /// did not write them (a capsule, a received wrapper, a store copied
@@ -1678,7 +1678,7 @@ impl State {
     /// Whether this server serves a read-only store: a capsule, or a
     /// received bootstrap wrapper opened read-only.
     fn read_only(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(zword_linux)]
         if self.bootstrap_read.is_some() {
             return true;
         }
@@ -1691,7 +1691,7 @@ impl State {
         if let Some(lease) = &self.capsule_lease {
             lease.check()?;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(zword_linux)]
         if let Some(lease) = &self.bootstrap_read {
             lease.check()?;
         }
@@ -1734,7 +1734,7 @@ impl State {
         Self {
             policy: std::sync::RwLock::default(),
             store,
-            #[cfg(target_os = "linux")]
+            #[cfg(zword_linux)]
             bootstrap_lease: None,
             import_root,
             import_root_alias: None,
@@ -1778,7 +1778,7 @@ impl State {
             structured_content: false,
             symbol_path: Default::default(),
             capsule_lease: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(zword_linux)]
             bootstrap_read: None,
             store_provenance: None,
             #[cfg(test)]
@@ -14484,7 +14484,7 @@ impl ServerHandler for Zword {
                 }),
             )));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(zword_linux)]
         if let Some(lease) = &self.state.bootstrap_lease
             && let Err(error) = lease.check()
         {
@@ -15711,7 +15711,7 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
     // installation made it (Bootstrap::session_mode, from the
     // installation's registry); a received one is served read-only unless
     // the operator asks for --hydrate-received.
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     let (bootstrap_lease, bootstrap_read) = match bootstrap::probe(&cli.store)? {
         None => (None, None),
         Some(wrapper) => {
@@ -15723,13 +15723,13 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
             }
         }
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     let is_bootstrap = bootstrap_lease.is_some() || bootstrap_read.is_some();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(zword_linux))]
     let is_bootstrap = false;
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     let bootstrap_read_only = bootstrap_read.is_some();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(zword_linux))]
     let bootstrap_read_only = false;
     let capsule_lease = if is_bootstrap {
         None
@@ -15749,18 +15749,18 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
     };
     // The provenance replies carry, decided once for the one store root.
     let mut provenance = capsule_lease.as_ref().map(|lease| lease.provenance());
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     if let Some(lease) = &bootstrap_read {
         provenance = Some(lease.provenance());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     if let Some(lease) = &bootstrap_lease {
         provenance = Some(lease.provenance());
     }
     let store = if let Some(lease) = &capsule_lease {
         lease.root().to_owned()
     } else {
-        #[cfg(target_os = "linux")]
+        #[cfg(zword_linux)]
         let native_root = match (&bootstrap_lease, &bootstrap_read) {
             (Some(lease), _) => {
                 lease.check()?;
@@ -15772,7 +15772,7 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
             }
             (None, None) => cli.store.as_path(),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(zword_linux))]
         let native_root = cli.store.as_path();
         // A store that does not exist yet, or is empty, is this
         // installation's once written; one that already holds records and
@@ -15852,7 +15852,7 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
         }
     }
     state.policy = std::sync::RwLock::new(policy);
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     {
         state.bootstrap_lease = bootstrap_lease;
         state.bootstrap_read = bootstrap_read;
@@ -15936,7 +15936,7 @@ fn http_router(
 
 /// How a server opens a bootstrap wrapper. Bootstrap wrappers are served
 /// on Linux only; the choice is still unit-tested everywhere.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(zword_linux, test))]
 #[derive(Debug, PartialEq, Eq)]
 enum BootstrapChoice {
     /// A wrapper this installation made: a writable native store.
@@ -15952,7 +15952,7 @@ enum BootstrapChoice {
 /// Whether a wrapper is received is decided by the installation's registry
 /// (`Bootstrap::session_mode`), never by the wrapper's bytes; making a
 /// received one writable is the operator's flag, never the directory's.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(zword_linux, test))]
 fn bootstrap_choice(received: bool, hydrate_received: bool) -> BootstrapChoice {
     match (received, hydrate_received) {
         (false, _) => BootstrapChoice::Hydrate,

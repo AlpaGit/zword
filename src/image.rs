@@ -396,6 +396,9 @@ struct ElfMetadata {
     has_interpreter: bool,
     arm32: bool,
     arm32_entry_mode: Option<ArmMode>,
+    /// The view declares a Thumb-only core (a raw Cortex-M flash view), so
+    /// every executable address runs in Thumb mode.
+    arm32_thumb_only: bool,
     arm32_modes: ArmModeCache,
     r5900_elf_flags: Option<u32>,
     r5900_code_ranges: Option<Vec<Range<u64>>>,
@@ -1046,7 +1049,10 @@ impl Image {
             file: Mutex::new(source.into()),
             elf_metadata: ElfMetadata {
                 arm32,
-                arm32_entry_mode: arm32.then_some(ArmMode::Arm),
+                arm32_entry_mode: arm32.then_some(view.entry_mode.unwrap_or(ArmMode::Arm)),
+                arm32_thumb_only: arm32
+                    && view.entry_mode == Some(ArmMode::Thumb)
+                    && view.layout_state == "flat_flash",
                 ..ElfMetadata::default()
             },
             function_evidence: FunctionEvidence::default(),
@@ -2708,6 +2714,15 @@ impl Image {
         self.elf_metadata.arm32_entry_mode
     }
 
+    /// Thumb at any halfword-aligned executable address of a view that
+    /// declares a Thumb-only core (raw Cortex-M flash); `None` otherwise.
+    pub(crate) fn arm32_core_mode(&self, address: u64) -> Option<ArmMode> {
+        (self.elf_metadata.arm32_thumb_only
+            && address.is_multiple_of(2)
+            && self.is_executable_address(address))
+        .then_some(ArmMode::Thumb)
+    }
+
     pub(crate) fn arm32_location(&self, address: u64) -> Option<ArmLocation> {
         let index = self.arm32_mode_index().ok()?;
         let split = index.ranges.partition_point(|range| range.start <= address);
@@ -2815,6 +2830,19 @@ impl Image {
             .lock()
             .map_err(|_| anyhow!("image file lock poisoned"))?;
         pe_metadata::read_pe32_guard_check_slot(file.try_clone()?)
+    }
+
+    /// The relocated 32-bit address words of a PE32 image (see
+    /// `pe_metadata::read_pe32_base_relocations`).
+    pub(crate) fn read_pe32_base_relocations(
+        &self,
+        limit: usize,
+    ) -> Result<Option<pe_metadata::Pe32Relocations>> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        pe_metadata::read_pe32_base_relocations(file.try_clone()?, limit)
     }
 
     pub(crate) fn reuse_pe_import_index(&self, cache: &PeImportCache) {
