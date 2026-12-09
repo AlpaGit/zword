@@ -1102,10 +1102,10 @@ fn encode_decompilation<S: Serialize + ?Sized>(
     let mut documents = (derive && !v2).then(DerivedDocuments::new);
     let callee_bytes = match (callees, v2, &mut documents) {
         (Some(callees), true, _) => {
-            if callees.is_empty() {
+            if callees.is_empty_for_v2() {
                 None
             } else {
-                Some(callees.encode(decomp.entry)?)
+                Some(callees.encode_v2(decomp.entry)?)
             }
         }
         (Some(callees), false, Some(documents)) => {
@@ -4444,6 +4444,8 @@ mod callee_log {
     use crate::decompile::callee_reads::CalleeArity;
     use crate::decompile::calls::{Callee, CalleeSource, ObjcArcRegister, Prototype, Start};
     use crate::decompile::library_types::BodySignature;
+    use crate::decompile::literals::{LiteralSource, StringWindow};
+    use crate::decompile::names::AddressName;
     use crate::decompile::return_uses::UnreadResult;
     use crate::ir::CallConvention;
 
@@ -4469,7 +4471,14 @@ mod callee_log {
     // encoding (instead of JSON) use version 8 (or 9 with Darwin stack-check).
     const BINARY_SIG_VERSION: u8 = 8;
     const DARWIN_STACK_CHECK_BINARY_SIG_VERSION: u8 = 9;
+    // Logs that also record render-layer answers (`function_start`,
+    // `address_name`, `constant_literals`) for offline Semantic Store v2 token
+    // replay use version 10 (or 11 with Darwin stack-check).
+    const RENDER_ANSWERS_VERSION: u8 = 10;
+    const DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION: u8 = 11;
     const MAX_CONVENTION_TAG: u8 = 35;
+    /// Maximum reconstructed `StringWindow` length (`literals::MAX_STRING_BYTES + 2` is 4098).
+    const MAX_STRING_WINDOW_LEN: u32 = 8192;
 
     /// Stable 6-bit wire tag (`1..=35`, with `0` reserved for legacy untagged
     /// logs) so `callee_arities` keeps answers separate when multiple calling
@@ -4529,6 +4538,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_ARITY_VERSION
                     | BINARY_SIG_VERSION
                     | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
+                    | RENDER_ANSWERS_VERSION
+                    | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
             )
         })
     }
@@ -4559,6 +4570,339 @@ mod callee_log {
         /// then written even when empty, only when there is one, so a log
         /// without any keeps its encoding byte for byte.
         extension: Extension,
+        /// Render-layer answers (`function_start`, `address_name`,
+        /// `constant_literals`). Encoded only by [`Self::encode_v2`] so legacy
+        /// v1 artifacts keep identical `CalleeLog` bytes.
+        render: RenderAnswers,
+    }
+
+    /// Compact representation of a recorded [`StringWindow`]: stores only the
+    /// prefix through its terminating NUL (UTF-8 or UTF-16) and pads with zeros
+    /// to `total_len` on replay so callers see identical byte counts and NUL
+    /// positions without storing trailing adjacent `.rdata` bytes.
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    struct RecordedStringWindow {
+        prefix: Vec<u8>,
+        total_len: u32,
+        previous: Option<u8>,
+        pure: bool,
+        wide: bool,
+        /// Byte used to pad `prefix` up to `total_len` (`0x00` or `0x01`).
+        fill_byte: u8,
+    }
+
+    impl RecordedStringWindow {
+        fn from_window(address: u64, window: &StringWindow, is_layer: bool) -> Self {
+            let total_len = u32::try_from(window.bytes.len()).unwrap_or(u32::MAX);
+            // `layer_string_window` is called only by `literals::resolve_hooked_with_sliced`,
+            // where a rejected window only affects `bytes.len()` and `(!wide && bytes.contains(&0))`.
+            // Collapsing rejected windows avoids recording multi-KiB non-string `.rodata` slices.
+            if is_layer && crate::decompile::literals::string_literal(window, address).is_none() {
+                let has_nul = !window.wide && window.bytes.contains(&0);
+                if has_nul && !window.pure && !window.bytes.is_empty() {
+                    return Self {
+                        prefix: Vec::new(),
+                        total_len,
+                        previous: window.previous,
+                        pure: window.pure,
+                        wide: window.wide,
+                        fill_byte: 0x00,
+                    };
+                }
+                if !has_nul {
+                    return Self {
+                        prefix: Vec::new(),
+                        total_len,
+                        previous: window.previous,
+                        pure: window.pure,
+                        wide: window.wide,
+                        fill_byte: 0x01,
+                    };
+                }
+            }
+            let prefix_len = if window.bytes.len() <= 4 {
+                window.bytes.len()
+            } else if window.wide
+                && !window.pure
+                && address.is_multiple_of(2)
+                && window.bytes.get(1) == Some(&0)
+            {
+                window
+                    .bytes
+                    .chunks_exact(2)
+                    .position(|pair| pair == [0, 0])
+                    .map_or(window.bytes.len(), |idx| idx * 2 + 2)
+            } else {
+                window
+                    .bytes
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .map_or(window.bytes.len(), |pos| pos + 1)
+            };
+            Self {
+                prefix: window.bytes[..prefix_len].to_vec(),
+                total_len,
+                previous: window.previous,
+                pure: window.pure,
+                wide: window.wide,
+                fill_byte: 0x00,
+            }
+        }
+
+        fn to_window(&self) -> StringWindow {
+            let total = self.total_len as usize;
+            let mut bytes = Vec::with_capacity(total);
+            bytes.extend_from_slice(&self.prefix);
+            if bytes.len() < total {
+                bytes.resize(total, self.fill_byte);
+            }
+            StringWindow {
+                bytes,
+                previous: self.previous,
+                pure: self.pure,
+                wide: self.wide,
+            }
+        }
+    }
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    struct RenderAnswers {
+        has_literal_source: bool,
+        function_starts: BTreeMap<u64, (String, bool)>,
+        address_names: BTreeMap<u64, AddressName>,
+        data_symbols: BTreeMap<u64, (u64, String)>,
+        string_windows: BTreeMap<(u64, u32, bool), RecordedStringWindow>,
+    }
+
+    impl RenderAnswers {
+        const FLAG_LITERAL_SOURCE: u64 = 1 << 0;
+        const FLAG_FUNCTION_STARTS: u64 = 1 << 1;
+        const FLAG_ADDRESS_NAMES: u64 = 1 << 2;
+        const FLAG_DATA_SYMBOLS: u64 = 1 << 3;
+        const FLAG_STRING_WINDOWS: u64 = 1 << 4;
+        const ALL_FLAGS: u64 = (1 << 5) - 1;
+
+        fn is_empty(&self) -> bool {
+            !self.has_literal_source
+                && self.function_starts.is_empty()
+                && self.address_names.is_empty()
+                && self.data_symbols.is_empty()
+                && self.string_windows.is_empty()
+        }
+
+        fn encode(&self, out: &mut Vec<u8>, entry: u64) {
+            let mut flags = 0_u64;
+            if self.has_literal_source {
+                flags |= Self::FLAG_LITERAL_SOURCE;
+            }
+            if !self.function_starts.is_empty() {
+                flags |= Self::FLAG_FUNCTION_STARTS;
+            }
+            if !self.address_names.is_empty() {
+                flags |= Self::FLAG_ADDRESS_NAMES;
+            }
+            if !self.data_symbols.is_empty() {
+                flags |= Self::FLAG_DATA_SYMBOLS;
+            }
+            if !self.string_windows.is_empty() {
+                flags |= Self::FLAG_STRING_WINDOWS;
+            }
+            push_varint(out, flags);
+            if !self.function_starts.is_empty() {
+                push_varint(out, self.function_starts.len() as u64);
+                let mut previous = entry;
+                for (&address, (name, inferred)) in &self.function_starts {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    out.push(u8::from(*inferred));
+                    push_str(out, name);
+                    previous = address;
+                }
+            }
+            if !self.address_names.is_empty() {
+                push_varint(out, self.address_names.len() as u64);
+                let mut previous = entry;
+                for (&address, name) in &self.address_names {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    match name {
+                        AddressName::Data => out.push(0),
+                        AddressName::Landing => out.push(1),
+                        AddressName::ImportThunk(thunk) => {
+                            out.push(2);
+                            push_str(out, thunk);
+                        }
+                        AddressName::CfString(bytes) => {
+                            out.push(3);
+                            push_varint(out, bytes.len() as u64);
+                            out.extend_from_slice(bytes);
+                        }
+                    }
+                    previous = address;
+                }
+            }
+            if !self.data_symbols.is_empty() {
+                push_varint(out, self.data_symbols.len() as u64);
+                let mut previous = entry;
+                for (&address, (start, name)) in &self.data_symbols {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_varint(out, zigzag(start.wrapping_sub(address) as i64));
+                    push_str(out, name);
+                    previous = address;
+                }
+            }
+            if !self.string_windows.is_empty() {
+                push_varint(out, self.string_windows.len() as u64);
+                let mut previous = entry;
+                for (&(address, max, is_layer), window) in &self.string_windows {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_varint(out, u64::from(max));
+                    let mut meta = u8::from(is_layer);
+                    if window.pure {
+                        meta |= 1 << 1;
+                    }
+                    if window.wide {
+                        meta |= 1 << 2;
+                    }
+                    if window.previous.is_some() {
+                        meta |= 1 << 3;
+                    }
+                    if window.fill_byte != 0 {
+                        meta |= 1 << 4;
+                    }
+                    out.push(meta);
+                    if let Some(prev_byte) = window.previous {
+                        out.push(prev_byte);
+                    }
+                    push_varint(out, u64::from(window.total_len));
+                    push_varint(out, window.prefix.len() as u64);
+                    out.extend_from_slice(&window.prefix);
+                    previous = address;
+                }
+            }
+        }
+
+        fn decode(input: &mut Reader<'_>, entry: u64) -> Result<Self> {
+            let flags = input.varint()?;
+            ensure!(
+                flags != 0 && (flags & !Self::ALL_FLAGS) == 0,
+                "callee render answers have invalid section flags"
+            );
+            let has_literal_source = (flags & Self::FLAG_LITERAL_SOURCE) != 0;
+            let function_starts = if (flags & Self::FLAG_FUNCTION_STARTS) != 0 {
+                let map = read_keyed(input, entry, |input| {
+                    let inferred = match input.byte()? {
+                        0 => false,
+                        1 => true,
+                        _ => bail!("invalid function_start inferred flag"),
+                    };
+                    let name = input.string()?;
+                    Ok((name, inferred))
+                })?;
+                ensure!(!map.is_empty(), "empty function_starts section");
+                map
+            } else {
+                BTreeMap::new()
+            };
+            let address_names = if (flags & Self::FLAG_ADDRESS_NAMES) != 0 {
+                let map = read_keyed(input, entry, |input| match input.byte()? {
+                    0 => Ok(AddressName::Data),
+                    1 => Ok(AddressName::Landing),
+                    2 => Ok(AddressName::ImportThunk(input.string()?)),
+                    3 => {
+                        let len = input.varint()?;
+                        ensure!(len <= MAX_STRING_BYTES, "CFString bytes exceed limit");
+                        Ok(AddressName::CfString(input.take(len)?.to_vec()))
+                    }
+                    _ => bail!("invalid AddressName tag"),
+                })?;
+                ensure!(!map.is_empty(), "empty address_names section");
+                map
+            } else {
+                BTreeMap::new()
+            };
+            let data_symbols = if (flags & Self::FLAG_DATA_SYMBOLS) != 0 {
+                let count = input.count()?;
+                ensure!(count > 0, "empty data_symbols section");
+                let mut map = BTreeMap::new();
+                let mut previous = entry;
+                for index in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    ensure!(
+                        index == 0 || address > previous,
+                        "data_symbols are not in address order"
+                    );
+                    let start = address.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let name = input.string()?;
+                    map.insert(address, (start, name));
+                    previous = address;
+                }
+                map
+            } else {
+                BTreeMap::new()
+            };
+            let string_windows = if (flags & Self::FLAG_STRING_WINDOWS) != 0 {
+                let count = input.count()?;
+                ensure!(count > 0, "empty string_windows section");
+                let mut map = BTreeMap::new();
+                let mut previous = entry;
+                let mut previous_key: Option<(u64, u32, bool)> = None;
+                for _ in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let max =
+                        u32::try_from(input.varint()?).context("string_window max is too large")?;
+                    let meta = input.byte()?;
+                    ensure!(meta & !0x1f == 0, "string_window has unknown metadata bits");
+                    let is_layer = meta & 1 != 0;
+                    let pure = meta & (1 << 1) != 0;
+                    let wide = meta & (1 << 2) != 0;
+                    let fill_byte = u8::from(meta & (1 << 4) != 0);
+                    let previous_byte = if meta & (1 << 3) != 0 {
+                        Some(input.byte()?)
+                    } else {
+                        None
+                    };
+                    let key = (address, max, is_layer);
+                    ensure!(
+                        previous_key.is_none_or(|prev| key > prev),
+                        "string_windows are not in canonical order"
+                    );
+                    let total_len = u32::try_from(input.varint()?)
+                        .context("string_window total_len is too large")?;
+                    ensure!(
+                        total_len <= MAX_STRING_WINDOW_LEN,
+                        "string_window total_len exceeds limit"
+                    );
+                    let prefix_len = input.varint()?;
+                    ensure!(
+                        prefix_len <= u64::from(total_len),
+                        "string_window prefix exceeds total_len"
+                    );
+                    let prefix = input.take(prefix_len)?.to_vec();
+                    map.insert(
+                        key,
+                        RecordedStringWindow {
+                            prefix,
+                            total_len,
+                            previous: previous_byte,
+                            pure,
+                            wide,
+                            fill_byte,
+                        },
+                    );
+                    previous = address;
+                    previous_key = Some(key);
+                }
+                map
+            } else {
+                BTreeMap::new()
+            };
+            Ok(Self {
+                has_literal_source,
+                function_starts,
+                address_names,
+                data_symbols,
+                string_windows,
+            })
+        }
     }
 
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -5165,6 +5509,7 @@ mod callee_log {
                 argument_reads,
                 inferred_names,
                 extension,
+                render: _,
             } = self;
             darwin_stack_checks.is_empty()
                 && names.is_empty()
@@ -5180,27 +5525,51 @@ mod callee_log {
                 && extension.is_empty()
         }
 
-        pub(crate) fn encode(&self, entry: u64) -> Result<Vec<u8>> {
-            let has_binary_sigs = !self.extension.body_signatures.is_empty()
-                || !self.extension.unread_results.is_empty();
-            let has_arities = !self.extension.callee_arities.is_empty()
-                || !self.extension.slot_local_targets.is_empty();
-            let mut out = if self.darwin_stack_checks.is_empty() {
-                vec![if has_binary_sigs {
-                    BINARY_SIG_VERSION
-                } else if has_arities {
-                    CALLEE_ARITY_VERSION
-                } else {
-                    VERSION
-                }]
+        pub(crate) fn is_empty_for_v2(&self) -> bool {
+            self.is_empty() && self.render.is_empty()
+        }
+
+        fn encode_core(&self, out: &mut Vec<u8>, entry: u64) {
+            push_names(out, &self.names, entry);
+            push_names(out, &self.slot_names, entry);
+            push_starts(out, &self.starts, entry);
+            push_names(out, &self.objc_selectors, entry);
+            push_names(out, &self.objc_classes, entry);
+            push_prototypes(out, &self.address_prototypes, entry);
+            push_prototypes(out, &self.slot_prototypes, entry);
+            push_varint(out, self.import_prototypes.len() as u64);
+            for ((library, name, ordinal), prototype) in &self.import_prototypes {
+                push_str(out, library);
+                match name {
+                    Some(name) => {
+                        out.push(1);
+                        push_str(out, name);
+                    }
+                    None => out.push(0),
+                }
+                match ordinal {
+                    Some(ordinal) => {
+                        out.push(1);
+                        push_varint(out, u64::from(*ordinal));
+                    }
+                    None => out.push(0),
+                }
+                push_prototype(out, prototype);
+            }
+            push_varint(out, self.argument_reads.len() as u64);
+            let mut previous = entry;
+            for (&address, &mask) in &self.argument_reads {
+                push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                push_varint(out, u64::from(mask));
+                previous = address;
+            }
+        }
+
+        fn encode_header(&self, version: u8, entry: u64) -> Vec<u8> {
+            if self.darwin_stack_checks.is_empty() {
+                vec![version]
             } else {
-                let mut answers = vec![if has_binary_sigs {
-                    DARWIN_STACK_CHECK_BINARY_SIG_VERSION
-                } else if has_arities {
-                    DARWIN_STACK_CHECK_ARITY_VERSION
-                } else {
-                    DARWIN_STACK_CHECK_VERSION
-                }];
+                let mut answers = vec![version];
                 push_varint(&mut answers, self.darwin_stack_checks.len() as u64);
                 let mut previous = entry;
                 for &slot in self.darwin_stack_checks.keys() {
@@ -5208,40 +5577,31 @@ mod callee_log {
                     previous = slot;
                 }
                 answers
+            }
+        }
+
+        pub(crate) fn encode(&self, entry: u64) -> Result<Vec<u8>> {
+            let has_binary_sigs = !self.extension.body_signatures.is_empty()
+                || !self.extension.unread_results.is_empty();
+            let has_arities = !self.extension.callee_arities.is_empty()
+                || !self.extension.slot_local_targets.is_empty();
+            let version = if self.darwin_stack_checks.is_empty() {
+                if has_binary_sigs {
+                    BINARY_SIG_VERSION
+                } else if has_arities {
+                    CALLEE_ARITY_VERSION
+                } else {
+                    VERSION
+                }
+            } else if has_binary_sigs {
+                DARWIN_STACK_CHECK_BINARY_SIG_VERSION
+            } else if has_arities {
+                DARWIN_STACK_CHECK_ARITY_VERSION
+            } else {
+                DARWIN_STACK_CHECK_VERSION
             };
-            push_names(&mut out, &self.names, entry);
-            push_names(&mut out, &self.slot_names, entry);
-            push_starts(&mut out, &self.starts, entry);
-            push_names(&mut out, &self.objc_selectors, entry);
-            push_names(&mut out, &self.objc_classes, entry);
-            push_prototypes(&mut out, &self.address_prototypes, entry);
-            push_prototypes(&mut out, &self.slot_prototypes, entry);
-            push_varint(&mut out, self.import_prototypes.len() as u64);
-            for ((library, name, ordinal), prototype) in &self.import_prototypes {
-                push_str(&mut out, library);
-                match name {
-                    Some(name) => {
-                        out.push(1);
-                        push_str(&mut out, name);
-                    }
-                    None => out.push(0),
-                }
-                match ordinal {
-                    Some(ordinal) => {
-                        out.push(1);
-                        push_varint(&mut out, u64::from(*ordinal));
-                    }
-                    None => out.push(0),
-                }
-                push_prototype(&mut out, prototype);
-            }
-            push_varint(&mut out, self.argument_reads.len() as u64);
-            let mut previous = entry;
-            for (&address, &mask) in &self.argument_reads {
-                push_varint(&mut out, zigzag(address.wrapping_sub(previous) as i64));
-                push_varint(&mut out, u64::from(mask));
-                previous = address;
-            }
+            let mut out = self.encode_header(version, entry);
+            self.encode_core(&mut out, entry);
             if !self.inferred_names.is_empty() || !self.extension.is_empty() {
                 push_names(&mut out, &self.inferred_names, entry);
             }
@@ -5255,18 +5615,67 @@ mod callee_log {
             Ok(out)
         }
 
+        /// Encode for Semantic Store v2, including `render` answers when
+        /// non-empty so offline replay reproduces every rendered token and
+        /// line without touching `input.bin`.
+        pub(crate) fn encode_v2(&self, entry: u64) -> Result<Vec<u8>> {
+            if self.render.is_empty() {
+                return self.encode(entry);
+            }
+            let version = if self.darwin_stack_checks.is_empty() {
+                RENDER_ANSWERS_VERSION
+            } else {
+                DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
+            };
+            let mut out = self.encode_header(version, entry);
+            self.encode_core(&mut out, entry);
+            let mut section_flags = 0x04_u8;
+            if !self.inferred_names.is_empty() {
+                section_flags |= 0x01;
+            }
+            if !self.extension.is_empty() {
+                section_flags |= 0x02;
+            }
+            out.push(section_flags);
+            if !self.inferred_names.is_empty() {
+                push_names(&mut out, &self.inferred_names, entry);
+            }
+            if !self.extension.is_empty() {
+                let mut ext = Vec::new();
+                self.extension.encode(&mut ext, entry);
+                push_varint(&mut out, ext.len() as u64);
+                out.extend_from_slice(&ext);
+            }
+            self.render.encode(&mut out, entry);
+            ensure!(
+                out.len() as u64 <= super::MAX_CALLEE_LOG_BYTES,
+                "serialized artifact exceeds storage limit"
+            );
+            Ok(out)
+        }
+
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
             let mut input = Reader(bytes);
             let version = input.byte()?;
+            let has_render = matches!(
+                version,
+                RENDER_ANSWERS_VERSION | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
+            );
             let binary_sigs = matches!(
                 version,
-                BINARY_SIG_VERSION | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
+                BINARY_SIG_VERSION
+                    | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
+                    | RENDER_ANSWERS_VERSION
+                    | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
             );
             let darwin_stack_checks = match version {
-                VERSION | CALLEE_ARITY_VERSION | BINARY_SIG_VERSION => BTreeMap::new(),
+                VERSION | CALLEE_ARITY_VERSION | BINARY_SIG_VERSION | RENDER_ANSWERS_VERSION => {
+                    BTreeMap::new()
+                }
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
-                | DARWIN_STACK_CHECK_BINARY_SIG_VERSION => {
+                | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
+                | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
                     slots
@@ -5300,22 +5709,57 @@ mod callee_log {
             let argument_reads = read_keyed(&mut input, entry, |input| {
                 u32::try_from(input.varint()?).context("argument read mask is too large")
             })?;
-            let inferred_names = if input.0.is_empty() {
-                BTreeMap::new()
-            } else {
-                let names = read_keyed(&mut input, entry, Reader::string)?;
-                // Present only when not empty or followed by the extension:
-                // one encoding per log.
+            let (inferred_names, extension, render) = if has_render {
+                let section_flags = input.byte()?;
                 ensure!(
-                    !names.is_empty() || !input.0.is_empty(),
-                    "callee answers have an empty section"
+                    (section_flags & 0x04) != 0 && (section_flags & !0x07) == 0,
+                    "callee answers have invalid v10 section flags"
                 );
-                names
-            };
-            let extension = if input.0.is_empty() {
-                Extension::default()
+                let inferred_names = if (section_flags & 0x01) != 0 {
+                    let names = read_keyed(&mut input, entry, Reader::string)?;
+                    ensure!(!names.is_empty(), "callee answers have an empty section");
+                    names
+                } else {
+                    BTreeMap::new()
+                };
+                let extension = if (section_flags & 0x02) != 0 {
+                    let ext_len = input.varint()?;
+                    ensure!(
+                        ext_len > 0 && ext_len <= super::MAX_CALLEE_LOG_BYTES,
+                        "callee answers extension length is invalid"
+                    );
+                    let mut ext_reader = Reader(input.take(ext_len)?);
+                    let ext = Extension::decode(&mut ext_reader, entry, true)?;
+                    ensure!(
+                        ext_reader.0.is_empty(),
+                        "callee answers extension has trailing bytes"
+                    );
+                    ensure!(!ext.is_empty(), "callee answers have empty extension");
+                    ext
+                } else {
+                    Extension::default()
+                };
+                let render = RenderAnswers::decode(&mut input, entry)?;
+                (inferred_names, extension, render)
             } else {
-                Extension::decode(&mut input, entry, binary_sigs)?
+                let inferred_names = if input.0.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    let names = read_keyed(&mut input, entry, Reader::string)?;
+                    // Present only when not empty or followed by the extension:
+                    // one encoding per log.
+                    ensure!(
+                        !names.is_empty() || !input.0.is_empty(),
+                        "callee answers have an empty section"
+                    );
+                    names
+                };
+                let extension = if input.0.is_empty() {
+                    Extension::default()
+                } else {
+                    Extension::decode(&mut input, entry, binary_sigs)?
+                };
+                (inferred_names, extension, RenderAnswers::default())
             };
             ensure!(input.0.is_empty(), "callee answers have trailing bytes");
             if matches!(
@@ -5328,7 +5772,10 @@ mod callee_log {
                     "callee answers declare arity version with empty arity tables"
                 );
             }
-            if binary_sigs {
+            if matches!(
+                version,
+                BINARY_SIG_VERSION | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
+            ) {
                 ensure!(
                     !extension.body_signatures.is_empty()
                         || !extension.unread_results.is_empty(),
@@ -5348,6 +5795,7 @@ mod callee_log {
                 argument_reads,
                 inferred_names,
                 extension,
+                render,
             })
         }
     }
@@ -5469,6 +5917,40 @@ mod callee_log {
         fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
             self.extension.unread_results.get(&address).map(Arc::clone)
         }
+
+        fn function_start(&self, address: u64) -> Option<(String, bool)> {
+            self.render.function_starts.get(&address).cloned()
+        }
+
+        fn constant_literals(&self) -> Option<&dyn LiteralSource> {
+            self.render.has_literal_source.then_some(self as &dyn LiteralSource)
+        }
+
+        fn address_name(&self, address: u64) -> Option<AddressName> {
+            self.render.address_names.get(&address).cloned()
+        }
+    }
+
+    impl LiteralSource for CalleeLog {
+        fn string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+            let max = u32::try_from(max).unwrap_or(u32::MAX);
+            self.render
+                .string_windows
+                .get(&(address, max, false))
+                .map(RecordedStringWindow::to_window)
+        }
+
+        fn layer_string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+            let max = u32::try_from(max).unwrap_or(u32::MAX);
+            self.render
+                .string_windows
+                .get(&(address, max, true))
+                .map(RecordedStringWindow::to_window)
+        }
+
+        fn data_symbol(&self, address: u64) -> Option<(u64, String)> {
+            self.render.data_symbols.get(&address).cloned()
+        }
     }
 
     /// A callee source that records the answers of another.
@@ -5490,23 +5972,73 @@ mod callee_log {
         }
     }
 
+    impl LiteralSource for Recording<'_> {
+        fn string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+            let answer = self.inner.constant_literals()?.string_window(address, max)?;
+            let max_u32 = u32::try_from(max).unwrap_or(u32::MAX);
+            self.log.borrow_mut().render.string_windows.insert(
+                (address, max_u32, false),
+                RecordedStringWindow::from_window(address, &answer, false),
+            );
+            Some(answer)
+        }
+
+        fn layer_string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+            let answer = self
+                .inner
+                .constant_literals()?
+                .layer_string_window(address, max)?;
+            let max_u32 = u32::try_from(max).unwrap_or(u32::MAX);
+            self.log.borrow_mut().render.string_windows.insert(
+                (address, max_u32, true),
+                RecordedStringWindow::from_window(address, &answer, true),
+            );
+            Some(answer)
+        }
+
+        fn data_symbol(&self, address: u64) -> Option<(u64, String)> {
+            let answer = self.inner.constant_literals()?.data_symbol(address)?;
+            self.log
+                .borrow_mut()
+                .render
+                .data_symbols
+                .insert(address, answer.clone());
+            Some(answer)
+        }
+    }
+
     impl CalleeSource for Recording<'_> {
-        /// Not recorded: the answers decide only the text of a constant's
-        /// one token, never the derived documents a replay checks.
-        fn constant_literals(&self) -> Option<&dyn crate::decompile::literals::LiteralSource> {
-            self.inner.constant_literals()
+        fn constant_literals(&self) -> Option<&dyn LiteralSource> {
+            if self.inner.constant_literals().is_some() {
+                self.log.borrow_mut().render.has_literal_source = true;
+                Some(self)
+            } else {
+                None
+            }
         }
 
-        /// Not recorded either: it decides only the text of a constant's
-        /// one token, as `constant_literals` does.
         fn function_start(&self, address: u64) -> Option<(String, bool)> {
-            self.inner.function_start(address)
+            let answer = self.inner.function_start(address);
+            if let Some(found) = &answer {
+                self.log
+                    .borrow_mut()
+                    .render
+                    .function_starts
+                    .insert(address, found.clone());
+            }
+            answer
         }
 
-        /// Not recorded either: it decides only the text of a constant's
-        /// one token (the names layer).
-        fn address_name(&self, address: u64) -> Option<crate::decompile::names::AddressName> {
-            self.inner.address_name(address)
+        fn address_name(&self, address: u64) -> Option<AddressName> {
+            let answer = self.inner.address_name(address);
+            if let Some(found) = &answer {
+                self.log
+                    .borrow_mut()
+                    .render
+                    .address_names
+                    .insert(address, found.clone());
+            }
+            answer
         }
 
         fn guard_dispatch_start(&self, address: u64) -> bool {
@@ -9660,6 +10192,160 @@ mod tests {
             assert_eq!(v2_doc.document_sha256, full_doc.document_sha256);
             assert_eq!(v2_doc.document_bytes, full_doc.document_bytes);
             assert_eq!(v2_doc.data_base64, full_doc.data_base64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn callee_log_v10_render_answers_round_trip_and_reject_hostile() -> Result<()> {
+        use crate::decompile::calls::CalleeSource;
+        use crate::decompile::literals::{LiteralSource, StringWindow};
+        use crate::decompile::names::AddressName;
+
+        struct RenderSource;
+        impl LiteralSource for RenderSource {
+            fn string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+                if address == 0x405000 && max == 256 {
+                    let mut bytes = b"hello world\0".to_vec();
+                    bytes.resize(256, 0xaa);
+                    Some(StringWindow {
+                        bytes,
+                        previous: Some(0),
+                        pure: false,
+                        wide: false,
+                    })
+                } else {
+                    None
+                }
+            }
+
+            fn layer_string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+                if address == 0x405200 && max == 256 {
+                    let mut bytes = vec![b'A', 0, b'B', 0, 0, 0];
+                    bytes.resize(256, 0xbb);
+                    Some(StringWindow {
+                        bytes,
+                        previous: None,
+                        pure: false,
+                        wide: true,
+                    })
+                } else {
+                    None
+                }
+            }
+
+            fn data_symbol(&self, address: u64) -> Option<(u64, String)> {
+                (address == 0x406004).then(|| (0x406000, "g_table".to_owned()))
+            }
+        }
+        impl CalleeSource for RenderSource {
+            fn constant_literals(&self) -> Option<&dyn LiteralSource> {
+                Some(self)
+            }
+            fn function_start(&self, address: u64) -> Option<(String, bool)> {
+                (address == 0x401000).then(|| ("entry_fn".to_owned(), false))
+            }
+            fn address_name(&self, address: u64) -> Option<AddressName> {
+                match address {
+                    0x407000 => Some(AddressName::Data),
+                    0x407100 => Some(AddressName::Landing),
+                    0x407200 => Some(AddressName::ImportThunk("puts".to_owned())),
+                    0x407300 => Some(AddressName::CfString(b"cf_text".to_vec())),
+                    _ => None,
+                }
+            }
+        }
+
+        let recording = Recording::new(&RenderSource);
+        assert_eq!(
+            recording.function_start(0x401000),
+            Some(("entry_fn".to_owned(), false))
+        );
+        assert_eq!(recording.address_name(0x407000), Some(AddressName::Data));
+        assert_eq!(recording.address_name(0x407100), Some(AddressName::Landing));
+        assert_eq!(
+            recording.address_name(0x407200),
+            Some(AddressName::ImportThunk("puts".to_owned()))
+        );
+        assert_eq!(
+            recording.address_name(0x407300),
+            Some(AddressName::CfString(b"cf_text".to_vec()))
+        );
+        let lits = recording
+            .constant_literals()
+            .context("expected literal source")?;
+        let utf8 = lits
+            .string_window(0x405000, 256)
+            .context("expected utf8 window")?;
+        let wide = lits
+            .layer_string_window(0x405200, 256)
+            .context("expected wide window")?;
+        assert_eq!(lits.data_symbol(0x406004), Some((0x406000, "g_table".to_owned())));
+
+        let log = recording.into_log();
+        // Legacy encode() ignores render answers so v1 artifacts stay unchanged.
+        assert!(log.is_empty());
+        assert!(!log.is_empty_for_v2());
+        let encoded_v1 = log.encode(0x401000)?;
+        assert_eq!(encoded_v1[0], 4);
+
+        let encoded_v2 = log.encode_v2(0x401000)?;
+        assert_eq!(encoded_v2[0], 10);
+        // UTF-8 and UTF-16 trailing padding beyond NUL is trimmed on disk.
+        assert!(
+            encoded_v2.len() < 160,
+            "trimmed render answers should stay compact, got {} bytes",
+            encoded_v2.len()
+        );
+
+        let decoded = CalleeLog::decode(&encoded_v2, 0x401000)?;
+        assert_eq!(
+            decoded.function_start(0x401000),
+            Some(("entry_fn".to_owned(), false))
+        );
+        assert_eq!(decoded.address_name(0x407000), Some(AddressName::Data));
+        assert_eq!(decoded.address_name(0x407100), Some(AddressName::Landing));
+        assert_eq!(
+            decoded.address_name(0x407200),
+            Some(AddressName::ImportThunk("puts".to_owned()))
+        );
+        assert_eq!(
+            decoded.address_name(0x407300),
+            Some(AddressName::CfString(b"cf_text".to_vec()))
+        );
+        let dec_lits = decoded
+            .constant_literals()
+            .context("decoded literal source")?;
+        let dec_utf8 = dec_lits
+            .string_window(0x405000, 256)
+            .context("decoded utf8")?;
+        assert_eq!(dec_utf8.bytes.len(), utf8.bytes.len());
+        assert_eq!(
+            crate::decompile::literals::string_literal(&dec_utf8, 0x405000),
+            crate::decompile::literals::string_literal(&utf8, 0x405000)
+        );
+        let dec_wide = dec_lits
+            .layer_string_window(0x405200, 256)
+            .context("decoded wide")?;
+        assert_eq!(dec_wide.bytes.len(), wide.bytes.len());
+        assert_eq!(
+            crate::decompile::literals::string_literal(&dec_wide, 0x405200),
+            crate::decompile::literals::string_literal(&wide, 0x405200)
+        );
+        assert_eq!(
+            dec_lits.data_symbol(0x406004),
+            Some((0x406000, "g_table".to_owned()))
+        );
+
+        // Hostile: invalid section flags (missing render bit 0x04) and truncated buffer.
+        let mut bad_flags = encoded_v2.clone();
+        // After version + 9 zero counts = index 10 is section_flags.
+        bad_flags[10] = 0x00;
+        assert!(CalleeLog::decode(&bad_flags, 0x401000).is_err());
+        bad_flags[10] = 0x84;
+        assert!(CalleeLog::decode(&bad_flags, 0x401000).is_err());
+        for cut in 0..encoded_v2.len() {
+            assert!(CalleeLog::decode(&encoded_v2[..cut], 0x401000).is_err());
         }
         Ok(())
     }
