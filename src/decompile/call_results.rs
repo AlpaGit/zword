@@ -178,9 +178,11 @@ pub(super) fn name_extra_results_with_objc_arc(
             .vars
             .get(usize::from(var))
             .is_some_and(|info| info.bits == value.bits && info.class == value.class);
-        let name = function.var_name(var);
-        let result = abi_registers.contains(&name.as_str())
-            || callee_written.is_some_and(|written| written.iter().any(|item| item == &name));
+        let result = abi_registers
+            .iter()
+            .any(|register| function.var_is(var, register))
+            || callee_written
+                .is_some_and(|written| written.iter().any(|item| function.var_is(var, item)));
         if whole && result {
             named.push((id as ValueId, *call, *block, var));
         }

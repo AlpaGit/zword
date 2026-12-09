@@ -51,7 +51,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::calls::{ArgPlace, CallTable};
 use super::hir::{Function, Issue, IssueKind, MAX_ISSUES, Terminator};
 use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr};
-use crate::ssa::{Variable, effect_variables};
+use crate::ssa::{Read, Variable, effect_variables, simple_effect_variables};
 
 /// Microsoft x64: XMM0 to XMM3 are floating-point arguments; XMM0 to XMM5 are
 /// volatile across a call.
@@ -113,18 +113,26 @@ enum Exit {
     Other,
 }
 
-fn xmm(variable: &Variable) -> Option<u16> {
-    let Variable::Register { root } = variable else {
-        return None;
-    };
+fn xmm_root(root: &str) -> Option<u16> {
     let index: u16 = root.strip_prefix("xmm")?.parse().ok()?;
     (index < 16).then_some(1 << index)
 }
 
+fn xmm(variable: &Variable) -> Option<u16> {
+    let Variable::Register { root } = variable else {
+        return None;
+    };
+    xmm_root(root)
+}
+
 /// MXCSR is not shown state: an operation that only updates its status
 /// flags shows nothing.
+fn control_state_root(root: &str) -> bool {
+    root == "mxcsr" || root == "mxcsr_status"
+}
+
 fn control_state(variable: &Variable) -> bool {
-    matches!(variable, Variable::Register { root } if root == "mxcsr" || root == "mxcsr_status")
+    matches!(variable, Variable::Register { root } if control_state_root(root))
 }
 
 fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites) -> Step {
@@ -140,18 +148,50 @@ fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites) -> S
             Effect::BoundedOpaque { registers, .. } => {
                 // The text shows `__opaque` and none of what it reads.
                 for root in registers {
-                    writes |= xmm(&Variable::Register { root: root.clone() }).unwrap_or(0);
+                    writes |= xmm_root(root).unwrap_or(0);
                 }
             }
             _ => {
-                let Some((read, written)) = effect_variables(effect, schema_version) else {
-                    return Step::Unknown;
-                };
-                reads |= read.iter().filter_map(xmm).fold(0, |all, bit| all | bit);
-                for variable in &written {
-                    match xmm(variable) {
-                        Some(bit) => writes |= bit,
-                        None => shown |= !control_state(variable),
+                let fast = simple_effect_variables(
+                    effect,
+                    schema_version,
+                    &mut |var| match var {
+                        Read::Root(root) => {
+                            if let Some(bit) = xmm_root(root) {
+                                reads |= bit;
+                            }
+                        }
+                        Read::Variable(ref variable) => {
+                            if let Some(bit) = xmm(variable) {
+                                reads |= bit;
+                            }
+                        }
+                    },
+                    &mut |var| match var {
+                        Read::Root(root) => match xmm_root(root) {
+                            Some(bit) => writes |= bit,
+                            None => shown |= !control_state_root(root),
+                        },
+                        Read::Variable(ref variable) => match xmm(variable) {
+                            Some(bit) => writes |= bit,
+                            None => shown |= !control_state(variable),
+                        },
+                    },
+                );
+                match fast {
+                    Some(true) => {}
+                    Some(false) => return Step::Unknown,
+                    None => {
+                        let Some((read, written)) = effect_variables(effect, schema_version) else {
+                            return Step::Unknown;
+                        };
+                        reads |= read.iter().filter_map(xmm).fold(0, |all, bit| all | bit);
+                        for variable in &written {
+                            match xmm(variable) {
+                                Some(bit) => writes |= bit,
+                                None => shown |= !control_state(variable),
+                            }
+                        }
                     }
                 }
             }

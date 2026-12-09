@@ -3221,7 +3221,7 @@ impl Printer<'_> {
         // own exception flags to: when nothing reads the updated flags, the
         // old ones reach nothing the text shows, and they are not printed.
         let status_only = |var: super::hir::VarId| {
-            matches!(function.var_name(var).as_str(), "fpsr" | "mxcsr_status")
+            (function.var_is(var, "fpsr") || function.var_is(var, "mxcsr_status"))
                 && writes.contains(&var)
                 && !results.iter().any(|&(bind, _)| {
                     matches!(function.value(bind).op,

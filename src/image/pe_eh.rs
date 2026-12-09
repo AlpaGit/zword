@@ -262,7 +262,7 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
         valid_rows.push((index, start, end, unwind, row));
     }
     if valid_rows.is_empty() {
-        return Err("overlapping, unsorted, or empty PE exception owners");
+        return Err("overlapping or empty PE exception owners");
     }
     if unsorted {
         valid_rows.sort_unstable_by_key(|&(_, start, _, _, _)| start);
@@ -274,7 +274,7 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
     let mut declared_ranges = BTreeMap::new();
     for (index, start, end, unwind, row) in valid_rows {
         if start <= previous_start || start < previous_end {
-            return Err("overlapping, unsorted, or empty PE exception owners");
+            return Err("overlapping or empty PE exception owners");
         }
         previous_start = start;
         previous_end = end;

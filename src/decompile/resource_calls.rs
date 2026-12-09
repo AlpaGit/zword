@@ -227,7 +227,7 @@ fn module(
     let Op::LiveIn(var) = function.value(value).op else {
         return None;
     };
-    if function.var_name(var) != "rcx" {
+    if !function.var_is(var, "rcx") {
         return None;
     }
     let named = table.definition_name.as_deref().or(table

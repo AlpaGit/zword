@@ -23,7 +23,7 @@
 //! kept with the switch, so that evaluators can serve them as read-only
 //! image memory.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::fast_hash::FastHashMap;
 
@@ -59,7 +59,7 @@ pub struct Switch {
 }
 
 /// The switches of a function, by dispatch block.
-pub type Switches = HashMap<BlockId, Switch>;
+pub type Switches = FastHashMap<BlockId, Switch>;
 
 fn mask(bits: u16) -> u128 {
     if bits >= 128 {
@@ -468,7 +468,7 @@ fn recover_one(
 
 /// The switches of a function from the jump tables of its graph.
 pub fn recover(function: &Function, jump_tables: &[(u64, JumpTableEvidence)]) -> Switches {
-    let mut switches = Switches::new();
+    let mut switches = Switches::default();
     if jump_tables.is_empty() {
         return switches;
     }

@@ -441,7 +441,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
         valid_rows.push((ordinal, start, end, unwind));
     }
     if valid_rows.is_empty() {
-        return Err("overlapping, unsorted, or empty PE exception owners");
+        return Err("overlapping or empty PE exception owners");
     }
     if unsorted {
         valid_rows.sort_unstable_by_key(|&(_, start, _, _)| start);
@@ -454,7 +454,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
     let mut declared = BTreeMap::new();
     for &(_, start, end, unwind) in &valid_rows {
         if start <= previous_start || start < previous_end {
-            return Err("overlapping, unsorted, or empty PE exception owners");
+            return Err("overlapping or empty PE exception owners");
         }
         previous_start = start;
         previous_end = end;

@@ -1228,8 +1228,7 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
                 return None;
             };
             let written = writes.get(usize::from(*index))?;
-            if function.var_name(*written) != register.root || op.to_integer() || op.is_comparison()
-            {
+            if !function.var_is(*written, &register.root) || op.to_integer() || op.is_comparison() {
                 return None;
             }
             if op.is_packed() {
@@ -1382,7 +1381,7 @@ pub(super) fn variadic_float_duplicates(
             continue;
         };
         if shown.float.is_some()
-            || !matches!(shown.place, ArgPlace::Register(var) if function.var_name(var) == *integer_root)
+            || !matches!(shown.place, ArgPlace::Register(var) if function.var_is(var, integer_root))
         {
             continue;
         }
@@ -1438,7 +1437,7 @@ pub(super) fn ambiguous_floats(function: &Function, site: &CallSite, args: &[Rec
         let shown = args.get(index).is_some_and(|shown| {
             shown.float.is_none()
                 && matches!(shown.place, ArgPlace::Register(var)
-                    if function.var_name(var) == *integer_root)
+                    if function.var_is(var, integer_root))
         });
         if !shown
             || !arg.spare
@@ -1505,7 +1504,7 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
             }
             Op::Phi { .. } => return false,
             Op::CallResult { .. } if at_return => {}
-            Op::LiveIn(var) if at_return && function.var_name(*var) == "rsp" => {}
+            Op::LiveIn(var) if at_return && function.var_is(*var, "rsp") => {}
             // Below a join: a path on which the function did not set the
             // register.
             Op::LiveIn(_) | Op::Unknown { .. } if depth > 0 => {}

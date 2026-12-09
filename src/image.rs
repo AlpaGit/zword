@@ -51,7 +51,7 @@ pub const MAX_MAPPED_BYTE_READ: usize = 4096;
 /// Maximum number of functions accepted from a Go `.gopclntab` table.
 /// Large production Go binaries (such as Caddy) regularly exceed 20,000
 /// functions, so keep the bound generous while preventing hostile OOMs.
-const MAX_GO_FUNCTIONS: usize = 500_000;
+pub(crate) const MAX_GO_FUNCTIONS: usize = 500_000;
 /// Largest static dispatch table read: 512 rows of 8 bytes.
 pub(crate) const MAX_STATIC_TABLE_BYTES: usize = 4096;
 
@@ -3551,7 +3551,11 @@ impl Image {
                 else {
                     return Ok(None);
                 };
-                pe_function_starts(
+                // Attribute only refusals made by the owner reads below.
+                if read == RuntimeUnwindRead::VerifiedPeOwners {
+                    bounded.clear_budget_refused();
+                }
+                let starts = pe_function_starts(
                     &bounded,
                     &self.info.segments,
                     file.relative_address_base(),
@@ -3560,7 +3564,13 @@ impl Image {
                     self.info.architecture.as_str(),
                     limit,
                     read,
-                )
+                )?;
+                // A table large enough to exhaust the read budget must not be
+                // cached as a complete owner map with later rows silently absent.
+                if read == RuntimeUnwindRead::VerifiedPeOwners && bounded.budget_refused() {
+                    bail!("PE exception owner evidence exceeds the metadata read budget");
+                }
+                Ok(starts)
             }
             _ => Ok(None),
         }
@@ -8029,6 +8039,36 @@ fn pe_function_starts<'data>(
     let mut previous = None;
     let mut unsorted = false;
     let mut strict_ranges: Vec<(u64, u64)> = Vec::new();
+    // Fallback page cache when `unwind_span` is absent (for example ARM64 or
+    // scattered unwind records): reading each 4 KiB file page once avoids
+    // exhausting the 65,536-operation metadata read budget on large tables.
+    let mut unwind_pages: BTreeMap<u64, &'data [u8]> = BTreeMap::new();
+    let mut read_unwind = |rva: u64| -> Result<&'data [u8]> {
+        let address = address(rva)?;
+        let offset = mapped_file_offset(segments, address, 4, false)
+            .context("PE unwind record has no file-backed mapping")?;
+        const PAGE_BYTES: u64 = 4096;
+        let page = offset & !(PAGE_BYTES - 1);
+        let bytes = match unwind_pages.get(&page) {
+            Some(bytes) => *bytes,
+            None => {
+                let length = data.len().map_err(|_| anyhow!("reading PE file length"))?;
+                let size = page
+                    .saturating_add(PAGE_BYTES)
+                    .min(length)
+                    .saturating_sub(page);
+                let bytes = data
+                    .read_bytes_at(page, size)
+                    .map_err(|_| anyhow!("reading PE unwind record within metadata budget"))?;
+                unwind_pages.insert(page, bytes);
+                bytes
+            }
+        };
+        let at = usize::try_from(offset - page).context("PE unwind record page offset overflow")?;
+        bytes
+            .get(at..at + 4)
+            .context("PE unwind record is truncated")
+    };
     for row in rows.chunks_exact(stride as usize) {
         let begin_rva = u64::from(u32_at(row, 0, 1)?);
         if begin_rva == 0 {
@@ -8039,12 +8079,6 @@ fn pe_function_starts<'data>(
             unsorted = true;
         }
         previous = Some(begin_rva);
-        let read_unwind = |rva| {
-            let offset = mapped_file_offset(segments, address(rva)?, 4, false)
-                .context("PE unwind record has no file-backed mapping")?;
-            data.read_bytes_at(offset, 4)
-                .map_err(|_| anyhow!("reading PE unwind record within metadata budget"))
-        };
         let (size, fragment) = if stride == 12 {
             let end_rva = u64::from(u32_at(row, 4, 1)?);
             let unwind_rva = u64::from(u32_at(row, 8, 1)?);
@@ -8706,7 +8740,10 @@ pub fn object_layout_snapshot(
             crate::macos_path_trust::admit_fd(
                 file.as_raw_fd(),
                 crate::macos_path_trust::ObjectKind::ConfidentialFile,
-            )?;
+            )
+            .with_context(|| {
+                crate::macos_path_trust::refusal("materialized image staging file", &staged_path)
+            })?;
         }
         file.write_all(&layout.bytes)?;
         file.sync_all()?;
@@ -9413,6 +9450,13 @@ impl<'a> BoundedObjectRead<'a> {
 
     fn budget_refused(&self) -> bool {
         self.budget_refused.get()
+    }
+
+    /// Clear the sticky refusal flag before a read whose own refusals are
+    /// inspected separately. Refusals from earlier reads of the same image
+    /// must not be attributed to it.
+    fn clear_budget_refused(&self) {
+        self.budget_refused.set(false);
     }
 
     /// Describe a failed parse. When this reader refused a read that lies
@@ -11469,6 +11513,140 @@ mod tests {
             .map(|entry| (entry.address, entry.size))
             .collect();
         assert_eq!(addrs, vec![(0x1000, Some(0x10)), (0x1020, Some(0x10))]);
+        Ok(())
+    }
+
+    #[test]
+    fn pe_exception_rows_out_of_address_order_are_sorted_not_refused() -> Result<()> {
+        let code = Segment {
+            name: None,
+            address: 0x1000,
+            memory_size: 0x100,
+            file_offset: 0x1000,
+            file_size: 0x100,
+            readable: true,
+            writable: false,
+            executable: true,
+        };
+        let data = Segment {
+            name: None,
+            address: 0x2000,
+            memory_size: 0x100,
+            file_offset: 0,
+            file_size: 0x100,
+            readable: true,
+            writable: false,
+            executable: false,
+        };
+        let segments = [code, data];
+        let mut bytes = [0u8; 0x100];
+        for (index, begin) in [0x1000u32, 0x1030, 0x1010, 0x1020].into_iter().enumerate() {
+            let at = index * 12;
+            bytes[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&(begin + 0x10).to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&0x2040u32.to_le_bytes());
+        }
+        bytes[0x40] = 1;
+        for read in [
+            RuntimeUnwindRead::Fragments,
+            RuntimeUnwindRead::VerifiedPeOwners,
+        ] {
+            let starts =
+                pe_function_starts(&bytes[..], &segments, 0, 0x2000, 48, "x86_64", 4, read)?
+                    .context("missing x86-64 entries")?;
+            assert!(!starts.truncated);
+            let rows: Vec<_> = starts
+                .entries
+                .iter()
+                .map(|row| (row.address, row.size, row.fragment))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (0x1000, Some(0x10), false),
+                    (0x1010, Some(0x10), false),
+                    (0x1020, Some(0x10), false),
+                    (0x1030, Some(0x10), false),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pe_exception_rows_beyond_the_unwind_read_budget_keep_the_table() -> Result<()> {
+        const ROWS: u64 = 65_537;
+        let directory_bytes = ROWS * 12;
+        let unwind_rva = 0x5_0000 + directory_bytes;
+        let mut bytes = vec![0u8; (directory_bytes + 4) as usize];
+        for row in 0..ROWS {
+            let begin = 0x1000 + (row as u32) * 4;
+            let at = (row * 12) as usize;
+            bytes[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&(begin + 4).to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&(unwind_rva as u32).to_le_bytes());
+        }
+        bytes[directory_bytes as usize] = 1;
+        let code = Segment {
+            name: None,
+            address: 0x1000,
+            memory_size: 0x4_0004,
+            file_offset: 0x80_0000,
+            file_size: 0x4_0004,
+            readable: true,
+            writable: false,
+            executable: true,
+        };
+        let data = Segment {
+            name: None,
+            address: 0x5_0000,
+            memory_size: directory_bytes + 4,
+            file_offset: 0,
+            file_size: directory_bytes + 4,
+            readable: true,
+            writable: false,
+            executable: false,
+        };
+        let cache =
+            object::read::ReadCache::new(ImageInput::from_bytes(std::sync::Arc::from(bytes)));
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let starts = pe_function_starts(
+            &bounded,
+            &[code, data],
+            0,
+            0x5_0000,
+            directory_bytes,
+            "x86_64",
+            ROWS as usize,
+            RuntimeUnwindRead::Fragments,
+        )?
+        .context("missing x86-64 entries")?;
+        assert!(!starts.truncated);
+        assert_eq!(starts.entries.len(), ROWS as usize);
+        assert_eq!(starts.entries[0].address, 0x1000);
+        assert_eq!(starts.entries[0].size, Some(4));
+        assert_eq!(
+            starts.entries.last().unwrap().address,
+            0x1000 + 4 * (ROWS - 1)
+        );
+        assert!(starts.entries.iter().all(|row| !row.fragment));
+        Ok(())
+    }
+
+    #[test]
+    fn budget_refused_flag_is_sticky_and_can_be_scoped() -> Result<()> {
+        let length = BoundedObjectRead::MAX_SINGLE_READ + 1;
+        let bytes = vec![0_u8; length as usize];
+        let cache =
+            object::read::ReadCache::new(ImageInput::from_bytes(std::sync::Arc::from(bytes)));
+        let bounded = BoundedObjectRead::new(&cache, None);
+        assert!(!bounded.budget_refused());
+        assert!((&bounded).read_bytes_at(0, length).is_err());
+        assert!(bounded.budget_refused());
+        bounded.clear_budget_refused();
+        assert!(!bounded.budget_refused());
+        assert!((&bounded).read_bytes_at(0, 4).is_ok());
+        assert!(!bounded.budget_refused());
         Ok(())
     }
 

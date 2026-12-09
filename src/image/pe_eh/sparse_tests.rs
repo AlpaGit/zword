@@ -1024,7 +1024,68 @@ fn an_unindexed_exception_directory_flags_every_function() {
         .pe_x64_exception_scopes_by_kind(BASE + 0x1f2000, false, false);
     assert_eq!(
         result.unwrap_err(),
-        "the exception directory is not indexed (overlapping, unsorted, or empty PE exception owners), so this function's language handler, if it has one, is not read"
+        "the exception directory is not indexed (overlapping or empty PE exception owners), so this function's language handler, if it has one, is not read"
+    );
+}
+
+#[test]
+fn an_out_of_order_exception_directory_is_sorted_not_refused() {
+    let mut bytes = fixture();
+    // Swap the first two rows. The Windows loader sorts the directory by
+    // BeginAddress when it maps the image, so the table is still indexed;
+    // Go's linker has written rows in this order.
+    let pdata = 0x400
+        + SECTIONS
+            .iter()
+            .take_while(|row| row.0 != ".pdata")
+            .map(|row| row.3 as usize)
+            .sum::<usize>();
+    let (first, second) = bytes[pdata..pdata + 24].split_at_mut(12);
+    first.swap_with_slice(second);
+    let opened = open(&bytes, "out-of-order");
+    let scopes = opened
+        .0
+        .pe_x64_exception_scopes(BASE + SCOPE_BEGIN, false, false);
+    assert!(
+        !matches!(scopes, Ok(None)),
+        "the plain scope index did not index the out-of-order table: {scopes:?}"
+    );
+    let by_kind = opened
+        .0
+        .pe_x64_exception_scopes_by_kind(BASE + 0x1f2000, false, false);
+    assert!(
+        by_kind.is_ok(),
+        "the handler-kind index refused an out-of-order table"
+    );
+    let identity = |evidence: &PeOwnerEvidence| match evidence {
+        PeOwnerEvidence::Absent => "absent".to_owned(),
+        PeOwnerEvidence::Note(text) => format!("note:{text}"),
+        PeOwnerEvidence::Table { table, .. } => format!(
+            "table:{:?}:{:x}:{:?}:{:x}:{}",
+            table.kind,
+            table.scope_table_address,
+            table.runtime_bytes,
+            table.language_handler,
+            table.targets.len()
+        ),
+    };
+    let ordered = open(&fixture(), "ordered");
+    let ordered_kind = ordered
+        .0
+        .pe_x64_exception_scopes_by_kind(BASE + 0x1f2010, false, false)
+        .unwrap();
+    assert!(
+        !matches!(&ordered_kind, PeOwnerEvidence::Absent),
+        "the fixture's second owner must carry handler evidence"
+    );
+    let moved_kind = opened
+        .0
+        .pe_x64_exception_scopes_by_kind(BASE + 0x1f2010, false, false)
+        .unwrap();
+    assert_eq!(
+        identity(&moved_kind),
+        identity(&ordered_kind),
+        "the owner moved by the sort keeps its by-kind evidence"
     );
 }
 

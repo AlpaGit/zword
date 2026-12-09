@@ -574,7 +574,7 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
     });
     let float = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Vector(var)
-            if function.var_name(var) == "xmm0" && returned_value(function, var, value) =>
+            if function.var_is(var, "xmm0") && returned_value(function, var, value) =>
         {
             // The lane itself where the register holds it zero-extended;
             // nothing where it holds a vector.
