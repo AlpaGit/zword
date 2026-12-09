@@ -21,7 +21,7 @@ use super::calls::{
     incoming_stack_base, stack_pointer,
 };
 use super::confidence::Confidence;
-use super::emit::{printed_operands, terminator_operands};
+use super::emit::{cumulative_fp_status_input, printed_operands, terminator_operands};
 use super::hir::{Function, Op, RetLoc, Terminator, ValueId, VarId};
 
 pub const SUMMARY_SCHEMA_VERSION: u32 = 1;
@@ -152,7 +152,15 @@ fn real_uses_with(function: &Function, calls: &CallTable, include_stores: bool) 
                     mark(input, &mut used, &mut work);
                 }
             }
-            Op::Result { of, .. } | Op::CallResult { call: of, .. } => {
+            Op::Result { of, index } => {
+                let of = *of;
+                let index = *index;
+                mark(of, &mut used, &mut work);
+                if let Some(status_arg) = cumulative_fp_status_input(function, of, index) {
+                    mark(status_arg, &mut used, &mut work);
+                }
+            }
+            Op::CallResult { call: of, .. } => {
                 mark(*of, &mut used, &mut work);
             }
             _ => {

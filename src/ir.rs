@@ -2052,6 +2052,13 @@ pub enum Aarch64FloatOp {
         round: Aarch64RoundingMode,
         exact: bool,
     },
+    /// FCCMP / FCCMPE: when `code` holds in NZCV, compare the two scalar float
+    /// operands; otherwise write `fallback` (low 4 bits) directly to NZCV.
+    ConditionalCompare {
+        code: u8,
+        fallback: u8,
+        signaling: bool,
+    },
 }
 
 impl Aarch64FloatOp {
@@ -2084,6 +2091,13 @@ impl Aarch64FloatOp {
                 Aarch64RoundingMode::Fpcr if exact => "frintx",
                 Aarch64RoundingMode::Fpcr => "frinti",
             },
+            Self::ConditionalCompare { signaling, .. } => {
+                if signaling {
+                    "fccmpe"
+                } else {
+                    "fccmp"
+                }
+            }
         }
     }
 
@@ -2104,6 +2118,13 @@ impl Aarch64FloatOp {
 
     pub(crate) fn is_comparison(self) -> bool {
         matches!(self, Self::Compare | Self::CompareSignaling)
+    }
+
+    pub(crate) fn writes_nzcv(self) -> bool {
+        matches!(
+            self,
+            Self::Compare | Self::CompareSignaling | Self::ConditionalCompare { .. }
+        )
     }
 
     pub(crate) fn updates_fpsr(self) -> bool {

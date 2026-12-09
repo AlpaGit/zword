@@ -958,6 +958,14 @@ fn render_instructions(
                         .iter()
                         .map(|operand| expression.value(operand))
                         .collect();
+                    if let crate::ir::Aarch64FloatOp::ConditionalCompare { code, fallback, .. } = op
+                    {
+                        if *code < 14 {
+                            args.push(format!("nzcv={}", expression.read(&Variable::Nzcv)));
+                        }
+                        args.push(format!("cond={code}"));
+                        args.push(format!("fallback={fallback}"));
+                    }
                     args.push(format!(
                         "fpcr={}",
                         expression.read(&system_register("fpcr"))
@@ -2392,7 +2400,7 @@ mod tests {
         assert_eq!(convert.source.as_ref().unwrap().bytes, "800c439e");
         assert!(convert.text.contains("a64_u64_to_f64("));
         assert!(convert.text.contains("frac=61, round=fpcr"));
-        assert!(convert.text.contains("merge="));
+        assert!(!convert.text.contains("merge="));
         let round = &instruction(0x1004).text;
         let fpsr = convert
             .text

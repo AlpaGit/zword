@@ -355,6 +355,70 @@ pub(super) fn mips_division(function: &Function, id: ValueId) -> Option<Rendered
     })
 }
 
+fn is_cumulative_fp_status(function: &Function, var: super::hir::VarId) -> bool {
+    function.vars.get(usize::from(var)).is_some_and(|entry| {
+        matches!(
+            &entry.variable,
+            crate::ssa::Variable::Register { root } if root == "fpsr" || root == "mxcsr_status"
+        )
+    })
+}
+
+/// If `Op::Result { of, index }` selects a cumulative FP status register
+/// (`fpsr` or `mxcsr_status`) that `of` also reads to accumulate flags,
+/// return that read operand so liveness tracks it when (and only when)
+/// something reads the updated status.
+pub(super) fn cumulative_fp_status_input(
+    function: &Function,
+    of: ValueId,
+    index: u8,
+) -> Option<ValueId> {
+    let Op::Intrinsic { name, args } = &function.value(of).op else {
+        return None;
+    };
+    let IntrinsicDef::Effect { reads, writes, .. } = function.intrinsics.get(*name as usize)?
+    else {
+        return None;
+    };
+    if reads.len() != args.len() {
+        return None;
+    }
+    let &written = writes.get(usize::from(index))?;
+    if !is_cumulative_fp_status(function, written) {
+        return None;
+    }
+    let pos = reads.iter().position(|&var| var == written)?;
+    args.get(pos).copied()
+}
+
+fn push_intrinsic_operands(
+    function: &Function,
+    name: u32,
+    args: &[ValueId],
+    out: &mut Vec<ValueId>,
+) {
+    if let Some(IntrinsicDef::Effect { reads, writes, .. }) =
+        function.intrinsics.get(name as usize)
+        && reads.len() == args.len()
+    {
+        for (&var, &arg) in reads.iter().zip(args.iter()) {
+            if function.value(arg).class == Class::Mem {
+                continue;
+            }
+            if is_cumulative_fp_status(function, var) && writes.contains(&var) {
+                continue;
+            }
+            out.push(arg);
+        }
+    } else {
+        out.extend(
+            args.iter()
+                .copied()
+                .filter(|&arg| function.value(arg).class != Class::Mem),
+        );
+    }
+}
+
 /// The operands of a value that the output shows, in print order.
 pub fn printed_operands(
     function: &Function,
@@ -387,7 +451,7 @@ pub fn printed_operands(
         | Op::SlotAddr(_) => {}
         Op::Load { addr, .. } => out.push(*addr),
         Op::Store { addr, v, .. } => out.extend([*addr, *v]),
-        Op::Intrinsic { args, .. } => {
+        Op::Intrinsic { name, args } => {
             if let Some(divide) = mips_division(function, id) {
                 let (left, right) = (divide.left, divide.right);
                 // Match the occurrences printed by the guards and both arms,
@@ -403,21 +467,13 @@ pub fn printed_operands(
                 }
                 out.extend([left, right]);
             } else {
-                out.extend(
-                    args.iter()
-                        .copied()
-                        .filter(|&arg| function.value(arg).class != Class::Mem),
-                );
+                push_intrinsic_operands(function, *name, args, out);
             }
         }
         // The compare intrinsic holds the operands of the relation.
         Op::FloatCmp { compare, .. } => {
-            if let Op::Intrinsic { args, .. } = &function.value(*compare).op {
-                out.extend(
-                    args.iter()
-                        .copied()
-                        .filter(|&arg| function.value(arg).class != Class::Mem),
-                );
+            if let Op::Intrinsic { name, args } = &function.value(*compare).op {
+                push_intrinsic_operands(function, *name, args, out);
             }
         }
         op => op.for_each_operand(|operand| out.push(operand)),
@@ -1193,9 +1249,22 @@ fn plan(
                     );
                 }
             }
-            Op::Result { of, .. } => {
-                if !std::mem::replace(&mut marked[*of as usize], true) {
-                    work.push(*of);
+            Op::Result { of, index } => {
+                let of = *of;
+                let index = *index;
+                if !std::mem::replace(&mut marked[of as usize], true) {
+                    work.push(of);
+                }
+                if let Some(status_arg) = cumulative_fp_status_input(function, of, index) {
+                    let block = positions.block[of as usize];
+                    read(
+                        status_arg,
+                        block,
+                        &mut marked,
+                        &mut uses,
+                        &mut use_block,
+                        &mut work,
+                    );
                 }
             }
             _ => {

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Scalar single- and double-precision encodings from Arm DDI 0602.
 //! https://developer.arm.com/documentation/ddi0602/latest/
 
@@ -28,7 +29,7 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
         _ => None,
     };
     if let Some(op) = op {
-        return Some(fp(op, bits, vec![left(), right()], Some((rd, rn))));
+        return Some(fp(op, bits, vec![left(), right()], Some((rd, Some(rn)))));
     }
 
     let op = match word & 0xff20_8000 {
@@ -44,7 +45,7 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
             op,
             bits,
             vec![left(), right(), read_vector(ra, bits)],
-            Some((rd, ra)),
+            Some((rd, Some(ra))),
         ));
     }
 
@@ -55,12 +56,12 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
         _ => None,
     };
     if let Some(op) = op {
-        return Some(fp(op, bits, vec![left()], Some((rd, rd))));
+        return Some(fp(op, bits, vec![left()], Some((rd, None))));
     }
 
     match word & 0xffff_fc00 {
-        0x1e22_c000 => return Some(fp(Convert, 64, vec![left()], Some((rd, rd)))),
-        0x1e62_4000 => return Some(fp(Convert, 32, vec![left()], Some((rd, rd)))),
+        0x1e22_c000 => return Some(fp(Convert, 64, vec![left()], Some((rd, None)))),
+        0x1e62_4000 => return Some(fp(Convert, 32, vec![left()], Some((rd, None)))),
         0x1e26_0000 | 0x9e66_0000 => {
             return Some(super::exact_write(rd, bits, false, left()));
         }
@@ -68,6 +69,22 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
             return Some(write_vector(rd, super::read(rn, bits, false)));
         }
         _ => {}
+    }
+
+    if word & 0xff20_0c00 == 0x1e20_0400 {
+        let code = ((word >> 12) & 15) as u8;
+        let signaling = word & 0x10 != 0;
+        let fallback = (word & 15) as u8;
+        return Some(fp(
+            ConditionalCompare {
+                code,
+                fallback,
+                signaling,
+            },
+            bits,
+            vec![left(), right()],
+            None,
+        ));
     }
 
     if word & 0xff20_fc07 == 0x1e20_2000 {
@@ -128,7 +145,7 @@ pub(super) fn lift_extrema(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
         op,
         bits,
         vec![read_vector(rn, bits), read_vector(rm, bits)],
-        Some((rd, rn)),
+        Some((rd, Some(rn))),
     ))
 }
 
@@ -158,7 +175,7 @@ pub(super) fn lift_rounding_and_conversion(word: u32) -> Option<(LiftStatus, Vec
             Aarch64FloatOp::RoundToIntegral { round, exact },
             floating_bits,
             vec![read_vector(rn, floating_bits)],
-            Some((rd, rd)),
+            Some((rd, None)),
         ));
     }
 
@@ -178,11 +195,13 @@ pub(super) fn lift_rounding_and_conversion(word: u32) -> Option<(LiftStatus, Vec
     let unsigned = word & (1 << 16) != 0;
     let (op, source, destination, merge_from) = if matches!(opcode, 0x1e02_0000 | 0x1e22_0000) {
         let destination = vector(rd, VECTOR_BITS);
+        // Under FPCR.AH=0 / FPCR.NEP=0 (standard AAPCS64), scalar SCVTF/UCVTF
+        // zero-extends the 128-bit destination and never reads old Rd.
         (
             if unsigned { FromUnsigned } else { FromSigned },
             super::read(rn, integer_bits, false),
-            Some(destination.clone()),
             Some(destination),
+            None,
         )
     } else {
         let round = match opcode {
@@ -235,13 +254,13 @@ fn fp(
     op: Aarch64FloatOp,
     bits: u8,
     operands: Vec<Value>,
-    registers: Option<(u32, u32)>,
+    registers: Option<(u32, Option<u32>)>,
 ) -> (LiftStatus, Vec<Effect>) {
     let (destination, merge_from) = registers
         .map(|(rd, merge)| {
             (
                 Some(vector(rd, VECTOR_BITS)),
-                Some(vector(merge, VECTOR_BITS)),
+                merge.map(|reg| vector(reg, VECTOR_BITS)),
             )
         })
         .unwrap_or((None, None));
@@ -329,7 +348,7 @@ mod tests {
                         RoundToIntegral { round, exact },
                         bits,
                         vec![read_vector(11, bits)],
-                        Some((31, 31)),
+                        Some((31, None)),
                     )),
                     "{word:#x}"
                 );
@@ -380,7 +399,7 @@ mod tests {
                         op,
                         source: Box::new(super::super::constant(0, integer_bits)),
                         destination: Some(vector(31, VECTOR_BITS)),
-                        merge_from: Some(vector(31, VECTOR_BITS)),
+                        merge_from: None,
                         floating_bits: 64,
                         integer_bits: integer_bits.into(),
                         fractional_bits,
@@ -436,7 +455,7 @@ mod tests {
                         op,
                         source: Box::new(super::super::read(rn, 64, false)),
                         destination: Some(vector(rd, VECTOR_BITS)),
-                        merge_from: Some(vector(rd, VECTOR_BITS)),
+                        merge_from: None,
                         floating_bits: 64,
                         integer_bits: 64,
                         fractional_bits,
@@ -471,34 +490,34 @@ mod tests {
                 Add,
                 32,
                 vec![read_vector(1, 32), read_vector(2, 32)],
-                1,
+                Some(1),
             ),
             (
                 0x1e62_3820,
                 Subtract,
                 64,
                 vec![read_vector(1, 64), read_vector(2, 64)],
-                1,
+                Some(1),
             ),
             (
                 0x1e62_0820,
                 Multiply,
                 64,
                 vec![read_vector(1, 64), read_vector(2, 64)],
-                1,
+                Some(1),
             ),
             (
                 0x1e22_1820,
                 Divide,
                 32,
                 vec![read_vector(1, 32), read_vector(2, 32)],
-                1,
+                Some(1),
             ),
-            (0x1e20_c020, Abs, 32, vec![read_vector(1, 32)], 0),
-            (0x1e61_4020, Negate, 64, vec![read_vector(1, 64)], 0),
-            (0x1e61_c020, SquareRoot, 64, vec![read_vector(1, 64)], 0),
-            (0x1e22_c020, Convert, 64, vec![read_vector(1, 32)], 0),
-            (0x1e62_4020, Convert, 32, vec![read_vector(1, 64)], 0),
+            (0x1e20_c020, Abs, 32, vec![read_vector(1, 32)], None),
+            (0x1e61_4020, Negate, 64, vec![read_vector(1, 64)], None),
+            (0x1e61_c020, SquareRoot, 64, vec![read_vector(1, 64)], None),
+            (0x1e22_c020, Convert, 64, vec![read_vector(1, 32)], None),
+            (0x1e62_4020, Convert, 32, vec![read_vector(1, 64)], None),
         ] {
             assert_eq!(
                 lift(word),
@@ -518,7 +537,7 @@ mod tests {
                     op,
                     64,
                     vec![read_vector(1, 64), read_vector(2, 64), read_vector(3, 64)],
-                    Some((0, 3)),
+                    Some((0, Some(3))),
                 )),
                 "{word:#x}"
             );
@@ -612,5 +631,61 @@ mod tests {
         ] {
             assert_eq!(lift(word), None, "{word:#x}");
         }
+    }
+
+    #[test]
+    fn lifts_fccmp_and_fccmpe_and_omits_merge_on_fcvt_and_scvtf() {
+        // fccmp d1, d2, #0x4, ne (ftype=01, rm=2, cond=1, rn=1, op=0, nzcv=4)
+        assert_eq!(
+            lift(0x1e62_1424),
+            Some((
+                LiftStatus::Exact,
+                vec![Effect::Aarch64Float {
+                    op: Aarch64FloatOp::ConditionalCompare {
+                        code: 1,
+                        fallback: 4,
+                        signaling: false,
+                    },
+                    bits: 64,
+                    operands: vec![read_vector(1, 64), read_vector(2, 64)],
+                    destination: None,
+                    merge_from: None,
+                }]
+            ))
+        );
+        // fccmpe s3, s4, #0xa, lt (ftype=00, rm=4, cond=11, rn=3, op=1, nzcv=0xa)
+        assert_eq!(
+            lift(0x1e24_b47a),
+            Some((
+                LiftStatus::Exact,
+                vec![Effect::Aarch64Float {
+                    op: Aarch64FloatOp::ConditionalCompare {
+                        code: 11,
+                        fallback: 0xa,
+                        signaling: true,
+                    },
+                    bits: 32,
+                    operands: vec![read_vector(3, 32), read_vector(4, 32)],
+                    destination: None,
+                    merge_from: None,
+                }]
+            ))
+        );
+        // fcvt d0, s1 does not merge from prior d0 under FPCR.AH=0.
+        assert!(matches!(
+            lift(0x1e22_c020),
+            Some((
+                LiftStatus::Exact,
+                ref effects
+            )) if matches!(
+                effects.as_slice(),
+                [Effect::Aarch64Float {
+                    op: Aarch64FloatOp::Convert,
+                    bits: 64,
+                    merge_from: None,
+                    ..
+                }]
+            )
+        ));
     }
 }

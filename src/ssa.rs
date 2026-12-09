@@ -967,7 +967,7 @@ fn effect_access(
                     schema_version >= AARCH64_ROUNDING_IR_SCHEMA_VERSION
                         && matches!(bits, 16 | 32 | 64)
                         && (!exact || *round == Aarch64RoundingMode::Fpcr)
-                        && destination == merge_from
+                        && (merge_from.is_none() || destination == merge_from)
                 }
                 Aarch64FloatOp::Maximum
                 | Aarch64FloatOp::Minimum
@@ -975,13 +975,16 @@ fn effect_access(
                 | Aarch64FloatOp::MinimumNumber => {
                     schema_version >= AARCH64_PACKED_FP_IR_SCHEMA_VERSION && matches!(bits, 32 | 64)
                 }
+                Aarch64FloatOp::ConditionalCompare { code, fallback, .. } => {
+                    matches!(bits, 32 | 64) && *code < 16 && *fallback < 16
+                }
                 _ => matches!(bits, 32 | 64),
             };
             if schema_version < AARCH64_SCALAR_FP_IR_SCHEMA_VERSION
                 || !valid_width
                 || operands.len() != op.operand_count()
-                || destination.is_none() != op.is_comparison()
-                || destination.is_some() != merge_from.is_some()
+                || destination.is_none() != op.writes_nzcv()
+                || (destination.is_none() && merge_from.is_some())
                 || !destination.as_ref().is_none_or(full_vector)
                 || !merge_from.as_ref().is_none_or(full_vector)
             {
@@ -1008,6 +1011,12 @@ fn effect_access(
                 }
             }
             value_reads(operands, &mut access.reads, remaining_nodes)?;
+            if matches!(
+                op,
+                Aarch64FloatOp::ConditionalCompare { code, .. } if *code < 14
+            ) {
+                access.reads.insert(Variable::Nzcv);
+            }
             access.reads.insert(register("fpcr"));
             if let Some(source) = merge_from {
                 access.reads.insert(register(&source.root));
@@ -1110,7 +1119,7 @@ fn effect_access(
                     && destination
                         .as_ref()
                         .is_some_and(|slice| aarch64_fp_register(slice, 128))
-                    && destination == merge_from
+                    && (merge_from.is_none() || destination == merge_from)
             };
             if !valid {
                 return Err(SsaIssue::SourceSchema);

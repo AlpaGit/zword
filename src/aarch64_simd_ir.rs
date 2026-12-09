@@ -277,19 +277,20 @@ fn across(word: u32) -> Option<Lifted> {
 }
 
 fn shift_immediate(word: u32) -> Option<Lifted> {
-    if word & 0x9f80_0400 != 0x0f00_0400 {
+    let scalar = word & 0xdf80_0400 == 0x5f00_0400;
+    if !scalar && word & 0x9f80_0400 != 0x0f00_0400 {
         return None;
     }
     let immh = (word >> 19) & 15;
-    if immh == 0 {
+    if immh == 0 || (scalar && immh < 8) {
         return None;
     }
     let (unsigned, _, _, rn, rd) = fields(word);
-    let bits = width(word);
+    let bits = if scalar { 64 } else { width(word) };
     let element = 8u32 << (31 - immh.leading_zeros());
     let immhb = (word >> 16) & 127;
     let lane = u8::try_from(element).ok()?;
-    if lane == 64 && bits == 64 && !matches!((word >> 11) & 31, 0b10000 | 0b10100) {
+    if !scalar && lane == 64 && bits == 64 && !matches!((word >> 11) & 31, 0b10000 | 0b10100) {
         return None;
     }
     let right = (2 * element)
@@ -702,6 +703,72 @@ mod tests {
                 lane: 64
             }
         );
+        // Scalar 64-bit AdvSIMD shift-by-immediate (SSHR/USHR/SSRA/USRA/SRI/SLI).
+        assert_eq!(
+            op(0x5f41_0420), // sshr d0, d1, #63
+            O::ShiftRight {
+                signed: true,
+                accumulate: false,
+                insert: false,
+                bits: 64,
+                lane: 64,
+                amount: 63,
+            }
+        );
+        assert_eq!(
+            op(0x7f7c_0420), // ushr d0, d1, #4
+            O::ShiftRight {
+                signed: false,
+                accumulate: false,
+                insert: false,
+                bits: 64,
+                lane: 64,
+                amount: 4,
+            }
+        );
+        assert_eq!(
+            op(0x5f78_1420), // ssra d0, d1, #8
+            O::ShiftRight {
+                signed: true,
+                accumulate: true,
+                insert: false,
+                bits: 64,
+                lane: 64,
+                amount: 8,
+            }
+        );
+        assert_eq!(
+            op(0x7f78_1420), // usra d0, d1, #8
+            O::ShiftRight {
+                signed: false,
+                accumulate: true,
+                insert: false,
+                bits: 64,
+                lane: 64,
+                amount: 8,
+            }
+        );
+        assert_eq!(
+            op(0x7f78_4420), // sri d0, d1, #8
+            O::ShiftRight {
+                signed: false,
+                accumulate: false,
+                insert: true,
+                bits: 64,
+                lane: 64,
+                amount: 8,
+            }
+        );
+        assert_eq!(
+            op(0x7f44_5420), // sli d0, d1, #4
+            O::ShiftLeftInsert {
+                bits: 64,
+                lane: 64,
+                amount: 4,
+            }
+        );
+        // Scalar shift-by-immediate rejects immh < 8 (not 64-bit D form).
+        assert!(lift(0x7f20_0420).is_none());
         // Reserved arrangements stay out: cmhi .1d (Q = 0, size 3), addv .2s.
         assert!(lift(0x2ee4_3425).is_none());
         assert!(lift(0x0eb1_b800).is_none());

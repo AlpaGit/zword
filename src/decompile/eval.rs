@@ -3748,6 +3748,13 @@ impl HirRun<'_> {
                         let variable = &function.vars[usize::from(var)].variable;
                         if *variable == Variable::Memory {
                             result = result.and(self.memory_of(&machine, arg));
+                        } else if matches!(
+                            variable,
+                            Variable::Register { root }
+                                if root == "fpsr" || root == "mxcsr_status"
+                        ) && self.values[arg as usize].is_none()
+                        {
+                            // Cumulative FP status skipped by printed_operands when unused.
                         } else {
                             let value = self.get(arg)?;
                             machine.set_variable(variable, &value)?;

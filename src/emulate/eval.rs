@@ -2052,6 +2052,24 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 self.pending.push(Pending::Nzcv(Nzcv::from_bits(nzcv)));
                 return Ok(());
             }
+            Aarch64FloatOp::ConditionalCompare { code, fallback, .. } => {
+                let nzcv = if code >= 14 || aarch64_condition(&self.machine.nzcv, code)? {
+                    let (a, b) = (f(0)?, f(1)?);
+                    if a.is_nan() || b.is_nan() {
+                        0b0011
+                    } else if a == b {
+                        0b0110
+                    } else if a < b {
+                        0b1000
+                    } else {
+                        0b0010
+                    }
+                } else {
+                    fallback
+                };
+                self.pending.push(Pending::Nzcv(Nzcv::from_bits(nzcv)));
+                return Ok(());
+            }
             Aarch64FloatOp::Convert => f(0)?,
             Aarch64FloatOp::Maximum | Aarch64FloatOp::MaximumNumber => {
                 let (a, b) = (f(0)?, f(1)?);

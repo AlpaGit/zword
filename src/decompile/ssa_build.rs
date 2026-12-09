@@ -2199,7 +2199,29 @@ impl<S: Sink> Lower<'_, S> {
         let mut args = Vec::with_capacity(retained_reads);
         for variable in &reads {
             let var = self.sink.var(variable)?;
-            let arg = self.sink.read(var)?.id;
+            let read_value = self.sink.read(var)?;
+            // Under FPCR.AH=0 (AAPCS64), scalar AArch64 FP and 64-bit vector
+            // operations read only the low 16/32/64 bits of each vector
+            // operand; slicing avoids pulling call-clobbered upper bits of
+            // callee-saved v8..v15 into the intrinsic's live operands.
+            let arg = if S::KEEPS_INTRINSICS
+                && let Some(slice_bits) = scalar_fp_read_bits(effect, variable)
+                && read_value.bits > slice_bits
+            {
+                self.sink
+                    .emit(
+                        Op::Extract {
+                            lo: 0,
+                            v: read_value.id,
+                        },
+                        slice_bits,
+                        Class::Int,
+                        Basis::Derived,
+                    )?
+                    .id
+            } else {
+                read_value.id
+            };
             if S::KEEPS_INTRINSICS {
                 read_vars.push(var);
                 args.push(arg);
@@ -2782,6 +2804,32 @@ fn aarch64_fp_register(slice: &RegisterSlice, bits: u16) -> bool {
         && aarch64_vector_index(&slice.root).is_some()
 }
 
+fn scalar_fp_read_bits(effect: &Effect, variable: &Variable) -> Option<u16> {
+    let Variable::Register { root } = variable else {
+        return None;
+    };
+    aarch64_vector_index(root)?;
+    match effect {
+        Effect::Aarch64Float { op, bits, .. } => {
+            let input_bits = match (*op, *bits) {
+                (Aarch64FloatOp::Convert, 32) => 64,
+                (Aarch64FloatOp::Convert, 64) => 32,
+                _ => *bits,
+            };
+            (input_bits < 128).then_some(input_bits)
+        }
+        Effect::Aarch64FloatFixed {
+            op, floating_bits, ..
+        } if op.to_integer_rounding().is_some() && *floating_bits < 128 => Some(*floating_bits),
+        Effect::Aarch64VectorFloat { op, bits, .. }
+            if *bits == 64 && !matches!(op, Aarch64VectorFloatOp::NarrowConvert { .. }) =>
+        {
+            Some(64)
+        }
+        _ => None,
+    }
+}
+
 fn aarch64_integer_index(root: &str) -> Option<u8> {
     match *root.as_bytes() {
         [b'x', ones @ b'0'..=b'9'] => Some(ones - b'0'),
@@ -2967,14 +3015,17 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 Aarch64FloatOp::RoundToIntegral { round, exact } => {
                     matches!(bits, 16 | 32 | 64)
                         && (!exact || *round == Aarch64RoundingMode::Fpcr)
-                        && destination == merge_from
+                        && (merge_from.is_none() || destination == merge_from)
+                }
+                Aarch64FloatOp::ConditionalCompare { code, fallback, .. } => {
+                    matches!(bits, 32 | 64) && *code < 16 && *fallback < 16
                 }
                 _ => matches!(bits, 32 | 64),
             };
             if !valid_width
                 || operands.len() != op.operand_count()
-                || destination.is_none() != op.is_comparison()
-                || destination.is_some() != merge_from.is_some()
+                || destination.is_none() != op.writes_nzcv()
+                || (destination.is_none() && merge_from.is_some())
                 || !destination.as_ref().is_none_or(full_vector)
                 || !merge_from.as_ref().is_none_or(full_vector)
             {
@@ -3001,6 +3052,12 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 }
             }
             value_reads(operands, &mut reads)?;
+            if matches!(
+                op,
+                Aarch64FloatOp::ConditionalCompare { code, .. } if *code < 14
+            ) {
+                reads.insert(Variable::Nzcv);
+            }
             reads.insert(register("fpcr"));
             if let Some(source) = merge_from {
                 reads.insert(register(&source.root));
@@ -3093,7 +3150,7 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                     && destination
                         .as_ref()
                         .is_some_and(|slice| aarch64_fp_register(slice, 128))
-                    && destination == merge_from
+                    && (merge_from.is_none() || destination == merge_from)
             };
             if !valid {
                 return Err(Stop::Malformed);
