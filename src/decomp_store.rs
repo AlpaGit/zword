@@ -7442,9 +7442,10 @@ mod tests {
         assert!(!hint.exists());
         // Native Windows denies hardlinks to directories. Use a directory as
         // the source to exercise the permission fallback without changing ACLs.
-        fs::create_dir(pack_path(&root.0, &format!("{digest:x}")))?;
+        let digest_hex = crate::store::trust::hex(&digest);
+        fs::create_dir(pack_path(&root.0, &digest_hex))?;
         publish_cache_entry(&root.0, &pointer, &digest)?;
-        assert_eq!(fs::read_to_string(pointer)?, format!("{digest:x}"));
+        assert_eq!(fs::read_to_string(pointer)?, digest_hex);
         assert!(!hint.exists());
         Ok(())
     }

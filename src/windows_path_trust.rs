@@ -333,10 +333,9 @@ pub mod windows_profile {
             }
         }
         if complete {
-            let _ = COMPLETE.set(sids);
-            if let Some(cached) = COMPLETE.get() {
-                return Ok(std::borrow::Cow::Borrowed(cached.as_slice()));
-            }
+            return Ok(std::borrow::Cow::Borrowed(
+                COMPLETE.get_or_init(|| sids).as_slice(),
+            ));
         }
         Ok(std::borrow::Cow::Owned(sids))
     }
@@ -1981,7 +1980,7 @@ pub mod windows_profile {
                 root.child_with_entry("other", "S-1-15-3-1024-1-1-1-1-1-1-1-1", "FullControl")?;
             let trusted = trusted_sids()?;
             assert!(trusted_acl(&handle(&folder)?, Rule::OutputDirectory, &trusted).is_err());
-            let mut with_override = trusted.clone();
+            let mut with_override = trusted.to_vec();
             with_override.extend(principal::parse_trusted_sids(named)?);
             trusted_acl(&handle(&folder)?, Rule::OutputDirectory, &with_override)?;
             trusted_acl(
