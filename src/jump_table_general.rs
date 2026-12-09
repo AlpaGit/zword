@@ -489,17 +489,22 @@ pub(super) fn infer(
     let compare = decode_any(compare_record)?;
     let branch = decode_any(branch_record)?;
     let is_ja = matches!(branch.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64);
+    let is_jae = !prospero && matches!(branch.code(), Code::Jae_rel8_64 | Code::Jae_rel32_64);
     let is_jbe = !prospero && matches!(branch.code(), Code::Jbe_rel8_64 | Code::Jbe_rel32_64);
-    if (!is_ja && !is_jbe)
+    let is_jb = !prospero && matches!(branch.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64);
+    let is_fallthrough_guard = is_ja || is_jae;
+    let is_taken_guard = is_jbe || is_jb;
+    let strict_lt = is_jae || is_jb;
+    if (!is_fallthrough_guard && !is_taken_guard)
         || compare.next_ip() != branch.ip()
         || compare.mnemonic() != iced_x86::Mnemonic::Cmp
         || !plain(compare_record)
     {
         return None;
     }
-    let immediate_count = guarded_count(&compare);
+    let immediate_count = guarded_count_for(&compare, strict_lt);
     if immediate_count.is_none()
-        && (!is_ja
+        && (!is_fallthrough_guard
             || pe_profile != PeSwitchProfile::Bounds
             || !matches!(compare.code(), Code::Cmp_rm32_r32 | Code::Cmp_r32_rm32)
             || compare.op0_kind() != OpKind::Register
@@ -508,7 +513,7 @@ pub(super) fn infer(
         return None;
     }
     let (selector, selector_name) = compare_selector(&compare)?;
-    let (default_address, dispatch_start) = if is_ja {
+    let (default_address, dispatch_start) = if is_fallthrough_guard {
         (branch.near_branch_target(), branch.next_ip())
     } else {
         (branch.next_ip(), branch.near_branch_target())
@@ -529,7 +534,7 @@ pub(super) fn infer(
     }
     let (count, selector_proof) = match immediate_count {
         Some(count) => (count, None),
-        None if is_ja
+        None if is_fallthrough_guard
             && pe_profile == PeSwitchProfile::Bounds
             && !facts.unknown_interior_call_path
             && !facts.interior_call_paths.contains(&block.start)
@@ -537,8 +542,12 @@ pub(super) fn infer(
             && dispatch.instructions.last()?.flow == "indirect_branch" =>
         {
             let proof = super::constant::prove(graph, block, &compare)?;
-            let count = u64::from(proof.value) + 1;
-            if count > MAX_ENTRIES {
+            let count = if strict_lt {
+                u64::from(proof.value)
+            } else {
+                u64::from(proof.value) + 1
+            };
+            if !(2..=MAX_ENTRIES).contains(&count) {
                 return None;
             }
             (
@@ -546,7 +555,11 @@ pub(super) fn infer(
                 Some(SelectorProof::RegisterBound {
                     compare_address: compare.ip(),
                     bound_register: format!("{:?}", compare.op1_register()).to_ascii_lowercase(),
-                    upper_bound: proof.value,
+                    upper_bound: if strict_lt {
+                        proof.value.checked_sub(1)?
+                    } else {
+                        proof.value
+                    },
                     definition_addresses: proof.definition_addresses,
                 }),
             )
@@ -558,7 +571,7 @@ pub(super) fn infer(
     let mut alternate_guard_address = None;
     let mut extra_guard_addresses = Vec::new();
     // Verify every other predecessor entering `dispatch_start` (GCC/Clang can
-    // duplicate a bounds check across multiple predecessors with JA or JBE).
+    // duplicate a bounds check across multiple predecessors with JA/JAE/JBE/JB).
     // The admitted paths must all bound the same selector <= `count` and agree
     // on the incoming register facts used to evaluate the table.
     for predecessor in graph.blocks.iter().filter(|candidate| {
@@ -571,8 +584,17 @@ pub(super) fn infer(
         let other_jump = decode_any(other_branch)?;
         let other_ja = matches!(other_jump.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
             && other_jump.next_ip() == dispatch_start;
+        let other_jae = !prospero
+            && matches!(other_jump.code(), Code::Jae_rel8_64 | Code::Jae_rel32_64)
+            && other_jump.next_ip() == dispatch_start;
         let other_jbe = matches!(other_jump.code(), Code::Jbe_rel8_64 | Code::Jbe_rel32_64)
             && other_jump.near_branch_target() == dispatch_start;
+        let other_jb = !prospero
+            && matches!(other_jump.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64)
+            && other_jump.near_branch_target() == dispatch_start;
+        let other_fallthrough = other_ja || other_jae;
+        let other_taken = other_jbe || other_jb;
+        let other_strict_lt = other_jae || other_jb;
         if prospero {
             if alternate_guard_address.is_some()
                 || other_compare.bytes != compare_record.bytes
@@ -583,15 +605,15 @@ pub(super) fn infer(
                 return None;
             }
         } else {
-            if is_ja
+            if is_fallthrough_guard
                 && pe_profile >= PeSwitchProfile::Reentry
                 && matches!(other_jump.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64)
             {
-                // Leave unconditional PE reentry bridges to
+                // Leave unconditional PE/ELF reentry bridges to
                 // `jump_table_reentry::prove` in `analysis.rs`.
                 continue;
             }
-            if (!other_ja && !other_jbe)
+            if (!other_fallthrough && !other_taken)
                 || other_cmp.next_ip() != other_jump.ip()
                 || other_cmp.mnemonic() != iced_x86::Mnemonic::Cmp
                 || !plain(other_compare)
@@ -604,14 +626,16 @@ pub(super) fn infer(
             {
                 return None;
             }
-            let other_count = guarded_count(&other_cmp)?;
+            let other_count = guarded_count_for(&other_cmp, other_strict_lt)?;
             if other_count > count {
                 return None;
             }
             // Keep canonical primary selection deterministic when multiple
-            // guards enter `dispatch_start`: prefer a `ja` fallthrough guard
-            // over `jbe`, then higher bound, then lower guard address.
-            if is_jbe && (other_ja || (other_count == count && other_jump.ip() < branch.ip())) {
+            // guards enter `dispatch_start`: prefer a fallthrough guard over
+            // a taken guard, then higher bound, then lower guard address.
+            if is_taken_guard
+                && (other_fallthrough || (other_count == count && other_jump.ip() < branch.ip()))
+            {
                 return None;
             }
         }
@@ -674,20 +698,20 @@ pub(super) fn infer(
     } = evaluate_dispatch(dispatch, &compare, selector, count, registers, pe_profile)?;
     let dispatch_end = jump.next_ip();
     let guarded_start = compare.ip();
-    let protected_start = if is_jbe {
+    let protected_start = if is_taken_guard {
         dispatch.start
     } else {
         guarded_start.checked_add(1)?
     };
     let valid_destination = |address: u64| {
-        let forbidden = if is_jbe {
+        let forbidden = if is_taken_guard {
             (dispatch.start..dispatch_end).contains(&address)
                 || address == compare.ip()
                 || address == branch.ip()
         } else {
             (guarded_start..dispatch_end).contains(&address)
         };
-        !forbidden && image.is_executable_address(address)
+        !forbidden && image.is_executable_code_address(address)
     };
     if !valid_destination(default_address) || table_address % u64::from(row_bytes) != 0 {
         return None;
@@ -864,7 +888,7 @@ fn compare_selector(compare: &Instruction) -> Option<(Selector, String)> {
     }
 }
 
-fn guarded_count(compare: &Instruction) -> Option<u64> {
+fn guarded_count_for(compare: &Instruction, strict_lt: bool) -> Option<u64> {
     let limit = match compare.op1_kind() {
         OpKind::Immediate8 => u64::from(compare.immediate8()),
         OpKind::Immediate16 => u64::from(compare.immediate16()),
@@ -875,7 +899,11 @@ fn guarded_count(compare: &Instruction) -> Option<u64> {
         OpKind::Immediate32to64 => compare.immediate32to64() as u64,
         _ => return None,
     };
-    limit.checked_add(1).filter(|count| *count <= MAX_ENTRIES)
+    if strict_lt {
+        (2..=MAX_ENTRIES).contains(&limit).then_some(limit)
+    } else {
+        limit.checked_add(1).filter(|count| *count <= MAX_ENTRIES)
+    }
 }
 
 struct EvaluatedDispatch {
@@ -999,17 +1027,18 @@ pub(super) fn replay_from_guard(graph: &FunctionGraph, table: &Dispatch) -> Opti
     };
     let compare = decode_any(cmp)?;
     let guard = decode_any(branch)?;
+    let is_jae = matches!(guard.code(), Code::Jae_rel8_64 | Code::Jae_rel32_64);
     if compare.ip() != table.compare_address
         || compare.next_ip() != guard.ip()
         || !plain(cmp)
         || compare.mnemonic() != iced_x86::Mnemonic::Cmp
         || compare.op0_kind() != OpKind::Register
-        || !matches!(guard.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
+        || (!is_jae && !matches!(guard.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64))
         || Some(guard.near_branch_target()) != table.evidence.default_address
     {
         return None;
     }
-    let count = guarded_count(&compare)?;
+    let count = guarded_count_for(&compare, is_jae)?;
     if count as usize != table.evidence.entries.len() {
         return None;
     }
@@ -1889,5 +1918,49 @@ mod tests {
             .expect("jbe primary jump table recovered");
         assert_eq!(jbe_jt.entries.len(), 4);
         assert_eq!(jbe_jt.guard_address, 0x100c);
+
+        // Case D: JAE guard (`cmp eax, 4; jae 0x1080`) admits 0..4 (4 entries).
+        let mut jae_code = vec![0x90_u8; 0x90];
+        let jae_prog: &[u8] = &[
+            0x4c, 0x8d, 0x25, 0xf9, 0x2f, 0x00, 0x00, // 0x1000: lea r12, [rip+0x2ff9] (0x4000)
+            0x89, 0xf8, // 0x1007: mov eax, edi
+            0x83, 0xf8, 0x04, // 0x1009: cmp eax, 4
+            0x73, 0x72, // 0x100c: jae 0x1080
+            0x4c, 0x89, 0xe2, // 0x100e: mov rdx, r12
+            0x48, 0x63, 0x04, 0x82, // 0x1011: movsxd rax, [rdx + rax*4]
+            0x48, 0x01, 0xd0, // 0x1015: add rax, rdx
+            0xff, 0xe0, // 0x1018: jmp rax
+        ];
+        jae_code[..jae_prog.len()].copy_from_slice(jae_prog);
+        jae_code[0x80..0x84].copy_from_slice(&[0xc3, 0xc3, 0xc3, 0xc3]);
+        let jae_image = elf_with_code_and_rodata(&jae_code, &rodata);
+        let jae_graph = crate::analysis::analyze_function(&jae_image, 0x1000, limits)
+            .expect("jae switch analyzes");
+        assert_eq!(jae_graph.status, AnalysisStatus::Complete);
+        let jae_jt = jae_graph
+            .blocks
+            .iter()
+            .filter_map(|b| b.instructions.last())
+            .find_map(|i| i.jump_table.as_ref())
+            .expect("jae jump table recovered");
+        assert_eq!(jae_jt.entries.len(), 4);
+        assert_eq!(jae_jt.guard_address, 0x100c);
+
+        // Case E: JB guard (`cmp eax, 4; jb 0x1010`) admits 0..4 (4 entries).
+        let mut jb_code = jbe_code.clone();
+        jb_code[0x0b] = 0x04; // cmp eax, 4
+        jb_code[0x0c] = 0x72; // jb 0x1010
+        let jb_image = elf_with_code_and_rodata(&jb_code, &rodata);
+        let jb_graph = crate::analysis::analyze_function(&jb_image, 0x1000, limits)
+            .expect("jb switch analyzes");
+        assert_eq!(jb_graph.status, AnalysisStatus::Complete);
+        let jb_jt = jb_graph
+            .blocks
+            .iter()
+            .filter_map(|b| b.instructions.last())
+            .find_map(|i| i.jump_table.as_ref())
+            .expect("jb jump table recovered");
+        assert_eq!(jb_jt.entries.len(), 4);
+        assert_eq!(jb_jt.guard_address, 0x100c);
     }
 }

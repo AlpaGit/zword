@@ -460,6 +460,28 @@ pub fn fragment_exits(function: &mut Function, side: Option<&GraphSideInfo>) -> 
             .address
             .is_some_and(|address| exits.contains(&address)))
     });
+    let table_complete = |block: &super::hir::Block, targets: &[super::hir::BlockId]| {
+        if block.insn_count == 0 {
+            return false;
+        }
+        let last = block.first_insn + block.insn_count - 1;
+        let Some(insn) = function.insns.get(last as usize) else {
+            return false;
+        };
+        side.and_then(|side| {
+            side.jump_tables
+                .iter()
+                .find(|(address, _)| *address == insn.address)
+        })
+        .is_some_and(|(_, table)| {
+            let rows: std::collections::BTreeSet<u64> = table
+                .entries
+                .iter()
+                .map(|entry| entry.target_address)
+                .collect();
+            rows.len() == targets.len()
+        })
+    };
     let other_edges = function.blocks.iter().any(|block| {
         let last = (block.first_insn + block.insn_count)
             .checked_sub(1)
@@ -473,7 +495,9 @@ pub fn fragment_exits(function: &mut Function, side: Option<&GraphSideInfo>) -> 
                     ..
                 } if targets.is_empty() => !last.is_some_and(|address| exits.contains(&address)),
                 Terminator::Unrecovered { .. } => true,
-                Terminator::IndirectJump { targets, .. } => !targets.is_empty(),
+                Terminator::IndirectJump { targets, .. } => {
+                    !targets.is_empty() && !table_complete(block, targets)
+                }
                 _ => false,
             }
     });

@@ -3462,7 +3462,7 @@ impl Builder<'_> {
                 .find(|&(dispatch, _)| {
                     self.switches
                         .get(&dispatch)
-                        .is_some_and(|switch| switch.guard == guard)
+                        .is_some_and(|switch| switch.guard == Some(guard))
                 })?;
         if dispatch == default || self.emitted[dispatch as usize] {
             return None;

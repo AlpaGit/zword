@@ -189,10 +189,10 @@ pub(crate) fn infer_all(
     }
     let prospero = allow_prospero && image.is_sectionless_prospero_elf();
     let allow_unguarded = pe_profile == PeSwitchProfile::Bounds;
-    let pe_profile = if image.info.format == "pe" {
-        pe_profile
-    } else {
+    let pe_profile = if prospero {
         PeSwitchProfile::Original
+    } else {
+        pe_profile
     };
     let mut facts = None;
     // The whole-function maps of the bounds proof, built once for every

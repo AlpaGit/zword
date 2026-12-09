@@ -2425,39 +2425,86 @@ const MAX_STACK_CHAIN: usize = 256;
 /// `value`, a value of the stack pointer `sp`, as an offset from its value
 /// at function entry: a chain of additions and subtractions of constants
 /// (pushes, pops, frame allocation and release) ending at the entry value.
-fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId) -> Option<i64> {
-    let mut offset: i64 = 0;
-    for _ in 0..MAX_STACK_CHAIN {
-        let current = function.values.get(value as usize)?;
-        let constant = |id: ValueId| match function.values.get(id as usize).map(|v| &v.op) {
-            Some(Op::Const(constant)) => match current.bits {
-                64 => Some(constant.get() as u64 as i64),
-                32 => Some(i64::from(constant.get() as u32 as i32)),
+fn sp_entry_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
+    fn resolve(
+        function: &Function,
+        mut value: ValueId,
+        sp: VarId,
+        branch_depth: u8,
+        visiting: &mut Vec<ValueId>,
+    ) -> Option<i64> {
+        let mut offset: i64 = 0;
+        for _ in 0..MAX_STACK_CHAIN {
+            let current = function.values.get(value as usize)?;
+            let constant = |id: ValueId| match function.values.get(id as usize).map(|v| &v.op) {
+                Some(Op::Const(constant)) => match current.bits {
+                    64 => Some(constant.get() as u64 as i64),
+                    32 => Some(i64::from(constant.get() as u32 as i32)),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        };
-        match current.op {
-            Op::LiveIn(var) if var == sp => return Some(offset),
-            Op::Bin(BinaryOp::Add, a, b) => match (constant(a), constant(b)) {
-                (None, Some(c)) => {
-                    offset = offset.checked_add(c)?;
-                    value = a;
+            };
+            match &current.op {
+                Op::LiveIn(var) if *var == sp => return Some(offset),
+                Op::Bin(BinaryOp::Add, a, b) => match (constant(*a), constant(*b)) {
+                    (None, Some(c)) => {
+                        offset = offset.checked_add(c)?;
+                        value = *a;
+                    }
+                    (Some(c), None) => {
+                        offset = offset.checked_add(c)?;
+                        value = *b;
+                    }
+                    _ => return None,
+                },
+                Op::Bin(BinaryOp::Subtract, a, b) => {
+                    offset = offset.checked_sub(constant(*b)?)?;
+                    value = *a;
                 }
-                (Some(c), None) => {
-                    offset = offset.checked_add(c)?;
-                    value = b;
+                Op::Phi { inputs, .. } if branch_depth < 4 && !inputs.is_empty() => {
+                    if visiting.contains(&value) {
+                        return None;
+                    }
+                    visiting.push(value);
+                    let mut agreed: Option<i64> = None;
+                    let mut ok = true;
+                    for &(_, input) in inputs.iter() {
+                        if input == value || visiting.contains(&input) {
+                            continue;
+                        }
+                        let Some(branch_offset) =
+                            resolve(function, input, sp, branch_depth + 1, visiting)
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        if let Some(prev) = agreed {
+                            if prev != branch_offset {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            agreed = Some(branch_offset);
+                        }
+                    }
+                    visiting.pop();
+                    return if ok {
+                        agreed.and_then(|base| base.checked_add(offset))
+                    } else {
+                        None
+                    };
+                }
+                Op::Select { t, f, .. } if branch_depth < 4 => {
+                    let a = resolve(function, *t, sp, branch_depth + 1, visiting)?;
+                    let b = resolve(function, *f, sp, branch_depth + 1, visiting)?;
+                    return (a == b).then(|| a.checked_add(offset)).flatten();
                 }
                 _ => return None,
-            },
-            Op::Bin(BinaryOp::Subtract, a, b) => {
-                offset = offset.checked_sub(constant(b)?)?;
-                value = a;
             }
-            _ => return None,
         }
+        None
     }
-    None
+    resolve(function, value, sp, 0, &mut Vec::new())
 }
 
 /// `value` as an offset from the stack pointer at function entry.

@@ -6600,7 +6600,7 @@ fn emit_with(
         // its table evidence takes more than the table's bytes for granted.
         let switched = switches
             .get(&(index as BlockId))
-            .is_some_and(|switch| !switch.assumed);
+            .is_some_and(|switch| !switch.assumed || switch.exhaustive_unguarded);
         let address = (block.insn_count > 0)
             .then(|| {
                 function

@@ -727,3 +727,37 @@ fn case_labels_merge_runs_of_three_or_more_values() {
     assert_eq!(case_labels(&[3]), "case 3:");
     assert_eq!(case_labels(&[16, 17, 18, 19]), "case 0x10 ... 0x13:");
 }
+
+#[test]
+fn exhaustive_unguarded_jump_table_without_default_recovers_complete_switch() {
+    use crate::decompile::DecompilationStatus;
+    let dests: [u64; 3] = [0x10, 0x20, 0x20];
+    let mut ev = evidence(&dests);
+    ev.default_address = None;
+    ev.assumptions.push("no guard bounds the selector".to_owned());
+    let mut ir = defaulted_dispatch();
+    // Replace block 0 with a direct unconditional jump into the dispatch block
+    // (removing the guard comparison so there is no `default` branch).
+    let dispatch_start = ir.blocks[1].start;
+    ir.blocks[0] = block(
+        0,
+        &[dispatch_start],
+        vec![Effect::Branch {
+            target: crate::ir::ControlTarget::Direct {
+                address: dispatch_start,
+            },
+            condition: None,
+        }],
+    );
+    ir.blocks[1].successors.retain(|&s| s != 0x100);
+    ir.blocks.retain(|b| b.start != 0x100);
+    let output = run(&ir, Some(pe_side(3, ev)));
+    let text = text(&output);
+    assert!(text.contains("switch ("), "expected switch in:\n{text}");
+    assert_eq!(
+        output.decompilation.status,
+        DecompilationStatus::Complete,
+        "expected Complete for exhaustive unguarded switch, got unknowns: {:?}",
+        output.decompilation.unknowns
+    );
+}
