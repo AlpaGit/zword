@@ -4652,10 +4652,25 @@ impl<'a> Builder<'a> {
                 if let Some(var) = integer {
                     result.push((RetLoc::Integer(var), var));
                 }
+                // V0 at an AArch64 return that a floating-point value
+                // reaches unshown (`FloatSites`), under the AAPCS64
+                // convention. Every other return keeps the register live
+                // as the state an exit observes, without showing it.
                 if kind == ReturnKind::Register
                     && let Some(var) = lookup("v0")
                 {
-                    result.push((RetLoc::Vector(var), var));
+                    let hidden = self
+                        .instructions(block)
+                        .last()
+                        .is_some_and(|last| self.float_sites.returns.contains(&last.address));
+                    let loc = if hidden {
+                        RetLoc::Vector(var)
+                    } else {
+                        RetLoc::Live(var)
+                    };
+                    if !result.iter().any(|(_, seen)| *seen == var) {
+                        result.push((loc, var));
+                    }
                 }
                 // XMM0 at a return it reaches with a value nothing else
                 // shows (`FloatSites`).
@@ -4885,6 +4900,7 @@ impl<'a> Builder<'a> {
         unknowns: Unknowns,
         keeps_writes: bool,
         objc_arc_call: Option<ObjcArcRegister>,
+        keeps_unwritten: bool,
     ) -> Result<(), Stop> {
         let pending = std::mem::take(&mut self.pending);
         let plan_bounded = self.plans[self.current as usize].bounded.clone();
@@ -5056,7 +5072,7 @@ impl<'a> Builder<'a> {
                 );
             }
         }
-        if keeps_writes {
+        if keeps_writes && !keeps_unwritten {
             self.publish_writes(pending);
         }
         Ok(())
@@ -5247,7 +5263,21 @@ impl<'a> Builder<'a> {
                 let writes = std::mem::take(&mut self.pending);
                 self.publish_writes(writes);
             }
-            self.commit(block, unknowns, keeps_writes, objc_arc_call)?;
+            // A call whose contract hands back the convention's own result
+            // register is not a call of the convention (the Microsoft x64
+            // stack probe, `super::pe_stack_probe`): every register it
+            // keeps is left as it was, not written with its own value, so
+            // a later call does not find it set.
+            let keeps_unwritten = unknowns == Unknowns::Call(CallConvention::MicrosoftX64)
+                && crate::callee_effects::kept_call(&instruction.effects).is_some()
+                && crate::callee_effects::kept_registers(&instruction.effects).contains(&"rax");
+            self.commit(
+                block,
+                unknowns,
+                keeps_writes,
+                objc_arc_call,
+                keeps_unwritten,
+            )?;
         }
         // The terminator belongs to the last instruction, or to the block
         // start when the block is empty.

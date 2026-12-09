@@ -88,7 +88,7 @@ impl Pass<'_> {
                         }
                         continue;
                     }
-                    let users = self.printed.get(&id).map_or(&[][..], Vec::as_slice);
+                    let users = self.printed.of(id);
                     if users.is_empty() {
                         entry.refused = true;
                     }

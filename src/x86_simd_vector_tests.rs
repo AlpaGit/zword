@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 // Added in the AlpaGit/zword fork; see "About this fork" in README.md.
 use iced_x86::{Decoder, DecoderOptions};
 
@@ -291,7 +292,9 @@ fn decompiles_avx2_fma_and_256bit_store_without_conflicting_writes() {
     let text = output.decompilation.text();
     assert!(!text.contains("__opaque"), "{text}");
     assert!(text.contains("_mm_fmadd_ps("), "{text}");
-    assert!(text.contains("+ 0x10"), "{text}");
+    // The second 32-byte half: a byte offset, or the use-types layer's
+    // element of a 128-bit pointer.
+    assert!(text.contains("+ 0x10") || text.contains("[1]"), "{text}");
 }
 
 #[test]

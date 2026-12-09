@@ -31,7 +31,7 @@ mod kinds;
 mod sparse_tests;
 
 pub(crate) use fh3::Fh3Data;
-pub(crate) use kinds::{KindIndex, OwnerEvidence};
+pub(crate) use kinds::{GsRoutine, KindIndex, OwnerEvidence};
 
 /// One row per function (12 MiB of table): a large linked image declares far
 /// more than 65,536 functions, and every row is needed to index its handlers.
@@ -147,6 +147,19 @@ pub(super) fn handler_owner(image: &Image, address: u64, unwind_in_code: bool) -
     }
     let index = kind_index(image, unwind_in_code).as_ref().ok()?;
     kinds::covering_owner(index, address)
+}
+
+/// The routines of the image's stack-cookie language handlers, by address
+/// (`kinds::gs_routines`), read with the current rules. Empty when the
+/// image is not PE x64 or its exception directory is not indexed.
+pub(super) fn gs_routines(image: &Image) -> Vec<(u64, GsRoutine)> {
+    if image.info.format != "pe" || image.info.architecture != "x86_64" {
+        return Vec::new();
+    }
+    kind_index(image, true)
+        .as_ref()
+        .map(kinds::gs_routines)
+        .unwrap_or_default()
 }
 
 /// The by-kind index of the image, with unwind records read only from

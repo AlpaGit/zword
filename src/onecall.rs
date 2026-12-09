@@ -5368,7 +5368,11 @@ fn attached(decompiled: Value) -> Value {
             "line_count": decompilation["line_count"].clone(),
             "coverage": decompilation["coverage"].clone(),
         });
-        for key in ["unmodeled_instructions", "unmodeled_instruction_count"] {
+        for key in [
+            "unmodeled_instructions",
+            "unmodeled_instruction_count",
+            "returns",
+        ] {
             if let Some(value) = decompilation.get(key) {
                 row["decompilation"][key] = value.clone();
             }
@@ -6062,6 +6066,23 @@ fn decompile_function(
             );
         }
     }
+    // The return-types layer dropped the function's result because every
+    // caller in the image overwrites it: the reply says so, rather than
+    // returning pseudocode whose missing result nothing explains.
+    if let Some(returns) = artifact
+        .library_types
+        .as_ref()
+        .and_then(|types| types.returns.as_ref())
+        && returns.source == "callers"
+    {
+        result["decompilation"]["returns"] = json!({
+            "type": returns.ty,
+            "source": returns.source,
+            "dropped": true,
+            "via": returns.via,
+            "note": "The function's returned value is not shown: every call in the image overwrites the result registers before reading them, and nothing in the image takes the function's address.",
+        });
+    }
     if artifact.coverage.rendered_opaque > 0
         && let Some((listed, total)) = unmodeled_instructions(
             session,
@@ -6534,6 +6555,7 @@ mod brief {
                         "ir_status",
                         "confidence",
                         "note",
+                        "returns",
                         "unmodeled_instructions",
                         "unmodeled_instruction_count",
                     ],

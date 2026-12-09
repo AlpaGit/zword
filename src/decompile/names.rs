@@ -322,12 +322,15 @@ pub(crate) fn resolve(
         }
         sliced_string(function, callees, table, id, address, uses)
     };
-    let mut constants = super::literals::resolve_hooked_with_sliced(
+    // The use-types layer: loads of pointer slots the loader binds to an
+    // import are the import's address.
+    let mut constants = super::literals::resolve_layered(
         function,
         callees,
         function_starts,
         Some(&hook),
         profile.has_sliced_strings().then_some(&sliced),
+        profile.has_use_types(),
     );
     constants.set_places(places.take());
     constants.set_data(data.take());

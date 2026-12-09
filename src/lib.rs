@@ -3,6 +3,9 @@
 // Test builds are exempt: the emulator tests run fixed instruction bytes on
 // the host CPU and the import-path tests call libc to set up fixtures.
 #![cfg_attr(test, allow(unsafe_code))]
+// Shared test fixtures are included with `#[path]` by more than one test
+// module in this crate; each inclusion is a distinct module by design.
+#![cfg_attr(test, allow(clippy::duplicate_mod))]
 
 /// With the `mimalloc` feature, mimalloc is the global allocator of every
 /// zword executable. Allocation is a quarter to a third of a whole-binary

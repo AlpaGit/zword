@@ -46,6 +46,99 @@ const MAX_NAME_BYTES: usize = 160;
 /// [`is_stack_check`] tests for goes to.
 pub const SECURITY_CHECK_COOKIE: &str = "__security_check_cookie";
 
+/// A routine of the Microsoft x64 C runtime that is linked into the image
+/// without a name and recognised from its code
+/// (`CalleeSource::msvc_x64_helper`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MsvcX64Helper {
+    /// The stack probe (`__chkstk`, also `_alloca_probe`): it is handed a
+    /// size in RAX, touches every page between the stack pointer and the
+    /// stack pointer less that size, and returns with every register,
+    /// RAX and the stack pointer included, as it found it. The caller
+    /// subtracts RAX from the stack pointer itself.
+    StackProbe,
+    /// The comparison of RCX with the image's stack cookie
+    /// (`__security_check_cookie`).
+    CookieCheck,
+    /// The routine a stack-cookie language handler hands its cookie record
+    /// to (`__GSHandlerCheckCommon`).
+    GsHandlerCheckCommon,
+    /// A stack-cookie language handler the exception directory declares:
+    /// `__GSHandlerCheck`, and in front of the C, C++ and FH4 handlers
+    /// `__GSHandlerCheck_SEH`, `__GSHandlerCheck_EH`, `__GSHandlerCheck_EH4`.
+    GsHandlerCheck,
+    GsHandlerCheckSeh,
+    GsHandlerCheckEh,
+    GsHandlerCheckEh4,
+}
+
+impl MsvcX64Helper {
+    const ALL: [Self; 7] = [
+        Self::StackProbe,
+        Self::CookieCheck,
+        Self::GsHandlerCheckCommon,
+        Self::GsHandlerCheck,
+        Self::GsHandlerCheckSeh,
+        Self::GsHandlerCheckEh,
+        Self::GsHandlerCheckEh4,
+    ];
+
+    /// The name the C runtime's sources give the routine.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::StackProbe => "__chkstk",
+            Self::CookieCheck => SECURITY_CHECK_COOKIE,
+            Self::GsHandlerCheckCommon => "__GSHandlerCheckCommon",
+            Self::GsHandlerCheck => "__GSHandlerCheck",
+            Self::GsHandlerCheckSeh => "__GSHandlerCheck_SEH",
+            Self::GsHandlerCheckEh => "__GSHandlerCheck_EH",
+            Self::GsHandlerCheckEh4 => "__GSHandlerCheck_EH4",
+        }
+    }
+
+    /// The rule that recognised it, as a call's `inferred` evidence
+    /// (`libid:<rule>`, like the names of `crate::libid`).
+    pub const fn evidence(self) -> &'static str {
+        match self {
+            Self::StackProbe => "libid:msvc_x64_stack_probe",
+            Self::CookieCheck => "libid:msvc_x64_gs_cookie_check",
+            Self::GsHandlerCheckCommon => "libid:msvc_x64_gs_handler_common",
+            Self::GsHandlerCheck
+            | Self::GsHandlerCheckSeh
+            | Self::GsHandlerCheckEh
+            | Self::GsHandlerCheckEh4 => "libid:msvc_x64_gs_handler",
+        }
+    }
+
+    /// The handler of this C runtime name, when it is one of the family.
+    pub fn handler_named(name: &str) -> Option<Self> {
+        Self::ALL[3..]
+            .iter()
+            .copied()
+            .find(|helper| helper.name() == name)
+    }
+
+    /// The stored form: a small number, stable across builds.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::StackProbe => 1,
+            Self::CookieCheck => 2,
+            Self::GsHandlerCheckCommon => 3,
+            Self::GsHandlerCheck => 4,
+            Self::GsHandlerCheckSeh => 5,
+            Self::GsHandlerCheckEh => 6,
+            Self::GsHandlerCheckEh4 => 7,
+        }
+    }
+
+    pub fn of_code(code: u8) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|helper| helper.code() == code)
+    }
+}
+
 /// Where a fact about a call came from.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +163,10 @@ pub enum SignatureEvidence {
     ObjcArcRuntimeContract,
     /// Exact libSystem import binding plus an Apple C declaration.
     DarwinRuntimeDeclaration,
+    /// A system library's documented declaration the prototype database
+    /// has no row for (`library_types::declared`), for a call bound to
+    /// that library: the use-types layer only.
+    DocumentedDeclaration,
 }
 
 /// What a callee is known by.
@@ -198,6 +295,16 @@ pub trait CalleeSource {
     /// without a load configuration (bootmgfw.efi). Only row 81 and later.
     fn guard_dispatch_slot(&self, _slot: u64) -> bool {
         false
+    }
+
+    /// The routine of the Microsoft x64 C runtime that the code at
+    /// `address` of a PE x86-64 image is, when its code shows exactly that
+    /// (`callees::Builder::msvc_x64_helpers`): the stack probe by its whole
+    /// body, the stack-cookie routines by the language handler the
+    /// exception directory declares and the routines it reaches. The name
+    /// is an inference from code. Only the use-types layer asks.
+    fn msvc_x64_helper(&self, _address: u64) -> Option<MsvcX64Helper> {
+        None
     }
 
     /// A loader-authenticated Mach-O slot names the exact Darwin ARM64
@@ -1699,6 +1806,12 @@ pub struct RecoveredCall {
     /// leave the return register as it was: see `keep_checked_results`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keeps_result: bool,
+    /// The callee is the Microsoft x64 stack probe, recognised from its
+    /// code (`MsvcX64Helper::StackProbe`), and the call was built with the
+    /// probe's contract: every register, the return register with the size
+    /// included, comes back as it was. `carried` is the size.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stack_probe: bool,
     /// An Objective-C message send whose selector argument (x1 / rsi) is
     /// loaded from a selector reference: the selector it holds (observed).
     /// The argument is printed as the selector's string literal.
@@ -3058,6 +3171,52 @@ fn read_arguments(
     Some(args)
 }
 
+/// The arguments a tail call hands on unchanged: the function's own
+/// documented parameters, when the first `N` argument registers still hold
+/// their entry values at the call. The documentation is one the callee
+/// source gives the function's entry (a library row, an export or a
+/// stub), so a signature the types store applies at read time is not seen
+/// here and that tail call keeps `(?)`. A register the function set or
+/// left unknown breaks the forwarding, and no argument is claimed.
+fn forwarded_arguments(
+    function: &Function,
+    state: &[Option<(&Arg, Held)>],
+    callees: &dyn CalleeSource,
+) -> Option<Vec<RecoveredArg>> {
+    let prototype = callees.prototype(&Callee::Address(function.entry))?;
+    // Only rows every profile reads are used here. The reserved ARC
+    // contract rows are read by the profiles that enable those contracts
+    // (the filter `describe` applies), and the libid-identified row counts
+    // routines the call path already identifies; this heuristic shows `(?)`
+    // for those entries rather than a list a profile without the contracts
+    // would not derive.
+    if prototype.row >= u32::MAX - 2 || super::library_types::is_entry_row(prototype.row) {
+        return None;
+    }
+    if prototype.variadic {
+        return None;
+    }
+    let count = usize::from(prototype.parameters);
+    if count == 0 || count > state.len() {
+        return None;
+    }
+    let mut args = Vec::with_capacity(count);
+    for entry in state.iter().take(count) {
+        let (arg, held) = (*entry)?;
+        if held != Held::Entry {
+            return None;
+        }
+        let ArgLoc::Register(var) = arg.loc;
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            float: None,
+            value: arg.value,
+            confidence: Confidence::Low,
+        });
+    }
+    Some(args)
+}
+
 /// The argument a register holds when the function set only its low bits
 /// over a value an earlier call left unknown (`mov dl, al` after a call):
 /// those low bits. The convention leaves a register the earlier call
@@ -3092,39 +3251,59 @@ fn is_go_register_convention(convention: CallConvention) -> bool {
 /// argument positions reach the last such result register: one more than
 /// its position among the convention's argument registers.
 fn further_positions(function: &Function) -> FastHashMap<ValueId, usize> {
+    // Only a Go call has further results: a function without one (any
+    // function of another language) has nothing to find, and what it reads
+    // is not worked out.
+    let further_result = function.values.iter().any(|value| {
+        let Op::CallResult {
+            call,
+            loc: RetLoc::Live(_),
+        } = value.op
+        else {
+            return false;
+        };
+        matches!(
+            function.values.get(call as usize).map(|call| &call.op),
+            Some(Op::Call(site)) if site.convention.is_some_and(is_go_register_convention)
+        )
+    });
+    if !further_result {
+        return FastHashMap::default();
+    }
     // What the function itself reads: an operand of anything but a call's
     // candidate argument list (every tracked Go argument register is a
     // candidate, read or not), and a returned integer result.
-    let mut read: BTreeSet<ValueId> = BTreeSet::new();
+    let mut read = vec![false; function.values.len()];
+    let mut mark = |value: ValueId| {
+        if let Some(read) = read.get_mut(value as usize) {
+            *read = true;
+        }
+    };
     for value in &function.values {
         match &value.op {
             Op::Call(site) => {
                 if let Target::Indirect { value } = site.target {
-                    read.insert(value);
+                    mark(value);
                 }
             }
-            op => op.for_each_operand(|operand| {
-                read.insert(operand);
-            }),
+            op => op.for_each_operand(&mut mark),
         }
     }
     for block in &function.blocks {
         match &block.term {
             Terminator::TailCall { site, .. } => {
                 if let Target::Indirect { value } = site.target {
-                    read.insert(value);
+                    mark(value);
                 }
             }
             Terminator::Return { values, .. } => {
                 for &(loc, value) in values {
                     if matches!(loc, RetLoc::Integer(_)) {
-                        read.insert(value);
+                        mark(value);
                     }
                 }
             }
-            term => term.for_each_operand(|operand| {
-                read.insert(operand);
-            }),
+            term => term.for_each_operand(&mut mark),
         }
     }
     let mut reach: FastHashMap<ValueId, usize> = FastHashMap::default();
@@ -3136,7 +3315,7 @@ fn further_positions(function: &Function) -> FastHashMap<ValueId, usize> {
         else {
             continue;
         };
-        if !read.contains(&(id as ValueId)) {
+        if !read[id] {
             continue;
         }
         let Some(Op::Call(site)) = function.values.get(call as usize).map(|call| &call.op) else {
@@ -3193,7 +3372,7 @@ fn passed_through<'a>(
     // The earlier call's own argument list, as recovered without further
     // results, must reach the register.
     let (handed, _) = arguments(
-        function, earlier, None, None, callees, 0, calls_at, false, false, None,
+        function, earlier, None, None, callees, false, 0, calls_at, false, false, None,
     );
     handed
         .iter()
@@ -3471,6 +3650,7 @@ fn arguments(
     frame: Option<&Frame>,
     prototype: Option<Prototype>,
     callees: &dyn CalleeSource,
+    tail: bool,
     further: usize,
     calls_at: &BTreeSet<InsnIx>,
     callee_arity: bool,
@@ -3648,6 +3828,21 @@ fn arguments(
         && let Some(args) = read_arguments(function, &state, site, convention, callees, calls_at)
     {
         return (args, Source::Summary);
+    }
+    // A tail call to an unknown callee hands the function's own parameters
+    // on as they arrived. A documented signature of the function (a
+    // library row, an export or a stub) says which registers those are;
+    // showing them is better than `(?)`, and it is the forwarding
+    // `structure_tail` marks. Only the callee source's entry prototype is
+    // seen here: a signature the types store applies at read time leaves
+    // the call as `(?)`.
+    if count == 0
+        && source == Source::Heuristic
+        && tail
+        && !is_go_register_convention(convention)
+        && let Some(args) = forwarded_arguments(function, &state, callees)
+    {
+        return (args, Source::Heuristic);
     }
     let mut args = Vec::new();
     for (index, arg) in state.iter().take(count).enumerate() {
@@ -3892,6 +4087,7 @@ fn describe(
     guard_dispatch: bool,
     callee_arity: bool,
     extended_abi_arity: bool,
+    declared_format: Option<&str>,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -3918,6 +4114,20 @@ fn describe(
         }
         _ => None,
     };
+    // The use-types layer (`declared_format` is its mark here): what the
+    // callee is when it is a recognised Microsoft x64 run-time routine.
+    let helper = match site.target {
+        Target::Direct { address }
+            if declared_format == Some("pe")
+                && site.convention == Some(CallConvention::MicrosoftX64) =>
+        {
+            callees.msvc_x64_helper(address)
+        }
+        _ => None,
+    };
+    // A call of the stack probe. The pipeline built it with the probe's
+    // contract (`super::pe_stack_probe`): every register is kept.
+    let stack_probe = helper == Some(MsvcX64Helper::StackProbe) && !tail;
     let (kind, name, address, callee) = match (site.target, target) {
         // An import slot is observed only on an instruction that transfers
         // through it, so it names an indirect target and nothing else.
@@ -3988,6 +4198,19 @@ fn describe(
                     (
                         CalleeKind::Address,
                         Some(super::callees::c_identifier(&name)),
+                        Some(address),
+                        Some(Callee::Address(address)),
+                    )
+                }
+                // The use-types layer: a routine of the Microsoft x64 C
+                // runtime recognised from its code. The callee stays an
+                // address and the name is labelled as inferred.
+                None if helper.is_some() => {
+                    let helper = helper.expect("checked by the guard");
+                    inferred = Some(helper.evidence().to_owned());
+                    (
+                        CalleeKind::Address,
+                        Some(helper.name().to_owned()),
                         Some(address),
                         Some(Callee::Address(address)),
                     )
@@ -4139,6 +4362,21 @@ fn describe(
         .filter(|prototype| arc_contracts || prototype.row < u32::MAX - 2)
         // The image's own entry signature types the entry only.
         .filter(|prototype| !super::library_types::is_entry_row(prototype.row));
+    // The use-types layer: a documented declaration of a system library
+    // function the database has no row for, when the call is bound to it.
+    let declared = match (declared_format, prototype, name.as_deref(), callee) {
+        (Some(format), None, Some(name), Some(callee)) => {
+            declared_row(format, name, callee, callees)
+        }
+        _ => None,
+    };
+    let prototype = prototype.or_else(|| {
+        declared.map(|row| Prototype {
+            parameters: row.params.len() as u8,
+            variadic: row.variadic,
+            row: DECLARED_ROW,
+        })
+    });
     let contract_arg = site
         .darwin_stack_check(function)
         .map(|_| "x9")
@@ -4172,6 +4410,7 @@ fn describe(
             frame,
             prototype,
             callees,
+            tail,
             further,
             calls_at,
             callee_arity,
@@ -4201,6 +4440,16 @@ fn describe(
             argument.confidence = argument.confidence.min(Confidence::Medium);
         }
     }
+    // The use-types layer: a variadic function whose documentation gives
+    // its variable part one argument at most takes no more, whatever else
+    // the caller left in the argument registers.
+    if declared_format.is_some()
+        && arity == Source::Heuristic
+        && let Some(prototype) = prototype.filter(|prototype| prototype.variadic)
+        && let Some(optional) = name.as_deref().and_then(variadic_cap)
+    {
+        args.truncate(usize::from(prototype.parameters) + optional);
+    }
     let show_objc_receiver = hide_arguments
         && register(function, "x0").is_some_and(|receiver| {
             args.first()
@@ -4216,8 +4465,26 @@ fn describe(
             });
     let selector = objc_send_selector(name.as_deref(), &args, function, callees);
     let arg_classes = objc_class_arguments(name.as_deref(), &args, function, callees);
-    let carried =
+    let mut carried =
         dispatched.or_else(|| go_contract_input(function, site, name.as_deref(), callees));
+    // The probe's one input is the size in the return register; the
+    // convention's argument registers are not arguments of it.
+    if stack_probe {
+        args.clear();
+        arity = Source::Summary;
+        carried = carried_register(function, CallConvention::MicrosoftX64).and_then(|var| {
+            let arg = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))?;
+            Some(RecoveredArg {
+                place: ArgPlace::Register(var),
+                float: None,
+                value: arg.value,
+                confidence: Confidence::Medium,
+            })
+        });
+    }
     // `_guard_check_icall` validates the target it is handed in rcx and
     // returns: from row 81 it is shown with that one argument.
     if guard_dispatch
@@ -4255,6 +4522,9 @@ fn describe(
         signature_evidence: prototype.and_then(|prototype| match (arc_contracts, prototype.row) {
             (true, row) if row == u32::MAX - 1 => Some(SignatureEvidence::ObjcArcRuntimeContract),
             (true, row) if row == u32::MAX - 2 => Some(SignatureEvidence::DarwinRuntimeDeclaration),
+            (_, DECLARED_ROW) if declared.is_some() => {
+                Some(SignatureEvidence::DocumentedDeclaration)
+            }
             _ => None,
         }),
         incomplete_arguments,
@@ -4265,6 +4535,7 @@ fn describe(
         assumption: site.assumption,
         carried,
         keeps_result: !tail && kept_through(function, site).is_some(),
+        stack_probe,
         selector,
         arg_classes,
         via,
@@ -4273,6 +4544,52 @@ fn describe(
         arg_symbols,
         cfg_dispatch: dispatched.is_some(),
     }
+}
+
+/// How many arguments the variable part of a variadic C library function
+/// takes at most, when its documentation bounds it: POSIX `open(path,
+/// flags, ...)` and `openat(fd, path, flags, ...)` read one `mode_t` when
+/// the flags create a file, `fcntl(fd, cmd, ...)` one argument whose type
+/// the command gives, and `ioctl(fd, request, ...)` one (Linux ioctl(2):
+/// "The third argument is an untyped pointer to memory").
+fn variadic_cap(name: &str) -> Option<usize> {
+    match name {
+        "open" | "open64" | "openat" | "openat64" | "fcntl" | "fcntl64" | "ioctl" => Some(1),
+        _ => None,
+    }
+}
+
+/// The reserved prototype row of a declaration from
+/// `library_types::declared`, below the entry rows.
+pub(crate) const DECLARED_ROW: u32 = u32::MAX - 6;
+
+/// The documented declaration of the system library function a call goes
+/// to, when the prototype database has none: the callee must be an import
+/// of the declaring library, a function the image's own export directory
+/// or symbol table gives that name in a Windows image (ntdll's exports), or
+/// a Mach-O import stub or slot, which the image's import tables bind.
+fn declared_row(
+    format: &str,
+    name: &str,
+    callee: Callee<'_>,
+    callees: &dyn CalleeSource,
+) -> Option<&'static super::library_types::known::FnSig> {
+    use super::library_types::declared;
+    let bound = match callee {
+        Callee::Import {
+            library,
+            name: Some(imported),
+            ..
+        } => imported == name && declared::declaring_library(format, library),
+        Callee::Import { .. } => false,
+        Callee::Address(address) => match format {
+            "pe" => callees.defined_name(address).as_deref() == Some(name),
+            "macho" => callees.defined_name(address).is_none(),
+            _ => false,
+        },
+        Callee::Slot(_) => format == "macho",
+    };
+    bound.then(|| declared::row(format, name)).flatten()
 }
 
 /// The address table row a call or jump finds in its convention's return
@@ -4497,6 +4814,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        None,
     )
 }
 
@@ -4520,6 +4838,7 @@ pub(super) fn recover_with_objc_arc(
     guard_dispatch: bool,
     callee_arity: bool,
     extended_abi_arity: bool,
+    declared_format: Option<&str>,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -4591,6 +4910,7 @@ pub(super) fn recover_with_objc_arc(
             guard_dispatch,
             callee_arity,
             extended_abi_arity,
+            declared_format,
         );
         let index = table.calls.len() as u32;
         match value {

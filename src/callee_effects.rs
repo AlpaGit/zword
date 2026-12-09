@@ -1292,6 +1292,67 @@ pub(crate) fn keep_across_calls(ir: &mut FunctionIr, kept: &[(u64, Vec<String>)]
     changed
 }
 
+/// Add to every direct call of `ir` under `convention` whose callee
+/// `keeps_all` accepts a write of each register of `roots` with its value
+/// from before the call, beside those [`keep_across_calls`] added. The
+/// callee is one whose code shows that it hands every one of them back (the
+/// Microsoft x64 stack probe, `decompile::pe_stack_probe`). Returns how
+/// many calls changed.
+pub(crate) fn keep_registers_across(
+    ir: &mut FunctionIr,
+    convention: CallConvention,
+    roots: &[&str],
+    mut keeps_all: impl FnMut(u64) -> bool,
+) -> u32 {
+    let mut changed = 0;
+    for instruction in ir
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+    {
+        let [
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address },
+                convention: called,
+                ..
+            },
+            kept @ ..,
+        ] = instruction.effects.as_slice()
+        else {
+            continue;
+        };
+        if *called != convention || !kept.iter().all(keeps) || !keeps_all(*address) {
+            continue;
+        }
+        let present = kept_registers(&instruction.effects)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let mut added = Vec::new();
+        for root in roots {
+            if present.iter().any(|known| known == root) {
+                continue;
+            }
+            if let Some(slice) = whole_register(root) {
+                added.push(Effect::Write {
+                    destination: Location::Register {
+                        slice: slice.clone(),
+                    },
+                    value: Value::Read {
+                        location: Box::new(Location::Register { slice }),
+                    },
+                    zero_extend_upper: false,
+                });
+            }
+        }
+        if !added.is_empty() {
+            instruction.effects.extend(added);
+            changed += 1;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 #[path = "callee_effects_tests.rs"]
 mod tests;

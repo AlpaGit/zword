@@ -40,6 +40,7 @@ struct OriginSet {
 pub struct OriginTable {
     sets: Vec<OriginSet>,
     pool: Vec<InsnIx>,
+    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
     #[serde(skip)]
     memo: FastHashMap<(OriginId, OriginId), OriginId>,
     #[serde(skip)]

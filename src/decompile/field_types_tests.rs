@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 // Added in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The field-types layer (`PassSet::FIELD_TYPES`, profile bit 37): each
 //! case is a PE32+ x86-64 function given by its instruction bytes, decoded
@@ -329,7 +330,8 @@ fn a_named_data_symbol_scalar_is_printed_by_name() {
     let before = text_with(&graph, &image, profile::before_field_types());
     let after = text_with(&graph, &image, profile::current());
     assert!(before.contains("*(uint32_t*)&counter"), "{before}");
-    has(&after, "extern uint32_t counter;");
+    // The use-types layer keeps the data symbol's address after its name.
+    has(&after, "extern uint32_t counter /* 0x140003000 */;");
     assert!(!after.contains("*(uint32_t*)&counter"), "{after}");
     assert!(after.contains("counter = "), "{after}");
 }

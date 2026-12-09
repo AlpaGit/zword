@@ -186,19 +186,22 @@ pub fn summarize(
     convention: Option<CallConvention>,
     float_parameters: bool,
 ) -> FunctionSummary {
-    summarize_with_go_floats(function, calls, convention, float_parameters, false)
+    summarize_with_go_floats(function, calls, convention, float_parameters, false, false)
 }
 
 /// As [`summarize`], and when `go_float_parameters` is set
 /// (`PassSet::EXTENDED_ABI_ARITY`), also lists floating-point parameters passed
 /// in Go's independent FP register bank (`xmm0` to `xmm14` on amd64, `v0` to
-/// `v15` on arm64).
+/// `v15` on arm64). With `printed_stack_reads` (the use-types layer) a load
+/// of a stack argument slot whose value nothing printed reads, such as an
+/// epilogue's restore of a register its caller saved, reads no argument.
 pub(super) fn summarize_with_go_floats(
     function: &Function,
     calls: &CallTable,
     convention: Option<CallConvention>,
     float_parameters: bool,
     go_float_parameters: bool,
+    printed_stack_reads: bool,
 ) -> FunctionSummary {
     let used = real_uses(function, calls);
     let live_in = |var: VarId| {
@@ -381,10 +384,12 @@ pub(super) fn summarize_with_go_floats(
                     }
                 }
             }
-            for value in &function.values {
+            for (id, value) in function.values.iter().enumerate() {
                 match &value.op {
                     Op::Load { addr, .. } => {
-                        if let Some(index) = slot(*addr) {
+                        if let Some(index) = slot(*addr)
+                            && (!printed_stack_reads || used[id])
+                        {
                             loaded[index] = true;
                         }
                     }

@@ -42,7 +42,7 @@ mod ps3_ppu;
 pub(crate) mod r5900_unwind;
 use input::ImageInput;
 pub(crate) use pe_eh::{
-    OwnerEvidence as PeOwnerEvidence, ScopeEvidence as PeScopeByteEvidence,
+    GsRoutine, OwnerEvidence as PeOwnerEvidence, ScopeEvidence as PeScopeByteEvidence,
     ScopeTable as PeScopeTable,
 };
 pub use ps3_ppu::{PpuDescriptor, PpuElfPage};
@@ -3492,6 +3492,14 @@ impl Image {
     /// [`Self::pe_x64_exception_scopes_by_kind`].
     pub(crate) fn pe_x64_handler_owner(&self, address: u64, unwind_in_code: bool) -> Option<u64> {
         pe_eh::handler_owner(self, address, unwind_in_code)
+    }
+
+    /// The routines of the stack-cookie language handlers a PE x64 image's
+    /// exception directory declares, identified by their code: each
+    /// handler, the helper it hands its cookie record to, and the cookie
+    /// comparison, by address.
+    pub(crate) fn pe_x64_gs_routines(&self) -> Vec<(u64, GsRoutine)> {
+        pe_eh::gs_routines(self)
     }
 
     /// The end of the `.pdata` row that starts exactly at `address`, chained

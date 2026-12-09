@@ -1389,7 +1389,8 @@ pub(crate) enum AnalysisProfile {
     /// From sweep v124 for PE32+ x64, v133 for ELF AArch64, and one-function
     /// commands.
     Current,
-    /// Sweep v120 for PE i386 inputs: the graphs of v70
+    /// Sweep v120 for PE i386 inputs, and one-function commands on them
+    /// (`Current`): the graphs of v70
     /// (`PreXbeKernelImports`) with import slots and callee stack evidence
     /// for 32-bit calls (`crate::x86_32_abi::annotate`).
     I386Abi,

@@ -35,6 +35,7 @@ use super::hir::{
     self, BlockId, BlockKind, Class, CondCode, Flag, IntrinsicDef, Op, Pred, Target, Terminator,
     ValueId, X86Cc,
 };
+use super::id_hash::IdMap;
 use super::origin::InsnIx;
 
 /// An integer of up to 128 bits, or poison.
@@ -3610,7 +3611,7 @@ struct HirRun<'a> {
     values: Vec<Option<V>>,
     machine: Machine,
     /// Memory version after the latest run of a clobbering instruction.
-    clobbered_at: HashMap<InsnIx, u32>,
+    clobbered_at: IdMap<InsnIx, u32>,
     events: Vec<Event>,
     stop: Option<StopReason>,
 }
@@ -4010,7 +4011,7 @@ pub fn run_hir_from(
         live_in: live_in.map(<[V]>::to_vec),
         values: vec![None; function.values.len()],
         machine: Machine::scratch(seed),
-        clobbered_at: HashMap::default(),
+        clobbered_at: Default::default(),
         events: Vec::new(),
         stop: None,
     };
@@ -4225,7 +4226,7 @@ impl<'a> BlockRun<'a> {
                 live_in: None,
                 values: vec![None; function.values.len()],
                 machine: Machine::scratch(seed),
-                clobbered_at: HashMap::default(),
+                clobbered_at: Default::default(),
                 events: Vec::new(),
                 stop: None,
             },
@@ -4537,7 +4538,8 @@ enum Step<'a> {
 
 struct Compiled<'a> {
     steps: Vec<Step<'a>>,
-    labels: HashMap<BlockId, usize>,
+    labels: IdMap<BlockId, usize>,
+    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
     landings: HashMap<(BlockId, BlockId), usize>,
 }
 
@@ -4864,7 +4866,7 @@ pub fn run_tree(
 ) -> Result<TreeTrace, HirError> {
     let mut compiled = Compiled {
         steps: Vec::new(),
-        labels: HashMap::default(),
+        labels: Default::default(),
         landings: HashMap::default(),
     };
     compile(&tree.nodes, &mut compiled, &mut Vec::new())?;
@@ -4875,7 +4877,7 @@ pub fn run_tree(
             live_in: None,
             values: vec![None; function.values.len()],
             machine: Machine::scratch(seed).with_image(&tree.image),
-            clobbered_at: HashMap::default(),
+            clobbered_at: Default::default(),
             events: Vec::new(),
             stop: None,
         },
@@ -5090,7 +5092,7 @@ impl<'a> TreeDriver<'a> {
                     live_in: None,
                     values: vec![None; function.values.len()],
                     machine: Machine::scratch(seed).with_image(&tree.image),
-                    clobbered_at: HashMap::default(),
+                    clobbered_at: Default::default(),
                     events: Vec::new(),
                     stop: None,
                 },

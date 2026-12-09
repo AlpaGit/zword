@@ -415,6 +415,12 @@ struct OneCallTarget {
     /// or the input's directory).
     #[arg(long)]
     no_pdb: bool,
+    /// Decompile without loading debug info automatically: neither the
+    /// DWARF an ELF carries in its own sections nor a PE's matching PDB.
+    /// Debug info imported before (`zword types-load`) still applies;
+    /// `--no-types` hides it.
+    #[arg(long)]
+    no_debug_info: bool,
     /// The pseudocode budget of a decompile answer, for annotated lines.
     #[arg(skip)]
     annotated_bytes: Option<usize>,
@@ -429,6 +435,11 @@ impl OneCallTarget {
         input: Option<&str>,
     ) -> Option<serde_json::Value> {
         use zword::types::symbols;
+        if self.no_debug_info {
+            return Some(zword::types::embedded::disabled(
+                "--no-debug-info: no PDB was searched for or loaded",
+            ));
+        }
         if self.no_pdb {
             return Some(symbols::disabled());
         }
@@ -442,6 +453,17 @@ impl OneCallTarget {
             import_roots: Vec::new(),
         };
         symbols::auto_load(session, &search, &self.store)
+    }
+
+    /// The `debug_info` block of a decompile: load the DWARF an ELF carries
+    /// in its own sections, once. `None` for a binary without any.
+    fn auto_debug_info(&self, session: &onecall::Session<'_>) -> Option<serde_json::Value> {
+        if self.no_debug_info {
+            return Some(zword::types::embedded::disabled(
+                "--no-debug-info: the binary's own DWARF was not loaded",
+            ));
+        }
+        zword::types::embedded::auto_load(session)
     }
 
     /// Resolve the target, run one task, and print its JSON result with the
@@ -527,9 +549,12 @@ impl OneCallTarget {
             "command": std::env::args().collect::<Vec<_>>(),
             "note": "Run the same command again. Passing binary_id instead of a path skips the path check.",
         });
-        let pdb = match shape {
-            Some((onecall::Tool::Decompile, _)) => self.auto_pdb(&session, target.path.as_deref()),
-            _ => None,
+        let (pdb, debug_info) = match shape {
+            Some((onecall::Tool::Decompile, _)) => (
+                self.auto_pdb(&session, target.path.as_deref()),
+                self.auto_debug_info(&session),
+            ),
+            _ => (None, None),
         };
         let mut result = task(&session)?;
         if target.path.is_some() {
@@ -562,6 +587,10 @@ impl OneCallTarget {
             };
             if let Some(pdb) = pdb {
                 result["pdb"] = zword::types::symbols::shown(pdb, detail == onecall::Detail::Brief);
+            }
+            if let Some(block) = debug_info {
+                result["debug_info"] =
+                    zword::types::embedded::shown(block, detail == onecall::Detail::Brief);
             }
         }
         if print(&result) {

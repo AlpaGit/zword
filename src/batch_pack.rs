@@ -1348,6 +1348,9 @@ impl BatchWriter {
                 self.verify_mac_directory()?;
                 self.verify_mac_published(&destination, false)?;
             }
+            // A commit that linked the container above has just made this
+            // check of the published name; one resumed after the link makes
+            // it here.
             #[cfg(windows)]
             if !win_link_checked {
                 crate::windows_path_trust::windows_profile::verify_confidential_directory(
@@ -3143,10 +3146,12 @@ mod tests {
 
     impl Scratch {
         fn new(label: &str) -> Self {
+            // Milliseconds keep a deep Windows temporary path under
+            // MAX_PATH, which icacls still enforces.
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos();
+                .as_millis();
             let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             #[cfg(windows)]
             let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
@@ -3156,6 +3161,7 @@ mod tests {
                 "zword-batch-{label}-{}-{now}-{serial}",
                 std::process::id()
             ));
+            #[allow(unused_mut)]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {

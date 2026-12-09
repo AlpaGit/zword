@@ -28,6 +28,8 @@
 
 use crate::fast_hash::{FastHashMap, FastHashSet};
 
+use super::by_value::ByValue;
+
 use super::calls::CalleeSource;
 use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId};
 use crate::ir::BinaryOp;
@@ -47,7 +49,7 @@ const MAX_FLOW_STEPS: usize = 256;
 /// Longest data name printed.
 const MAX_NAME_BYTES: usize = 160;
 /// Constants below this are not taken for addresses.
-const MIN_ADDRESS: u64 = 0x1000;
+pub(crate) const MIN_ADDRESS: u64 = 0x1000;
 
 /// Bytes of a read-only string section from an address on (observed).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +78,35 @@ pub trait LiteralSource {
     /// `address`: its start and name. An interior address is answered only
     /// inside an object whose symbol gives its size.
     fn data_symbol(&self, address: u64) -> Option<(u64, String)>;
+    /// The import the loader binds the 8-byte pointer slot at `slot` to
+    /// before any code of the image runs (a Mach-O `__got` entry): the
+    /// slot then holds that symbol's address. Read by the use-types layer
+    /// only (`super::names`, `super::condense_canary`).
+    fn import_pointer(&self, _slot: u64) -> Option<&ImportPointer> {
+        None
+    }
+    /// The `bits` (8, 16, 32 or 64) the image holds at `address`, little
+    /// endian, when no run can find anything else there: the bytes are
+    /// file bytes of a segment that is mapped without write access and no
+    /// relocation or fixup writes any of them. A value that is itself an
+    /// address of the image is not answered: a later rule would print it
+    /// as what it points at, which a number read from memory does not
+    /// say. Read by the use-types layer only (`super::sccp`).
+    fn read_only_value(&self, _address: u64, _bits: u16) -> Option<u128> {
+        None
+    }
+}
+
+/// An import a pointer slot is bound to (`LiteralSource::import_pointer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportPointer {
+    /// The import's name as C spells it (`__stack_chk_guard` for the
+    /// Mach-O symbol `___stack_chk_guard`).
+    pub name: String,
+    /// The name as the image's import table spells it.
+    pub raw: String,
+    /// The library the import table names for it.
+    pub library: Option<String>,
 }
 
 /// What a rendered constant is printed as.
@@ -130,6 +161,35 @@ pub struct Constants {
     /// Data symbols resolved by `LiteralSource::data_symbol`: each value's
     /// symbol start address and identifier name (the field-types layer).
     symbols: FastHashMap<ValueId, (u64, String)>,
+    /// The use-types layer: the pointer slots among the function's constant
+    /// addresses that the loader binds to Darwin's stack guard, by slot
+    /// address (`LiteralSource::import_pointer`).
+    import_slots: ImportSlots,
+    /// The use-types layer: the loads of such a slot that the text reads as
+    /// a pointer, printed as the import's address (`&name`).
+    slot_values: FastHashMap<ValueId, Shown>,
+}
+
+/// The name the Mach-O import table gives Darwin's stack guard variable.
+pub(crate) const DARWIN_STACK_GUARD: &str = "___stack_chk_guard";
+
+/// Import pointer slots a function reads, kept for the printer, which has
+/// no source of its own (`Constants::import_source`).
+#[derive(Debug, Clone, Default)]
+pub struct ImportSlots(FastHashMap<u64, ImportPointer>);
+
+impl LiteralSource for ImportSlots {
+    fn string_window(&self, _address: u64, _max: usize) -> Option<StringWindow> {
+        None
+    }
+
+    fn data_symbol(&self, _address: u64) -> Option<(u64, String)> {
+        None
+    }
+
+    fn import_pointer(&self, slot: u64) -> Option<&ImportPointer> {
+        self.0.get(&slot)
+    }
 }
 
 impl Constants {
@@ -172,6 +232,112 @@ impl Constants {
         self.symbols
             .get(&value)
             .map(|(start, name)| (*start, name.as_str()))
+    }
+
+    /// The import pointer slots bound to Darwin's stack guard that the
+    /// function reads, as a source for the rule that runs after the
+    /// image's own source is gone (`condense_canary::guard_slots_from`);
+    /// none when it reads none.
+    pub fn import_source(&self) -> Option<&dyn LiteralSource> {
+        (!self.import_slots.0.is_empty()).then_some(&self.import_slots as &dyn LiteralSource)
+    }
+
+    /// How the load `value` of an import pointer slot prints: the import's
+    /// address.
+    pub fn slot_value(&self, value: ValueId) -> Option<&Shown> {
+        if self.slot_values.is_empty() {
+            return None;
+        }
+        self.slot_values.get(&value)
+    }
+
+    /// The use-types layer: finds the 64-bit loads of pointer slots the
+    /// loader binds to an import (a Mach-O `__got` entry), and names those
+    /// the text reads as a pointer.
+    ///
+    /// The slot holds the import's address from before any code of the
+    /// image runs, so the load is `&name`: printed so where every reader
+    /// passes it to a call or reads or writes through it, and as
+    /// `(uint64_t)&name` where one stores, returns, joins, offsets or
+    /// compares it, the forms a data symbol's address takes. A load some
+    /// reader does not read as a pointer (a call through it, arithmetic
+    /// other than an offset) keeps its form, as does one whose import's
+    /// name is no identifier or names something else in the text. The
+    /// binding is observed; that the slot still holds what the loader put
+    /// there is the assumption a `__got` entry rests on (basis `assumed`).
+    /// The slot's address follows the name in a comment, as a data symbol's
+    /// address does (`&name /* 0x3e3e38, import pointer */`): a reader, or
+    /// a replay of the text, can find the pointer the text names.
+    ///
+    /// `users` and `reserved` are the literal pass's own reader map and
+    /// reserved names of `function`. Only the slots bound to Darwin's stack
+    /// guard are kept for the printer (`import_source`).
+    fn name_import_slots(
+        &mut self,
+        function: &Function,
+        source: &dyn LiteralSource,
+        users: &ByValue<User>,
+        reserved: &ReservedNames,
+    ) {
+        let mut loads: Vec<(ValueId, u64, &ImportPointer)> = Vec::new();
+        for block in &function.blocks {
+            for &id in &block.body {
+                let value = function.value(id);
+                let Op::Load { addr, .. } = value.op else {
+                    continue;
+                };
+                let address = function.value(addr);
+                let Op::Const(constant) = address.op else {
+                    continue;
+                };
+                if value.bits != 64 || value.class != Class::Int || address.bits != 64 {
+                    continue;
+                }
+                let Ok(slot) = u64::try_from(constant.get()) else {
+                    continue;
+                };
+                let Some(import) = source.import_pointer(slot) else {
+                    continue;
+                };
+                if import.raw == DARWIN_STACK_GUARD {
+                    self.import_slots
+                        .0
+                        .entry(slot)
+                        .or_insert_with(|| import.clone());
+                }
+                loads.push((id, slot, import));
+            }
+        }
+        for (id, slot, import) in loads {
+            let name = import.name.as_str();
+            if !identifier(name) || generated_name(name) || reserved.contains(name) {
+                continue;
+            }
+            let uses = classify(function, users, id);
+            if uses.other
+                || !(uses.argument || uses.value || uses.address || uses.offset || uses.compare)
+            {
+                continue;
+            }
+            let pointer_only = !uses.value && !uses.offset && !uses.compare;
+            let text = if pointer_only {
+                format!("&{name}")
+            } else {
+                format!("(uint64_t)&{name}")
+            };
+            self.stats.names += 1;
+            self.slot_values.insert(
+                id,
+                Shown {
+                    text,
+                    shape: Shape::Name,
+                    address: slot,
+                    // The import's own address is known only once the image
+                    // is loaded; the entry that holds it is observed.
+                    comment: format!(" /* {slot:#x}, import pointer */"),
+                },
+            );
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -226,7 +392,7 @@ pub(crate) type Hook<'a> =
 pub(crate) type SlicedHook<'a> = &'a dyn Fn(ValueId, u64, Uses) -> Option<Shown>;
 
 /// A reader of a value: a value of a block or a block's terminator.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum User {
     Value(ValueId),
     Terminator(u32),
@@ -258,25 +424,26 @@ pub(crate) fn resolve_hooked(
     function_starts: bool,
     hook: Option<Hook<'_>>,
 ) -> Constants {
-    resolve_hooked_with_sliced(function, callees, function_starts, hook, None)
+    resolve_layered(function, callees, function_starts, hook, None, false)
 }
 
 /// As `resolve_hooked`; when `sliced` is supplied (`PassSet::SLICED_STRINGS`),
 /// a pointer constant whose NUL-terminated lookup failed or truncated a packed
 /// string pool is offered to `sliced` before falling back to a truncated
-/// literal or `&g_<address>`.
-pub(crate) fn resolve_hooked_with_sliced(
+/// literal or `&g_<address>`. With `import_slots` (the use-types layer) the
+/// loads of import pointer slots are named too (`Constants::slot_value`).
+pub(crate) fn resolve_layered(
     function: &Function,
     callees: &dyn CalleeSource,
     function_starts: bool,
     hook: Option<Hook<'_>>,
     sliced: Option<SlicedHook<'_>>,
+    import_slots: bool,
 ) -> Constants {
     let mut out = Constants::default();
     let Some(source) = callees.constant_literals() else {
         return out;
     };
-    let users = users(function);
     // Candidates in the order the blocks read them, once each.
     let mut seen = FastHashSet::default();
     let mut candidates = Vec::new();
@@ -291,9 +458,12 @@ pub(crate) fn resolve_hooked_with_sliced(
         }
         block.term.for_each_operand(&mut visit);
     }
+    // Most functions read no such constant: the readers of every value and
+    // the names in use are worked out only for one that does.
     if candidates.is_empty() {
         return out;
     }
+    let users = users(function);
     let reserved = reserved_names(function);
     for id in candidates {
         let Some(address) = candidate(function, id) else {
@@ -414,6 +584,9 @@ pub(crate) fn resolve_hooked_with_sliced(
             },
         );
     }
+    if import_slots {
+        out.name_import_slots(function, source, &users, &reserved);
+    }
     out
 }
 
@@ -474,27 +647,26 @@ fn candidate(function: &Function, id: ValueId) -> Option<u64> {
 }
 
 /// Every reader of every value the blocks hold.
-fn users(function: &Function) -> FastHashMap<ValueId, Vec<User>> {
-    let mut users: FastHashMap<ValueId, Vec<User>> = FastHashMap::default();
+fn users(function: &Function) -> ByValue<User> {
+    let mut users: ByValue<User> = ByValue::default();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in block.phis.iter().chain(&block.body) {
-            function.value(id).op.for_each_operand(|operand| {
-                users.entry(operand).or_default().push(User::Value(id))
-            });
+            function
+                .value(id)
+                .op
+                .for_each_operand(|operand| users.push(operand, User::Value(id)));
         }
-        block.term.for_each_operand(|operand| {
-            users
-                .entry(operand)
-                .or_default()
-                .push(User::Terminator(index as u32))
-        });
+        block
+            .term
+            .for_each_operand(|operand| users.push(operand, User::Terminator(index as u32)));
     }
+    users.settle();
     users
 }
 
 /// How the uses of the constant `id`, followed through phis, selects and
 /// zero extensions, read it.
-fn classify(function: &Function, users: &FastHashMap<ValueId, Vec<User>>, id: ValueId) -> Uses {
+fn classify(function: &Function, users: &ByValue<User>, id: ValueId) -> Uses {
     let mut uses = Uses::default();
     let narrow = function.value(id).bits == 32;
     // (value, widened to 64 bits, read straight from the constant)
@@ -505,7 +677,7 @@ fn classify(function: &Function, users: &FastHashMap<ValueId, Vec<User>>, id: Va
         if !visited.insert((current, wide)) {
             continue;
         }
-        for &user in users.get(&current).map_or(&[][..], Vec::as_slice) {
+        for &user in users.of(current) {
             steps += 1;
             if steps > MAX_FLOW_STEPS {
                 uses.other = true;

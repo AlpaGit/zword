@@ -4506,7 +4506,9 @@ mod callee_log {
     use anyhow::{Context, Result, bail, ensure};
 
     use crate::decompile::callee_reads::CalleeArity;
-    use crate::decompile::calls::{Callee, CalleeSource, ObjcArcRegister, Prototype, Start};
+    use crate::decompile::calls::{
+        Callee, CalleeSource, MsvcX64Helper, ObjcArcRegister, Prototype, Start,
+    };
     use crate::decompile::library_types::BodySignature;
     use crate::decompile::literals::{LiteralSource, StringWindow};
     use crate::decompile::names::AddressName;
@@ -4658,7 +4660,7 @@ mod callee_log {
     impl RecordedStringWindow {
         fn from_window(address: u64, window: &StringWindow, is_layer: bool) -> Self {
             let total_len = u32::try_from(window.bytes.len()).unwrap_or(u32::MAX);
-            // `layer_string_window` is called only by `literals::resolve_hooked_with_sliced`,
+            // `layer_string_window` is called only by `literals::resolve_layered`,
             // where a rejected window only affects `bytes.len()` and `(!wide && bytes.contains(&0))`.
             // Collapsing rejected windows avoids recording multi-KiB non-string `.rodata` slices.
             if is_layer && crate::decompile::literals::string_literal(window, address).is_none() {
@@ -5005,6 +5007,11 @@ mod callee_log {
         /// after `callee_arities`, which is then written even when empty, only
         /// when there is one.
         slot_local_targets: BTreeMap<u64, u64>,
+        /// `CalleeSource::msvc_x64_helper` answers (the use-types layer), by
+        /// address, each as its code (`MsvcX64Helper::code`). Encoded after
+        /// `slot_local_targets`, which is then written even when empty, only
+        /// when there is one.
+        msvc_x64_helpers: BTreeMap<u64, MsvcX64Helper>,
     }
 
     impl Extension {
@@ -5021,6 +5028,7 @@ mod callee_log {
                 && self.unread_results.is_empty()
                 && self.callee_arities.is_empty()
                 && self.slot_local_targets.is_empty()
+                && self.msvc_x64_helpers.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -5043,7 +5051,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let has_slot_local = !self.slot_local_targets.is_empty();
+            let has_helpers = !self.msvc_x64_helpers.is_empty();
+            let has_slot_local = !self.slot_local_targets.is_empty() || has_helpers;
             let has_arities = !self.callee_arities.is_empty() || has_slot_local;
             let later = !self.unread_results.is_empty() || has_arities;
             if !self.objc_arc_registers.is_empty()
@@ -5125,6 +5134,15 @@ mod callee_log {
                     push_varint(out, zigzag(slot.wrapping_sub(previous) as i64));
                     push_varint(out, zigzag(target.wrapping_sub(entry) as i64));
                     previous = slot;
+                }
+            }
+            if has_helpers {
+                push_varint(out, self.msvc_x64_helpers.len() as u64);
+                let mut previous = entry;
+                for (&address, &helper) in &self.msvc_x64_helpers {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    out.push(helper.code());
+                    previous = address;
                 }
             }
         }
@@ -5300,9 +5318,24 @@ mod callee_log {
                 let answers = read_keyed(input, entry, |input| {
                     Ok(entry.wrapping_add(unzigzag(input.varint()?) as u64))
                 })?;
+                // Empty only when the run-time routines follow: one encoding.
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty slot local target section"
+                );
+                answers
+            };
+            let msvc_x64_helpers = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    let code = input.byte()?;
+                    MsvcX64Helper::of_code(code)
+                        .context("callee answer has an unknown run-time routine")
+                })?;
                 ensure!(
                     !answers.is_empty(),
-                    "callee answers have an empty slot local target section"
+                    "callee answers have an empty run-time routine section"
                 );
                 answers
             };
@@ -5319,6 +5352,7 @@ mod callee_log {
                 unread_results,
                 callee_arities,
                 slot_local_targets,
+                msvc_x64_helpers,
             };
             ensure!(
                 !extension.is_empty(),
@@ -5648,7 +5682,8 @@ mod callee_log {
             let has_binary_sigs = !self.extension.body_signatures.is_empty()
                 || !self.extension.unread_results.is_empty();
             let has_arities = !self.extension.callee_arities.is_empty()
-                || !self.extension.slot_local_targets.is_empty();
+                || !self.extension.slot_local_targets.is_empty()
+                || !self.extension.msvc_x64_helpers.is_empty();
             let version = if self.darwin_stack_checks.is_empty() {
                 if has_binary_sigs {
                     BINARY_SIG_VERSION
@@ -5832,7 +5867,8 @@ mod callee_log {
             ) {
                 ensure!(
                     !extension.callee_arities.is_empty()
-                        || !extension.slot_local_targets.is_empty(),
+                        || !extension.slot_local_targets.is_empty()
+                        || !extension.msvc_x64_helpers.is_empty(),
                     "callee answers declare arity version with empty arity tables"
                 );
             }
@@ -5881,6 +5917,10 @@ mod callee_log {
 
         fn slot_local_target(&self, slot: u64) -> Option<u64> {
             self.extension.slot_local_targets.get(&slot).copied()
+        }
+
+        fn msvc_x64_helper(&self, address: u64) -> Option<MsvcX64Helper> {
+            self.extension.msvc_x64_helpers.get(&address).copied()
         }
 
         fn inferred_name(&self, address: u64) -> Option<String> {
@@ -6161,6 +6201,18 @@ mod callee_log {
                     .extension
                     .slot_local_targets
                     .insert(slot, target);
+            }
+            answer
+        }
+
+        fn msvc_x64_helper(&self, address: u64) -> Option<MsvcX64Helper> {
+            let answer = self.inner.msvc_x64_helper(address);
+            if let Some(helper) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .msvc_x64_helpers
+                    .insert(address, helper);
             }
             answer
         }
@@ -6456,6 +6508,53 @@ pub(crate) fn artifact_contents(
 
 #[cfg(test)]
 mod callee_log_tests {
+    /// The use-types layer's run-time routine answers replay from the log,
+    /// after every earlier optional section; a log without them keeps its
+    /// bytes.
+    #[test]
+    fn msvc_x64_helper_answers_round_trip_and_leave_other_logs_alone() -> anyhow::Result<()> {
+        use crate::decompile::calls::MsvcX64Helper;
+        struct Helpers;
+        impl CalleeSource for Helpers {
+            fn msvc_x64_helper(&self, address: u64) -> Option<MsvcX64Helper> {
+                match address {
+                    0x1400019f0 => Some(MsvcX64Helper::CookieCheck),
+                    0x140027338 => Some(MsvcX64Helper::GsHandlerCheckCommon),
+                    0x140027440 => Some(MsvcX64Helper::StackProbe),
+                    _ => None,
+                }
+            }
+        }
+        let recording = Recording::new(&Helpers);
+        for address in [0x140027440, 0x1400019f0, 0x140027338] {
+            assert!(recording.msvc_x64_helper(address).is_some());
+        }
+        assert!(recording.msvc_x64_helper(0x140001000).is_none());
+        let log = recording.into_log();
+        let bytes = log.encode(0x140007570)?;
+        let replay = CalleeLog::decode(&bytes, 0x140007570)?;
+        assert_eq!(replay, log);
+        for address in [0x140027440, 0x1400019f0, 0x140027338, 0x140001000] {
+            assert_eq!(
+                replay.msvc_x64_helper(address),
+                Helpers.msvc_x64_helper(address)
+            );
+        }
+        // The last entry ends with the probe's code; a truncated section
+        // and an unknown code are refused.
+        assert_eq!(bytes.last(), Some(&MsvcX64Helper::StackProbe.code()));
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x140007570).is_err());
+        let mut invalid = bytes.clone();
+        *invalid.last_mut().unwrap() = 0x7f;
+        assert!(CalleeLog::decode(&invalid, 0x140007570).is_err());
+        // A log a run without such answers wrote keeps its encoding.
+        let empty = Recording::new(&Helpers);
+        let _ = empty.msvc_x64_helper(0x4000);
+        let plain = Recording::new(&crate::decompile::calls::NoCallees);
+        assert_eq!(empty.into_log().encode(0)?, plain.into_log().encode(0)?);
+        Ok(())
+    }
+
     use super::*;
     use crate::decompile::calls::{Callee, CalleeSource, ObjcArcRegister, Prototype, Start};
 
@@ -8827,15 +8926,15 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_extended_abi_arity(profile::with_var_storage(
-                profile::with_merged_exits(profile::with_sliced_strings(
+            profile::with_mba_add(profile::with_use_types(profile::with_extended_abi_arity(
+                profile::with_var_storage(profile::with_merged_exits(profile::with_sliced_strings(
                     profile::with_callee_arity(profile::with_field_types(
                         profile::with_return_types(profile::with_names(profile::with_cast_types(
                             profile::with_array_types(probe)
                         )))
                     ))
-                ))
-            )),
+                )))
+            ))),
             pipeline::run(&graph, &pipeline::Context::current()).profile
         );
         let mut wide = pipeline::run(&graph, &pipeline::Context::for_profile(probe));

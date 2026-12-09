@@ -103,12 +103,36 @@ fn size_literal(bytes: u64) -> String {
     }
 }
 
+/// The bytes C aligns an integer field of `bits` to.
+fn alignment(bits: u16) -> u64 {
+    u64::from(bits / 8).max(1)
+}
+
 impl StructDef {
+    /// Whether C's own layout does not put every field at its offset and
+    /// end the structure at its size: a field is not at a multiple of its
+    /// width (an `os_log` argument buffer), or the size of a frame object
+    /// is no multiple of its widest field. Every field is then declared
+    /// `__attribute__((packed))`, which gives each an alignment of one
+    /// byte, so the fields and the padding arrays follow each other with
+    /// no gaps and the structure ends at its last byte.
+    pub fn packed(&self) -> bool {
+        self.fields.iter().any(|field| {
+            let align = alignment(field.bits);
+            field.offset % align != 0 || self.size.is_some_and(|size| size % align != 0)
+        })
+    }
+
     /// The definition, one line each: `struct s_1 {`, the padding and the
     /// fields, `};`. `all` names the structures pointer fields point to.
     pub fn definition(&self, all: &[StructDef]) -> Vec<String> {
         let mut lines = vec![format!("struct {} {{", self.name)];
         let mut at = 0u64;
+        let packed = if self.packed() {
+            " __attribute__((packed))"
+        } else {
+            ""
+        };
         for field in &self.fields {
             if field.offset > at {
                 lines.push(format!(
@@ -117,7 +141,12 @@ impl StructDef {
                     size_literal(field.offset - at)
                 ));
             }
-            lines.push(format!("    {}{};", field_type(field, all), field.name()));
+            let attribute = if field.bits > 8 { packed } else { "" };
+            lines.push(format!(
+                "    {}{}{attribute};",
+                field_type(field, all),
+                field.name()
+            ));
             at = field.offset + u64::from(field.bits / 8);
         }
         if let Some(size) = self.size.filter(|&size| size > at) {
@@ -227,17 +256,13 @@ impl Pass<'_> {
         if depth > 8 || self.tree.var(phi).is_some() {
             return false;
         }
-        self.printed
-            .get(&phi)
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .all(|&user| match user {
-                User::Value(next) => {
-                    matches!(self.function.value(next).op, Op::Phi { .. })
-                        && self.unprinted_join(next, depth + 1)
-                }
-                _ => false,
-            })
+        self.printed.of(phi).iter().all(|&user| match user {
+            User::Value(next) => {
+                matches!(self.function.value(next).op, Op::Phi { .. })
+                    && self.unprinted_join(next, depth + 1)
+            }
+            _ => false,
+        })
     }
 
     /// The width of an integer load or store of 8 to 64 bits (or 128 bits
@@ -279,7 +304,7 @@ impl Pass<'_> {
             let Some(off) = calls::entry_stack_offset(function, id, sp) else {
                 continue;
             };
-            for &user in self.printed.get(&id).map_or(&[][..], Vec::as_slice) {
+            for &user in self.printed.of(id) {
                 match user {
                     User::Value(reader) => {
                         let rv = function.value(reader);
@@ -390,7 +415,7 @@ impl Pass<'_> {
                 }
             }
             // Reads.
-            for &user in self.printed.get(&member).map_or(&[][..], Vec::as_slice) {
+            for &user in self.printed.of(member) {
                 let reader = match user {
                     User::Argument => continue,
                     User::Whole(_) => {
@@ -481,7 +506,7 @@ impl Pass<'_> {
                         // inline step whose only readers are phis in
                         // `node_of` (and unprinted joins) is a stride
                         // (`v = v + 0x20` at the end of a loop body).
-                        let readers = self.printed.get(&reader).map_or(&[][..], Vec::as_slice);
+                        let readers = self.printed.of(reader);
                         if readers.is_empty() {
                             ev.refuse("a step nothing reads");
                         }
@@ -562,7 +587,7 @@ impl Pass<'_> {
         if !matches!(owner, Owner::Var(_)) || values.as_slice() != [reader] {
             return None;
         }
-        let readers = self.printed.get(&reader).map_or(&[][..], Vec::as_slice);
+        let readers = self.printed.of(reader);
         if readers.is_empty() {
             return None;
         }
@@ -727,6 +752,7 @@ impl Pass<'_> {
         refined: &[bool],
         entry: u64,
         sp: Option<VarId>,
+        joins: &super::globals::GlobalJoins,
         inferred: &mut Inferred,
     ) -> Vec<(Owner, Decl)> {
         let function = self.function;
@@ -748,6 +774,8 @@ impl Pass<'_> {
             })
             .collect();
         let mut parent: Vec<usize> = (0..nodes.len()).collect();
+        // The use-types layer: candidates a global joins (a list's tail).
+        links.extend_from_slice(&joins.links);
         for &(a, b) in &links {
             let (x, y) = (find(&mut parent, a), find(&mut parent, b));
             if x != y {
@@ -770,7 +798,9 @@ impl Pass<'_> {
             group.strides.extend(ev.strides);
             group.field_addrs.extend(ev.field_addrs);
             group.arg_steps.extend(ev.arg_steps);
-            group.costs += ev.costs;
+            group.costs += ev
+                .costs
+                .saturating_sub(joins.credits.get(index).copied().unwrap_or(0));
             group.refused = group.refused.or(ev.refused);
             if refined.get(index).copied().unwrap_or(false) {
                 group_refined.insert(root, true);
@@ -846,7 +876,7 @@ impl Pass<'_> {
                 }
             }
         }
-        let candidate_of: HashMap<usize, usize> = candidates
+        let candidate_of: super::IdMap<usize, usize> = candidates
             .iter()
             .enumerate()
             .map(|(index, candidate)| (candidate.root, index))
@@ -1056,7 +1086,7 @@ impl Pass<'_> {
                 return None;
             }
             if !matches!(
-                self.printed.get(&value).map(Vec::as_slice),
+                Some(self.printed.of(value)),
                 Some([User::Value(_)])
             ) {
                 return None;
@@ -1138,8 +1168,7 @@ impl Pass<'_> {
                 && value.bits == 64
                 && !self
                     .printed
-                    .get(&id)
-                    .map_or(&[][..], Vec::as_slice)
+                    .of(id)
                     .is_empty()
             {
                 let constant = constant.get();
@@ -1199,7 +1228,7 @@ impl Pass<'_> {
             let (index_expr, stride, scaled_var) = match self.tree.var(other) {
                 None => {
                     if !matches!(
-                        self.printed.get(&other).map(Vec::as_slice),
+                        Some(self.printed.of(other)),
                         Some([User::Value(reader)]) if *reader == id
                     ) {
                         continue;
@@ -1232,7 +1261,7 @@ impl Pass<'_> {
                 }
             };
 
-            let readers = self.printed.get(&id).map_or(&[][..], Vec::as_slice);
+            let readers = self.printed.of(id);
             if readers.is_empty() {
                 continue;
             }
@@ -1386,7 +1415,7 @@ impl Pass<'_> {
                 .iter()
                 .filter_map(|c| c.scaled_var.map(|(v, _)| v))
                 .filter(|var_id| {
-                    let readers = self.printed.get(var_id).map_or(&[][..], Vec::as_slice);
+                    let readers = self.printed.of(*var_id);
                     readers.is_empty()
                         || !readers.iter().all(|user| {
                             matches!(user, User::Value(reader) if cluster_adds.contains(reader))
@@ -1786,7 +1815,7 @@ impl Pass<'_> {
                 let mut accesses: Vec<Access> = Vec::new();
                 let mut arg_steps: Vec<(ValueId, ValueId, i64)> = Vec::new();
                 for (root_val, root_var) in roots {
-                    for &user in self.printed.get(&root_val).map_or(&[][..], Vec::as_slice) {
+                    for &user in self.printed.of(root_val) {
                         let reader = match user {
                             User::Argument => continue,
                             User::Whole(_) => {
@@ -1862,7 +1891,7 @@ impl Pass<'_> {
                                     break;
                                 };
                                 let readers =
-                                    self.printed.get(&reader).map_or(&[][..], Vec::as_slice);
+                                    self.printed.of(reader);
                                 if readers.is_empty() {
                                     refused = true;
                                     break;
@@ -2047,7 +2076,7 @@ impl Pass<'_> {
                             }
                             None => {
                                 let readers =
-                                    self.printed.get(&access_id).map_or(&[][..], Vec::as_slice);
+                                    self.printed.of(access_id);
                                 if readers.is_empty() {
                                     ok = false;
                                     break;

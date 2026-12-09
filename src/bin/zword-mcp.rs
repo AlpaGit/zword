@@ -1805,6 +1805,16 @@ impl State {
         zword::types::symbols::auto_load(session, &search, &self.store)
     }
 
+    /// The `debug_info` reply block of a decompile: load the DWARF an ELF
+    /// carries in its own sections, once (the store's verified snapshot;
+    /// no other path is read).
+    fn auto_debug_info(&self, session: &onecall::Session<'_>) -> Option<Value> {
+        if self.capsule_lease.is_some() {
+            return None;
+        }
+        zword::types::embedded::auto_load(session)
+    }
+
     /// The `pdb` block of inspect_artifact: what the symbol path holds for
     /// a PE, without loading it (decompile loads it).
     fn inspect_pdb(&self, binary_id: &str, snapshot: &Path, is_pe: bool) -> Option<Value> {
@@ -2523,7 +2533,7 @@ struct AppleFirmwareRequest {
     /// Load base (0x...) overriding inference for raw images.
     #[serde(default)]
     base: Option<String>,
-    /// aarch64 or arm.
+    /// aarch64 or arm, or cortex-m with a flash base for raw inspect/select.
     #[serde(default)]
     arch: Option<String>,
     /// Unwrapped AES IV followed by the key, hex. Never searched for.
@@ -4162,6 +4172,8 @@ struct DecompileOneCallRequest {
     types: Option<bool>,
     /// PE: load a matching local PDB first (default true); see reply pdb.
     pdb: Option<bool>,
+    /// Load the ELF's own DWARF first (default true); false also skips pdb.
+    debug_info: Option<bool>,
     /// Optional per-function wall-clock timeout in milliseconds.
     timeout_ms: Option<u64>,
 }
@@ -5074,7 +5086,8 @@ impl Zword {
         let reply_offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
         let typed = arguments["types"].as_bool().unwrap_or(true);
         // decompile finds and loads a PE's PDB first (pdb false skips it).
-        let pdb = (tool == "decompile").then(|| arguments["pdb"] != false);
+        let debug_info = (tool == "decompile").then(|| arguments["debug_info"] != false);
+        let pdb = debug_info.map(|load| load && arguments["pdb"] != false);
         let mut arguments = arguments;
         if !annotate {
             arguments["annotations"] = json!(false);
@@ -5251,7 +5264,19 @@ impl Zword {
                         &session,
                         target.as_ref().and_then(|target| target.path.as_deref()),
                     ),
+                    Some(false) if debug_info == Some(false) => {
+                        Some(zword::types::embedded::disabled(
+                            "debug_info false: no PDB was searched for or loaded",
+                        ))
+                    }
                     Some(false) => Some(zword::types::symbols::disabled()),
+                    None => None,
+                };
+                let debug_info = match debug_info {
+                    Some(true) => state.auto_debug_info(&session),
+                    Some(false) => Some(zword::types::embedded::disabled(
+                        "debug_info false: the binary's own DWARF was not loaded",
+                    )),
                     None => None,
                 };
                 let mut value =
@@ -5311,6 +5336,10 @@ impl Zword {
                 if let Some(pdb) = pdb {
                     let brief = shape.is_some_and(|(_, detail)| detail == onecall::Detail::Brief);
                     value["pdb"] = zword::types::symbols::shown(pdb, brief);
+                }
+                if let Some(block) = debug_info {
+                    let brief = shape.is_some_and(|(_, detail)| detail == onecall::Detail::Brief);
+                    value["debug_info"] = zword::types::embedded::shown(block, brief);
                 }
                 if let Some(budget) = max_reply_bytes {
                     if tool == "decompile" {
@@ -10877,6 +10906,9 @@ impl Zword {
         if request.pdb == Some(false) {
             arguments["pdb"] = json!(false);
         }
+        if request.debug_info == Some(false) {
+            arguments["debug_info"] = json!(false);
+        }
         let memo = if request.entry {
             "image_entry".to_owned()
         } else if let Some(export) = &request.export {
@@ -12871,7 +12903,7 @@ impl Zword {
             destructive_hint = true,
             open_world_hint = false
         ),
-        description = "Apply a type, by path or binary_id, at address (hex). Give one of: signature, a C prototype for the function at address (\"int parse(struct conn *c, int n)\": return type, parameter names and types, calling convention such as __stdcall); variable with type, the type of a parameter or local as the pseudocode prints it (rdi, v3) or of a stack slot relative to the stack pointer at entry (rsp-0x20), optionally with name; global true with type (and optional name) for a data address. Afterwards decompile prints *(T*)(p + 0x18) as p->field (and p->a.b[2]) where p's type is known and a member starts exactly there with that size, names parameters by the ABI's argument registers, and shows the prototype; anything else prints as before. Stored as an annotation (source declared, by agent or user)."
+        description = "Apply a type, by path or binary_id, at address (hex). Give one of: signature, a C prototype for the function at address (\"int parse(struct conn *c, int n)\": return type, parameter names and types, calling convention such as __stdcall); variable with type, the type of a parameter or local as the pseudocode prints it (rdi, v3) or of a stack slot relative to the stack pointer at entry (rsp-0x20), optionally with name; global true with type (and optional name) for a data address. Afterwards decompile prints *(T*)(p + 0x18), p[k] and *p as p->field (and p->a.b[2]) where p's type is known and a member of exactly that width starts at the byte offset, names parameters by the ABI's argument registers, and shows the prototype; anything else prints as before. status applied when the stored type changed the text (or a signature was set), partial with stored true and a message when it could not be shown (the function is too large for one answer, a dynamic index or pointer arithmetic on the variable, or a member that does not match), unchanged when nothing happened. Stored as an annotation (source declared, by agent or user)."
     )]
     async fn apply_type(
         &self,
@@ -12900,7 +12932,17 @@ impl Zword {
             Needs::FUNCTIONS,
             None,
             None,
-            move |session| zword::types::tools::apply(session, &apply, &writer),
+            move |session| {
+                zword::types::tools::apply(
+                    session,
+                    &apply,
+                    &writer,
+                    zword::types::tools::Budgets {
+                        decompile_bytes: zword::onecall::MCP_DECOMPILE_BYTES,
+                        reply_bytes: page_budget::DEFAULT_REPLY_BYTES,
+                    },
+                )
+            },
         )
         .await
     }
@@ -15892,7 +15934,9 @@ fn http_router(
     (router, move || cancellation.cancel())
 }
 
-/// How a server opens a bootstrap wrapper.
+/// How a server opens a bootstrap wrapper. Bootstrap wrappers are served
+/// on Linux only; the choice is still unit-tested everywhere.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, PartialEq, Eq)]
 enum BootstrapChoice {
     /// A wrapper this installation made: a writable native store.
@@ -15908,6 +15952,7 @@ enum BootstrapChoice {
 /// Whether a wrapper is received is decided by the installation's registry
 /// (`Bootstrap::session_mode`), never by the wrapper's bytes; making a
 /// received one writable is the operator's flag, never the directory's.
+#[cfg(any(target_os = "linux", test))]
 fn bootstrap_choice(received: bool, hydrate_received: bool) -> BootstrapChoice {
     match (received, hydrate_received) {
         (false, _) => BootstrapChoice::Hydrate,
@@ -18282,6 +18327,20 @@ mod tests {
                 "preview lost original input after pathname replacement"
             );
             ensure!(!store_root.join("objects").exists());
+            // The preview leaves nothing in staging. The only entry allowed
+            // is the pin's own private copy, which platforms without a
+            // descriptor pathname keep there (store::PinnedInput); it must
+            // go when the pin is dropped.
+            let pinned_copy = pinned.path().canonicalize()?;
+            for entry in fs::read_dir(store_root.join("staging"))? {
+                let leftover = entry?.path().canonicalize()?;
+                ensure!(
+                    leftover == pinned_copy,
+                    "preview left {} in staging",
+                    leftover.display()
+                );
+            }
+            drop(pinned);
             ensure!(fs::read_dir(store_root.join("staging"))?.next().is_none());
             Ok(())
         })();
@@ -19916,6 +19975,7 @@ mod tests {
             detail: Some("full".to_owned()),
             types: None,
             pdb: None,
+            debug_info: None,
             timeout_ms: None,
         })
     }
@@ -22688,7 +22748,9 @@ mod tests {
         // descriptions and the shared path argument of inspect_artifact,
         // instructions_at and read_decompilation: 36,645.
         // `timeout_ms` on `decompile` (`f377f1e`) added 102 bytes (32,152).
-        assert!(bytes <= 32_200, "compact catalog grew to {bytes} bytes");
+        // The decompile `debug_info` opt-out and the `apply_type` reply
+        // statuses (issue #2) added 78 bytes (32,200 to 32,278).
+        assert!(bytes <= 32_300, "compact catalog grew to {bytes} bytes");
         let instructions = COMPACT_SERVER_INSTRUCTIONS.len();
         assert!(
             // 2,324 plus the statement that file text is data (M5), 2,355;
@@ -23413,6 +23475,65 @@ mod tests {
             "{}",
             inspected["pdb"]
         );
+        Ok(())
+    }
+
+    /// decompile loads the DWARF an ELF carries in its own sections without
+    /// a load_debug_info call; debug_info false skips it.
+    #[tokio::test]
+    async fn decompile_loads_the_dwarf_of_the_binary_itself() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-dwarf-auto");
+        let imports = scratch.0.join("imports");
+        fs::create_dir(&imports)?;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/types/dwarf");
+        fs::copy(
+            fixtures.join("locals_gcc_dwarf5_O0.elf"),
+            imports.join("locals.elf"),
+        )?;
+        let service = |store: &str| -> Result<Zword> {
+            let mut state = State::new(
+                scratch.0.join(store),
+                imports.canonicalize()?,
+                1 << 24,
+                WorkerLimits::new(4, None, None)?,
+            );
+            state.pin_import_root()?;
+            Ok(Zword::new(Arc::new(state)))
+        };
+        let binary = || BinaryRef {
+            binary_id: None,
+            path: Some("locals.elf".to_owned()),
+            budget_ms: Some(60_000),
+            image: None,
+            annotations: None,
+            classes: None,
+        };
+        let opted_out = service("store-opt-out")?;
+        let mut request = decompile_request(binary(), named("check_serial"));
+        request.0.debug_info = Some(false);
+        let skipped = structured(opted_out.decompile(request).await);
+        ensure!(skipped["debug_info"]["state"] == "disabled", "{skipped}");
+        let text = skipped["pseudocode"].as_str().unwrap_or_default();
+        ensure!(!text.contains("struct serial *result"), "{text}");
+
+        let loading = service("store")?;
+        let loaded = structured(
+            loading
+                .decompile(decompile_request(binary(), named("check_serial")))
+                .await,
+        );
+        ensure!(
+            loaded["debug_info"]["state"] == "loaded",
+            "{}",
+            loaded["debug_info"]
+        );
+        ensure!(loaded["debug_info"]["import"]["match"]["result"] == "same_file");
+        let text = loaded["pseudocode"].as_str().unwrap_or_default();
+        ensure!(
+            text.contains("int check_serial(const char *key, struct serial *result)"),
+            "{text}"
+        );
+        ensure!(loaded["types"]["signature"]["source"] == "debug_info");
         Ok(())
     }
 

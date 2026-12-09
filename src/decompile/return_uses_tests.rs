@@ -334,6 +334,15 @@ fn a_result_no_caller_reads_is_no_result() {
     assert!(!old.contains("void sub_"), "{old}");
     assert!(text.contains("void sub_"), "{text}");
     assert!(!text.contains("return 0x4000"), "{text}");
+    // The text says the value was dropped, with its evidence, on the
+    // `// assumes:` line.
+    assert!(
+        text.contains(
+            "the return value is not shown: every call in the image (2 sites) overwrites the \
+             result registers before reading them"
+        ),
+        "{text}"
+    );
     // The store stays.
     assert!(text.contains("0x4000"), "{text}");
     let returns = after

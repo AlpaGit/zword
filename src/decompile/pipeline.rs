@@ -851,6 +851,8 @@ pub fn cached_current_for_pin(
         .map(profile::with_merged_exits)
         .map(profile::with_var_storage)
         .map(profile::with_extended_abi_arity)
+        .map(profile::with_use_types)
+        .map(profile::with_mba_add)
     })
 }
 
@@ -1077,9 +1079,10 @@ fn call_shapes(
     callees: &dyn CalleeSource,
     objc_arc_calls: &std::collections::BTreeMap<u64, calls::ObjcArcRegister>,
     arc_contracts: bool,
+    use_types: bool,
 ) {
     calls::prepare(function, side);
-    super::structure_tail::indirect_tail_calls(function, side);
+    super::structure_tail::indirect_tail_calls(function, side, use_types);
     super::structure_tail::fragment_exits(function, side);
     calls::complete_tail_inputs(function);
     calls::keep_go_runtime_registers(function, callees);
@@ -1134,6 +1137,9 @@ fn native_with_scratch(
         calls::assume_go_register_abi(&mut ir, side.as_ref());
         if let Some(side) = side.as_ref() {
             crate::callee_effects::keep_across_calls(&mut ir, &side.kept_across_calls);
+        }
+        if profile.has_use_types() {
+            super::pe_stack_probe::keep_registers(&mut ir, callees);
         }
     }
     let stack_checks = side
@@ -1190,6 +1196,7 @@ fn native_with_scratch(
             callees,
             &objc_arc_calls,
             profile.has_objc_arc_contracts(),
+            profile.has_use_types(),
         );
         // A start left out whose jump is not in tail position is no tail
         // call: decompile its blocks as part of the function again. Putting
@@ -1246,6 +1253,9 @@ fn native_with_scratch(
                     &mut again,
                     &trimmed_side.kept_across_calls,
                 );
+                if profile.has_use_types() {
+                    super::pe_stack_probe::keep_registers(&mut again, callees);
+                }
                 let retry_options = BuildOptions {
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
@@ -1273,6 +1283,7 @@ fn native_with_scratch(
                     callees,
                     &objc_arc_calls,
                     profile.has_objc_arc_contracts(),
+                    profile.has_use_types(),
                 );
                 discarded_work = earlier;
                 *side = trimmed_side;
@@ -1314,10 +1325,34 @@ fn native_with_scratch(
                     constants: true,
                     conditions: profile.passes.contains(PassSet::CONDITIONS),
                     aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
+                    mba_add: profile.has_mba_add(),
                 };
-                let stats = simplify::run_with_scratch(&mut function, &options, &mut scratch.simplify);
+                let mut stats =
+                    simplify::run_with_scratch(&mut function, &options, &mut scratch.simplify);
+                // The use-types layer also folds the loads of constant data
+                // and Darwin's stack canary, which the image's own tables
+                // decide (`LiteralSource`). Both fold here, where every
+                // address simplification can make a constant is one, so
+                // that the simplification after pointer-authentication
+                // cleanup propagates them when it runs; the canary pass
+                // runs one when it did not.
+                let layer = callees
+                    .constant_literals()
+                    .filter(|_| profile.has_use_types());
+                let (folded, canary) = match layer {
+                    Some(source) if stats.limit.is_none() => (
+                        super::sccp::fold_read_only(&mut function, &|address, bits| {
+                            source.read_only_value(address, bits)
+                        }),
+                        super::condense_canary::run_darwin(&mut function, source),
+                    ),
+                    _ => (0, false),
+                };
+                stats.constants += folded;
+                let rounds = stats.rounds;
                 let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
-                super::condense_canary::run_and_simplify(&mut function, &options, stats)
+                let pending = (folded > 0 || canary) && stats.rounds == rounds;
+                super::condense_canary::run_and_simplify(&mut function, &options, stats, pending)
             });
             let mut fallback = None;
             let mut emitted = None;
@@ -1344,6 +1379,9 @@ fn native_with_scratch(
                     profile.dispatches_guard_targets(),
                     profile.has_callee_arity(),
                     profile.has_extended_abi_arity(),
+                    side.as_ref()
+                        .filter(|_| profile.has_use_types())
+                        .map(|side| side.format.as_str()),
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
@@ -1401,6 +1439,7 @@ fn native_with_scratch(
                     convention,
                     renders_xmm_values,
                     profile.has_extended_abi_arity(),
+                    profile.has_use_types(),
                 );
                 if unread.is_some() {
                     // Its tail calls hand on no result either.
@@ -1436,6 +1475,7 @@ fn native_with_scratch(
                             profile.has_propagated_types(),
                             callee_types,
                             profile.has_array_types(),
+                            profile.has_use_types(),
                         );
                         typing.forgot_void_results(forgotten.clone());
                         typing.unread_by_callers(unread.clone());
@@ -1511,6 +1551,29 @@ fn native_with_scratch(
                         // Previous completed stage: the flat listing of the
                         // simplified function.
                         let mut decompilation = listing::render(&ir, &function, profile);
+                        // The flat listing prints no return type and no
+                        // assumes line: the dropped result stays in the reply
+                        // metadata and is named in an unknown, so the
+                        // fallback does not hide what the typed text would
+                        // disclose.
+                        if let Some(returns) =
+                            unread.as_ref().map(super::library_types::callers_return)
+                        {
+                            let sites = unread.as_ref().map_or(0, |unread| unread.calls.len());
+                            decompilation.library_types =
+                                Some(super::library_types::LibraryTypes {
+                                    basis: "inferred".to_owned(),
+                                    returns: Some(returns),
+                                    ..Default::default()
+                                });
+                            decompilation.unknown(
+                                None,
+                                format!(
+                                    "the return value is not shown: every call in the image ({sites} site{}) overwrites the result registers before reading them (the flat listing shows no return type)",
+                                    if sites == 1 { "" } else { "s" }
+                                ),
+                            );
+                        }
                         decompilation.unknown(
                             None,
                             match error {

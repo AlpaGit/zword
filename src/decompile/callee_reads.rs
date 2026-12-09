@@ -488,9 +488,10 @@ const SIGNATURE_LIMITS: Limits = Limits {
 /// The signature the text of the function at `entry` gives itself when it
 /// is decompiled on its own under `profile` (the callee-types layer, see
 /// `library_types::BodySignature`). Only a whole graph whose text is
-/// complete answers: a text with a part left out may type what it shows
-/// otherwise than the whole function would. `None` when there is no
-/// answer or it says nothing.
+/// complete answers (or, from row 83, partial only because a floating-point
+/// value is not shown; see [`signature_of_output`]): a text with a part
+/// left out may type what it shows otherwise than the whole function
+/// would. `None` when there is no answer or it says nothing.
 pub fn body_signature(
     image: &Image,
     entry: u64,

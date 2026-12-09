@@ -225,8 +225,26 @@ impl PassSet {
     /// runtime stack-growth and write-barrier stubs as zero user-argument
     /// calls, and recovers exact arity for closed `NoReturn`/trap helpers and
     /// zero-read wrappers that overwrite the first argument register before
-    /// forwarding. Applied last, over `VAR_STORAGE` (profile bit 42).
+    /// forwarding. Applied over `VAR_STORAGE` (profile bit 42).
     pub const EXTENDED_ABI_ARITY: Self = Self(1 << 35);
+    /// Types read from how values are used (`use_types`): a parameter
+    /// whose every read is signed is `int32_t` (`int64_t`), and a bit
+    /// field or arithmetic shift the text prints with an unsigned cast is
+    /// of that type, so an unsigned widening of it prints no second cast;
+    /// an arithmetic shift is a signed read, a pointer may point to 128-bit
+    /// elements, a named datum's address is a pointer as it is, and a
+    /// double negation, a repeated constant lane, a cut of an extension
+    /// and a shifted 64-bit literal print folded. Frame objects of several
+    /// fields print as local structures, globals and byte tables take the
+    /// names of their data symbols, and typed pointer steps print in
+    /// elements. Archived profiles keep their old text. Applied over
+    /// `EXTENDED_ABI_ARITY` (profile bit 43).
+    pub const USE_TYPES: Self = Self(1 << 36);
+    /// Mixed Boolean-arithmetic in the simplifier: `(x & y) + (x | y)`
+    /// is `x + y` when both bitwise operations read the same two values
+    /// at the addition's width. Archived profiles keep their old text.
+    /// Applied last, over `USE_TYPES` (profile bit 44).
+    pub const MBA_ADD: Self = Self(1 << 37);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -542,6 +560,27 @@ impl SemanticProfile {
     pub const fn has_extended_abi_arity(&self) -> bool {
         self.passes.contains(PassSet::EXTENDED_ABI_ARITY)
     }
+
+    /// Whether this profile prints the use-types layer: the use-types
+    /// twins (offset `1 << 43`).
+    pub const fn has_use_types(&self) -> bool {
+        self.passes.contains(PassSet::USE_TYPES)
+    }
+
+    /// Whether this profile recovers additions from mixed
+    /// Boolean-arithmetic: the twins at offset `1 << 44`.
+    pub(crate) const fn has_mba_add(&self) -> bool {
+        self.passes.contains(PassSet::MBA_ADD)
+    }
+
+    /// Whether the library-types layer may type a pointer the text steps
+    /// by a constant, with the emitter printing the step in the pointer's
+    /// elements (or through `char*`) because C scales it: the use-types
+    /// twins. An earlier profile leaves such a pointer an integer, so an
+    /// artifact stored under it keeps its text.
+    pub const fn scales_typed_pointer_steps(&self) -> bool {
+        self.has_use_types()
+    }
 }
 
 /// Pruned SSA document schema stored in the manifest's `ssa` slot.
@@ -766,11 +805,19 @@ const MERGED_EXITS_PROFILE_OFFSET: ProfileId = 1 << 40;
 const VAR_STORAGE_PROFILE_OFFSET: ProfileId = 1 << 41;
 /// The extended Go ABI and noreturn callee-arity layer
 /// (`PassSet::EXTENDED_ABI_ARITY`), from the sweep semantic key after the
-/// variable-storage key: a twin of every row, for every format, applied last,
-/// over the variable-storage layer (bit 42).
+/// variable-storage key: a twin of every row, for every format, applied over
+/// the variable-storage layer (bit 42).
 const EXTENDED_ABI_ARITY_PROFILE_OFFSET: ProfileId = 1 << 42;
+/// The use-types layer (`PassSet::USE_TYPES`), from the sweep semantic key
+/// after the extended-ABI-arity key: a twin of every row, for every format,
+/// applied over the extended-ABI-arity layer (bit 43).
+const USE_TYPES_PROFILE_OFFSET: ProfileId = 1 << 43;
+/// The mixed Boolean-arithmetic layer (`PassSet::MBA_ADD`), from the sweep
+/// semantic key after the use-types key: a twin of every row, for every
+/// format, applied last, over the use-types layer (bit 44).
+const MBA_ADD_PROFILE_OFFSET: ProfileId = 1 << 44;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
-/// (`1 << 43`, then `1 << 44`, ...) here and its pass in `lazy_twin`.
+/// (`1 << 45`, then `1 << 46`, ...) here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
@@ -781,7 +828,9 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | SLICED_STRINGS_PROFILE_OFFSET
     | MERGED_EXITS_PROFILE_OFFSET
     | VAR_STORAGE_PROFILE_OFFSET
-    | EXTENDED_ABI_ARITY_PROFILE_OFFSET;
+    | EXTENDED_ABI_ARITY_PROFILE_OFFSET
+    | USE_TYPES_PROFILE_OFFSET
+    | MBA_ADD_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1122,14 +1171,45 @@ fn twin_slot(id: ProfileId) -> Option<&'static SemanticProfile> {
 /// combination.
 fn lazy_twin(row: &'static SemanticProfile, lazy: ProfileId) -> &'static SemanticProfile {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::sync::{Mutex, OnceLock};
     static MADE: OnceLock<Mutex<HashMap<ProfileId, &'static SemanticProfile>>> = OnceLock::new();
     debug_assert!(lazy != 0 && lazy & !LAZY_OFFSETS == 0 && row.id & LAZY_OFFSETS == 0);
     let id = row.id | lazy;
-    let mut made = MADE
-        .get_or_init(Mutex::default)
+    // A function asks for some twenty twins as its profile is put together:
+    // each thread remembers the ones it was given, and takes the lock only
+    // for one it has not seen. The twin is the same reference either way.
+    const MAX_REMEMBERED: usize = 4096;
+    thread_local! {
+        static SEEN: std::cell::RefCell<super::id_hash::IdMap<ProfileId, &'static SemanticProfile>> =
+            std::cell::RefCell::default();
+    }
+    if let Some(twin) = SEEN.with(|seen| seen.borrow().get(&id).copied()) {
+        return twin;
+    }
+    let twin = lazy_twin_shared(row, lazy, id, &MADE);
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.len() < MAX_REMEMBERED {
+            seen.insert(id, twin);
+        }
+    });
+    twin
+}
+
+/// [`lazy_twin`]'s twin from the table every thread shares, made on first
+/// use.
+fn lazy_twin_shared(
+    row: &'static SemanticProfile,
+    lazy: ProfileId,
+    id: ProfileId,
+    made: &std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<ProfileId, &'static SemanticProfile>>,
+    >,
+) -> &'static SemanticProfile {
+    let mut made = made
+        .get_or_init(std::sync::Mutex::default)
         .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     *made.entry(id).or_insert_with(|| {
         let mut twin = *row;
         twin.id = id;
@@ -1198,6 +1278,12 @@ fn lazy_twin(row: &'static SemanticProfile, lazy: ProfileId) -> &'static Semanti
         }
         if lazy & EXTENDED_ABI_ARITY_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::EXTENDED_ABI_ARITY);
+        }
+        if lazy & USE_TYPES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::USE_TYPES);
+        }
+        if lazy & MBA_ADD_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::MBA_ADD);
         }
         Box::leak(Box::new(twin))
     })
@@ -1520,6 +1606,25 @@ pub(crate) fn without_extended_abi_arity(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
     with_offsets(base, 0, EXTENDED_ABI_ARITY_PROFILE_OFFSET)
+}
+
+/// The use-types twin of a native profile; any other profile as it is.
+pub(crate) fn with_use_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, USE_TYPES_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_use_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, USE_TYPES_PROFILE_OFFSET)
+}
+
+/// The mixed Boolean-arithmetic twin of a native profile; any other
+/// profile as it is.
+pub(crate) fn with_mba_add(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, MBA_ADD_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_mba_add(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, MBA_ADD_PROFILE_OFFSET)
 }
 
 /// The Objective-C message twin of a selection for a Mach-O graph, the
@@ -1976,7 +2081,37 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_mba_add(before_mba_add())
+}
+
+/// The dispatcher of `current()` before the mixed Boolean-arithmetic
+/// layer: the use-types twin of the one before.
+pub(crate) fn before_mba_add() -> &'static SemanticProfile {
+    with_use_types(before_use_types())
+}
+
+/// The dispatcher of `current()` before the use-types layer: the extended
+/// Go ABI and noreturn callee-arity twin of the one before.
+pub(crate) fn before_use_types() -> &'static SemanticProfile {
     with_extended_abi_arity(before_extended_abi_arity())
+}
+
+/// The tests of the use-types layer compare it with the text below it as
+/// the layers the layer was written over print it: return types, without
+/// this fork's later layers, whose own rules (frame structures, data symbol
+/// names, storage comments) would already change that text.
+#[cfg(test)]
+pub(crate) fn before_use_types_alone() -> &'static SemanticProfile {
+    without_extended_abi_arity(without_var_storage(without_merged_exits(without_sliced_strings(
+        without_callee_arity(without_field_types(before_use_types())),
+    ))))
+}
+
+/// The use-types and mixed Boolean-arithmetic layers over
+/// [`before_use_types_alone`]: the text those layers' own tests read.
+#[cfg(test)]
+pub(crate) fn current_alone() -> &'static SemanticProfile {
+    with_mba_add(with_use_types(before_use_types_alone()))
 }
 
 /// The dispatcher of `current()` before the extended Go ABI and noreturn
@@ -2402,6 +2537,20 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.has_mba_add() {
+        return with_mba_add(for_graph_with_callees(
+            without_mba_add(requested),
+            graph,
+            callees,
+        ));
+    }
+    if requested.has_use_types() {
+        return with_use_types(for_graph_with_callees(
+            without_use_types(requested),
+            graph,
+            callees,
+        ));
+    }
     if requested.has_extended_abi_arity() {
         return with_extended_abi_arity(for_graph_with_callees(
             without_extended_abi_arity(requested),
@@ -2827,6 +2976,12 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.has_mba_add() {
+        return with_mba_add(for_graph(without_mba_add(requested), graph));
+    }
+    if requested.has_use_types() {
+        return with_use_types(for_graph(without_use_types(requested), graph));
+    }
     if requested.has_extended_abi_arity() {
         return with_extended_abi_arity(for_graph(without_extended_abi_arity(requested), graph));
     }
@@ -3143,7 +3298,7 @@ mod tests {
         let probe = with_callee_types(current);
         assert_eq!(probe, before_array_types());
         assert_eq!(
-            super::current(),
+            super::before_use_types(),
             with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
                 with_callee_arity(with_field_types(with_return_types(with_names(
                     with_cast_types(with_array_types(probe))
@@ -3184,7 +3339,7 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 43)), None);
+        assert_eq!(profile(current.id | (1 << 45)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -3196,6 +3351,8 @@ mod tests {
         assert_eq!(profile(1 << 40), None);
         assert_eq!(profile(1 << 41), None);
         assert_eq!(profile(1 << 42), None);
+        assert_eq!(profile(1 << 43), None);
+        assert_eq!(profile(1 << 44), None);
     }
 
     #[test]
@@ -3204,7 +3361,7 @@ mod tests {
         let now = with_names(before);
         assert_eq!(now, before_return_types());
         assert_eq!(
-            current(),
+            before_use_types(),
             with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
                 with_callee_arity(with_field_types(with_return_types(now)))
             ))))
@@ -3247,7 +3404,7 @@ mod tests {
         let now = with_return_types(before);
         assert_eq!(now, before_field_types());
         assert_eq!(
-            current(),
+            before_use_types(),
             with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
                 with_callee_arity(with_field_types(now))
             ))))
@@ -3283,7 +3440,7 @@ mod tests {
         let now = with_field_types(before);
         assert_eq!(now, before_callee_arity());
         assert_eq!(
-            current(),
+            before_use_types(),
             with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
                 with_callee_arity(now)
             ))))
@@ -3314,7 +3471,7 @@ mod tests {
         let now = with_callee_arity(before);
         assert_eq!(now, before_sliced_strings());
         assert_eq!(
-            current(),
+            before_use_types(),
             with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
                 now
             ))))
@@ -3343,7 +3500,7 @@ mod tests {
         let now = with_sliced_strings(before);
         assert_eq!(now, before_merged_exits());
         assert_eq!(
-            current(),
+            before_use_types(),
             with_extended_abi_arity(with_var_storage(with_merged_exits(now)))
         );
         assert_eq!(now.id, before.id | SLICED_STRINGS_PROFILE_OFFSET);
@@ -3369,7 +3526,7 @@ mod tests {
         let before = before_merged_exits();
         let now = with_merged_exits(before);
         assert_eq!(now, before_var_storage());
-        assert_eq!(current(), with_extended_abi_arity(with_var_storage(now)));
+        assert_eq!(before_use_types(), with_extended_abi_arity(with_var_storage(now)));
         assert_eq!(now.id, before.id | MERGED_EXITS_PROFILE_OFFSET);
         assert_eq!(before.id, 0xff_ffff_b055);
         assert_eq!(now.id, 0x1ff_ffff_b055);
@@ -3393,7 +3550,7 @@ mod tests {
         let before = before_var_storage();
         let now = with_var_storage(before);
         assert_eq!(now, before_extended_abi_arity());
-        assert_eq!(current(), with_extended_abi_arity(now));
+        assert_eq!(before_use_types(), with_extended_abi_arity(now));
         assert_eq!(now.id, before.id | VAR_STORAGE_PROFILE_OFFSET);
         assert_eq!(before.id, 0x1ff_ffff_b055);
         assert_eq!(now.id, 0x3ff_ffff_b055);
@@ -3413,10 +3570,32 @@ mod tests {
     }
 
     #[test]
+    fn the_use_types_and_mba_add_layers_are_bits_43_and_44() {
+        let before = before_use_types();
+        let middle = with_use_types(before);
+        let now = with_mba_add(middle);
+        assert_eq!(middle, before_mba_add());
+        assert_eq!(now, current());
+        assert_eq!(middle.id, before.id | USE_TYPES_PROFILE_OFFSET);
+        assert_eq!(now.id, middle.id | MBA_ADD_PROFILE_OFFSET);
+        assert_eq!(middle.passes, before.passes.union(PassSet::USE_TYPES));
+        assert_eq!(now.passes, middle.passes.union(PassSet::MBA_ADD));
+        assert!(middle.has_use_types() && !middle.has_mba_add());
+        assert!(now.has_use_types() && now.has_mba_add());
+        assert!(!before.has_use_types() && !before.scales_typed_pointer_steps());
+        assert!(middle.scales_typed_pointer_steps());
+        assert_eq!(without_mba_add(now), middle);
+        assert_eq!(without_use_types(middle), before);
+        // Each layer is a twin of every row, whatever the row selects.
+        assert_eq!(profile(now.id), Some(now));
+        assert_eq!(base_profile_id(now.id), base_profile_id(before.id));
+    }
+
+    #[test]
     fn the_extended_abi_arity_layer_is_bit_42_over_var_storage() {
         let before = before_extended_abi_arity();
         let now = with_extended_abi_arity(before);
-        assert_eq!(now, current());
+        assert_eq!(now, before_use_types());
         assert_eq!(now.id, before.id | EXTENDED_ABI_ARITY_PROFILE_OFFSET);
         assert_eq!(before.id, 0x3ff_ffff_b055);
         assert_eq!(now.id, 0x7ff_ffff_b055);
@@ -3464,7 +3643,7 @@ mod tests {
         let now = with_cast_types(before);
         assert_eq!(now, before_names());
         assert_eq!(
-            current(),
+            before_use_types(),
             with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
                 with_callee_arity(with_field_types(with_return_types(with_names(now))))
             ))))
@@ -3669,7 +3848,9 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            EXTENDED_ABI_ARITY_PROFILE_OFFSET
+            MBA_ADD_PROFILE_OFFSET
+                + USE_TYPES_PROFILE_OFFSET
+                + EXTENDED_ABI_ARITY_PROFILE_OFFSET
                 + VAR_STORAGE_PROFILE_OFFSET
                 + MERGED_EXITS_PROFILE_OFFSET
                 + SLICED_STRINGS_PROFILE_OFFSET
@@ -4123,7 +4304,7 @@ mod tests {
             assert!(storage.has_var_storage() && !merged.has_var_storage());
             assert_eq!(profile(storage.id), Some(storage));
             // And today's: the extended Go ABI and noreturn callee-arity twin.
-            let now = for_graph(current(), &graph);
+            let now = for_graph(before_use_types(), &graph);
             assert_eq!(now, with_extended_abi_arity(storage));
             assert!(now.has_extended_abi_arity() && !storage.has_extended_abi_arity());
             assert_eq!(profile(now.id), Some(now));
@@ -4162,6 +4343,8 @@ mod tests {
             MERGED_EXITS_PROFILE_OFFSET,
             VAR_STORAGE_PROFILE_OFFSET,
             EXTENDED_ABI_ARITY_PROFILE_OFFSET,
+            USE_TYPES_PROFILE_OFFSET,
+            MBA_ADD_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -4281,6 +4464,8 @@ mod tests {
                     twin.has_extended_abi_arity(),
                     lazy & EXTENDED_ABI_ARITY_PROFILE_OFFSET != 0
                 );
+                assert_eq!(twin.has_use_types(), lazy & USE_TYPES_PROFILE_OFFSET != 0);
+                assert_eq!(twin.has_mba_add(), lazy & MBA_ADD_PROFILE_OFFSET != 0);
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
@@ -4292,7 +4477,7 @@ mod tests {
         // inferred types over readable text over library types over literals
         // over Objective-C messages; the ids do not depend on the order.
         assert_eq!(
-            current(),
+            before_use_types(),
             with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
                 with_callee_arity(with_field_types(with_return_types(with_names(
                     with_cast_types(with_array_types(with_callee_types(with_propagated_types(
@@ -4325,7 +4510,7 @@ mod tests {
                     )))
                 )))
             ))),
-            current()
+            before_use_types()
         );
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(before_readable_text().id, 0xff_b055);
@@ -4347,7 +4532,9 @@ mod tests {
         assert_eq!(before_merged_exits().id, 0xff_ffff_b055);
         assert_eq!(before_var_storage().id, 0x1ff_ffff_b055);
         assert_eq!(before_extended_abi_arity().id, 0x3ff_ffff_b055);
-        assert_eq!(current().id, 0x7ff_ffff_b055);
+        assert_eq!(before_use_types().id, 0x7ff_ffff_b055);
+        assert_eq!(before_mba_add().id, 0xfff_ffff_b055);
+        assert_eq!(current().id, 0x1fff_ffff_b055);
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -4415,9 +4602,11 @@ mod tests {
             before_var_storage()
         );
         assert_eq!(
-            without_extended_abi_arity(current()),
+            without_extended_abi_arity(before_use_types()),
             before_extended_abi_arity()
         );
+        assert_eq!(without_use_types(before_mba_add()), before_use_types());
+        assert_eq!(without_mba_add(current()), before_mba_add());
     }
 
     #[test]
