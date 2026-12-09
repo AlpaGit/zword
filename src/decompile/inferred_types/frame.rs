@@ -26,7 +26,7 @@ pub struct Named {
     pub split: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Place {
     Frame(i64),
     Global(u64),
@@ -1215,9 +1215,18 @@ impl Pass<'_> {
             });
             objects.retain(|object| !written(object.offset, object.end));
         }
+        // The accesses of each place, in their order (a stable sort): each
+        // candidate reads only those of its own place, not every access.
+        let mut by_place: Vec<usize> = (0..accesses.len()).collect();
+        by_place.sort_by_key(|&at| accesses[at].0);
         for (index, candidate) in named.iter().enumerate() {
-            for &(place, bits, address) in &accesses {
-                if place == candidate.place && bits == candidate.bits {
+            let first = by_place.partition_point(|&at| accesses[at].0 < candidate.place);
+            for &at in by_place[first..]
+                .iter()
+                .take_while(|&&at| accesses[at].0 == candidate.place)
+            {
+                let (place, bits, address) = accesses[at];
+                if bits == candidate.bits {
                     if candidate.split {
                         inferred.split_at.insert((address, bits), index);
                     } else {
@@ -1231,10 +1240,7 @@ impl Pass<'_> {
                     {
                         inferred.named_symbols.insert(index, name.to_owned());
                     }
-                } else if place == candidate.place
-                    && bits < candidate.bits
-                    && narrowed.contains(&place)
-                {
+                } else if bits < candidate.bits && narrowed.contains(&place) {
                     inferred.narrow_at.insert((address, bits), index);
                 }
             }
@@ -1417,45 +1423,66 @@ impl Pass<'_> {
     /// Only an entry value that prints as a plain integer of the slot's
     /// width is used, so the readers see the type they saw.
     fn forward_spills(&self, frame: &FrameInputs<'_>, narrowed: &[Place], inferred: &mut Inferred) {
+        /// The accesses of one frame place: its one store (and the value
+        /// stored) and its loads, or refused at a second store or another
+        /// width.
+        #[derive(Default)]
+        struct Accesses {
+            store: Option<(ValueId, ValueId)>,
+            loads: Vec<ValueId>,
+            refused: bool,
+        }
         let function = self.function;
-        for (index, named) in inferred.named.iter().enumerate() {
-            if !matches!(named.place, Place::Frame(_))
-                || named.taken
-                || named.bits > 64
-                || named.split
-                || narrowed.contains(&named.place)
-                || inferred.named_types.contains_key(&index)
-                || inferred.named_decls.contains_key(&index)
-            {
+        let mut accesses: Vec<Option<Accesses>> = inferred
+            .named
+            .iter()
+            .enumerate()
+            .map(|(index, named)| {
+                (matches!(named.place, Place::Frame(_))
+                    && !named.taken
+                    && named.bits <= 64
+                    && !named.split
+                    && !narrowed.contains(&named.place)
+                    && !inferred.named_types.contains_key(&index)
+                    && !inferred.named_decls.contains_key(&index))
+                .then(Accesses::default)
+            })
+            .collect();
+        if accesses.iter().all(Option::is_none) {
+            return;
+        }
+        // One walk of the values for every place (the place a load or a
+        // store addresses is `named_at`'s), rather than one per place.
+        for (id, value) in function.values.iter().enumerate() {
+            let (address, bits) = match value.op {
+                Op::Load { addr, .. } => (addr, value.bits),
+                Op::Store { addr, v, .. } => (addr, function.value(v).bits),
+                _ => continue,
+            };
+            let Some(&index) = inferred.named_at.get(&address) else {
+                continue;
+            };
+            let Some(Some(place)) = accesses.get_mut(index) else {
+                continue;
+            };
+            if place.refused {
                 continue;
             }
-            let mut store: Option<(ValueId, ValueId)> = None;
-            let mut loads: Vec<ValueId> = Vec::new();
-            let mut refused = false;
-            for (id, value) in function.values.iter().enumerate() {
-                let id = id as ValueId;
-                let (address, bits) = match value.op {
-                    Op::Load { addr, .. } => (addr, value.bits),
-                    Op::Store { addr, v, .. } => (addr, function.value(v).bits),
-                    _ => continue,
-                };
-                if inferred.named_at.get(&address) != Some(&index) {
-                    continue;
-                }
-                if bits != named.bits {
-                    refused = true;
-                    break;
-                }
-                match value.op {
-                    Op::Load { .. } => loads.push(id),
-                    Op::Store { v, .. } if store.is_none() => store = Some((id, v)),
-                    _ => {
-                        refused = true;
-                        break;
-                    }
-                }
+            if bits != inferred.named[index].bits {
+                place.refused = true;
+                continue;
             }
-            let Some((store, entry)) = store.filter(|_| !refused && !loads.is_empty()) else {
+            match value.op {
+                Op::Load { .. } => place.loads.push(id as ValueId),
+                Op::Store { v, .. } if place.store.is_none() => place.store = Some((id as ValueId, v)),
+                _ => place.refused = true,
+            }
+        }
+        for place in accesses.into_iter().flatten() {
+            let Some((store, entry)) = place
+                .store
+                .filter(|_| !place.refused && !place.loads.is_empty())
+            else {
                 continue;
             };
             let Op::LiveIn(register) = function.value(entry).op else {
@@ -1467,7 +1494,7 @@ impl Pass<'_> {
             {
                 continue;
             }
-            for load in loads {
+            for load in place.loads {
                 inferred.forwarded.insert(load, entry);
             }
             inferred.forwarded_stores.push(store);

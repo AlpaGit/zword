@@ -2890,7 +2890,9 @@ mod tests {
         let result = runner.run_to_completion_with_export(
             &SweepRunOptions {
                 workers: Some(4),
-                candidate_deadline: Some(Duration::from_secs(3)),
+                // Far above what a stub candidate takes, and short enough
+                // for a quick test.
+                candidate_deadline: Some(Duration::from_millis(500)),
                 ..SweepRunOptions::default()
             },
             &mut |_| {},
@@ -4042,7 +4044,9 @@ mod tests {
 
     #[test]
     fn run_records_an_expired_deadline_and_replaces_the_worker() {
-        const DEADLINE: Duration = Duration::from_secs(3);
+        // Far above what a stub candidate takes, and short enough for a
+        // quick test.
+        const DEADLINE: Duration = Duration::from_millis(500);
         warm_up();
         let store = Store::new(12);
         let gate = Gate::new();
@@ -4073,7 +4077,7 @@ mod tests {
         let row = assert_only_failed(&store, 5, SweepFailureKind::Deadline);
         let diagnostic = row.error.unwrap();
         assert!(
-            diagnostic.starts_with("deadline: analysis exceeded the 3000 ms"),
+            diagnostic.starts_with("deadline: analysis exceeded the 500 ms"),
             "{diagnostic}"
         );
         let threads = lock(&threads).clone();

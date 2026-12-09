@@ -879,6 +879,9 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
     | STRUCT_TYPES_PROFILE_OFFSET
     | PROPAGATED_TYPES_PROFILE_OFFSET
     | NEXT_LAYER_OFFSETS;
+/// The lazy layers `for_graph` peels and restores as they are: every one but
+/// the Objective-C messages layer, which only a Mach-O graph keeps.
+const PLAIN_LAYER_OFFSETS: ProfileId = LAZY_OFFSETS & !OBJC_MESSAGES_PROFILE_OFFSET;
 /// Every twin offset.
 const TWIN_OFFSETS: ProfileId = TABLE_OFFSETS | LAZY_OFFSETS;
 /// The offsets `TWINS` holds every combination of.
@@ -1451,6 +1454,7 @@ pub(crate) fn with_constant_literals(base: &'static SemanticProfile) -> &'static
 }
 
 /// The profile a constant-literal twin was made from.
+#[cfg(test)]
 pub(crate) fn without_constant_literals(
     profile_: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -1462,6 +1466,7 @@ pub(crate) fn with_library_types(base: &'static SemanticProfile) -> &'static Sem
     with_offsets(base, LIBRARY_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_library_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, LIBRARY_TYPES_PROFILE_OFFSET)
 }
@@ -1471,6 +1476,7 @@ pub(crate) fn with_readable_text(base: &'static SemanticProfile) -> &'static Sem
     with_offsets(base, READABLE_TEXT_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_readable_text(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, READABLE_TEXT_PROFILE_OFFSET)
 }
@@ -1481,6 +1487,7 @@ pub(crate) fn with_inferred_types(base: &'static SemanticProfile) -> &'static Se
     with_offsets(base, INFERRED_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_inferred_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, INFERRED_TYPES_PROFILE_OFFSET)
 }
@@ -1491,6 +1498,7 @@ pub(crate) fn with_readable_structure(base: &'static SemanticProfile) -> &'stati
     with_offsets(base, READABLE_STRUCTURE_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_readable_structure(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -1505,6 +1513,7 @@ pub(crate) fn with_readable_declarations(
     with_offsets(base, READABLE_DECLARATIONS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_readable_declarations(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -1516,6 +1525,7 @@ pub(crate) fn with_named_types(base: &'static SemanticProfile) -> &'static Seman
     with_offsets(base, NAMED_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_named_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, NAMED_TYPES_PROFILE_OFFSET)
 }
@@ -1525,6 +1535,7 @@ pub(crate) fn with_exact_casts(base: &'static SemanticProfile) -> &'static Seman
     with_offsets(base, EXACT_CASTS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_exact_casts(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, EXACT_CASTS_PROFILE_OFFSET)
 }
@@ -1534,6 +1545,7 @@ pub(crate) fn with_struct_types(base: &'static SemanticProfile) -> &'static Sema
     with_offsets(base, STRUCT_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_struct_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, STRUCT_TYPES_PROFILE_OFFSET)
 }
@@ -1544,6 +1556,7 @@ pub(crate) fn with_propagated_types(base: &'static SemanticProfile) -> &'static 
     with_offsets(base, PROPAGATED_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_propagated_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, PROPAGATED_TYPES_PROFILE_OFFSET)
 }
@@ -1562,6 +1575,7 @@ pub(crate) fn with_array_types(base: &'static SemanticProfile) -> &'static Seman
     with_offsets(base, ARRAY_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_array_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, ARRAY_TYPES_PROFILE_OFFSET)
 }
@@ -1571,6 +1585,7 @@ pub(crate) fn with_cast_types(base: &'static SemanticProfile) -> &'static Semant
     with_offsets(base, CAST_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_cast_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, CAST_TYPES_PROFILE_OFFSET)
 }
@@ -1580,6 +1595,7 @@ pub(crate) fn with_names(base: &'static SemanticProfile) -> &'static SemanticPro
     with_offsets(base, NAMES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_names(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, NAMES_PROFILE_OFFSET)
 }
@@ -1589,6 +1605,7 @@ pub(crate) fn with_return_types(base: &'static SemanticProfile) -> &'static Sema
     with_offsets(base, RETURN_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_return_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, RETURN_TYPES_PROFILE_OFFSET)
 }
@@ -1598,6 +1615,7 @@ pub(crate) fn with_field_types(base: &'static SemanticProfile) -> &'static Seman
     with_offsets(base, FIELD_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_field_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, FIELD_TYPES_PROFILE_OFFSET)
 }
@@ -1607,6 +1625,7 @@ pub(crate) fn with_callee_arity(base: &'static SemanticProfile) -> &'static Sema
     with_offsets(base, CALLEE_ARITY_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_callee_arity(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, CALLEE_ARITY_PROFILE_OFFSET)
 }
@@ -1616,6 +1635,7 @@ pub(crate) fn with_sliced_strings(base: &'static SemanticProfile) -> &'static Se
     with_offsets(base, SLICED_STRINGS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_sliced_strings(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, SLICED_STRINGS_PROFILE_OFFSET)
 }
@@ -1625,6 +1645,7 @@ pub(crate) fn with_merged_exits(base: &'static SemanticProfile) -> &'static Sema
     with_offsets(base, MERGED_EXITS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_merged_exits(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, MERGED_EXITS_PROFILE_OFFSET)
 }
@@ -1634,6 +1655,7 @@ pub(crate) fn with_var_storage(base: &'static SemanticProfile) -> &'static Seman
     with_offsets(base, VAR_STORAGE_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_var_storage(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, VAR_STORAGE_PROFILE_OFFSET)
 }
@@ -1644,6 +1666,7 @@ pub(crate) fn with_extended_abi_arity(base: &'static SemanticProfile) -> &'stati
     with_offsets(base, EXTENDED_ABI_ARITY_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_extended_abi_arity(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -1655,6 +1678,7 @@ pub(crate) fn with_use_types(base: &'static SemanticProfile) -> &'static Semanti
     with_offsets(base, USE_TYPES_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_use_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, USE_TYPES_PROFILE_OFFSET)
 }
@@ -1665,6 +1689,7 @@ pub(crate) fn with_mba_add(base: &'static SemanticProfile) -> &'static SemanticP
     with_offsets(base, MBA_ADD_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_mba_add(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, MBA_ADD_PROFILE_OFFSET)
 }
@@ -1677,6 +1702,7 @@ pub(crate) fn with_aapcs64_float_results(
     with_offsets(base, AAPCS64_FLOAT_RESULTS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
 pub(crate) fn without_aapcs64_float_results(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
@@ -2630,173 +2656,13 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
-    if requested.has_aapcs64_float_results() {
-        return with_aapcs64_float_results(for_graph_with_callees(
-            without_aapcs64_float_results(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_mba_add() {
-        return with_mba_add(for_graph_with_callees(
-            without_mba_add(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_use_types() {
-        return with_use_types(for_graph_with_callees(
-            without_use_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_extended_abi_arity() {
-        return with_extended_abi_arity(for_graph_with_callees(
-            without_extended_abi_arity(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_var_storage() {
-        return with_var_storage(for_graph_with_callees(
-            without_var_storage(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_merged_exits() {
-        return with_merged_exits(for_graph_with_callees(
-            without_merged_exits(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_sliced_strings() {
-        return with_sliced_strings(for_graph_with_callees(
-            without_sliced_strings(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_callee_arity() {
-        return with_callee_arity(for_graph_with_callees(
-            without_callee_arity(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_field_types() {
-        return with_field_types(for_graph_with_callees(
-            without_field_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_return_types() {
-        return with_return_types(for_graph_with_callees(
-            without_return_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_names() {
-        return with_names(for_graph_with_callees(
-            without_names(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_cast_types() {
-        return with_cast_types(for_graph_with_callees(
-            without_cast_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_array_types() {
-        return with_array_types(for_graph_with_callees(
-            without_array_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_callee_types() {
-        return with_callee_types(for_graph_with_callees(
-            without_callee_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_propagated_types() {
-        return with_propagated_types(for_graph_with_callees(
-            without_propagated_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_struct_types() {
-        return with_struct_types(for_graph_with_callees(
-            without_struct_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_exact_casts() {
-        return with_exact_casts(for_graph_with_callees(
-            without_exact_casts(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_named_types() {
-        return with_named_types(for_graph_with_callees(
-            without_named_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_readable_declarations() {
-        return with_readable_declarations(for_graph_with_callees(
-            without_readable_declarations(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_readable_structure() {
-        return with_readable_structure(for_graph_with_callees(
-            without_readable_structure(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_inferred_types() {
-        return with_inferred_types(for_graph_with_callees(
-            without_inferred_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_readable_text() {
-        return with_readable_text(for_graph_with_callees(
-            without_readable_text(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.has_library_types() {
-        return with_library_types(for_graph_with_callees(
-            without_library_types(requested),
-            graph,
-            callees,
-        ));
-    }
-    if requested.renders_constant_literals() {
-        return with_constant_literals(for_graph_with_callees(
-            without_constant_literals(requested),
-            graph,
-            callees,
-        ));
+    // Every lazy layer but the Objective-C messages one is a twin of what
+    // the profile below it selects: peel them all at once and put them back,
+    // instead of one recursive step per layer.
+    let layers = requested.id & PLAIN_LAYER_OFFSETS;
+    let below = with_offsets(requested, 0, layers);
+    if below.id != requested.id {
+        return with_offsets(for_graph_with_callees(below, graph, callees), layers, 0);
     }
     if requested.renders_objc_messages() {
         let base = for_graph_with_callees(without_objc_messages(requested), graph, callees);
@@ -3097,83 +2963,13 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
-    if requested.has_aapcs64_float_results() {
-        return with_aapcs64_float_results(for_graph(
-            without_aapcs64_float_results(requested),
-            graph,
-        ));
-    }
-    if requested.has_mba_add() {
-        return with_mba_add(for_graph(without_mba_add(requested), graph));
-    }
-    if requested.has_use_types() {
-        return with_use_types(for_graph(without_use_types(requested), graph));
-    }
-    if requested.has_extended_abi_arity() {
-        return with_extended_abi_arity(for_graph(without_extended_abi_arity(requested), graph));
-    }
-    if requested.has_var_storage() {
-        return with_var_storage(for_graph(without_var_storage(requested), graph));
-    }
-    if requested.has_merged_exits() {
-        return with_merged_exits(for_graph(without_merged_exits(requested), graph));
-    }
-    if requested.has_sliced_strings() {
-        return with_sliced_strings(for_graph(without_sliced_strings(requested), graph));
-    }
-    if requested.has_callee_arity() {
-        return with_callee_arity(for_graph(without_callee_arity(requested), graph));
-    }
-    if requested.has_field_types() {
-        return with_field_types(for_graph(without_field_types(requested), graph));
-    }
-    if requested.has_return_types() {
-        return with_return_types(for_graph(without_return_types(requested), graph));
-    }
-    if requested.has_names() {
-        return with_names(for_graph(without_names(requested), graph));
-    }
-    if requested.has_cast_types() {
-        return with_cast_types(for_graph(without_cast_types(requested), graph));
-    }
-    if requested.has_array_types() {
-        return with_array_types(for_graph(without_array_types(requested), graph));
-    }
-    if requested.has_callee_types() {
-        return with_callee_types(for_graph(without_callee_types(requested), graph));
-    }
-    if requested.has_propagated_types() {
-        return with_propagated_types(for_graph(without_propagated_types(requested), graph));
-    }
-    if requested.has_struct_types() {
-        return with_struct_types(for_graph(without_struct_types(requested), graph));
-    }
-    if requested.has_exact_casts() {
-        return with_exact_casts(for_graph(without_exact_casts(requested), graph));
-    }
-    if requested.has_named_types() {
-        return with_named_types(for_graph(without_named_types(requested), graph));
-    }
-    if requested.has_readable_declarations() {
-        return with_readable_declarations(for_graph(
-            without_readable_declarations(requested),
-            graph,
-        ));
-    }
-    if requested.has_readable_structure() {
-        return with_readable_structure(for_graph(without_readable_structure(requested), graph));
-    }
-    if requested.has_inferred_types() {
-        return with_inferred_types(for_graph(without_inferred_types(requested), graph));
-    }
-    if requested.has_readable_text() {
-        return with_readable_text(for_graph(without_readable_text(requested), graph));
-    }
-    if requested.has_library_types() {
-        return with_library_types(for_graph(without_library_types(requested), graph));
-    }
-    if requested.renders_constant_literals() {
-        return with_constant_literals(for_graph(without_constant_literals(requested), graph));
+    // Every lazy layer but the Objective-C messages one is a twin of what
+    // the profile below it selects: peel them all at once and put them back,
+    // instead of one recursive step per layer.
+    let layers = requested.id & PLAIN_LAYER_OFFSETS;
+    let below = with_offsets(requested, 0, layers);
+    if below.id != requested.id {
+        return with_offsets(for_graph(below, graph), layers, 0);
     }
     if requested.renders_objc_messages() {
         let base = for_graph(without_objc_messages(requested), graph);

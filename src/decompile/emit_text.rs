@@ -6216,9 +6216,10 @@ impl Printer<'_> {
                 match emit::float_returned_lane(function, values) {
                     Some(lane) => {
                         float_lanes.push(lane);
-                        if let Some((RetLoc::Vector(var), _)) = emit::returned_at(function, values)
-                            && function.var_is(var, "v0")
-                        {
+                        // The lane is the return's vector register's value.
+                        if values.iter().any(|&(loc, _)| {
+                            matches!(loc, RetLoc::Vector(var) if function.var_is(var, "v0"))
+                        }) {
                             float_register = "v0";
                         }
                     }

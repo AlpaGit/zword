@@ -2,7 +2,7 @@
 //! Fixed-address globals: the array-types layer's global arrays and the
 //! global accesses `Pass::named_memory` names.
 
-use std::collections::{HashMap, HashSet};
+use crate::fast_hash::{FastHashMap as HashMap, FastHashSet as HashSet};
 
 use super::super::calls::CallTable;
 use super::super::hir::{Class, Op, ValueId};
@@ -260,7 +260,7 @@ impl Pass<'_> {
         // take, or None once an access disqualifies it.
         #[allow(clippy::type_complexity)]
         let mut found: Vec<(u64, Option<(Vec<usize>, Vec<usize>)>)> = Vec::new();
-        let mut slot_of: HashMap<u64, usize> = HashMap::new();
+        let mut slot_of: HashMap<u64, usize> = HashMap::default();
         // Every constant address accessed, for the overlap check.
         let mut addresses: Vec<u64> = Vec::new();
         for (index, value) in function.values.iter().enumerate() {
@@ -361,15 +361,16 @@ impl Pass<'_> {
     /// function is inside the symbol at another address
     /// (`(uint64_t)&name + 8`), which would be the same object.
     fn symbol_globals(&self, calls: &CallTable) -> HashSet<u128> {
-        let mut found = HashSet::new();
-        if !self.symbols {
+        let mut found = HashSet::default();
+        // Only a constant the literals layer prints is a symbol's address.
+        if !self.symbols || calls.constants.is_empty() {
             return found;
         }
         let function = self.function;
         // Each symbol start accessed: its name and accesses.
-        let mut starts: HashMap<u128, (String, usize)> = HashMap::new();
+        let mut starts: HashMap<u128, (String, usize)> = HashMap::default();
         // The names of symbols accessed inside, at another address.
-        let mut inside: HashSet<String> = HashSet::new();
+        let mut inside: HashSet<String> = HashSet::default();
         for value in &function.values {
             let at = match value.op {
                 Op::Load { addr, .. } | Op::Store { addr, .. } => addr,

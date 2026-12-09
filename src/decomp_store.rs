@@ -9120,7 +9120,7 @@ mod tests {
                     )
                     .with_context(|| format!("{document:?} of {owner:#x}"))?;
                     match page.next_offset {
-                        Some(next) => offset = next as u64,
+                        Some(next) => offset = next,
                         None => break,
                     }
                 }
