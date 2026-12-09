@@ -446,9 +446,6 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x2000 => Some(BodyArity {
@@ -460,9 +457,6 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -488,9 +482,6 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x2000 => Some(BodyArity {
@@ -502,9 +493,6 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             exact_extended: false,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -544,7 +532,6 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
     assert!(!helper_arity.exact);
     assert!(helper_arity.exact_extended);
     assert!(helper_arity.arg0_killed);
-    assert!(helper_arity.noreturn_or_trap);
 
     // When the inner runtime helper is unanalyzed (`None`), overwriting `rdi`
     // (arg 0) does NOT prove `rsi..r9` are unread: `exact_extended` stays false
@@ -576,9 +563,6 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: true,
-            has_return: false,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         _ => None,
@@ -604,9 +588,6 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -633,9 +614,6 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 1,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -662,9 +640,6 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 1,
-            noreturn_or_trap: false,
-            has_return: false,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x2000 => Some(BodyArity {
@@ -676,9 +651,6 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 1,
-            noreturn_or_trap: true,
-            has_return: false,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -711,9 +683,6 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
                 exact_extended: false,
                 arg0_killed: true,
                 killed_args: 1,
-                noreturn_or_trap: false,
-                has_return: false,
-                positional_no_tail_jump: false,
                 ..BodyArity::default()
             }),
             0x2000 => Some(BodyArity {
@@ -722,9 +691,6 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
                 exact_extended: true,
                 arg0_killed: true,
                 killed_args: 1,
-                noreturn_or_trap: true,
-                has_return: false,
-                positional_no_tail_jump: false,
                 ..BodyArity::default()
             }),
             _ => None,
@@ -756,9 +722,6 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 1,
-            noreturn_or_trap: false,
-            has_return: false,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x2000 => Some(BodyArity {
@@ -767,9 +730,6 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 1,
-            noreturn_or_trap: true,
-            has_return: false,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x3000 => Some(BodyArity {
@@ -781,9 +741,6 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -810,9 +767,6 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 1,
-            noreturn_or_trap: false,
-            has_return: false,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x2000 | 0x3000 => Some(BodyArity {
@@ -824,9 +778,6 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 1,
-            noreturn_or_trap: true,
-            has_return: false,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -857,9 +808,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 0b00_0111,
-            noreturn_or_trap: false,
-            has_return: false,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x2000 => Some(BodyArity {
@@ -871,9 +819,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x3000 => Some(BodyArity {
@@ -885,9 +830,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -915,9 +857,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 0b00_0001,
-            noreturn_or_trap: false,
-            has_return: false,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x2000 => Some(BodyArity {
@@ -929,9 +868,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x3000 => Some(BodyArity {
@@ -943,9 +879,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: false,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -971,9 +904,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 0b00_0111,
-            noreturn_or_trap: false,
-            has_return: false,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x2000 => Some(BodyArity {
@@ -985,9 +915,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: false,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -1014,9 +941,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 0b00_0001,
-            noreturn_or_trap: false,
-            has_return: false,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x2000 => Some(BodyArity {
@@ -1028,9 +952,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         0x3000 => Some(BodyArity {
@@ -1039,9 +960,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: false,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -1054,48 +972,6 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: false,
         })
     );
-}
-
-#[test]
-fn infinite_loop_with_callee_preserves_warning_is_not_noreturn_or_trap() {
-    // Regression for I9: a body with no Return and no tail jump (e.g. an
-    // infinite loop) whose graph has `graph_complete_extended = true` only
-    // because of a callee_preserves warning MUST NOT be marked `noreturn_or_trap`
-    // unless the graph actually carried a noreturn/trap warning or terminator.
-    let ir = function(vec![block(
-        0,
-        &[0],
-        vec![Effect::Branch {
-            target: crate::ir::ControlTarget::Direct { address: 0 },
-            condition: None,
-        }],
-    )]);
-    let options = BuildOptions {
-        call_results: true,
-        ..BuildOptions::default()
-    };
-    let build = ssa_build::build(&ir, &options).expect("builds");
-    let without_trap = body_arity_with(
-        &build.function,
-        CallConvention::SysvAmd64,
-        &[],
-        false,
-        true,
-        false,
-        &|_| None,
-    );
-    assert!(!without_trap.noreturn_or_trap);
-
-    let with_trap = body_arity_with(
-        &build.function,
-        CallConvention::SysvAmd64,
-        &[],
-        false,
-        true,
-        true,
-        &|_| None,
-    );
-    assert!(with_trap.noreturn_or_trap);
 }
 
 #[test]
@@ -1180,7 +1056,6 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
     );
     assert_eq!(init_arity.reads.direct, 0);
     assert!(init_arity.arg0_killed);
-    assert!(init_arity.positional_no_tail_jump);
     assert!(!init_arity.exact);
     assert!(!init_arity.exact_extended);
 
@@ -1196,9 +1071,6 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 0b00_0001,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         0x2000 => Some(BodyArity {
@@ -1210,9 +1082,6 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
             exact_extended: false,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -1238,9 +1107,6 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 0b00_0001,
-            noreturn_or_trap: false,
-            has_return: true,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         _ => None,
@@ -1305,8 +1171,6 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
         &|slot| (slot == 0x6000).then_some(0x2000),
     );
     assert!(pb_with_slot.exact_extended);
-    assert!(pb_with_slot.noreturn_or_trap);
-    assert!(pb_with_slot.positional_no_tail_jump);
     assert_eq!(pb_with_slot.reads.direct, 0b0011);
     assert!(
         pb_with_slot
@@ -1333,9 +1197,6 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: true,
-            has_return: false,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         0x3000 => Some(BodyArity {
@@ -1347,9 +1208,6 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: true,
-            has_return: false,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         _ => None,
@@ -1373,9 +1231,6 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: true,
-            has_return: false,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         _ => None,
@@ -1402,9 +1257,6 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: true,
-            has_return: false,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         _ => None,
@@ -1429,9 +1281,6 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
             exact_extended: true,
             arg0_killed: true,
             killed_args: 0b0001,
-            noreturn_or_trap: true,
-            has_return: false,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         _ => None,
@@ -1457,9 +1306,6 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
             exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
-            noreturn_or_trap: true,
-            has_return: false,
-            positional_no_tail_jump: false,
             ..BodyArity::default()
         }),
         _ => None,
@@ -1752,9 +1598,6 @@ fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
         exact_extended: true,
         arg0_killed: false,
         killed_args: 0,
-        noreturn_or_trap: false,
-        has_return: true,
-        positional_no_tail_jump: true,
         ..BodyArity::default()
     };
     let resolved_empty = resolve_arity(0x1000, |addr| match addr {
@@ -2113,8 +1956,6 @@ fn b5_b6_i2_i8_soundness_phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
             },
             exact: true,
             exact_extended: true,
-            has_return: true,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         _ => None,
@@ -2137,8 +1978,6 @@ fn b5_b6_i2_i8_soundness_phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
             },
             exact: false,
             exact_extended: false,
-            has_return: true,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         _ => None,
@@ -2203,8 +2042,6 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
             },
             exact: false,
             exact_extended: true,
-            noreturn_or_trap: true,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         _ => None,
@@ -2229,8 +2066,6 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
             },
             exact: false,
             exact_extended: true,
-            noreturn_or_trap: true,
-            positional_no_tail_jump: true,
             ..BodyArity::default()
         }),
         _ => None,
@@ -2450,74 +2285,158 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         })
     );
 
-    // 4. Caller with 2 real params (`rdi`, `rsi`), leftover scratch in `rcx`
-    //    (loaded from `[rdi]` and tested in a branch), unread `rdx`, and an
-    //    uncertain indirect call `call rbx`: caller summary must keep 2 params
-    //    (not 4!).
-    let caller_ir = function(vec![
-        block(
-            0,
-            &[3, 0x20],
-            vec![
-                write(
-                    "rcx",
-                    load(crate::decompile::ssa_build::tests::based("rdi", 0)),
-                ),
-                compare(read("rcx"), constant(0)),
-                Effect::Branch {
-                    target: ControlTarget::Direct { address: 0x20 },
-                    condition: Some("ne".to_string()),
-                },
-            ],
-        ),
-        block(
-            3,
-            &[],
-            vec![
-                Effect::AbiCall {
-                    target: ControlTarget::Indirect { value: read("rbx") },
-                    convention: CallConvention::SysvAmd64,
-                    link_address: None,
-                    go_evidence: None,
-                },
-                Effect::Return { stack_pop_bytes: 0 },
-            ],
-        ),
-        block(
-            0x20,
-            &[],
-            vec![
-                write("rax", read("rsi")),
-                Effect::Return { stack_pop_bytes: 0 },
-            ],
-        ),
-    ]);
-    let mut caller_built = ssa_build::build(&caller_ir, &options).expect("builds");
-    crate::decompile::simplify::run(
-        &mut caller_built.function,
-        &crate::decompile::simplify::Options::default(),
+    // 4. B4 soundness: `g_cb(ctx, v)` where `rdi = ctx` is an unread entry
+    //    parameter passed straight through and `rsi = v` was tested in an `if`
+    //    must keep BOTH arguments (`rdi`, `rsi`), never truncating to `g_cb()`.
+    //   mov rsi, [rbx] ; 48 8b 33
+    //   test rsi, rsi  ; 48 85 f6
+    //   jz +3          ; 74 03
+    //   call r12       ; 41 ff d4
+    //   ret            ; c3
+    let cb_bytes: &[u8] = &[0x48, 0x8b, 0x33, 0x48, 0x85, 0xf6, 0x74, 0x03, 0x41, 0xff, 0xd4, 0xc3];
+    let cb_graph = crate::analysis::test_x64_graph(cb_bytes, 0x401000, 0x401000);
+    let cb_ctx = crate::decompile::pipeline::Context::for_profile(
+        crate::decompile::profile::current(),
     );
-    let calls = crate::decompile::calls::recover_with_objc_arc(
-        &caller_built.function,
+    let cb_out = crate::decompile::pipeline::run_owned_with(
+        cb_graph,
+        &cb_ctx,
         &crate::decompile::calls::NoCallees,
-        &std::collections::BTreeMap::new(),
-        true,
-        false,
-        false,
-        false,
-        true,
+    );
+    let cb_text: String = cb_out
+        .decompilation
+        .lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        cb_text.contains("(rdi, ") || cb_text.contains("(arg0, ") || cb_text.contains(", rsi)"),
+        "B4: g_cb(ctx, v) must preserve both rdi (entry ctx) and rsi (tested v), got:\n{cb_text}"
+    );
+    assert!(
+        !cb_text.contains("r12()"),
+        "B4: g_cb(ctx, v) must never truncate to 0 args, got:\n{cb_text}"
+    );
+
+    // 5. B3 soundness: `wrapper(int a, double b)` forwards `rdi` to `callee(int, double)`
+    //    which has `reads: 0b1, exact: false, exact_extended: false` (reads xmm0).
+    //    `wrapper.exact` and `wrapper.exact_extended` MUST BOTH become `false`.
+    let b3_wrapper_ir = program(vec![
+        write("rsi", constant(0)),
+        write("rdx", constant(0)),
+        write("rcx", constant(0)),
+        write("r8", constant(0)),
+        write("r9", constant(0)),
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x2000 },
+            convention: CallConvention::SysvAmd64,
+            link_address: None,
+            go_evidence: None,
+        },
+        ret(),
+    ]);
+    let b3_wrapper_built = ssa_build::build(&b3_wrapper_ir, &options).expect("builds");
+    let b3_wrapper_body = body_arity(
+        &b3_wrapper_built.function,
+        CallConvention::SysvAmd64,
+        &[],
         true,
     );
-    let summary = crate::decompile::summary::summarize(
-        &caller_built.function,
-        &calls,
-        Some(CallConvention::SysvAmd64),
-        false,
+    assert!(b3_wrapper_body.checked_callees.contains(&0x2000));
+    let b3_resolved = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(b3_wrapper_body.clone()),
+        0x2000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b1,
+                forwarded: Vec::new(),
+            },
+            exact: false,
+            exact_extended: false,
+            ..BodyArity::default()
+        }),
+        _ => None,
+    })
+    .expect("resolves");
+    assert_eq!(b3_resolved.reads, 0b1);
+    assert!(!b3_resolved.exact, "B3: wrapper.exact must be false");
+    assert!(
+        !b3_resolved.exact_extended,
+        "B3: wrapper.exact_extended must be false"
     );
-    let param_names: Vec<&str> = summary.params.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(
-        param_names,
-        vec!["rdi", "rsi"],
-        "uncertain indirect call with leftover rcx must not inject phantom rdx/rcx params"
+
+    // 6. I5 soundness: Microsoft x64 `wrapper(double x)` clobbers rcx..r9 and calls
+    //    `callee(x)` (which reads xmm0 -> exact=false). `callee` must be in
+    //    `checked_callees` and `wrapper` must NOT prove exact 0-arg.
+    let win64_wrapper_ir = program(vec![
+        write("rcx", constant(0)),
+        write("rdx", constant(0)),
+        write("r8", constant(0)),
+        write("r9", constant(0)),
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address: 0x2100 },
+            convention: CallConvention::MicrosoftX64,
+            link_address: None,
+            go_evidence: None,
+        },
+        ret(),
+    ]);
+    let win64_built = ssa_build::build(&win64_wrapper_ir, &options).expect("builds");
+    let win64_body = body_arity(
+        &win64_built.function,
+        CallConvention::MicrosoftX64,
+        &[],
+        true,
+    );
+    assert!(win64_body.checked_callees.contains(&0x2100));
+    let win64_resolved = resolve_arity(0x1100, |addr| match addr {
+        0x1100 => Some(win64_body.clone()),
+        0x2100 => Some(BodyArity {
+            reads: BodyReads::default(),
+            exact: false,
+            exact_extended: false,
+            ..BodyArity::default()
+        }),
+        _ => None,
+    })
+    .expect("resolves");
+    assert!(!win64_resolved.exact);
+    assert!(!win64_resolved.exact_extended);
+
+    // 7. I7 DAG memoization: a depth-6 diamond graph (2 nodes per level = 13 nodes)
+    //    would take 2^6 = 64+ visits without memoization and blow MAX_BODIES,
+    //    but with per-query DAG memoization resolves cleanly to exact_extended = true.
+    let mut visits = 0_usize;
+    let diamond = resolve_arity(0x100, |addr| {
+        visits += 1;
+        let level = (addr - 0x100) / 0x10;
+        if level < 6 {
+            let next_base = 0x100 + (level + 1) * 0x10;
+            Some(BodyArity {
+                reads: BodyReads {
+                    direct: 0b1,
+                    forwarded: vec![(next_base, 0b10), (next_base + 1, 0b10)],
+                },
+                exact_extended: true,
+                checked_callees: vec![next_base, next_base + 1],
+                ..BodyArity::default()
+            })
+        } else {
+            Some(BodyArity {
+                reads: BodyReads {
+                    direct: 0b11,
+                    forwarded: Vec::new(),
+                },
+                exact_extended: true,
+                ..BodyArity::default()
+            })
+        }
+    })
+    .expect("diamond resolves inside budget");
+    assert_eq!(diamond.reads, 0b11);
+    assert!(diamond.exact_extended);
+    assert!(
+        visits <= 16,
+        "DAG memoization should visit each node at most once per depth, got {visits}"
     );
 }

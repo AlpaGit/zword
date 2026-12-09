@@ -111,15 +111,6 @@ pub struct BodyArity {
     /// Bitmask of integer argument registers unconditionally overwritten before
     /// any read on all paths (under the same ABI guards as `arg0_killed`).
     pub killed_args: u32,
-    /// True when every closed exit of the body is a `NoReturn` or trap/breakpoint
-    /// exit with no normal `Return` path.
-    pub noreturn_or_trap: bool,
-    /// True when the body contains at least one normal `Terminator::Return`.
-    pub has_return: bool,
-    /// True when the body has a complete, closed positional C/Rust ABI CFG
-    /// (`SysvAmd64 | MicrosoftX64 | Aapcs64`) with no tail jumps or non-call
-    /// inexactness.
-    pub positional_no_tail_jump: bool,
     /// First-wave direct/resolved-slot callees (on separate-float-bank ABIs)
     /// and direct/resolved-slot tail-jump targets whose own `exact_extended`
     /// proof is required to rule out unobserved float or caller-stack reads.
@@ -1096,7 +1087,7 @@ fn body_arity_full(
     tail_jumps: &[u64],
     graph_complete: bool,
     graph_complete_extended: bool,
-    graph_has_noreturn_or_trap: bool,
+    _graph_has_noreturn_or_trap: bool,
     resolve_slot: &dyn Fn(u64) -> Option<u64>,
     resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
     callees: Option<&dyn CalleeSource>,
@@ -1130,9 +1121,10 @@ fn body_arity_full(
                 if !is_resolved_local
                     && let Some(mask) = prototype_integer_mask(cs, &callee, convention)
                 {
-                    resolved_call_protos.insert(id, (mask, false));
-                } else if let Some(mask) =
-                    variadic_printf_integer_mask(function, site, cs, &callee, convention)
+                    resolved_call_protos.insert(id, (mask, true));
+                } else if !is_resolved_local
+                    && let Some(mask) =
+                        variadic_printf_integer_mask(function, site, cs, &callee, convention)
                 {
                     resolved_call_protos.insert(id, (mask, true));
                 }
@@ -1195,9 +1187,6 @@ fn body_arity_full(
         used[id] && matches!(value.op, Op::LiveIn(var) if is_float_var(usize::from(var)))
     });
     let mut stack_arg_load = false;
-    let mut has_return = false;
-    let mut has_noreturn = graph_has_noreturn_or_trap;
-    let mut has_tail_jump = false;
     let mut has_unforwarded_tail_jump = false;
     let mut has_unforwarded_float_risk_call = false;
     let mut has_non_call_inexact = reachable_overflow;
@@ -1210,7 +1199,10 @@ fn body_arity_full(
     let positional_c = is_positional_c_abi(convention);
     let separate_float_bank = matches!(
         convention,
-        CallConvention::SysvAmd64 | CallConvention::Aapcs64 | CallConvention::RiscvLp64
+        CallConvention::SysvAmd64
+            | CallConvention::MicrosoftX64
+            | CallConvention::Aapcs64
+            | CallConvention::RiscvLp64
     );
     let mut reachable_without_call: Option<Vec<bool>> = None;
     for (block_idx, block) in function.blocks.iter().enumerate() {
@@ -1340,12 +1332,9 @@ fn body_arity_full(
         }
         match &block.term {
             Terminator::Jump(_) | Terminator::Branch { .. } | Terminator::Switch { .. } => {}
-            Terminator::Return { .. } => {
-                has_return = true;
-            }
+            Terminator::Return { .. } => {}
             Terminator::NoReturn => {
                 exact = false;
-                has_noreturn = true;
             }
             Terminator::IndirectJump {
                 target,
@@ -1357,7 +1346,6 @@ fn body_arity_full(
                 exact = false;
                 let slot_addr = super::calls::loaded_slot(function, *target);
                 if let Some(destination) = slot_addr.and_then(resolve_slot) {
-                    has_tail_jump = true;
                     checked_callees.push(destination);
                     if !reads.forwarded.iter().any(|&(addr, _)| addr == destination) {
                         has_unforwarded_tail_jump = true;
@@ -1373,7 +1361,6 @@ fn body_arity_full(
                         reads.direct |= src_bits & !target_bit;
                     }
                 } else if let Some(import_mask) = slot_addr.and_then(resolve_slot_proto) {
-                    has_return = true;
                     if !super::calls::unnamed_may_change(function, block_idx) {
                         reads.direct |= unnamed & import_mask;
                     }
@@ -1408,7 +1395,10 @@ fn body_arity_full(
                 if let Some(import_mask) = callees.and_then(|cs| {
                     prototype_integer_mask(cs, &Callee::Address(*destination), convention)
                 }) {
-                    has_return = true;
+                    // Keep archived `CALLEE_ARITY` (`exact = false`) bit-identical
+                    // while letting `EXTENDED_ABI_ARITY` prove direct prototype
+                    // tail jumps.
+                    exact = false;
                     reads.forwarded.retain(|&(addr, _)| addr != *destination);
                     if !super::calls::unnamed_may_change(function, block_idx) {
                         reads.direct |= unnamed & import_mask;
@@ -1426,7 +1416,6 @@ fn body_arity_full(
                         }
                     }
                 } else {
-                    has_tail_jump = true;
                     checked_callees.push(*destination);
                     if !reads.forwarded.iter().any(|&(addr, _)| addr == *destination) {
                         has_unforwarded_tail_jump = true;
@@ -1490,7 +1479,6 @@ fn body_arity_full(
         }
     }
     let arg0_killed = (killed_args & 1) != 0 && (reads.direct & 1) == 0;
-    let positional_no_tail_jump = positional_c && body_closed && !has_tail_jump;
     checked_callees.sort_unstable();
     checked_callees.dedup();
     let closed_if_callees_exact = exact_extended
@@ -1506,21 +1494,12 @@ fn body_arity_full(
     if has_unforwarded_tail_jump || has_unforwarded_float_risk_call {
         exact = false;
     }
-    // A body is proved `noreturn_or_trap` on its own only when its entire
-    // closed CFG is complete (`exact_extended`), has at least one `NoReturn`/trap
-    // exit, and has neither a `Return` nor a tail jump (a tail jump must be
-    // proved `noreturn_or_trap` universally across all targets in `resolve_arity`).
-    let noreturn_or_trap = exact_extended && has_noreturn && !has_return && !has_tail_jump;
-    let has_return = has_return || has_unforwarded_tail_jump;
     BodyArity {
         reads,
         exact,
         exact_extended,
         arg0_killed,
         killed_args,
-        noreturn_or_trap,
-        has_return,
-        positional_no_tail_jump,
         checked_callees,
         closed_if_callees_exact,
     }
@@ -1565,9 +1544,6 @@ fn prototype_integer_arity(
         exact_extended: true,
         arg0_killed: direct == 0,
         killed_args: u32::from(direct == 0),
-        noreturn_or_trap: false,
-        has_return: true,
-        positional_no_tail_jump: is_positional_c_abi(convention),
         checked_callees: Vec::new(),
         closed_if_callees_exact: false,
     })
@@ -1593,12 +1569,21 @@ fn resolve_arity_arc(
         budget = budget.checked_sub(1)?;
         body(address)
     };
+    type Memo = FastHashMap<(u64, usize), Option<(CalleeArity, u32)>>;
     fn visit(
         entry: u64,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<Arc<BodyArity>>,
-    ) -> Option<(CalleeArity, u32)> {
-        let info = body(entry)?;
+        memo: &mut Memo,
+    ) -> (Option<(CalleeArity, u32)>, bool) {
+        let depth = chain.len();
+        if let Some(cached) = memo.get(&(entry, depth)) {
+            return (*cached, false);
+        }
+        let Some(info) = body(entry) else {
+            memo.insert((entry, depth), None);
+            return (None, false);
+        };
         let mut mask = info.reads.direct;
         let mut exact = info.exact;
         let killed = info.killed_args | u32::from(info.arg0_killed);
@@ -1609,10 +1594,28 @@ fn resolve_arity_arc(
             .forwarded
             .iter()
             .any(|&(_, handed)| handed & !mask != 0);
-        if chain.len() >= MAX_DEPTH && has_unresolved_forward {
-            exact = false;
+        // Preserve archived `CALLEE_ARITY` (`MAX_DEPTH = 3`) bit-identically:
+        // past `MAX_DEPTH`, `exact` cannot stay true, and we only recurse
+        // further (up to `MAX_ARITY_DEPTH`) when `body_closed` can prove
+        // `exact_extended`.
+        if depth >= MAX_DEPTH {
+            if has_unresolved_forward || !info.checked_callees.is_empty() {
+                exact = false;
+            }
+            if !body_closed {
+                let result = Some((
+                    CalleeArity {
+                        reads: mask,
+                        exact,
+                        exact_extended: false,
+                    },
+                    !mask & !killed,
+                ));
+                memo.insert((entry, depth), result);
+                return (result, false);
+            }
         }
-        if chain.len() >= MAX_ARITY_DEPTH {
+        if depth >= MAX_ARITY_DEPTH {
             if body_closed {
                 for &(_, handed) in &info.reads.forwarded {
                     uncertain |= handed & !mask;
@@ -1623,39 +1626,47 @@ fn resolve_arity_arc(
             if !exact_extended {
                 uncertain |= !mask & !killed;
             }
-            return Some((
+            let result = Some((
                 CalleeArity {
                     reads: mask,
-                    exact: exact && !has_unresolved_forward,
+                    exact: exact && !has_unresolved_forward && info.checked_callees.is_empty(),
                     exact_extended,
                 },
                 uncertain,
             ));
+            memo.insert((entry, depth), result);
+            return (result, false);
         }
+        let shallow_mask = mask;
         let mut callees_exact = true;
+        let mut saw_cycle = false;
         let mut checked_visited: Vec<u64> = Vec::new();
         chain.push(entry);
         for &(destination, handed) in &info.reads.forwarded {
             let needed = handed & !mask;
-            let must_verify_callee =
-                body_closed && info.checked_callees.binary_search(&destination).is_ok();
+            let is_checked = info.checked_callees.binary_search(&destination).is_ok();
+            let must_verify_callee = (body_closed || exact) && is_checked;
             if needed == 0 && !must_verify_callee {
                 continue;
             }
             if chain.contains(&destination) {
+                saw_cycle = true;
                 if needed != 0 {
                     exact = false;
                     uncertain |= needed;
                 }
                 if must_verify_callee {
+                    exact = false;
                     callees_exact = false;
                 }
                 continue;
             }
-            match visit(destination, chain, body) {
+            let (child_res, child_cycle) = visit(destination, chain, body, memo);
+            saw_cycle |= child_cycle;
+            match child_res {
                 Some((child, child_uncertain)) => {
                     mask |= handed & child.reads;
-                    if !child.exact && (handed & !mask) != 0 {
+                    if !child.exact && ((handed & !mask) != 0 || must_verify_callee) {
                         exact = false;
                     }
                     uncertain |= handed & child_uncertain & !mask;
@@ -1672,26 +1683,41 @@ fn resolve_arity_arc(
                         uncertain |= needed;
                     }
                     if must_verify_callee {
+                        exact = false;
                         callees_exact = false;
                     }
                 }
             }
         }
-        if body_closed && callees_exact {
+        if (body_closed && callees_exact) || exact {
             for &destination in &info.checked_callees {
                 if checked_visited.contains(&destination) {
                     continue;
                 }
                 if chain.contains(&destination) {
+                    saw_cycle = true;
+                    exact = false;
                     callees_exact = false;
                     break;
                 }
-                match visit(destination, chain, body) {
-                    Some((child, _)) if child.exact_extended => {}
-                    _ => {
-                        callees_exact = false;
-                        break;
+                let (child_res, child_cycle) = visit(destination, chain, body, memo);
+                saw_cycle |= child_cycle;
+                match child_res {
+                    Some((child, _)) => {
+                        if !child.exact {
+                            exact = false;
+                        }
+                        if !child.exact_extended {
+                            callees_exact = false;
+                        }
                     }
+                    None => {
+                        exact = false;
+                        callees_exact = false;
+                    }
+                }
+                if !exact && !callees_exact {
+                    break;
                 }
             }
         }
@@ -1701,16 +1727,30 @@ fn resolve_arity_arc(
         if !exact_extended {
             uncertain |= !mask & !killed;
         }
-        Some((
+        // Keep archived `MAX_DEPTH` reads unchanged when deep recursion did not
+        // prove `exact_extended`.
+        let final_reads = if depth >= MAX_DEPTH && !exact_extended {
+            shallow_mask
+        } else {
+            mask
+        };
+        let result = Some((
             CalleeArity {
-                reads: mask,
+                reads: final_reads,
                 exact,
                 exact_extended,
             },
             uncertain,
-        ))
+        ));
+        if !saw_cycle {
+            memo.insert((entry, depth), result);
+        }
+        (result, saw_cycle)
     }
-    visit(entry, &mut Vec::new(), &mut limited).map(|(arity, _)| arity)
+    let mut memo = FastHashMap::default();
+    visit(entry, &mut Vec::new(), &mut limited, &mut memo)
+        .0
+        .map(|(arity, _)| arity)
 }
 
 struct CacheShard<K, V> {
