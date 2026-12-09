@@ -3557,6 +3557,20 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             if let Some(source) = source {
                 value_reads([source], &mut reads)?;
             }
+            if *op == crate::ir::Aarch64SystemOp::ReadRegister {
+                match name.as_str() {
+                    "fpcr" => {
+                        reads.insert(register("fpcr"));
+                    }
+                    "fpsr" => {
+                        reads.insert(register("fpsr"));
+                    }
+                    "nzcv" => {
+                        reads.insert(Variable::Nzcv);
+                    }
+                    _ => {}
+                }
+            }
             for root in op.call_arguments(name) {
                 reads.insert(register(root));
             }
@@ -3565,6 +3579,14 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             if let Some(slice) = destination {
                 writes.push(register(&slice.root));
+            }
+            if *op == crate::ir::Aarch64SystemOp::WriteRegister {
+                match name.as_str() {
+                    "fpcr" => writes.push(register("fpcr")),
+                    "fpsr" => writes.push(register("fpsr")),
+                    "nzcv" => writes.push(Variable::Nzcv),
+                    _ => {}
+                }
             }
             writes.extend(op.call_results().iter().map(|root| register(root)));
             if *op == crate::ir::Aarch64SystemOp::SupervisorCall {
@@ -4433,6 +4455,7 @@ impl<'a> Builder<'a> {
                             });
                             if *flags {
                                 add(self.vars.lookup(&Variable::Flags));
+                                add(self.vars.lookup(&Variable::Nzcv));
                             }
                             if *direction_flag {
                                 add(self.vars.lookup(&Variable::DirectionFlag));

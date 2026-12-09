@@ -367,6 +367,14 @@ const ELF_AARCH64_NEON_SWEEP_PROFILE: &str =
 /// sweeps keep theirs.
 const ELF_X64_JUMP_TABLE_SWEEP_PROFILE: &str =
     concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v129");
+/// From v130: new sweeps of little-endian AArch64 ELF inputs (v128 before),
+/// with `AnalysisProfile::Current` (extended AArch64 callee summaries with
+/// `x18`, schema 61 callee lifting, non-recursive `noreturn`/jump-table callee
+/// analysis, and `NoReturn` path filtering) and the readable twin of semantic
+/// row 84 (IR schema 61, `MRS`/`MSR` `FPCR`/`FPSR`/`NZCV` and conservative
+/// `Effect::BoundedOpaque`). v128 sweeps keep theirs.
+const ELF_AARCH64_BOUNDED_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v130");
 /// Little-endian RISC-V ELF images (RV64 and RV32), whose sweeps under
 /// v70 were sealed `unsupported`. A separate profile keeps those plans and
 /// their sweep ids as they were.
@@ -415,6 +423,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | ELF_X64_SIMD_SWEEP_PROFILE
             | ELF_AARCH64_NEON_SWEEP_PROFILE
             | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
+            | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
             | READABLE_SWEEP_PROFILE
             | MACHO_READABLE_SWEEP_PROFILE
             | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -691,6 +700,7 @@ impl Manifest {
                     | ELF_X64_SIMD_SWEEP_PROFILE
                     | ELF_AARCH64_NEON_SWEEP_PROFILE
                     | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
+                    | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
                     | READABLE_SWEEP_PROFILE
                     | MACHO_READABLE_SWEEP_PROFILE
                     | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -926,6 +936,7 @@ fn with_aarch64_signed_add(mut key: ProfileKey) -> ProfileKey {
             | MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE
             | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
             | ELF_AARCH64_NEON_SWEEP_PROFILE
+            | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
             | PE_AARCH64_SWEEP_PROFILE
     ) {
         let semantic = semantic_profile_of(Some(&key));
@@ -1528,6 +1539,7 @@ fn profile(name: &str) -> ProfileKey {
         PE_AARCH64_SWEEP_PROFILE | ELF_AARCH64_NEON_SWEEP_PROFILE => {
             crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
         }
+        ELF_AARCH64_BOUNDED_SWEEP_PROFILE => crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION,
         PE_I386_ABI_SWEEP_PROFILE => crate::ir::I386_ABI_IR_SCHEMA_VERSION,
         MACHO_READABLE_SWEEP_PROFILE => crate::ir::AARCH64_AES_IR_SCHEMA_VERSION,
         PPU_SWEEP_PROFILE => crate::ir::PPU_CONDITION_IR_SCHEMA_VERSION,
@@ -1640,6 +1652,9 @@ fn profile(name: &str) -> ProfileKey {
         }
         PE_AARCH64_SWEEP_PROFILE | ELF_AARCH64_NEON_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::aarch64_pe_gaps())
+        }
+        ELF_AARCH64_BOUNDED_SWEEP_PROFILE => {
+            semantic_profiles::with_readable(semantic_profiles::aarch64_bounded_opaque())
         }
         PE_I386_ABI_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::i386_abi())
@@ -1756,6 +1771,7 @@ fn profile(name: &str) -> ProfileKey {
                 | ELF_X64_SIMD_SWEEP_PROFILE
                 | ELF_AARCH64_NEON_SWEEP_PROFILE
                 | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
+                | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
                 | READABLE_SWEEP_PROFILE
                 | MACHO_READABLE_SWEEP_PROFILE
                 | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -2185,6 +2201,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(ELF_X64_SIMD_SWEEP_PROFILE),
         profile(ELF_AARCH64_NEON_SWEEP_PROFILE),
         profile(ELF_X64_JUMP_TABLE_SWEEP_PROFILE),
+        profile(ELF_AARCH64_BOUNDED_SWEEP_PROFILE),
         profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE),
         profile(PE_X64_RESOURCE_CALLS_SWEEP_PROFILE),
         profile(PE_X64_GUARD_DISPATCH_SWEEP_PROFILE),
@@ -2503,7 +2520,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (XTENSA_SWEEP_PROFILE, false);
         }
         match (header[4], header[5], header[6], &header[18..20]) {
-            (2, 1, 1, [183, 0]) => return (ELF_AARCH64_NEON_SWEEP_PROFILE, false),
+            (2, 1, 1, [183, 0]) => return (ELF_AARCH64_BOUNDED_SWEEP_PROFILE, false),
             (2, 2, 1, [0, 183]) => return (AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE, false),
             _ => {}
         }
@@ -3617,6 +3634,7 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_SIMD_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_NEON_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_JUMP_TABLE_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_BOUNDED_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_RESOURCE_CALLS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_GUARD_DISPATCH_SWEEP_PROFILE))
@@ -3790,8 +3808,9 @@ impl SweepRunner {
             Some(
                 MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE
                 | THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE
-                | MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
-            ) => AnalysisProfile::Current,
+                | MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE
+                | ELF_AARCH64_NEON_SWEEP_PROFILE,
+            ) => AnalysisProfile::PreAarch64CalleeEffects,
             Some(
                 XBE_SWEEP_PROFILE
                 | R5900_SWEEP_PROFILE
@@ -3811,8 +3830,8 @@ impl SweepRunner {
                 | LEGACY_V71_SWEEP_PROFILE
                 | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
                 | PE_X64_SIMD_SWEEP_PROFILE
-                | ELF_AARCH64_NEON_SWEEP_PROFILE
-                | ELF_X64_JUMP_TABLE_SWEEP_PROFILE,
+                | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
+                | ELF_AARCH64_BOUNDED_SWEEP_PROFILE,
             ) => AnalysisProfile::Current,
             // `Current` before PE x64 unwind records were read from
             // read-only code (v124). v121 is here for the x64 ranges of an
@@ -7444,9 +7463,10 @@ mod tests {
             default.sweep_id,
             profile_id_for(
                 limits,
-                &latest_semantic_key(profile(ELF_AARCH64_NEON_SWEEP_PROFILE))
+                &latest_semantic_key(profile(ELF_AARCH64_BOUNDED_SWEEP_PROFILE))
             )?
         );
+        assert!(ELF_AARCH64_BOUNDED_SWEEP_PROFILE.ends_with("+image-sweep-v130"));
         assert!(ELF_AARCH64_NEON_SWEEP_PROFILE.ends_with("+image-sweep-v128"));
         assert!(ELF_AARCH64_SYSTEM_SWEEP_PROFILE.ends_with("+image-sweep-v106"));
         let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &default.sweep_id)?;
@@ -7467,9 +7487,12 @@ mod tests {
             v106.ir_schema_version,
             crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION
         );
-        // The same graphs as v98; the system twin's lift.
+        // v128 keeps v98's graph artifact ID (`PreAarch64CalleeEffects`), while
+        // v130 (`default`) uses the extended AArch64 callee-effects analyzer and
+        // schema 61 lift.
         let v98 = fixture.prepare_profile(READABLE_SWEEP_PROFILE);
-        for id in [&v98.sweep_id, &default.sweep_id] {
+        let v128_plan = fixture.prepare_profile(ELF_AARCH64_NEON_SWEEP_PROFILE);
+        for id in [&v98.sweep_id, &v128_plan.sweep_id, &default.sweep_id] {
             assert_eq!(
                 run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
                 0
@@ -7483,8 +7506,13 @@ mod tests {
                 .and_then(|row| row.result)
                 .context("missing stored AArch64 entry")
         };
-        let (old, new) = (row(&v98.sweep_id)?, row(&default.sweep_id)?);
-        assert_eq!(old.graph_artifact_id, new.graph_artifact_id);
+        let (old, prev, new) = (
+            row(&v98.sweep_id)?,
+            row(&v128_plan.sweep_id)?,
+            row(&default.sweep_id)?,
+        );
+        assert_eq!(old.graph_artifact_id, prev.graph_artifact_id);
+        assert_ne!(old.graph_artifact_id, new.graph_artifact_id);
         assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
         Ok(())
     }

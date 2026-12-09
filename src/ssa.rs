@@ -409,7 +409,12 @@ fn populate(ir: &FunctionIr, result: &mut FunctionSsa) -> Result<(), SsaIssue> {
                         segment: segment.clone(),
                     }));
                     if *flags {
-                        bounded.insert(Variable::Flags);
+                        if ir.schema_version >= crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
+                        {
+                            bounded.insert(Variable::Nzcv);
+                        } else {
+                            bounded.insert(Variable::Flags);
+                        }
                     }
                     if *memory {
                         bounded.insert(Variable::Memory);

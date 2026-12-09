@@ -1377,9 +1377,12 @@ pub(crate) enum AnalysisProfile {
     /// data, never from read-only code. Identical to `Current` for every
     /// other format and architecture.
     PrePeUnwindInCode,
-    /// From sweep v124 for PE32+ x64, and one-function commands: PE x64
-    /// unwind records are also read from read-only code where no loader
-    /// write reaches them (analyzer `+reachable-disassembly-pe-unwind-in-code-v1`).
+    /// `Current` before AArch64 callee summaries included `x18`, schema 61
+    /// lifting, `noreturn`/jump-table callee analysis, and `NoReturn` path
+    /// filtering (sweeps up to v129). Identical to `Current` on non-AArch64.
+    PreAarch64CalleeEffects,
+    /// From sweep v124 for PE32+ x64, v130 for ELF AArch64, and one-function
+    /// commands.
     Current,
     /// Sweep v120 for PE i386 inputs: the graphs of v70
     /// (`PreXbeKernelImports`) with import slots and callee stack evidence
@@ -1407,6 +1410,7 @@ impl AnalysisProfile {
                 | Self::MachoEarlyStackFailure
                 | Self::PrePeFh4Rethrows
                 | Self::PrePeUnwindInCode
+                | Self::PreAarch64CalleeEffects
                 | Self::Current
         )
     }
@@ -1428,6 +1432,7 @@ impl AnalysisProfile {
             | Self::MachoEarlyStackFailure
             | Self::PrePeFh4Rethrows
             | Self::PrePeUnwindInCode
+            | Self::PreAarch64CalleeEffects
             | Self::PrePeDispatchReentry => Self::Current,
             other => other,
         }
@@ -1717,12 +1722,22 @@ pub(crate) fn analyze_function_with_profile_scratch(
     inferred_arm_mode: Option<ArmMode>,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
-    // Only `Current` reads PE x64 unwind records in read-only code. Sweeps
-    // v112 to v123 arrive as `PrePeUnwindInCode` and keep every other rule
-    // of `Current`.
-    let unwind_in_code = matches!(profile, AnalysisProfile::Current);
+    // Only `Current` enables the extended AArch64 callee-effects summary
+    // (`x18`, schema 61 lifting, non-recursive `noreturn`/jump-table callee
+    // analysis, and `NoReturn`-only path exclusion). Archived sweeps arrive as
+    // `PreAarch64CalleeEffects`, `PrePeUnwindInCode`, or earlier.
+    let extended_aarch64_callees = matches!(profile, AnalysisProfile::Current)
+        && crate::aarch64::is_aarch64(&image.info.architecture);
+    // Only `Current` and `PreAarch64CalleeEffects` read PE x64 unwind records
+    // in read-only code. Sweeps v112 to v123 arrive as `PrePeUnwindInCode`.
+    let unwind_in_code = matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::PreAarch64CalleeEffects
+    );
     let profile = match profile {
-        AnalysisProfile::PrePeUnwindInCode => AnalysisProfile::Current,
+        AnalysisProfile::PrePeUnwindInCode | AnalysisProfile::PreAarch64CalleeEffects => {
+            AnalysisProfile::Current
+        }
         profile => profile,
     };
     // Earlier PE x64 sweeps reach this function as `PreXbeKernelImports` or
@@ -1741,8 +1756,69 @@ pub(crate) fn analyze_function_with_profile_scratch(
         pe_handler_kinds,
         matches!(profile, AnalysisProfile::Current),
         unwind_in_code,
+        extended_aarch64_callees,
         scratch,
     )
+}
+
+/// Non-recursive AArch64 graph analysis used by [`crate::callee_effects`] under
+/// `SummaryMode::Current`: runs `noreturn` and jump-table refinement without
+/// invoking `annotate_callee_preserves`, preventing infinite recursion.
+pub(crate) fn analyze_for_callee_summary(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+) -> Result<FunctionGraph> {
+    let Some(isa) = InstructionSet::for_image(image) else {
+        bail!(
+            "instruction analysis does not support {} images for {}",
+            image.info.format,
+            image.info.architecture
+        );
+    };
+    ensure!(
+        isa == InstructionSet::Aarch64,
+        "analyze_for_callee_summary supports AArch64 images only"
+    );
+    let go = AnalysisProfile::Current
+        .enables_go_calls_for(&image.info.format, &image.info.architecture)
+        .then(|| image.go_call_index())
+        .flatten();
+    let mut scratch = AnalysisScratch::default();
+    let initial = traverse_for_refinement_scratch(
+        image,
+        entry,
+        limits,
+        isa,
+        &[],
+        &BTreeMap::new(),
+        go,
+        AnalysisProfile::Current,
+        false,
+        None,
+        &mut scratch,
+    )?;
+    let mut graph = refine(
+        image,
+        entry,
+        limits,
+        isa,
+        go,
+        AnalysisProfile::Current,
+        initial,
+        MAX_NORETURN_DEPTH,
+        false,
+        None,
+        &mut scratch,
+    )?;
+    graph.format = image.info.format.clone();
+    graph.architecture = image.info.architecture.clone();
+    graph.schema_version = if matches!(graph.format.as_str(), "macho" | "pe") {
+        AARCH64_LITERAL_LOAD_SCHEMA
+    } else {
+        AARCH64_REGISTER_OFFSET_SCHEMA
+    };
+    Ok(graph)
 }
 
 /// `analyze_function` with PE x64 language handlers read by kind, whatever
@@ -1763,6 +1839,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         true,
         false,
         false,
+        false,
         &mut scratch,
     )
 }
@@ -1777,6 +1854,7 @@ fn analyze_function_as(
     pe_handler_kinds: bool,
     prove_fh4_rethrows: bool,
     unwind_in_code: bool,
+    extended_aarch64_callees: bool,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
     if matches!(profile, AnalysisProfile::I386Abi) {
@@ -1789,6 +1867,7 @@ fn analyze_function_as(
             pe_handler_kinds,
             prove_fh4_rethrows,
             unwind_in_code,
+            false,
             scratch,
         )?;
         crate::x86_32_abi::annotate(image, &mut graph);
@@ -2133,7 +2212,13 @@ fn analyze_function_as(
         annotate_go_abi(&mut graph, go, isa);
     }
     if function_bounds {
-        annotate_callee_preserves(image, &mut graph, isa, record_preserved_writes);
+        annotate_callee_preserves(
+            image,
+            &mut graph,
+            isa,
+            record_preserved_writes,
+            extended_aarch64_callees,
+        );
     }
     if matches!(
         analysis_profile,
@@ -2251,6 +2336,7 @@ fn annotate_callee_preserves(
     graph: &mut FunctionGraph,
     isa: InstructionSet,
     record_preserved_writes: bool,
+    extended_aarch64_callees: bool,
 ) {
     if !matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64) {
         return;
@@ -2336,12 +2422,17 @@ fn annotate_callee_preserves(
     let mut kept = BTreeMap::new();
     let mut written = BTreeMap::new();
     let mut overwrites = BTreeMap::new();
+    let mode = if extended_aarch64_callees {
+        crate::callee_effects::SummaryMode::Current
+    } else {
+        crate::callee_effects::SummaryMode::Legacy
+    };
     let key = crate::callee_effects::image_key(image);
     for target in targets
         .into_iter()
         .take(crate::callee_effects::MAX_SUMMARIZED_CALLEES)
     {
-        let summary = crate::callee_effects::summarize(image, key, target);
+        let summary = crate::callee_effects::summarize_with_mode(image, key, target, mode);
         kept.insert(
             target,
             summary

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Registers a direct callee hands back unchanged, read from the callee's
 //! own code.
 //!
@@ -69,16 +70,34 @@ pub(crate) const SUMMARY_LIMITS: Limits = Limits {
 /// Distinct callees summarized per function, in address order.
 pub(crate) const MAX_SUMMARIZED_CALLEES: usize = 64;
 
+/// Selects between the historical pre-v130 callee-summary rules (`Legacy`) and
+/// the current AArch64-aware rules (`Current`: includes `x18`, lifts at
+/// AArch64 schema 61 with non-recursive `noreturn`/jump-table analysis,
+/// filters `NoReturn`-only paths via backward reachability from `Return`, and
+/// raises `MAX_NESTING_INSTRUCTIONS` to 128).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SummaryMode {
+    Legacy,
+    Current,
+}
+
 /// The registers a summary is computed for: the general-purpose registers
 /// the platform convention does not preserve, except the integer result
 /// register (the call's result), and on AArch64 the intra-procedure-call
-/// registers x16 and x17 (a linker veneer may change them), the platform
-/// register x18 and the link register.
-fn candidates(architecture: &str, format: &str) -> &'static [&'static str] {
-    match (format, architecture) {
-        ("pe", "x86_64") => &["rcx", "rdx", "r8", "r9", "r10", "r11"],
-        ("elf" | "macho", "x86_64") => &["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
-        ("elf" | "macho" | "pe", "aarch64") => &[
+/// registers x16 and x17 (a linker veneer may change them) and the link
+/// register. Under `SummaryMode::Current`, AArch64 also includes `x18`: on
+/// Linux ELF GCC `-fipa-ra` allocates it as an ordinary temporary across
+/// local calls, and on Darwin/Windows ARM64 a callee proven not to touch
+/// `x18` (with no unsummarized call) is still sound to preserve.
+fn candidates_for(architecture: &str, format: &str, mode: SummaryMode) -> &'static [&'static str] {
+    match (format, architecture, mode) {
+        ("pe", "x86_64", _) => &["rcx", "rdx", "r8", "r9", "r10", "r11"],
+        ("elf" | "macho", "x86_64", _) => &["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
+        ("elf" | "macho" | "pe", "aarch64", SummaryMode::Current) => &[
+            "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+            "x14", "x15", "x18",
+        ],
+        ("elf" | "macho" | "pe", "aarch64", SummaryMode::Legacy) => &[
             "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
             "x14", "x15",
         ],
@@ -143,8 +162,8 @@ struct Cache {
     /// The verified capture the summaries were computed from, for an image
     /// that reads one.
     capture: Option<u64>,
-    /// By callee and the depth of nested callees its summary looked into.
-    summaries: std::collections::HashMap<(u64, u32), (Arc<Fingerprint>, Summary)>,
+    /// By callee, nested depth, and summary mode.
+    summaries: std::collections::HashMap<(u64, u32, SummaryMode), (Arc<Fingerprint>, Summary)>,
     /// Fingerprint bytes held in `summaries`.
     bytes: usize,
 }
@@ -168,7 +187,12 @@ impl Cache {
     /// Keep `summary` of `target`, within [`MAX_CACHED_SUMMARIES`] and
     /// [`MAX_CACHED_BYTES`]: the cache starts over when either would be
     /// exceeded, and a fingerprint larger than the byte bound is not kept.
-    fn remember(&mut self, target: (u64, u32), fingerprint: Arc<Fingerprint>, summary: Summary) {
+    fn remember(
+        &mut self,
+        target: (u64, u32, SummaryMode),
+        fingerprint: Arc<Fingerprint>,
+        summary: Summary,
+    ) {
         let size = fingerprint_bytes(&fingerprint);
         if size > MAX_CACHED_BYTES {
             return;
@@ -244,26 +268,42 @@ const MAX_NESTED_CALLEES: usize = 4;
 /// wrappers and constructors, and summarizing the callees of every callee
 /// would cost more than all the rest of a sweep's callee summaries.
 const MAX_NESTING_INSTRUCTIONS: usize = 32;
+/// Expanded nesting bound under `SummaryMode::Current` for local AArch64
+/// helpers (keeps `NESTED_DEPTH = 2` and `MAX_NESTED_CALLEES = 4` finite).
+const MAX_NESTING_INSTRUCTIONS_CURRENT: usize = 128;
 
-/// The [`Summary`] of `target`, or an empty one when the callee is not
-/// understood completely. The summary is a function of the image's bytes
-/// alone; a thread reuses it for later callers of the same callee.
-/// `key` is the image's [`image_key`].
+/// The [`Summary`] of `target` under the historical rules (`SummaryMode::Legacy`).
+#[cfg(test)]
 pub(crate) fn summarize(image: &crate::image::Image, key: u64, target: u64) -> Summary {
-    summarize_at(image, key, target, NESTED_DEPTH).0
+    summarize_with_mode(image, key, target, SummaryMode::Legacy)
 }
 
-/// [`summarize`] looking `depth` levels into nested direct callees, with the
-/// bytes the summary rests on when it may be cached. The cache is keyed by
-/// the depth too: a summary that looked less deep must not answer for one
-/// that may look deeper, or graphs would depend on analysis order.
+/// The [`Summary`] of `target` under `mode`, or an empty one when the callee
+/// is not understood completely. The summary is a function of the image's
+/// bytes alone; a thread reuses it for later callers of the same callee.
+/// `key` is the image's [`image_key`].
+pub(crate) fn summarize_with_mode(
+    image: &crate::image::Image,
+    key: u64,
+    target: u64,
+    mode: SummaryMode,
+) -> Summary {
+    summarize_at(image, key, target, NESTED_DEPTH, mode).0
+}
+
+/// [`summarize_with_mode`] looking `depth` levels into nested direct callees,
+/// with the bytes the summary rests on when it may be cached. The cache is
+/// keyed by depth and mode too so summaries never leak across profiles or
+/// depend on analysis order.
 fn summarize_at(
     image: &crate::image::Image,
     key: u64,
     target: u64,
     depth: u32,
+    mode: SummaryMode,
 ) -> (Summary, Option<Arc<Fingerprint>>) {
     let capture = image.verified_capture_id();
+    let cache_key = (target, depth, mode);
     let cached = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.image != key || cache.capture != capture {
@@ -272,7 +312,7 @@ fn summarize_at(
             cache.summaries.clear();
             cache.bytes = 0;
         }
-        let entry = cache.summaries.get(&(target, depth))?;
+        let entry = cache.summaries.get(&cache_key)?;
         // The bytes of a verified capture cannot have changed.
         if capture.is_some() || still_holds(image, &entry.0) {
             Some((entry.1.clone(), Arc::clone(&entry.0)))
@@ -285,7 +325,7 @@ fn summarize_at(
         crate::io_stats::count(crate::io_stats::Event::SummaryHit);
         return (summary, Some(fingerprint));
     }
-    let (summary, fingerprint) = summarize_uncached_at(image, key, target, depth);
+    let (summary, fingerprint) = summarize_uncached_at(image, key, target, depth, mode);
     let fingerprint = fingerprint.map(|fingerprint| {
         if fingerprint.is_empty() {
             no_fingerprint()
@@ -307,7 +347,7 @@ fn summarize_at(
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.image == key && cache.capture == capture {
-                cache.remember((target, depth), Arc::clone(fingerprint), summary.clone());
+                cache.remember(cache_key, Arc::clone(fingerprint), summary.clone());
             }
         });
     }
@@ -320,7 +360,7 @@ fn summarize_at(
 /// failed, is not cached.
 #[cfg(test)]
 fn summarize_uncached(image: &crate::image::Image, target: u64) -> (Summary, Option<Fingerprint>) {
-    summarize_uncached_at(image, image_key(image), target, 0)
+    summarize_uncached_at(image, image_key(image), target, 0, SummaryMode::Legacy)
 }
 
 /// [`summarize_uncached`] with nested direct callees summarized `depth`
@@ -332,21 +372,40 @@ fn summarize_uncached_at(
     key: u64,
     target: u64,
     depth: u32,
+    mode: SummaryMode,
 ) -> (Summary, Option<Fingerprint>) {
-    let candidates = candidates(&image.info.architecture, &image.info.format);
+    let candidates = candidates_for(&image.info.architecture, &image.info.format, mode);
     if candidates.is_empty() {
         return (Summary::default(), Some(Vec::new()));
     }
-    let Ok(graph) = crate::analysis::analyze_function_with_profile(
-        image,
-        target,
-        SUMMARY_LIMITS,
-        crate::analysis::AnalysisProfile::PreFunctionBounds,
-        None,
-    ) else {
+    let aarch64_current =
+        mode == SummaryMode::Current && crate::aarch64::is_aarch64(&image.info.architecture);
+    let Ok(graph) = (if aarch64_current {
+        crate::analysis::analyze_for_callee_summary(image, target, SUMMARY_LIMITS)
+    } else {
+        crate::analysis::analyze_function_with_profile(
+            image,
+            target,
+            SUMMARY_LIMITS,
+            crate::analysis::AnalysisProfile::PreFunctionBounds,
+            None,
+        )
+    }) else {
         return (Summary::default(), None);
     };
-    let mut fingerprint = fingerprint(&graph, image.verified_capture_id().is_none());
+    let keep_fp = image.verified_capture_id().is_none();
+    let mut fingerprint = if keep_fp
+        && aarch64_current
+        && graph
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with(crate::analysis::NORETURN_WARNING_PREFIX))
+    {
+        // A noreturn cut may depend on bytes of another function in a mutable image.
+        None
+    } else {
+        fingerprint(&graph, keep_fp)
+    };
     let check_preserved = image.info.format == "macho" && image.info.architecture == "aarch64";
     if graph.status != AnalysisStatus::Complete {
         let summary = Summary {
@@ -359,27 +418,46 @@ fn summarize_uncached_at(
         };
         return (summary, fingerprint);
     }
-    let mut ir =
-        crate::ir::lift_function_for_schema(&graph, crate::decompile::profile::native().ir_schema);
-    if depth > 0 && graph.instruction_count <= MAX_NESTING_INSTRUCTIONS {
+    let ir_schema = if aarch64_current {
+        crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
+    } else {
+        crate::decompile::profile::native().ir_schema
+    };
+    let mut ir = crate::ir::lift_function_for_schema(&graph, ir_schema);
+    let max_nesting = if aarch64_current {
+        MAX_NESTING_INSTRUCTIONS_CURRENT
+    } else {
+        MAX_NESTING_INSTRUCTIONS
+    };
+    if depth > 0 && graph.instruction_count <= max_nesting {
         let mut nested: Vec<(u64, Vec<String>)> = Vec::new();
         let mut callees = std::collections::BTreeSet::new();
-        for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
-            if let [
-                Effect::AbiCall {
-                    target: ControlTarget::Direct { address },
-                    ..
-                },
-            ] = instruction.effects.as_slice()
-                && *address != target
-                && image.is_executable_address(*address)
-            {
-                callees.insert(*address);
+        for block in &ir.blocks {
+            // Under Current, skip noreturn-only call blocks (empty successors)
+            // so `bl __stack_chk_fail` / `bl abort` do not consume nested slots.
+            let is_noreturn_tail = aarch64_current && block.successors.is_empty();
+            for instruction in &block.instructions {
+                if is_noreturn_tail
+                    && instruction.address == block.instructions.last().map_or(0, |last| last.address)
+                {
+                    continue;
+                }
+                if let [
+                    Effect::AbiCall {
+                        target: ControlTarget::Direct { address },
+                        ..
+                    },
+                ] = instruction.effects.as_slice()
+                    && *address != target
+                    && image.is_executable_address(*address)
+                {
+                    callees.insert(*address);
+                }
             }
         }
         if callees.len() <= MAX_NESTED_CALLEES {
             for callee in callees {
-                let (summary, bytes) = summarize_at(image, key, callee, depth - 1);
+                let (summary, bytes) = summarize_at(image, key, callee, depth - 1, mode);
                 match (&mut fingerprint, bytes) {
                     (Some(own), Some(bytes)) => own.extend(bytes.iter().cloned()),
                     _ => fingerprint = None,
@@ -394,7 +472,10 @@ fn summarize_uncached_at(
             keep_across_calls(&mut ir, &nested);
         }
     }
-    (summarize_ir(&ir, candidates, check_preserved), fingerprint)
+    (
+        summarize_ir_with_mode(&ir, candidates, check_preserved, mode),
+        fingerprint,
+    )
 }
 
 /// An incomplete callee can still show a possible overwrite: a normal
@@ -516,39 +597,121 @@ fn fingerprint(graph: &crate::analysis::FunctionGraph, keep: bool) -> Option<Fin
     Some(runs)
 }
 
-/// [`summarize`] over a lifted callee.
+/// [`summarize`] over a lifted callee under historical rules.
+#[cfg(test)]
 pub(crate) fn summarize_ir(
     ir: &FunctionIr,
     candidates: &[&'static str],
     check_preserved: bool,
 ) -> Summary {
-    let mut conventions: Vec<CallConvention> = Vec::new();
-    for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
-        for effect in &instruction.effects {
-            match effect {
-                Effect::AbiCall { convention, .. } => conventions.push(*convention),
-                Effect::Opaque { .. } | Effect::Call { .. } | Effect::BoundedOpaque { .. } => {
-                    return Summary::default();
-                }
-                _ => {}
-            }
-        }
-        let call = instruction
-            .effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::AbiCall { .. }));
-        if instruction.status != LiftStatus::Exact && !call {
-            return Summary::default();
-        }
-    }
+    summarize_ir_with_mode(ir, candidates, check_preserved, SummaryMode::Legacy)
+}
+
+/// [`summarize_with_mode`] over a lifted callee.
+pub(crate) fn summarize_ir_with_mode(
+    ir: &FunctionIr,
+    candidates: &[&'static str],
+    check_preserved: bool,
+    mode: SummaryMode,
+) -> Summary {
     let options = BuildOptions {
         observe_all_exits: true,
         ..BuildOptions::default()
     };
-    let Ok(build) = ssa_build::build(ir, &options) else {
-        return Summary::default();
+    let (function, conventions) = if mode == SummaryMode::Current {
+        let Ok(build) = ssa_build::build(ir, &options) else {
+            return Summary::default();
+        };
+        let function = build.function;
+        let block_count = function.blocks.len();
+        let mut reaches_return = vec![false; block_count];
+        let mut worklist = Vec::new();
+        for (index, block) in function.blocks.iter().enumerate() {
+            match &block.term {
+                Terminator::Return { .. } => {
+                    reaches_return[index] = true;
+                    worklist.push(index);
+                }
+                Terminator::Jump(_)
+                | Terminator::Branch { .. }
+                | Terminator::Switch { .. }
+                | Terminator::NoReturn => {}
+                Terminator::TailCall { .. }
+                | Terminator::IndirectJump { .. }
+                | Terminator::Unrecovered { .. } => return Summary::default(),
+            }
+        }
+        if worklist.is_empty() {
+            return Summary::default();
+        }
+        while let Some(block_idx) = worklist.pop() {
+            for &pred in &function.blocks[block_idx].preds {
+                let p = pred as usize;
+                if !reaches_return[p] {
+                    reaches_return[p] = true;
+                    worklist.push(p);
+                }
+            }
+        }
+        let mut return_insns = crate::fast_hash::FastHashSet::default();
+        for (index, block) in function.blocks.iter().enumerate() {
+            if !reaches_return[index] {
+                continue;
+            }
+            let first = block.first_insn as usize;
+            let end = first.saturating_add(block.insn_count as usize);
+            for insn in &function.insns[first..end.min(function.insns.len())] {
+                return_insns.insert(insn.address);
+            }
+        }
+        let mut conventions: Vec<CallConvention> = Vec::new();
+        for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+            if !return_insns.contains(&instruction.address) {
+                continue;
+            }
+            for effect in &instruction.effects {
+                match effect {
+                    Effect::AbiCall { convention, .. } => conventions.push(*convention),
+                    Effect::Opaque { .. } | Effect::Call { .. } | Effect::BoundedOpaque { .. } => {
+                        return Summary::default();
+                    }
+                    _ => {}
+                }
+            }
+            let call = instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::AbiCall { .. }));
+            if instruction.status != LiftStatus::Exact && !call {
+                return Summary::default();
+            }
+        }
+        (function, conventions)
+    } else {
+        let mut conventions: Vec<CallConvention> = Vec::new();
+        for instruction in ir.blocks.iter().flat_map(|block| &block.instructions) {
+            for effect in &instruction.effects {
+                match effect {
+                    Effect::AbiCall { convention, .. } => conventions.push(*convention),
+                    Effect::Opaque { .. } | Effect::Call { .. } | Effect::BoundedOpaque { .. } => {
+                        return Summary::default();
+                    }
+                    _ => {}
+                }
+            }
+            let call = instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::AbiCall { .. }));
+            if instruction.status != LiftStatus::Exact && !call {
+                return Summary::default();
+            }
+        }
+        let Ok(build) = ssa_build::build(ir, &options) else {
+            return Summary::default();
+        };
+        (build.function, conventions)
     };
-    let function = build.function;
     let mut returns = 0usize;
     // By variable: whether every return seen so far holds its entry value,
     // and whether every one holds a value the callee defined.

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use super::*;
 use crate::decompile::emit::tests::{check_traces, run, side, text};
 use crate::decompile::ssa_build::tests::{
@@ -360,7 +361,10 @@ fn a_verified_capture_caches_summaries_without_a_copy_of_the_callee() {
     let held = || {
         CACHE.with(|cache| {
             let cache = cache.borrow();
-            let entry = cache.summaries.get(&(0x1010, NESTED_DEPTH)).cloned();
+            let entry = cache
+                .summaries
+                .get(&(0x1010, NESTED_DEPTH, SummaryMode::Legacy))
+                .cloned();
             (cache.capture, cache.bytes, entry)
         })
     };
@@ -424,7 +428,9 @@ fn a_summary_computed_while_a_read_failed_is_not_cached() {
     let cached = |target: u64| {
         CACHE.with(|cache| {
             let cache = cache.borrow();
-            cache.summaries.contains_key(&(target, NESTED_DEPTH))
+            cache
+                .summaries
+                .contains_key(&(target, NESTED_DEPTH, SummaryMode::Legacy))
         })
     };
     assert_eq!(image.capture_failure(), None);
@@ -532,7 +538,11 @@ fn the_summary_cache_stays_within_its_byte_bound() {
     // over, so at most two are held at a time.
     let big = |address: u64| Arc::new(vec![(address, vec![0x90_u8; MAX_CACHED_BYTES * 2 / 5])]);
     for target in 0..5_u64 {
-        cache.remember((target, 0), big(target), Summary::default());
+        cache.remember(
+            (target, 0, SummaryMode::Legacy),
+            big(target),
+            Summary::default(),
+        );
         assert!(cache.bytes <= MAX_CACHED_BYTES, "{}", cache.bytes);
         assert!(cache.summaries.len() <= 2);
         assert_eq!(
@@ -545,14 +555,168 @@ fn the_summary_cache_stays_within_its_byte_bound() {
         );
     }
     // Remembering a callee again replaces its entry.
-    cache.remember((4, 0), big(4), Summary::default());
-    assert!(cache.summaries.contains_key(&(4, 0)));
+    cache.remember((4, 0, SummaryMode::Legacy), big(4), Summary::default());
+    assert!(cache.summaries.contains_key(&(4, 0, SummaryMode::Legacy)));
     // One larger than the bound is not kept.
     cache.remember(
-        (9, 0),
+        (9, 0, SummaryMode::Legacy),
         Arc::new(vec![(9, vec![0; MAX_CACHED_BYTES + 1])]),
         Summary::default(),
     );
-    assert!(!cache.summaries.contains_key(&(9, 0)));
+    assert!(!cache.summaries.contains_key(&(9, 0, SummaryMode::Legacy)));
     assert!(cache.bytes <= MAX_CACHED_BYTES);
+}
+
+fn aarch64_elf_image(words: &[u32]) -> (std::path::PathBuf, crate::image::Image) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ARM64: AtomicU64 = AtomicU64::new(0);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut bytes = vec![0_u8; 0x100 + code.len()];
+    bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    bytes[16..18].copy_from_slice(&2_u16.to_le_bytes());
+    bytes[18..20].copy_from_slice(&183_u16.to_le_bytes()); // EM_AARCH64
+    bytes[24..32].copy_from_slice(&0x1000_u64.to_le_bytes());
+    bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+    bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+    bytes[56..58].copy_from_slice(&1_u16.to_le_bytes());
+    bytes[64..68].copy_from_slice(&1_u32.to_le_bytes());
+    bytes[68..72].copy_from_slice(&5_u32.to_le_bytes());
+    bytes[72..80].copy_from_slice(&0x100_u64.to_le_bytes());
+    bytes[80..88].copy_from_slice(&0x1000_u64.to_le_bytes());
+    bytes[96..104].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    bytes[104..112].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    bytes[0x100..].copy_from_slice(&code);
+    let path = std::env::temp_dir().join(format!(
+        "zword-callee-effects-arm64-{}-{}.elf",
+        std::process::id(),
+        NEXT_ARM64.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, bytes).unwrap();
+    let image = crate::image::Image::open(&path).unwrap();
+    (path, image)
+}
+
+#[test]
+fn aarch64_current_preserves_x18_and_filters_noreturn_stack_canary_paths() {
+    // Layout (base 0x1000, 4 bytes per word):
+    // 0x1000 (0): caller: mov x9, #1; mov x18, #2; bl callee (0x1020); add x0, x9, x18; ret
+    // 0x1020 (8): callee with stack canary + dmb + crc32x + noreturn trap path:
+    //   0x1020: mrs x8, tpidr_el0   (0xd53b_d048)
+    //   0x1024: dmb ish             (0xd503_3bbf)
+    //   0x1028: crc32x w0, w0, x8   (0x9ac8_4c00)
+    //   0x102c: cbz x0, +8 (0x1034) (0xb400_0040)
+    //   0x1030: ret                 (0xd65f_03c0)
+    //   0x1034: bl abort_stub (0x1040) (0x9400_0003)
+    //   0x1038: brk #1              (0xd420_0020)
+    // 0x1040 (16): abort_stub: brk #1 (0xd420_0020) -> proved noreturn!
+    // 0x1050 (20): x18_clobber: mov x18, #7 (0xd280_00f2); ret (0xd65f_03c0)
+    let mut words = vec![0xd503_201f_u32; 24]; // NOP fill
+    // caller at 0x1000
+    words[0] = 0xd280_0029; // mov x9, #1
+    words[1] = 0xd280_0052; // mov x18, #2
+    words[2] = 0x9400_0006; // bl 0x1020 (offset +0x18 = 6 words)
+    words[3] = 0x8b12_0120; // add x0, x9, x18
+    words[4] = 0xd65f_03c0; // ret
+    // callee at 0x1020
+    words[8] = 0xd53b_d048; // mrs x8, tpidr_el0
+    words[9] = 0xd503_3bbf; // dmb ish
+    words[10] = 0x9ac8_4c00; // crc32x w0, w0, x8
+    words[11] = 0xb400_0040; // cbz x0, +8 -> 0x1034
+    words[12] = 0xd65f_03c0; // ret
+    words[13] = 0x9400_0003; // bl 0x1040 (+0xc = 3 words)
+    words[14] = 0xd420_0020; // brk #1
+    // noreturn abort_stub at 0x1040
+    words[16] = 0xd420_0020; // brk #1
+    // x18_clobber at 0x1050
+    words[20] = 0xd280_00f2; // mov x18, #7
+    words[21] = 0xd65f_03c0; // ret
+
+    let (path, image) = aarch64_elf_image(&words);
+    let key = image_key(&image);
+
+    // Under Legacy mode, schema 36 leaves mrs/dmb/crc32x opaque and PreFunctionBounds
+    // fails to prune the noreturn trap path -> empty summary (bit-identical legacy).
+    let legacy = summarize_with_mode(&image, key, 0x1020, SummaryMode::Legacy);
+    assert_eq!(legacy, Summary::default());
+
+    // Under Current mode, schema 61 lifts mrs/dmb/crc32x, noreturn cuts bl abort_stub,
+    // backward reachability excludes the NoReturn block, and x9..x15 + x18 are preserved!
+    let current = summarize_with_mode(&image, key, 0x1020, SummaryMode::Current);
+    assert!(current.kept.contains(&"x9"), "{current:?}");
+    assert!(current.kept.contains(&"x15"), "{current:?}");
+    assert!(current.kept.contains(&"x18"), "{current:?}");
+    assert!(!current.kept.contains(&"x8"), "x8 was written by mrs: {current:?}");
+
+    // Pure noreturn function (no Return block) returns empty Summary.
+    let noreturn_only = summarize_with_mode(&image, key, 0x1040, SummaryMode::Current);
+    assert_eq!(noreturn_only, Summary::default());
+
+    // Callee that writes x18 must NOT report x18 as preserved.
+    let clobber = summarize_with_mode(&image, key, 0x1050, SummaryMode::Current);
+    assert!(!clobber.kept.contains(&"x18"), "{clobber:?}");
+    assert!(clobber.kept.contains(&"x9"), "{clobber:?}");
+
+    // End-to-end caller analysis + decompilation under AnalysisProfile::Current
+    // keeps x9 and x18 across the call (zero unknown_x9 / unknown_x18).
+    let graph = crate::analysis::analyze_function_with_profile(
+        &image,
+        0x1000,
+        SUMMARY_LIMITS,
+        crate::analysis::AnalysisProfile::Current,
+        None,
+    )
+    .unwrap();
+    let out = crate::decompile::pipeline::run(&graph, &crate::decompile::pipeline::Context::current());
+    let rendered = out.decompilation.text();
+    assert!(!rendered.contains("unknown_x9"), "{rendered}");
+    assert!(!rendered.contains("unknown_x18"), "{rendered}");
+
+    // Archived PreAarch64CalleeEffects keeps Legacy behavior (no x18 summary).
+    let archived = crate::analysis::analyze_function_with_profile(
+        &image,
+        0x1000,
+        SUMMARY_LIMITS,
+        crate::analysis::AnalysisProfile::PreAarch64CalleeEffects,
+        None,
+    )
+    .unwrap();
+    assert!(
+        !archived
+            .warnings
+            .iter()
+            .any(|w| w.starts_with(CALLEE_PRESERVES_WARNING_PREFIX) && w.contains("x18")),
+        "archived profile must not emit x18 summary: {:?}",
+        archived.warnings
+    );
+
+    drop(image);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn aarch64_current_summarizes_nested_callees_above_32_instructions() {
+    // 0x1000: wrapper with 40 NOPs + bl leaf (0x10c0) + ret (42 insns > 32, <= 128).
+    // 0x10c0 (48): leaf: mov x1, #3; ret.
+    let mut words = vec![0xd503_201f_u32; 56]; // NOP
+    // Wrapper saves/restores nothing (not needed for pure register test), calls leaf at index 40:
+    // Address of words[40] is 0x10a0; leaf is at 0x10c0 -> +0x20 = +8 words.
+    words[40] = 0x9400_0008; // bl 0x10c0
+    words[41] = 0xd65f_03c0; // ret
+    words[48] = 0xd280_0061; // mov x1, #3
+    words[49] = 0xd65f_03c0; // ret
+
+    let (path, image) = aarch64_elf_image(&words);
+    let key = image_key(&image);
+    let legacy = summarize_with_mode(&image, key, 0x1000, SummaryMode::Legacy);
+    assert!(
+        legacy.kept.is_empty(),
+        "Legacy stops nesting above 32 insns: {legacy:?}"
+    );
+    let current = summarize_with_mode(&image, key, 0x1000, SummaryMode::Current);
+    assert!(current.kept.contains(&"x9"), "{current:?}");
+    assert!(current.kept.contains(&"x18"), "{current:?}");
+    assert!(!current.kept.contains(&"x1"), "leaf writes x1: {current:?}");
+
+    drop(image);
+    let _ = std::fs::remove_file(&path);
 }

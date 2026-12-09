@@ -158,6 +158,15 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+reachable-disassembly-pe-unwind-in-code-v1"
 );
+/// ELF AArch64 under `AnalysisProfile::Current` (sweep profile v130 and
+/// one-function commands): extended AArch64 callee summaries (`x18`, schema 61
+/// callee lifting, non-recursive `noreturn`/jump-table analysis, and `NoReturn`
+/// path filtering). Sweeps up to v128 arrive as `PreAarch64CalleeEffects` and
+/// keep `GO_PANIC_ANALYZER`.
+const ELF_AARCH64_CALLEE_EFFECTS_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-elf-aarch64-callee-effects-v1"
+);
 
 fn analyzer_version(
     profile: AnalysisProfile,
@@ -169,9 +178,15 @@ fn analyzer_version(
         return PE_I386_ABI_ANALYZER;
     }
     let pe_x64 = format == "pe" && architecture == "x86_64";
+    let elf_aarch64 = format == "elf" && crate::aarch64::is_aarch64(architecture);
+    if matches!(profile, AnalysisProfile::Current) && elf_aarch64 {
+        return ELF_AARCH64_CALLEE_EFFECTS_ANALYZER;
+    }
     let profile = match profile {
         AnalysisProfile::PrePeUnwindInCode if pe_x64 => return PE_FH4_RETHROW_ANALYZER,
-        AnalysisProfile::PrePeUnwindInCode => AnalysisProfile::Current,
+        AnalysisProfile::PrePeUnwindInCode | AnalysisProfile::PreAarch64CalleeEffects => {
+            AnalysisProfile::Current
+        }
         profile => profile,
     };
     if matches!(profile, AnalysisProfile::MachoEarlyStackFailure)
@@ -3263,6 +3278,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreMachoTypedLsda
             | AnalysisProfile::PreXbeKernelImports
             | AnalysisProfile::PrePeUnwindInCode
+            | AnalysisProfile::PreAarch64CalleeEffects
             | AnalysisProfile::Current,
         ) => MACHO_CLEANUP_ANALYZER,
         None => concat!(
@@ -5055,9 +5071,11 @@ mod derived {
                 | PE_HANDLER_KIND_ANALYZER
                 | PE_FH4_RETHROW_ANALYZER
                 | PE_UNWIND_IN_CODE_ANALYZER
+                | ELF_AARCH64_CALLEE_EFFECTS_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
                 | PE_DISPATCH_REENTRY_ANALYZER => &[
+                    AnalysisProfile::PreAarch64CalleeEffects,
                     AnalysisProfile::PrePeUnwindInCode,
                     AnalysisProfile::I386Abi,
                     AnalysisProfile::PreAarch64CalleeWrites,

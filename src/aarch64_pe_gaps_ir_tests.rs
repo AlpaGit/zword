@@ -278,3 +278,161 @@ fn lifts_pairwise_extrema_advsimd_fp_converts_and_extra_fmov() {
         );
     }
 }
+
+#[test]
+fn schema_61_bounds_pure_compute_and_models_fp_status_without_clobbering_sp() {
+    use crate::analysis::{AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, InstructionRecord, Limits};
+    use crate::decompile::{pipeline, profile};
+    use crate::ir::{
+        AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION, AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
+        lift_aarch64_record, lift_function_for_schema,
+    };
+
+    let mk_graph = |words: &[(u32, &str)]| {
+        let mut insns = Vec::with_capacity(words.len());
+        let mut addr = 0x4000_u64;
+        for (i, &(word, flow)) in words.iter().enumerate() {
+            let successors = if flow == "return" || i + 1 == words.len() {
+                Vec::new()
+            } else {
+                vec![addr + 4]
+            };
+            insns.push(InstructionRecord {
+                address: addr,
+                size: 4,
+                bytes: crate::analysis::hex(&word.to_le_bytes()),
+                text: String::new(),
+                flow: flow.to_owned(),
+                successors,
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            });
+            addr += 4;
+        }
+        FunctionGraph {
+            schema_version: crate::analysis::AARCH64_LITERAL_LOAD_SCHEMA,
+            stage: "reachable_disassembly".to_owned(),
+            format: "elf".to_owned(),
+            architecture: "aarch64".to_owned(),
+            arm_mode: None,
+            entry: 0x4000,
+            limits: Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Verified,
+            instruction_count: insns.len(),
+            blocks: vec![Block {
+                start: 0x4000,
+                instructions: insns,
+                successors: Vec::new(),
+            }],
+            exception_cleanup: None,
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+        }
+    };
+
+    // Pure unmodeled compute: frecpe v0.4s, v1.4s (0x4ea1_d820) and fjcvtzs w0, d1 (0x1e7e_0020).
+    let g_frecpe = mk_graph(&[(0x4ea1_d820, "next")]);
+    let rec = &g_frecpe.blocks[0].instructions[0];
+    assert_eq!(
+        lift_aarch64_record(&g_frecpe, rec, AARCH64_PE_GAPS_IR_SCHEMA_VERSION).status,
+        LiftStatus::Opaque,
+        "schema 60 must stay bit-identical (Opaque)"
+    );
+    let lifted_frecpe = lift_aarch64_record(&g_frecpe, rec, AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION);
+    assert_eq!(lifted_frecpe.status, LiftStatus::Partial);
+    assert!(matches!(
+        lifted_frecpe.effects.as_slice(),
+        [Effect::BoundedOpaque {
+            registers,
+            flags: false,
+            memory: false,
+            ..
+        }] if registers == &["v0".to_owned(), "fpsr".to_owned()]
+    ));
+
+    let g_fjcvtzs = mk_graph(&[(0x1e7e_0020, "next")]);
+    let lifted_fjcvtzs = lift_aarch64_record(
+        &g_fjcvtzs,
+        &g_fjcvtzs.blocks[0].instructions[0],
+        AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(lifted_fjcvtzs.status, LiftStatus::Partial);
+    assert!(matches!(
+        lifted_fjcvtzs.effects.as_slice(),
+        [Effect::BoundedOpaque {
+            registers,
+            flags: true,
+            memory: false,
+            ..
+        }] if registers == &["x0".to_owned(), "fpsr".to_owned()]
+    ));
+
+    // Memory / system / SP-writing instructions MUST stay Effect::Opaque even at schema 61.
+    for (label, word) in [
+        ("ld3 memory", 0x0c40_4000_u32),
+        ("st3 memory", 0x4c00_4000),
+        ("mrs svcr", 0xd53b_4240),
+        ("msr spsel", 0xd518_4200),
+        ("addg sp", 0x9180_03ff),
+    ] {
+        let g = mk_graph(&[(word, "next")]);
+        let lifted = lift_aarch64_record(
+            &g,
+            &g.blocks[0].instructions[0],
+            AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION,
+        );
+        assert_eq!(lifted.status, LiftStatus::Opaque, "{label} must stay Opaque");
+        assert!(
+            matches!(lifted.effects.as_slice(), [Effect::Opaque { .. }]),
+            "{label}: {:?}",
+            lifted.effects
+        );
+    }
+
+    // End-to-end: frecpe v0.4s, v1.4s + mrs x2, fpcr + msr fpcr, x2 preserve sp and x10.
+    let g_live = mk_graph(&[
+        (0xd100_43ff, "next"),   // sub sp, sp, #0x10
+        (0xd280_00ea, "next"),   // mov x10, #7
+        (0xf900_03ea, "next"),   // str x10, [sp]
+        (0x4ea1_d820, "next"),   // frecpe v0.4s, v1.4s (BoundedOpaque -> v0, fpsr only)
+        (0xd53b_4402, "next"),   // mrs x2, fpcr
+        (0xd51b_4402, "next"),   // msr fpcr, x2
+        (0xf940_03eb, "next"),   // ldr x11, [sp]
+        (0x8b0b_0140, "next"),   // add x0, x10, x11
+        (0x8b02_0000, "next"),   // add x0, x0, x2
+        (0x9100_43ff, "next"),   // add sp, sp, #0x10
+        (0xd65f_03c0, "return"), // ret
+    ]);
+    assert_eq!(
+        profile::base_profile_id(profile::for_graph(profile::current(), &g_live).id),
+        profile::AARCH64_BOUNDED_OPAQUE_PROFILE
+    );
+    let out_live = pipeline::run(&g_live, &pipeline::Context::current());
+    let text_live = out_live.decompilation.text();
+    assert!(!text_live.contains("unknown_sp"), "sp must stay live:\n{text_live}");
+    assert!(!text_live.contains("unknown_x10"), "x10 must stay live:\n{text_live}");
+    assert!(text_live.contains("__mrs_fpcr"), "mrs fpcr must render:\n{text_live}");
+    assert!(text_live.contains("__msr_fpcr"), "msr fpcr must render:\n{text_live}");
+
+    // Reading the clobbered destination (v0) after frecpe must still produce an unknown.
+    let g_clobber = mk_graph(&[
+        (0x4ea1_d820, "next"),   // frecpe v0.4s, v1.4s
+        (0x9e66_0000, "next"),   // fmov x0, d0
+        (0xd65f_03c0, "return"), // ret
+    ]);
+    let ir_clobber = lift_function_for_schema(&g_clobber, AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION);
+    assert_eq!(ir_clobber.blocks[0].instructions[0].status, LiftStatus::Partial);
+    let out_clobber = pipeline::run(&g_clobber, &pipeline::Context::current());
+    let text_clobber = out_clobber.decompilation.text();
+    assert!(
+        text_clobber.contains("unknown_v0"),
+        "clobbered destination v0 must be unknown:\n{text_clobber}"
+    );
+}

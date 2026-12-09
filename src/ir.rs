@@ -123,6 +123,10 @@ pub(crate) const X86_PACKED_CONVERT_IR_SCHEMA_VERSION: u32 = 48;
 /// (`aarch64_pe_gaps_ir`), semantic row 80 and sweep profile v121. The
 /// number leaves 49 to 59 to schemas of other landings.
 pub(crate) const AARCH64_PE_GAPS_IR_SCHEMA_VERSION: u32 = 60;
+/// A64 `MRS`/`MSR` on `FPCR`/`FPSR`/`NZCV` and conservative `yaxpeax-arm`
+/// `Effect::BoundedOpaque` for unmodeled pure register/FP/AdvSIMD compute
+/// instructions (semantic row 84 and sweep profile v130).
+pub(crate) const AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION: u32 = 61;
 /// 32-bit x86 Windows calls (PE i386 graphs): indirect calls, and calls
 /// modeled under `__cdecl`, `__stdcall`, `__fastcall` or `__thiscall` from
 /// the evidence `crate::x86_32_abi` reads (`CallConvention::I386`).
@@ -182,7 +186,30 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | I386_ABI_IR_SCHEMA_VERSION
             | X86_SIMD_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+            | AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
     )
+}
+
+/// Whether schema 61 lifts or bounds an A64 instruction of this graph that
+/// `earlier_schema` leaves opaque.
+pub(crate) fn graph_has_aarch64_bounded_opaque(
+    graph: &FunctionGraph,
+    earlier_schema: u32,
+) -> bool {
+    crate::aarch64::is_aarch64(&graph.architecture)
+        && earlier_schema < AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| {
+                aarch64_system_word(record).is_some_and(aarch64_ir::is_bounded_opaque_candidate)
+                    && lift_aarch64_record(graph, record, earlier_schema).status
+                        == LiftStatus::Opaque
+                    && lift_aarch64_record(graph, record, AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION)
+                        .status
+                        != LiftStatus::Opaque
+            })
 }
 
 /// Whether schema 60 lifts an A64 instruction of this graph that
@@ -260,6 +287,17 @@ pub(crate) fn lift_aarch64_record(
         && lifted.status == LiftStatus::Opaque
         && let Some(word) = aarch64_system_word(record)
         && let Some((status, effects)) = aarch64_ir::lift_pe_gaps(word)
+    {
+        lifted.status = status;
+        lifted.effects = effects;
+    }
+    // Schema 61: `MRS`/`MSR` on `FPCR`/`FPSR`/`NZCV` and conservative
+    // `BoundedOpaque` for pure register/FP/AdvSIMD compute words.
+    if schema_version >= AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
+        && lifted.status == LiftStatus::Opaque
+        && let Some(word) = aarch64_system_word(record)
+        && let Some((status, effects)) = aarch64_system_ir::lift_fp_status_or_nzcv(word)
+            .or_else(|| aarch64_ir::lift_bounded_opaque(word))
     {
         lifted.status = status;
         lifted.effects = effects;

@@ -1843,6 +1843,7 @@ impl Machine {
                     .extend(segment_bases.iter().cloned().map(Key::Segment));
                 if *flags {
                     staged.bounded.push(Key::Flags);
+                    staged.bounded.push(Key::Nzcv);
                 }
                 if *direction_flag {
                     staged.bounded.push(Key::Direction);
@@ -2106,6 +2107,18 @@ impl Machine {
                 }
                 if let Some(destination) = destination {
                     self.stage_register(staged, index, destination, None, false)?;
+                }
+                if *op == crate::ir::Aarch64SystemOp::WriteRegister {
+                    match name.as_str() {
+                        "fpcr" | "fpsr" => {
+                            staged.mark(Key::Register(name.clone()), index);
+                            staged.registers.push((name.clone(), None));
+                        }
+                        "nzcv" => {
+                            staged.bounded.push(Key::Nzcv);
+                        }
+                        _ => {}
+                    }
                 }
                 for root in op.call_results() {
                     staged.mark(Key::Register((*root).to_owned()), index);
