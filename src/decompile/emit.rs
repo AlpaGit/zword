@@ -553,8 +553,9 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
 ///
 /// A return observes a floating-point return register only where a value
 /// reaches it that the function computed and nothing else shows (semantic
-/// rows 74 and 83, `xmm_results`): a compiler leaves such a value there to
-/// return it. The Microsoft x64 and System V AMD64 conventions return it in
+/// row 74 on Microsoft x64, the extended-ABI-arity layer on System V AMD64,
+/// the AAPCS64 floating-point results layer on AArch64; `xmm_results`): a
+/// compiler leaves such a value there to return it. The Microsoft x64 and System V AMD64 conventions return it in
 /// XMM0, AAPCS64 in V0, so that value is what the return shows unless the
 /// function also made a value in the integer return register for this
 /// return alone. What the integer register holds is no such value when it
@@ -576,7 +577,8 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
     });
     let float = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Vector(var)
-            if function.var_is(var, "xmm0") && returned_value(function, var, value) =>
+            if (function.var_is(var, "xmm0") || function.var_is(var, "v0"))
+                && returned_value(function, var, value) =>
         {
             // The lane itself where the register holds it zero-extended;
             // nothing where it holds a vector.

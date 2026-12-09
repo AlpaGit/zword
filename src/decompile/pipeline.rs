@@ -865,6 +865,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_extended_abi_arity)
         .map(profile::with_use_types)
         .map(profile::with_mba_add)
+        .map(profile::with_aapcs64_float_results)
     })
 }
 
@@ -1172,6 +1173,12 @@ fn native_with_scratch(
         && side.as_ref().is_some_and(|side| {
             matches!(side.format.as_str(), "elf" | "macho") && side.architecture == "x86_64"
         });
+    // AArch64: the AAPCS64 floating-point results layer observes V0 at the
+    // returns it reaches with a value nothing else shows.
+    let renders_aapcs64_results = profile.has_aapcs64_float_results()
+        && side
+            .as_ref()
+            .is_some_and(|side| side.architecture == "aarch64");
     let float_sites = |ir: &FunctionIr, side: Option<&GraphSideInfo>| {
         if renders_xmm_values {
             super::xmm_results::sites(ir)
@@ -1179,6 +1186,10 @@ fn native_with_scratch(
             && calls::function_convention(ir, side) == Some(CallConvention::SysvAmd64)
         {
             super::xmm_results::sites_for(ir, CallConvention::SysvAmd64)
+        } else if renders_aapcs64_results
+            && calls::function_convention(ir, side) == Some(CallConvention::Aapcs64)
+        {
+            super::xmm_results::sites_for(ir, CallConvention::Aapcs64)
         } else {
             super::xmm_results::Sites::default()
         }

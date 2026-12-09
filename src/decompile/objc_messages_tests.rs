@@ -487,13 +487,14 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
     // types, readable text, inferred types, readable structure, readable
     // declarations, named types, exact casts, struct types, propagated
     // types, callee types, array types, cast types, names, return types,
-    // field types) apply to every
+    // field types, AAPCS64 floating-point results) apply to every
     // format.
+    let elf_below_float_results = profile::without_aapcs64_float_results(elf);
     assert_eq!(
         profile::without_extended_abi_arity(profile::without_var_storage(
             profile::without_merged_exits(profile::without_sliced_strings(
                 profile::without_callee_arity(profile::without_field_types(profile::without_use_types(
-                    profile::without_mba_add(elf),
+                    profile::without_mba_add(elf_below_float_results),
                 )))
             ))
         )),

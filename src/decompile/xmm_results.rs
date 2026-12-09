@@ -45,6 +45,14 @@
 //! (a result that is also stored to memory), and it treats a write to a
 //! general register or the flags as shown although the pipeline may drop it
 //! when nothing reads it.
+//!
+//! The same analysis runs over the V registers of an AArch64 function under
+//! AAPCS64 (the AAPCS64 floating-point results layer): V0 to V7 and V16 to
+//! V31 are volatile across a call, V8 to V15 are kept, FPSR and FPCR are
+//! control state like MXCSR. There [`sites_for`] gives only the returns V0
+//! reaches with a value nothing else shows, the value a compiler leaves
+//! there to return a `float` or a `double`; the AArch64 text names no V
+//! register at a call, so no call place is listed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,35 +64,66 @@ use crate::ssa::{Read, Variable, effect_variables, simple_effect_variables};
 /// Microsoft x64: XMM0 to XMM3 are floating-point arguments; XMM0 to XMM5 are
 /// volatile across a call.
 const MICROSOFT_ARGUMENTS: usize = 4;
-const MICROSOFT_VOLATILE: u16 = 0x3f;
+const MICROSOFT_VOLATILE: u32 = 0x3f;
 /// System V AMD64: XMM0 to XMM7 are floating-point arguments; all XMM0 to
 /// XMM15 are volatile across a call.
 const SYSV_ARGUMENTS: usize = 8;
-const SYSV_VOLATILE: u16 = 0xffff;
+const SYSV_VOLATILE: u32 = 0xffff;
+/// AAPCS64: V0 to V7 and V16 to V31 are volatile across a call; V8 to V15
+/// keep (the low 64 bits of) their values.
+const AAPCS64_VOLATILE: u32 = 0xffff_00ff;
 const MAX_ARGUMENTS: usize = 8;
 /// Passes over the blocks before a fixed point is given up.
 const MAX_PASSES: usize = 64;
 
+/// The floating-point registers a convention's values live in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bank {
+    /// XMM0 to XMM15 of x86-64.
+    Xmm,
+    /// V0 to V31 of AArch64.
+    V,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FloatAbi {
+    bank: Bank,
+    /// The registers from 0 the forward pass follows to the places that
+    /// need them.
     arguments: usize,
-    volatile: u16,
+    volatile: u32,
+    /// Whether a call or a jump out of the function is a place: false where
+    /// the text shows no register of the bank at a call (AAPCS64), so only
+    /// returns are.
+    argument_sites: bool,
 }
 
 impl FloatAbi {
     const MICROSOFT: Self = Self {
+        bank: Bank::Xmm,
         arguments: MICROSOFT_ARGUMENTS,
         volatile: MICROSOFT_VOLATILE,
+        argument_sites: true,
     };
     const SYSV: Self = Self {
+        bank: Bank::Xmm,
         arguments: SYSV_ARGUMENTS,
         volatile: SYSV_VOLATILE,
+        argument_sites: true,
+    };
+    /// V0, the return register, is the only one followed forward.
+    const AAPCS64: Self = Self {
+        bank: Bank::V,
+        arguments: 1,
+        volatile: AAPCS64_VOLATILE,
+        argument_sites: false,
     };
 
     fn for_convention(convention: CallConvention) -> Option<Self> {
         match convention {
             CallConvention::MicrosoftX64 => Some(Self::MICROSOFT),
             CallConvention::SysvAmd64 => Some(Self::SYSV),
+            CallConvention::Aapcs64 => Some(Self::AAPCS64),
             _ => None,
         }
     }
@@ -92,15 +131,15 @@ impl FloatAbi {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
-    /// XMM roots read and written, and whether the instruction also writes
-    /// state the text shows.
+    /// Floating-point roots of the bank read and written, and whether the
+    /// instruction also writes state the text shows.
     Plain {
-        reads: u16,
-        writes: u16,
+        reads: u32,
+        writes: u32,
         shown: bool,
     },
-    /// A call, with the XMM registers the text shows as its arguments.
-    Call { shown: u16 },
+    /// A call, with the registers the text shows as its arguments.
+    Call { shown: u32 },
     /// An instruction whose effect is unknown: nothing is said about it.
     Unknown,
 }
@@ -113,42 +152,52 @@ enum Exit {
     Other,
 }
 
-fn xmm_root(root: &str) -> Option<u16> {
-    let index: u16 = root.strip_prefix("xmm")?.parse().ok()?;
-    (index < 16).then_some(1 << index)
+impl Bank {
+    /// The bit of a register root of the bank.
+    fn root(self, root: &str) -> Option<u32> {
+        let (prefix, count) = match self {
+            Bank::Xmm => ("xmm", 16),
+            Bank::V => ("v", 32),
+        };
+        let index: u32 = root.strip_prefix(prefix)?.parse().ok()?;
+        (index < count).then_some(1 << index)
+    }
+
+    fn variable(self, variable: &Variable) -> Option<u32> {
+        let Variable::Register { root } = variable else {
+            return None;
+        };
+        self.root(root)
+    }
+
+    /// MXCSR (x86-64) and FPSR and FPCR (AArch64) are not shown state: an
+    /// operation that only updates their status flags shows nothing.
+    fn control_root(self, root: &str) -> bool {
+        match self {
+            Bank::Xmm => root == "mxcsr" || root == "mxcsr_status",
+            Bank::V => root == "fpsr" || root == "fpcr",
+        }
+    }
+
+    fn control_state(self, variable: &Variable) -> bool {
+        matches!(variable, Variable::Register { root } if self.control_root(root))
+    }
 }
 
-fn xmm(variable: &Variable) -> Option<u16> {
-    let Variable::Register { root } = variable else {
-        return None;
-    };
-    xmm_root(root)
-}
-
-/// MXCSR is not shown state: an operation that only updates its status
-/// flags shows nothing.
-fn control_state_root(root: &str) -> bool {
-    root == "mxcsr" || root == "mxcsr_status"
-}
-
-fn control_state(variable: &Variable) -> bool {
-    matches!(variable, Variable::Register { root } if control_state_root(root))
-}
-
-fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites) -> Step {
+fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites, bank: Bank) -> Step {
     let (mut reads, mut writes, mut shown) = (0, 0, false);
     for effect in &instruction.effects {
         match effect {
             Effect::Call { .. } | Effect::AbiCall { .. } => {
                 return Step::Call {
-                    shown: u16::from(rendered.shown(instruction.address)),
+                    shown: u32::from(rendered.shown(instruction.address)),
                 };
             }
             Effect::Opaque { .. } => return Step::Unknown,
             Effect::BoundedOpaque { registers, .. } => {
                 // The text shows `__opaque` and none of what it reads.
                 for root in registers {
-                    writes |= xmm_root(root).unwrap_or(0);
+                    writes |= bank.root(root).unwrap_or(0);
                 }
             }
             _ => {
@@ -157,24 +206,24 @@ fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites) -> S
                     schema_version,
                     &mut |var| match var {
                         Read::Root(root) => {
-                            if let Some(bit) = xmm_root(root) {
+                            if let Some(bit) = bank.root(root) {
                                 reads |= bit;
                             }
                         }
                         Read::Variable(ref variable) => {
-                            if let Some(bit) = xmm(variable) {
+                            if let Some(bit) = bank.variable(variable) {
                                 reads |= bit;
                             }
                         }
                     },
                     &mut |var| match var {
-                        Read::Root(root) => match xmm_root(root) {
+                        Read::Root(root) => match bank.root(root) {
                             Some(bit) => writes |= bit,
-                            None => shown |= !control_state_root(root),
+                            None => shown |= !bank.control_root(root),
                         },
-                        Read::Variable(ref variable) => match xmm(variable) {
+                        Read::Variable(ref variable) => match bank.variable(variable) {
                             Some(bit) => writes |= bit,
-                            None => shown |= !control_state(variable),
+                            None => shown |= !bank.control_state(variable),
                         },
                     },
                 );
@@ -185,11 +234,14 @@ fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites) -> S
                         let Some((read, written)) = effect_variables(effect, schema_version) else {
                             return Step::Unknown;
                         };
-                        reads |= read.iter().filter_map(xmm).fold(0, |all, bit| all | bit);
+                        reads |= read
+                            .iter()
+                            .filter_map(|variable| bank.variable(variable))
+                            .fold(0, |all, bit| all | bit);
                         for variable in &written {
-                            match xmm(variable) {
+                            match bank.variable(variable) {
                                 Some(bit) => writes |= bit,
-                                None => shown |= !control_state(variable),
+                                None => shown |= !bank.control_state(variable),
                             }
                         }
                     }
@@ -204,9 +256,17 @@ fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites) -> S
     }
 }
 
+/// Whether an effect returns to the caller: `ret` on x86-64 and AArch64.
+fn returns(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::Return { .. } | Effect::RegisterReturn { .. }
+    )
+}
+
 /// The registers whose current value something the text shows will read,
 /// before the instruction, given those after it.
-fn live_before(step: Step, after: u16, volatile: u16) -> u16 {
+fn live_before(step: Step, after: u32, volatile: u32) -> u32 {
     match step {
         Step::Plain {
             reads,
@@ -230,7 +290,7 @@ pub(crate) struct Hidden {
     pub definition: u64,
     /// The call, the jump out of the function or the return.
     pub site: u64,
-    /// The XMM register's number, 0 to 3.
+    /// The register's number, 0 to 7.
     pub register: u8,
     /// An instruction read the register between the one that left the
     /// value and the place: the value may be a temporary of a computation.
@@ -287,14 +347,28 @@ pub(crate) fn sites(ir: &FunctionIr) -> Sites {
     sites_for(ir, CallConvention::MicrosoftX64)
 }
 
-/// [`hidden`] by place for `convention` (Microsoft x64 or System V AMD64).
+/// [`hidden`] by place for `convention`: Microsoft x64, System V AMD64, or
+/// AAPCS64, where only returns are places.
 pub(crate) fn sites_for(ir: &FunctionIr, convention: CallConvention) -> Sites {
     let Some(abi) = FloatAbi::for_convention(convention) else {
         return Sites::default();
     };
     let mut sites = Sites::default();
+    // Without a return, a convention whose only places are returns has none.
+    if !abi.argument_sites
+        && !ir.blocks.iter().any(|block| {
+            block
+                .instructions
+                .last()
+                .is_some_and(|last| last.effects.iter().any(returns))
+        })
+    {
+        return sites;
+    }
     for entry in hidden_with_abi(ir, &Sites::NONE, abi) {
-        sites.insert(&entry);
+        if abi.argument_sites || entry.kind == IssueKind::FloatReturnNotRendered {
+            sites.insert(&entry);
+        }
     }
     for (address, read) in &sites.spare {
         if let Some(unread) = sites.arguments.get_mut(address) {
@@ -455,7 +529,7 @@ fn hidden_with_abi(ir: &FunctionIr, rendered: &Sites, abi: FloatAbi) -> Vec<Hidd
             block
                 .instructions
                 .iter()
-                .map(|instruction| step(instruction, ir.schema_version, rendered))
+                .map(|instruction| step(instruction, ir.schema_version, rendered, abi.bank))
                 .collect()
         })
         .collect();
@@ -481,11 +555,7 @@ fn hidden_with_abi(ir: &FunctionIr, rendered: &Sites, abi: FloatAbi) -> Vec<Hidd
                 ControlTarget::Direct { address } => !index.contains_key(address),
                 _ => block.successors.is_empty(),
             };
-            if last
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::Return { .. }))
-            {
+            if last.effects.iter().any(returns) {
                 Exit::Return
             } else if last.effects.iter().any(|effect| {
                 matches!(effect, Effect::Branch { target, condition: None } if leaves(target))
@@ -500,7 +570,7 @@ fn hidden_with_abi(ir: &FunctionIr, rendered: &Sites, abi: FloatAbi) -> Vec<Hidd
     // What the text shows of the registers where a block leaves the
     // function: XMM0 at a rendered return, the argument registers of a
     // rendered jump.
-    let exit_shown: Vec<u16> = ir
+    let exit_shown: Vec<u32> = ir
         .blocks
         .iter()
         .zip(&exits)
@@ -509,15 +579,15 @@ fn hidden_with_abi(ir: &FunctionIr, rendered: &Sites, abi: FloatAbi) -> Vec<Hidd
                 return 0;
             };
             match exit {
-                Exit::Return => u16::from(rendered.returns.contains(&last.address)),
-                Exit::Leave => u16::from(rendered.shown(last.address)),
+                Exit::Return => u32::from(rendered.returns.contains(&last.address)),
+                Exit::Leave => u32::from(rendered.shown(last.address)),
                 Exit::Other => 0,
             }
         })
         .collect();
     // Backward: the registers shown at the start of each block.
-    let mut live_in = vec![0_u16; ir.blocks.len()];
-    let live_out = |live_in: &[u16], block: usize| {
+    let mut live_in = vec![0_u32; ir.blocks.len()];
+    let live_out = |live_in: &[u32], block: usize| {
         successors[block]
             .iter()
             .fold(exit_shown[block], |all, &next| all | live_in[next])
@@ -578,7 +648,7 @@ fn hidden_with_abi(ir: &FunctionIr, rendered: &Sites, abi: FloatAbi) -> Vec<Hidd
         let mut changed = false;
         for block in 0..ir.blocks.len() {
             // What the text shows after each instruction of the block.
-            let mut after = vec![0_u16; steps[block].len()];
+            let mut after = vec![0_u32; steps[block].len()];
             let mut live = live_out(&live_in, block);
             for (position, &step) in steps[block].iter().enumerate().rev() {
                 after[position] = live;
@@ -864,6 +934,88 @@ mod tests {
 
         // mov eax, ecx; ret: no place.
         assert!(sites(&lifted(&[&[0x8b, 0xc1], RET])).is_empty());
+    }
+
+    /// One block of a little-endian AArch64 ELF graph at 0x1000 with these
+    /// instruction words.
+    fn lifted_aarch64(words: &[u32]) -> FunctionIr {
+        let mut graph = super::super::macho_cleanup::tests::fixture();
+        graph.format = "elf".to_owned();
+        graph.exception_cleanup = None;
+        graph.call_targets.clear();
+        graph.entry = 0x1000;
+        let template = graph.blocks[0].instructions[0].clone();
+        graph.blocks[0].start = 0x1000;
+        graph.blocks[0].instructions = words
+            .iter()
+            .enumerate()
+            .map(|(index, word)| {
+                let mut record = template.clone();
+                record.address = 0x1000 + 4 * index as u64;
+                record.bytes = word
+                    .to_le_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                record.flow = if index + 1 == words.len() {
+                    "return"
+                } else if word >> 26 == 0x25 {
+                    "call"
+                } else {
+                    "next"
+                }
+                .to_owned();
+                record
+            })
+            .collect();
+        let schema =
+            super::super::profile::for_graph(super::super::profile::current(), &graph).ir_schema;
+        lift_function_for_schema(&graph, schema)
+    }
+
+    const RET64: u32 = 0xd65f_03c0;
+    const BL: u32 = 0x9400_0040;
+
+    #[test]
+    fn aapcs64_sites_are_the_returns_v0_reaches_with_a_value_nothing_shows() {
+        let returns = |words: &[u32]| {
+            let found = sites_for(&lifted_aarch64(words), CallConvention::Aapcs64);
+            // AArch64 call places are not listed: the text names no V
+            // register at a call.
+            assert!(found.arguments.is_empty() && found.spare.is_empty());
+            found.returns.into_iter().collect::<Vec<u64>>()
+        };
+        // scvtf d0, w0; ret: the double exists only in D0.
+        assert_eq!(returns(&[0x1e62_0000, RET64]), [0x1004]);
+        // scvtf d16, w0; fmov d0, d16; ret: the copy reaches the return.
+        assert_eq!(returns(&[0x1e62_0010, 0x1e60_4200, RET64]), [0x1008]);
+        // scvtf d8, w0; bl; fmov d0, d8; ret: V8 is kept across the call.
+        assert_eq!(returns(&[0x1e62_0008, BL, 0x1e60_4100, RET64]), [0x100c]);
+        // scvtf d0, w0; fcvtzs w0, d0; ret: a general register shows it.
+        assert_eq!(returns(&[0x1e62_0000, 0x1e78_0000, RET64]), [0_u64; 0]);
+        // scvtf d0, w0; str d0, [x1]; ret: the store shows it.
+        assert_eq!(returns(&[0x1e62_0000, 0xfd00_0020, RET64]), [0_u64; 0]);
+        // scvtf d0, w0; fcmp d0, #0.0; ret: the flags show it.
+        assert_eq!(returns(&[0x1e62_0000, 0x1e60_2008, RET64]), [0_u64; 0]);
+        // scvtf d0, w0; bl; ret: V0 is the callee's after the call.
+        assert_eq!(returns(&[0x1e62_0000, BL, RET64]), [0_u64; 0]);
+        // scvtf d1, w0; ret: V1 returns nothing.
+        assert_eq!(returns(&[0x1e62_0001, RET64]), [0_u64; 0]);
+        // The x86-64 conventions read no V register, nor AAPCS64 an XMM one.
+        assert!(
+            sites_for(
+                &lifted_aarch64(&[0x1e62_0000, RET64]),
+                CallConvention::SysvAmd64
+            )
+            .is_empty()
+        );
+        assert!(
+            sites_for(
+                &lifted(&[&[0xf2, 0x0f, 0x2a, 0xc1], RET]),
+                CallConvention::Aapcs64
+            )
+            .is_empty()
+        );
     }
 
     #[test]

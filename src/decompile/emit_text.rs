@@ -6209,10 +6209,19 @@ impl Printer<'_> {
         // nothing against it.
         let mut float_lanes: Vec<FloatLane> = Vec::new();
         let mut integer_returns = false;
+        // XMM0 on x86-64, V0 on AArch64.
+        let mut float_register = "xmm0";
         for block in &function.blocks {
             if let Terminator::Return { values, .. } = &block.term {
                 match emit::float_returned_lane(function, values) {
-                    Some(lane) => float_lanes.push(lane),
+                    Some(lane) => {
+                        float_lanes.push(lane);
+                        if let Some((RetLoc::Vector(var), _)) = emit::returned_at(function, values)
+                            && function.var_is(var, "v0")
+                        {
+                            float_register = "v0";
+                        }
+                    }
                     None => integer_returns |= emit::returned(function, values).is_some(),
                 }
             }
@@ -6232,7 +6241,7 @@ impl Printer<'_> {
                 } else {
                     FloatLane::Register
                 };
-                self.float_label(&mut line, lane, "xmm0", EMPTY_ORIGIN, None);
+                self.float_label(&mut line, lane, float_register, EMPTY_ORIGIN, None);
                 match lane {
                     FloatLane::Float => "uint32_t",
                     FloatLane::Double => "uint64_t",

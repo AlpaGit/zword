@@ -60,6 +60,8 @@ pub mod eval;
 #[cfg(test)]
 mod field_types_tests;
 #[cfg(test)]
+mod float_results_tests;
+#[cfg(test)]
 mod frame_stack_tests;
 #[cfg(test)]
 mod globals_protos_tests;

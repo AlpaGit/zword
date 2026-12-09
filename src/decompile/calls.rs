@@ -1352,13 +1352,43 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
             else {
                 return None;
             };
-            let Effect::X86Float {
-                op, bits, register, ..
-            } = effect.as_ref()
-            else {
-                return None;
-            };
             let written = writes.get(usize::from(*index))?;
+            let (op, bits, register) = match effect.as_ref() {
+                Effect::X86Float {
+                    op, bits, register, ..
+                } => (op, bits, register),
+                // A scalar AArch64 operation writes an S- or D-sized lane
+                // into its V register (the AAPCS64 floating-point results
+                // layer, the only one that asks about a V register); a
+                // comparison writes the flags and no register.
+                Effect::Aarch64Float {
+                    op,
+                    bits,
+                    destination,
+                    ..
+                } => {
+                    let destination = destination.as_ref()?;
+                    return (!op.is_comparison() && function.var_is(*written, &destination.root))
+                        .then(|| FloatLane::of_bits(*bits))
+                        .flatten();
+                }
+                // SCVTF and UCVTF write a floating-point lane; FCVTZS and
+                // the like write a general register.
+                Effect::Aarch64FloatFixed {
+                    op:
+                        crate::ir::Aarch64FloatFixedOp::FromSigned
+                        | crate::ir::Aarch64FloatFixedOp::FromUnsigned,
+                    destination: Some(destination),
+                    floating_bits,
+                    ..
+                } => {
+                    return function
+                        .var_is(*written, &destination.root)
+                        .then(|| FloatLane::of_bits(*floating_bits))
+                        .flatten();
+                }
+                _ => return None,
+            };
             if !function.var_is(*written, &register.root) || op.to_integer() || op.is_comparison() {
                 return None;
             }
