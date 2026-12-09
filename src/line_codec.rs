@@ -38,15 +38,25 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::decompile::{CallSiteEvidence, SourceLine, SourceSpan, StackAccess, Token};
+use crate::decompile::{
+    CallSiteEvidence, SourceLine, SourceSpan, StackAccess, StackAccessKind, StackRegister, Token,
+};
 
 pub(crate) const LINE_ENCODING: u32 = 1;
 /// Layout 1 kept the byte count in the bytes stream. Layout 2 keeps it
-/// in the source stream and remains the encoding of chunks without calls.
-/// Layout 3 adds call spans to the extra stream.
+/// in the source stream and remains the encoding of chunks without stack
+/// accesses or call sites. Layout 3 added JSON call sites to the extra stream.
+/// Layout 4 encodes stack accesses and call sites in compact binary (sharing
+/// raw call-site instruction bytes in the bytes stream).
 const VERSION: u8 = 2;
 const CALL_SITE_VERSION: u8 = 3;
+const BINARY_EXTRA_VERSION: u8 = 4;
 const FIRST_VERSION: u8 = 1;
+const CALL_INDIRECT: u8 = 1 << 0;
+const CALL_TAIL: u8 = 1 << 1;
+const CALL_TEXT_BYTES: u8 = 1 << 2;
+const CALL_SAME_AS_SOURCE: u8 = 1 << 3;
+const CALL_ALLOWED_HEAD: u8 = CALL_INDIRECT | CALL_TAIL | CALL_TEXT_BYTES | CALL_SAME_AS_SOURCE;
 const STREAMS: usize = 7;
 const STRUCTURE: usize = 0;
 const TEXT: usize = 1;
@@ -196,10 +206,227 @@ fn spelled_value(text: &[u8], start: u64, len: u64, kind: u64) -> Option<u64> {
 }
 
 fn is_hex(text: &str) -> bool {
-    text.len() % 2 == 0
+    text.len().is_multiple_of(2)
         && text
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn push_hex_bytes(out: &mut Vec<u8>, hex: &str) {
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let nibble = |byte: u8| match byte {
+            b'0'..=b'9' => byte - b'0',
+            _ => byte - b'a' + 10,
+        };
+        out.push(nibble(pair[0]) << 4 | nibble(pair[1]));
+    }
+}
+
+fn bytes_to_hex(raw: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(raw.len() * 2);
+    for &byte in raw {
+        out.push(HEX[(byte >> 4) as usize]);
+        out.push(HEX[(byte & 0x0f) as usize]);
+    }
+    // SAFETY: `HEX` contains ASCII digits and lowercase hex letters only.
+    String::from_utf8(out).expect("hex table is ASCII")
+}
+
+fn encode_stack_accesses_v4(out: &mut Vec<u8>, accesses: &[StackAccess]) {
+    push_varint(out, accesses.len() as u64);
+    for access in accesses {
+        let kind_bit = match access.kind {
+            StackAccessKind::Read => 0_u8,
+            StackAccessKind::Write => 1_u8,
+        };
+        let reg_code = match access.entry_register {
+            StackRegister::Rsp => 0_u8,
+            StackRegister::Sp => 1_u8,
+            StackRegister::Esp => 2_u8,
+            StackRegister::ArmR13 => 3_u8,
+            StackRegister::MipsR29 => 4_u8,
+        };
+        let width_code = match access.width_bits {
+            8 => 0_u8,
+            16 => 1_u8,
+            32 => 2_u8,
+            64 => 3_u8,
+            128 => 4_u8,
+            256 => 5_u8,
+            512 => 6_u8,
+            _ => 7_u8,
+        };
+        out.push(kind_bit | (reg_code << 1) | (width_code << 4));
+        if width_code == 7 {
+            push_varint(out, u64::from(access.width_bits));
+        }
+        push_varint(out, zigzag(access.displacement as u64));
+        push_varint(out, u64::from(access.base_definition));
+    }
+}
+
+fn decode_stack_accesses_v4(extra: &mut Reader<'_>) -> Result<Vec<StackAccess>> {
+    let count = extra.varint_minimal()?;
+    // Each encoded StackAccess takes at least 3 bytes (head, displacement, def).
+    ensure!(
+        count > 0 && count <= extra.0.len() as u64 / 3,
+        "stack access count exceeds its stream"
+    );
+    let count = count as usize;
+    let mut accesses = Vec::new();
+    accesses
+        .try_reserve_exact(count)
+        .context("allocating decoded stack accesses")?;
+    for _ in 0..count {
+        let head = extra.byte()?;
+        ensure!(head & 0x80 == 0, "invalid stack access header byte");
+        let kind = if head & 1 == 0 {
+            StackAccessKind::Read
+        } else {
+            StackAccessKind::Write
+        };
+        let entry_register = match (head >> 1) & 0x07 {
+            0 => StackRegister::Rsp,
+            1 => StackRegister::Sp,
+            2 => StackRegister::Esp,
+            3 => StackRegister::ArmR13,
+            4 => StackRegister::MipsR29,
+            _ => bail!("invalid stack access register code"),
+        };
+        let width_bits = match (head >> 4) & 0x07 {
+            0 => 8,
+            1 => 16,
+            2 => 32,
+            3 => 64,
+            4 => 128,
+            5 => 256,
+            6 => 512,
+            7 => u16::try_from(extra.varint_minimal()?).context("stack access width")?,
+            _ => unreachable!(),
+        };
+        let displacement = unzigzag(extra.varint_minimal()?) as i64;
+        let base_definition =
+            u32::try_from(extra.varint_minimal()?).context("stack access base definition")?;
+        accesses.push(StackAccess {
+            kind,
+            width_bits,
+            entry_register,
+            displacement,
+            base_definition,
+        });
+    }
+    Ok(accesses)
+}
+
+fn encode_call_sites_v4(
+    extra: &mut Vec<u8>,
+    bytes_stream: &mut Vec<u8>,
+    line_source: Option<&SourceSpan>,
+    sites: &[CallSiteEvidence],
+    previous_call_end: &mut u64,
+) {
+    push_varint(extra, sites.len() as u64);
+    for site in sites {
+        let mut head = 0_u8;
+        if site.indirect {
+            head |= CALL_INDIRECT;
+        }
+        if site.tail {
+            head |= CALL_TAIL;
+        }
+        if line_source == Some(&site.source) {
+            head |= CALL_SAME_AS_SOURCE;
+            extra.push(head);
+            continue;
+        }
+        let hex = is_hex(&site.source.bytes);
+        if !hex {
+            head |= CALL_TEXT_BYTES;
+        }
+        extra.push(head);
+        push_varint(
+            extra,
+            zigzag(site.source.address.wrapping_sub(*previous_call_end)),
+        );
+        push_varint(extra, u64::from(site.source.size));
+        *previous_call_end = site.source.address.wrapping_add(u64::from(site.source.size));
+        if hex {
+            push_varint(
+                extra,
+                zigzag(
+                    ((site.source.bytes.len() / 2) as u64).wrapping_sub(u64::from(site.source.size)),
+                ),
+            );
+            push_hex_bytes(bytes_stream, &site.source.bytes);
+        } else {
+            push_varint(extra, site.source.bytes.len() as u64);
+            extra.extend_from_slice(site.source.bytes.as_bytes());
+        }
+    }
+}
+
+fn decode_call_sites_v4(
+    extra: &mut Reader<'_>,
+    bytes_stream: &mut Reader<'_>,
+    line_source: Option<&SourceSpan>,
+    previous_call_end: &mut u64,
+) -> Result<Vec<CallSiteEvidence>> {
+    let count = extra.varint_minimal()?;
+    // Each encoded CallSiteEvidence takes at least 1 byte in `extra`.
+    ensure!(
+        count > 0 && count <= extra.0.len() as u64,
+        "call site count exceeds its stream"
+    );
+    let count = count as usize;
+    let mut sites = Vec::new();
+    sites
+        .try_reserve_exact(count)
+        .context("allocating decoded call sites")?;
+    for _ in 0..count {
+        let head = extra.byte()?;
+        ensure!(head & !CALL_ALLOWED_HEAD == 0, "invalid call site flags");
+        let indirect = head & CALL_INDIRECT != 0;
+        let tail = head & CALL_TAIL != 0;
+        let source = if head & CALL_SAME_AS_SOURCE != 0 {
+            ensure!(
+                head & CALL_TEXT_BYTES == 0,
+                "invalid call site source reuse flags"
+            );
+            line_source
+                .cloned()
+                .context("call site references missing line source")?
+        } else {
+            let address = previous_call_end.wrapping_add(unzigzag(extra.varint_minimal()?));
+            let size = u32::try_from(extra.varint_minimal()?).context("call site size")?;
+            *previous_call_end = address.wrapping_add(u64::from(size));
+            let bytes = if head & CALL_TEXT_BYTES == 0 {
+                let raw_count =
+                    u64::from(size).wrapping_add(unzigzag(extra.varint_minimal()?));
+                ensure!(
+                    raw_count <= bytes_stream.0.len() as u64,
+                    "call site bytes exceed their stream"
+                );
+                bytes_to_hex(bytes_stream.take(raw_count as usize)?)
+            } else {
+                let len = extra.length_minimal()?;
+                std::str::from_utf8(extra.take(len)?)
+                    .context("call site bytes are not UTF-8")?
+                    .to_owned()
+            };
+            SourceSpan {
+                address,
+                size,
+                bytes,
+            }
+        };
+        sites.push(CallSiteEvidence {
+            source,
+            indirect,
+            tail,
+        });
+    }
+    Ok(sites)
 }
 
 /// The origin a token is expected to have: the last origin of a token
@@ -236,7 +463,6 @@ impl Origins {
 #[derive(Default)]
 struct EncodeScratch {
     origins: Origins,
-    json: Vec<u8>,
 }
 
 thread_local! {
@@ -248,10 +474,14 @@ thread_local! {
 pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
     let mut streams: [Vec<u8>; STREAMS] = Default::default();
     let (mut text_bytes, mut token_count, mut span_count) = (0usize, 0usize, 0usize);
+    let mut binary_extra = false;
     for line in lines {
         text_bytes += line.text.len();
         token_count += line.tokens.len();
         span_count += usize::from(line.source.is_some());
+        if !line.stack_accesses.is_empty() || !line.call_sites.is_empty() {
+            binary_extra = true;
+        }
     }
     streams[TEXT].reserve(text_bytes);
     streams[STRUCTURE].reserve(lines.len() * 2 + token_count * 4);
@@ -261,8 +491,12 @@ pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
     let mut scratch = LINE_ENCODE_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
     scratch.origins.clear();
     let result = (|| -> Result<u8> {
-        let (mut previous_entity, mut previous_end) = (0_u64, 0_u64);
-        let mut version = VERSION;
+        let (mut previous_entity, mut previous_end, mut previous_call_end) = (0_u64, 0_u64, 0_u64);
+        let version = if binary_extra {
+            BINARY_EXTRA_VERSION
+        } else {
+            VERSION
+        };
         for line in lines {
             streams[TEXT].extend_from_slice(line.text.as_bytes());
             push_varint(&mut streams[STRUCTURE], line.text.len() as u64);
@@ -285,7 +519,6 @@ pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
             }
             if !line.call_sites.is_empty() {
                 flags |= HAS_CALL_SITES;
-                version = CALL_SITE_VERSION;
             }
             streams[STRUCTURE].push(flags);
             if let Some(source) = &line.source {
@@ -304,29 +537,24 @@ pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
                         &mut streams[SOURCE],
                         zigzag(((hex.len() / 2) as u64).wrapping_sub(u64::from(source.size))),
                     );
-                    for pair in hex.chunks_exact(2) {
-                        let nibble = |byte: u8| match byte {
-                            b'0'..=b'9' => byte - b'0',
-                            _ => byte - b'a' + 10,
-                        };
-                        streams[BYTES].push(nibble(pair[0]) << 4 | nibble(pair[1]));
-                    }
+                    push_hex_bytes(&mut streams[BYTES], &source.bytes);
                 } else {
                     push_varint(&mut streams[EXTRA], source.bytes.len() as u64);
                     streams[EXTRA].extend_from_slice(source.bytes.as_bytes());
                 }
             }
             if flags & HAS_STACK != 0 {
-                scratch.json.clear();
-                serde_json::to_writer(&mut scratch.json, &line.stack_accesses)?;
-                push_varint(&mut streams[EXTRA], scratch.json.len() as u64);
-                streams[EXTRA].extend_from_slice(&scratch.json);
+                encode_stack_accesses_v4(&mut streams[EXTRA], &line.stack_accesses);
             }
             if flags & HAS_CALL_SITES != 0 {
-                scratch.json.clear();
-                serde_json::to_writer(&mut scratch.json, &line.call_sites)?;
-                push_varint(&mut streams[EXTRA], scratch.json.len() as u64);
-                streams[EXTRA].extend_from_slice(&scratch.json);
+                let (head, tail) = streams.split_at_mut(EXTRA);
+                encode_call_sites_v4(
+                    &mut tail[0],
+                    &mut head[BYTES],
+                    line.source.as_ref(),
+                    &line.call_sites,
+                    &mut previous_call_end,
+                );
             }
             if flags & HAS_TOKENS != 0 {
                 push_varint(&mut streams[STRUCTURE], line.tokens.len() as u64);
@@ -395,9 +623,6 @@ pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
     if scratch.origins.by_variable.capacity() > 4096 {
         scratch.origins.by_variable = crate::fast_hash::FastHashMap::default();
     }
-    if scratch.json.capacity() > 64 * 1024 {
-        scratch.json = Vec::new();
-    }
     LINE_ENCODE_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
     let version = result?;
     let mut header = Vec::with_capacity(24);
@@ -447,6 +672,32 @@ impl<'a> Reader<'a> {
         );
         Ok(value as usize)
     }
+
+    fn varint_minimal(&mut self) -> Result<u64> {
+        let mut value = 0_u64;
+        for shift in (0..64).step_by(7) {
+            let byte = self.byte()?;
+            ensure!(shift < 63 || byte <= 1, "line chunk varint overflows");
+            ensure!(
+                byte != 0 || shift == 0,
+                "line chunk varint is not minimally encoded"
+            );
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        bail!("line chunk varint is too long")
+    }
+
+    fn length_minimal(&mut self) -> Result<usize> {
+        let value = self.varint_minimal()?;
+        ensure!(
+            value <= self.0.len() as u64,
+            "line chunk length exceeds its data"
+        );
+        Ok(value as usize)
+    }
 }
 
 /// Decode a chunk that [`encode`] wrote, whose bytes the caller has verified.
@@ -454,7 +705,10 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
     let mut header = Reader(bytes);
     let version = header.byte()?;
     ensure!(
-        matches!(version, FIRST_VERSION | VERSION | CALL_SITE_VERSION),
+        matches!(
+            version,
+            FIRST_VERSION | VERSION | CALL_SITE_VERSION | BINARY_EXTRA_VERSION
+        ),
         "unsupported pseudocode line encoding"
     );
     let counts = if version == FIRST_VERSION {
@@ -466,7 +720,7 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
         | TEXT_BYTES
         | HAS_STACK
         | HAS_TOKENS
-        | if version == CALL_SITE_VERSION {
+        | if matches!(version, CALL_SITE_VERSION | BINARY_EXTRA_VERSION) {
             HAS_CALL_SITES
         } else {
             0
@@ -493,9 +747,10 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
     }
     let mut lines = Vec::with_capacity(line_count as usize);
     let mut origins = Origins::default();
-    let (mut previous_entity, mut previous_end) = (0_u64, 0_u64);
+    let (mut previous_entity, mut previous_end, mut previous_call_end) = (0_u64, 0_u64, 0_u64);
     let mut numbers = Vec::new();
     let mut has_call_sites = false;
+    let mut has_binary_extra = false;
     for _ in 0..line_count {
         let text_len = streams[STRUCTURE].varint()?;
         ensure!(
@@ -520,14 +775,8 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
                     count <= streams[BYTES].0.len() as u64,
                     "span bytes exceed their stream"
                 );
-                let count = count as usize;
-                let raw = streams[BYTES].take(count)?;
-                let mut hex = String::with_capacity(count * 2);
-                for byte in raw {
-                    use std::fmt::Write;
-                    let _ = write!(hex, "{byte:02x}");
-                }
-                hex
+                let raw = streams[BYTES].take(count as usize)?;
+                bytes_to_hex(raw)
             } else {
                 let length = streams[EXTRA].length()?;
                 std::str::from_utf8(streams[EXTRA].take(length)?)
@@ -543,22 +792,39 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
             None
         };
         let stack_accesses: Vec<StackAccess> = if flags & HAS_STACK != 0 {
-            let length = streams[EXTRA].length()?;
-            serde_json::from_slice(streams[EXTRA].take(length)?)
-                .context("decoding stack accesses")?
+            has_binary_extra = true;
+            if version == BINARY_EXTRA_VERSION {
+                decode_stack_accesses_v4(&mut streams[EXTRA])?
+            } else {
+                let length = streams[EXTRA].length()?;
+                serde_json::from_slice(streams[EXTRA].take(length)?)
+                    .context("decoding stack accesses")?
+            }
         } else {
             Vec::new()
         };
         let call_sites = if flags & HAS_CALL_SITES != 0 {
-            let length = streams[EXTRA].length()?;
-            let sites: Vec<CallSiteEvidence> = serde_json::from_slice(streams[EXTRA].take(length)?)
-                .context("decoding call sites")?;
-            ensure!(
-                !sites.is_empty(),
-                "empty call site list with call site flag"
-            );
             has_call_sites = true;
-            sites
+            has_binary_extra = true;
+            if version == BINARY_EXTRA_VERSION {
+                let (head, tail) = streams.split_at_mut(EXTRA);
+                decode_call_sites_v4(
+                    &mut tail[0],
+                    &mut head[BYTES],
+                    source.as_ref(),
+                    &mut previous_call_end,
+                )?
+            } else {
+                let length = streams[EXTRA].length()?;
+                let sites: Vec<CallSiteEvidence> =
+                    serde_json::from_slice(streams[EXTRA].take(length)?)
+                        .context("decoding call sites")?;
+                ensure!(
+                    !sites.is_empty(),
+                    "empty call site list with call site flag"
+                );
+                sites
+            }
         } else {
             Vec::new()
         };
@@ -658,6 +924,10 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
     ensure!(
         version != CALL_SITE_VERSION || has_call_sites,
         "call site layout has no call sites"
+    );
+    ensure!(
+        version != BINARY_EXTRA_VERSION || has_binary_extra,
+        "binary extra layout has no stack accesses or call sites"
     );
     Ok(lines)
 }
@@ -821,5 +1091,142 @@ mod tests {
             damaged[position] ^= 0x41;
             let _ = decode(&damaged, 128);
         }
+    }
+
+    #[test]
+    fn v4_binary_stack_accesses_and_call_sites_round_trip_and_shrink_extra() {
+        let lines = vec![
+            SourceLine {
+                text: "    v1 = *(uint64_t *)(rsp - 16);".to_owned(),
+                source: Some(SourceSpan {
+                    address: 0x1_4000_1000,
+                    size: 5,
+                    bytes: "488b4424f0".to_owned(),
+                }),
+                call_sites: Vec::new(),
+                stack_accesses: vec![
+                    StackAccess {
+                        kind: StackAccessKind::Read,
+                        width_bits: 64,
+                        entry_register: StackRegister::Rsp,
+                        displacement: -16,
+                        base_definition: 3,
+                    },
+                    StackAccess {
+                        kind: StackAccessKind::Write,
+                        width_bits: 24, // non-standard width triggers varint path
+                        entry_register: StackRegister::ArmR13,
+                        displacement: 128,
+                        base_definition: 7,
+                    },
+                ],
+                tokens: Vec::new(),
+            },
+            SourceLine {
+                text: "    foo(); bar();".to_owned(),
+                source: Some(SourceSpan {
+                    address: 0x1_4000_1005,
+                    size: 5,
+                    bytes: "e810000000".to_owned(),
+                }),
+                call_sites: vec![
+                    // Matches line.source -> encoded in 1 byte!
+                    CallSiteEvidence {
+                        source: SourceSpan {
+                            address: 0x1_4000_1005,
+                            size: 5,
+                            bytes: "e810000000".to_owned(),
+                        },
+                        indirect: false,
+                        tail: false,
+                    },
+                    // Distinct hex call site -> shares COLUMN_BYTES!
+                    CallSiteEvidence {
+                        source: SourceSpan {
+                            address: 0x1_4000_100a,
+                            size: 6,
+                            bytes: "ff1522000000".to_owned(),
+                        },
+                        indirect: true,
+                        tail: true,
+                    },
+                    // Non-hex call site -> stored in EXTRA UTF-8 fallback.
+                    CallSiteEvidence {
+                        source: SourceSpan {
+                            address: 0x1_4000_1010,
+                            size: 2,
+                            bytes: "NOTHEX".to_owned(),
+                        },
+                        indirect: false,
+                        tail: true,
+                    },
+                ],
+                stack_accesses: Vec::new(),
+                tokens: Vec::new(),
+            },
+        ];
+        let parts = encode(&lines).unwrap();
+        assert_eq!(parts[0][0], BINARY_EXTRA_VERSION);
+        let extra_len = parts[EXTRA + 1].len();
+        let json_len = serde_json::to_vec(&lines[0].stack_accesses).unwrap().len()
+            + serde_json::to_vec(&lines[1].call_sites).unwrap().len();
+        assert!(
+            extra_len * 5 < json_len,
+            "expected v4 binary extra ({extra_len} B) to be >5x smaller than JSON ({json_len} B)"
+        );
+        let encoded = joined(&parts);
+        let decoded = decode(&encoded, 128).unwrap();
+        assert_eq!(
+            serde_json::to_string(&decoded).unwrap(),
+            serde_json::to_string(&lines).unwrap()
+        );
+
+        // Legacy v3 chunk with JSON stack_accesses and JSON call_sites still decodes.
+        let mut legacy_extra = Vec::new();
+        let stack_json = serde_json::to_vec(&lines[0].stack_accesses).unwrap();
+        push_varint(&mut legacy_extra, stack_json.len() as u64);
+        legacy_extra.extend_from_slice(&stack_json);
+        let call_json = serde_json::to_vec(&lines[1].call_sites[..1]).unwrap();
+        push_varint(&mut legacy_extra, call_json.len() as u64);
+        legacy_extra.extend_from_slice(&call_json);
+        let mut legacy_structure = Vec::new();
+        push_varint(&mut legacy_structure, 1);
+        legacy_structure.push(HAS_STACK);
+        push_varint(&mut legacy_structure, 1);
+        legacy_structure.push(HAS_CALL_SITES);
+        let mut legacy_header = vec![CALL_SITE_VERSION];
+        push_varint(&mut legacy_header, 2);
+        for len in [legacy_structure.len(), 2, 0, 0, 0, 0, legacy_extra.len()] {
+            push_varint(&mut legacy_header, len as u64);
+        }
+        let mut legacy_chunk = legacy_header;
+        legacy_chunk.extend_from_slice(&legacy_structure);
+        legacy_chunk.extend_from_slice(b"ab");
+        legacy_chunk.extend_from_slice(&legacy_extra);
+        let legacy_decoded = decode(&legacy_chunk, 128).unwrap();
+        assert_eq!(legacy_decoded[0].stack_accesses, lines[0].stack_accesses);
+        assert_eq!(legacy_decoded[1].call_sites, lines[1].call_sites[..1]);
+
+        // Hostile v4 chunk with version 4 but no stack/call_sites is rejected.
+        let mut fake_v4 = joined(&encode(&super::tests::lines()).unwrap());
+        fake_v4[0] = BINARY_EXTRA_VERSION;
+        assert!(decode(&fake_v4, 128).is_err());
+
+        // Hostile v4 chunk with inflated stack_accesses count is rejected before allocation.
+        let mut oom_extra = Vec::new();
+        push_varint(&mut oom_extra, 1_000_000);
+        let mut oom_structure = Vec::new();
+        push_varint(&mut oom_structure, 1);
+        oom_structure.push(HAS_STACK);
+        let mut oom_header = vec![BINARY_EXTRA_VERSION];
+        push_varint(&mut oom_header, 1);
+        for len in [oom_structure.len(), 1, 0, 0, 0, 0, oom_extra.len()] {
+            push_varint(&mut oom_header, len as u64);
+        }
+        let mut oom_chunk = oom_header;
+        oom_chunk.extend_from_slice(&oom_structure);
+        oom_chunk.push(b'x');
+        oom_chunk.extend_from_slice(&oom_extra);
+        assert!(decode(&oom_chunk, 128).is_err());
     }
 }
