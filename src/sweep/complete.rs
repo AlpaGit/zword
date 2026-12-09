@@ -292,32 +292,55 @@ struct Pool {
     containers: bool,
     fresh_export: AtomicBool,
     open_image: Box<dyn Fn() -> Result<Image> + Send + Sync>,
+    liveness: Arc<Liveness>,
+    /// Bytes of the staged packs in results the coordinator has not received.
+    inbox_staged: AtomicUsize,
+}
+
+/// The worker counts, apart from the pool: a worker lets go of the pool
+/// before it leaves the live count, so once the coordinator sees no live
+/// worker, no worker holds the pool. The pool holds the candidate context,
+/// whose in-flight journals stay locked until its last handle drops; a
+/// worker still holding the pool after the run returned kept them locked
+/// for a moment after the run said none was held.
+struct Liveness {
     /// Worker threads that are not abandoned.
     live: Mutex<usize>,
     exited: Condvar,
     /// Abandoned analyses that have not returned yet.
     abandoned_running: AtomicUsize,
-    /// Bytes of the staged packs in results the coordinator has not received.
-    inbox_staged: AtomicUsize,
+}
+
+impl Liveness {
+    fn new(live: usize, abandoned: usize) -> Arc<Self> {
+        Arc::new(Self {
+            live: Mutex::new(live),
+            exited: Condvar::new(),
+            abandoned_running: AtomicUsize::new(abandoned),
+        })
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Settles a worker's accounting however its thread ends.
+/// Settles a worker's accounting however its thread ends, after the
+/// worker let go of the pool ([`Liveness`]).
 struct WorkerExit {
-    pool: Arc<Pool>,
+    liveness: Arc<Liveness>,
     abandoned: bool,
 }
 
 impl Drop for WorkerExit {
     fn drop(&mut self) {
         if self.abandoned {
-            self.pool.abandoned_running.fetch_sub(1, Ordering::SeqCst);
+            self.liveness
+                .abandoned_running
+                .fetch_sub(1, Ordering::SeqCst);
         } else {
-            *lock(&self.pool.live) -= 1;
-            self.pool.exited.notify_all();
+            *lock(&self.liveness.live) -= 1;
+            self.liveness.exited.notify_all();
         }
     }
 }
@@ -371,9 +394,16 @@ fn private_pack_pair(row: &SweepResult, packs: &StagedPacks) -> bool {
 
 fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
     let mut exit = WorkerExit {
-        pool: Arc::clone(&pool),
+        liveness: Arc::clone(&pool.liveness),
         abandoned: false,
     };
+    // `work` drops the pool, the image and the scratch buffers when it
+    // returns or unwinds, before `exit` settles the count.
+    exit.abandoned = work(pool, events);
+}
+
+/// The loop of [`worker`]: whether the coordinator abandoned this worker.
+fn work(pool: Arc<Pool>, events: mpsc::Sender<Event>) -> bool {
     let mut image: Option<Image> = None;
     let mut scratch = WorkerScratch::default();
     loop {
@@ -381,7 +411,7 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
             let mut queue = lock(&pool.queue);
             loop {
                 if pool.shutdown.load(Ordering::SeqCst) {
-                    return;
+                    return false;
                 }
                 if let Some(job) = queue.pop_front() {
                     // The coordinator releases a queued job only under this lock.
@@ -406,12 +436,12 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
                 Err(error) => {
                     // The deadline clock runs while the image opens, so the
                     // coordinator may already have abandoned this worker.
-                    exit.abandoned = state
+                    let abandoned = state
                         .phase
                         .compare_exchange(RUNNING, FINISHED, Ordering::SeqCst, Ordering::SeqCst)
                         .is_err();
                     let _ = events.send(Event::ImageUnavailable(format!("{error:#}")));
-                    return;
+                    return abandoned;
                 }
             },
         };
@@ -449,8 +479,7 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
             .is_err()
         {
             // The coordinator recorded the deadline and replaced this worker.
-            exit.abandoned = true;
-            return;
+            return true;
         }
         pool.inbox_staged
             .fetch_add(staged_bytes(&packs), Ordering::Relaxed);
@@ -458,7 +487,7 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
             .send(Event::Done(job.index, outcome, packs, fresh))
             .is_err()
         {
-            return;
+            return false;
         }
     }
 }
@@ -476,11 +505,11 @@ impl Drop for PoolShutdown {
         drop(lock(&self.pool.queue));
         self.pool.ready.notify_all();
         let deadline = self.wait.map(|wait| Instant::now() + wait);
-        let mut live = lock(&self.pool.live);
+        let liveness = &self.pool.liveness;
+        let mut live = lock(&liveness.live);
         while *live > 0 {
             live = match deadline {
-                None => self
-                    .pool
+                None => liveness
                     .exited
                     .wait(live)
                     .unwrap_or_else(|error| error.into_inner()),
@@ -488,7 +517,7 @@ impl Drop for PoolShutdown {
                     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                         break;
                     };
-                    self.pool
+                    liveness
                         .exited
                         .wait_timeout(live, left)
                         .unwrap_or_else(|error| error.into_inner())
@@ -834,9 +863,7 @@ impl SweepRunner {
             containers: self.containers,
             fresh_export: AtomicBool::new(export.is_some()),
             open_image: Box::new(open_image),
-            live: Mutex::new(0),
-            exited: Condvar::new(),
-            abandoned_running: AtomicUsize::new(0),
+            liveness: Liveness::new(0, 0),
             inbox_staged: AtomicUsize::new(0),
         });
         let (events, inbox) = mpsc::channel();
@@ -849,13 +876,13 @@ impl SweepRunner {
         };
         let spawn = |pool: &Arc<Pool>| -> Result<()> {
             let (shared, sender) = (Arc::clone(pool), events.clone());
-            *lock(&pool.live) += 1;
+            *lock(&pool.liveness.live) += 1;
             let spawned = thread::Builder::new()
                 .name("zword-sweep".to_owned())
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || worker(shared, sender));
             if spawned.is_err() {
-                *lock(&pool.live) -= 1;
+                *lock(&pool.liveness.live) -= 1;
             }
             spawned.map(drop).context("starting a sweep worker")
         };
@@ -1005,7 +1032,9 @@ impl SweepRunner {
                 for index in expired {
                     let job = &in_flight[&index];
                     // Count the abandonment before the worker can observe it.
-                    pool.abandoned_running.fetch_add(1, Ordering::SeqCst);
+                    pool.liveness
+                        .abandoned_running
+                        .fetch_add(1, Ordering::SeqCst);
                     if job
                         .state
                         .phase
@@ -1013,12 +1042,14 @@ impl SweepRunner {
                         .is_err()
                     {
                         // The worker finished first; its result is in the inbox.
-                        pool.abandoned_running.fetch_sub(1, Ordering::SeqCst);
+                        pool.liveness
+                            .abandoned_running
+                            .fetch_sub(1, Ordering::SeqCst);
                         continue;
                     }
                     // Stop the pipeline at its next stage boundary.
                     job.state.cancel.store(true, Ordering::SeqCst);
-                    *lock(&pool.live) -= 1;
+                    *lock(&pool.liveness.live) -= 1;
                     if let Some(job) = in_flight.remove(&index) {
                         let address = self.addresses[index].0;
                         let row = SweepResult::failed(
@@ -1031,13 +1062,13 @@ impl SweepRunner {
                 }
             }
             if pool_size != 0 && stop.is_none() {
-                while *lock(&pool.live) < pool_size
-                    && pool.abandoned_running.load(Ordering::SeqCst)
+                while *lock(&pool.liveness.live) < pool_size
+                    && pool.liveness.abandoned_running.load(Ordering::SeqCst)
                         < workers.max(MIN_ABANDONED_ANALYSES)
                 {
                     spawn(&pool)?;
                 }
-                if *lock(&pool.live) == 0 {
+                if *lock(&pool.liveness.live) == 0 {
                     stop = Some(SweepStopReason::Stalled);
                     continue;
                 }
@@ -1368,7 +1399,7 @@ impl SweepRunner {
         }
         report.progress = finalize_progress(self.summary.clone(), &latest);
         report.progress.processed_this_call = Some(report.published);
-        report.abandoned_workers = pool.abandoned_running.load(Ordering::SeqCst);
+        report.abandoned_workers = pool.liveness.abandoned_running.load(Ordering::SeqCst);
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         on_progress(&SweepRunUpdate {
             progress: report.progress.clone(),
@@ -4203,9 +4234,7 @@ mod tests {
                 containers: runner.containers,
                 fresh_export: AtomicBool::new(false),
                 open_image: open,
-                live: Mutex::new(live),
-                exited: Condvar::new(),
-                abandoned_running: AtomicUsize::new(abandoned),
+                liveness: Liveness::new(live, abandoned),
                 inbox_staged: AtomicUsize::new(0),
             })
         };
@@ -4229,21 +4258,65 @@ mod tests {
         // An ordinary worker leaves the live count.
         let ordinary = pool(Box::new(|| bail!("snapshot unavailable")), 1, 0);
         assert_eq!(run(&ordinary, RUNNING), "snapshot unavailable");
-        assert_eq!(*lock(&ordinary.live), 0);
-        assert_eq!(ordinary.abandoned_running.load(Ordering::SeqCst), 0);
+        assert_eq!(*lock(&ordinary.liveness.live), 0);
+        assert_eq!(
+            ordinary.liveness.abandoned_running.load(Ordering::SeqCst),
+            0
+        );
         // The coordinator abandoned this job while the image was opening:
         // it already took the worker out of the live count and counted an
         // abandoned analysis, which is the count this worker must settle.
         let abandoned = pool(Box::new(|| bail!("snapshot unavailable")), 0, 1);
         assert_eq!(run(&abandoned, ABANDONED), "snapshot unavailable");
-        assert_eq!(*lock(&abandoned.live), 0);
-        assert_eq!(abandoned.abandoned_running.load(Ordering::SeqCst), 0);
+        assert_eq!(*lock(&abandoned.liveness.live), 0);
+        assert_eq!(
+            abandoned.liveness.abandoned_running.load(Ordering::SeqCst),
+            0
+        );
         // A panic while opening is reported the same way instead of
         // unwinding the worker with its job still claimed.
         let panicking = pool(Box::new(|| panic!("malformed header")), 1, 0);
         let error = run(&panicking, RUNNING);
         assert!(error.starts_with("panic: malformed header at "), "{error}");
-        assert_eq!(*lock(&panicking.live), 0);
+        assert_eq!(*lock(&panicking.liveness.live), 0);
+    }
+
+    /// A worker leaves the live count only after it let go of the pool, so
+    /// a coordinator that sees no live worker holds the pool's last handle,
+    /// and the candidate context's in-flight journals go with it when the
+    /// run returns.
+    #[test]
+    fn a_worker_lets_go_of_the_pool_before_it_leaves_the_live_count() {
+        let store = Store::new(1);
+        let runner = store.runner(None);
+        for _ in 0..32 {
+            let pool = Arc::new(Pool {
+                queue: Mutex::new(VecDeque::new()),
+                ready: Condvar::new(),
+                shutdown: AtomicBool::new(true),
+                context: Arc::clone(&runner.context),
+                callee_names: SweepCalleeNames::default(),
+                containers: runner.containers,
+                fresh_export: AtomicBool::new(false),
+                open_image: Box::new(|| bail!("not opened")),
+                liveness: Liveness::new(1, 0),
+                inbox_staged: AtomicUsize::new(0),
+            });
+            let (events, _inbox) = mpsc::channel();
+            let shared = Arc::clone(&pool);
+            let thread = std::thread::spawn(move || worker(shared, events));
+            let mut live = lock(&pool.liveness.live);
+            while *live > 0 {
+                live = pool
+                    .liveness
+                    .exited
+                    .wait(live)
+                    .unwrap_or_else(|error| error.into_inner());
+            }
+            drop(live);
+            assert_eq!(Arc::strong_count(&pool), 1);
+            thread.join().unwrap();
+        }
     }
 
     /// Older writable profiles keep their own result layout, rows, and
