@@ -3439,10 +3439,39 @@ fn arguments(
             // The last register the function set itself bounds the count:
             // a register still holding its entry value past that point is
             // not evidence of an argument.
-            let set = state
+            let mut set = state
                 .iter()
                 .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
                 .map_or(0, |last| last + 1);
+            if extended_abi_arity && prototype.is_none() && set > 1 {
+                // Under `EXTENDED_ABI_ARITY`, a trailing scratch register
+                // holding a leftover value already consumed by another
+                // instruction must not bridge across an unread entry-register
+                // gap on a heuristic call and inject phantom parameters into
+                // the caller's signature.
+                while set > 1 {
+                    let Some((tail_arg, Held::Set)) = state[set - 1] else {
+                        break;
+                    };
+                    if !leftover(function, tail_arg.value, false) {
+                        break;
+                    }
+                    let has_unread_entry_gap = state[..set - 1].iter().any(|entry| {
+                        matches!(
+                            entry,
+                            Some((gap_arg, Held::Entry))
+                                if !read_by_an_instruction(function, gap_arg.value)
+                        )
+                    });
+                    if !has_unread_entry_gap {
+                        break;
+                    }
+                    set = state[..set - 1]
+                        .iter()
+                        .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
+                        .map_or(0, |last| last + 1);
+                }
+            }
             let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
             // A floating-point argument is one the function set. One
             // that may be a temporary is no evidence of a position.

@@ -35,7 +35,7 @@ use crate::ir::{BinaryOp, CallConvention, lift_function_for_schema};
 use crate::ssa::Variable;
 
 use super::calls::{Callee, CalleeSource, argument_registers, stack_pointer};
-use super::hir::{ArgLoc, Function, IssueKind, Op, Target, Terminator, ValueId};
+use super::hir::{ArgLoc, CallSite, Function, IssueKind, Op, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
 use super::return_uses::{CallerIndex, UnreadResult};
@@ -49,8 +49,14 @@ const LIMITS: Limits = Limits {
 };
 /// Construction work for one callee.
 const WORK_BUDGET: u64 = 500_000;
-/// Functions a chain of forwarding wrappers is followed through.
+/// Functions a chain of forwarding wrappers is followed through for archived
+/// `resolve_reads` and `CALLEE_ARITY` (`exact`).
 pub const MAX_DEPTH: usize = 3;
+/// Functions a chain of forwarding wrappers or checked callees is followed
+/// through under `EXTENDED_ABI_ARITY` (`exact_extended`), deep enough to prove
+/// standard 5 to 6 hop Rust/C++ panic and unwind chains while still strictly
+/// bounded by [`MAX_BODIES`].
+const MAX_ARITY_DEPTH: usize = 7;
 /// Function bodies one answer looks at, the queried one included: each
 /// body may forward to many functions, so the depth alone does not bound
 /// the work of one query.
@@ -114,6 +120,13 @@ pub struct BodyArity {
     /// (`SysvAmd64 | MicrosoftX64 | Aapcs64`) with no tail jumps or non-call
     /// inexactness.
     pub positional_no_tail_jump: bool,
+    /// First-wave direct/resolved-slot callees (on separate-float-bank ABIs)
+    /// and direct/resolved-slot tail-jump targets whose own `exact_extended`
+    /// proof is required to rule out unobserved float or caller-stack reads.
+    pub checked_callees: Vec<u64>,
+    /// True when the body's own CFG is closed and the only reason standalone
+    /// `exact_extended` was cleared is an unverified callee in `checked_callees`.
+    pub closed_if_callees_exact: bool,
 }
 
 fn is_positional_c_abi(convention: CallConvention) -> bool {
@@ -188,7 +201,7 @@ pub fn body_reads(
     convention: CallConvention,
     tail_jumps: &[u64],
 ) -> BodyReads {
-    scan_reads(function, convention, tail_jumps, false, &|_| None).0
+    scan_reads(function, convention, tail_jumps, false, &|_| None, &|_| false).0
 }
 
 fn scan_reads(
@@ -197,6 +210,7 @@ fn scan_reads(
     tail_jumps: &[u64],
     lazy_extract: bool,
     resolve_slot: &dyn Fn(u64) -> Option<u64>,
+    skip_call_forward: &dyn Fn(ValueId) -> bool,
 ) -> (BodyReads, Vec<bool>, bool, bool) {
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
@@ -282,7 +296,8 @@ fn scan_reads(
                             super::calls::loaded_slot(function, value).and_then(resolve_slot)
                         }
                     };
-                    if let (Some(address), Some(same)) = (direct_target, site.convention)
+                    if !skip_call_forward(id)
+                        && let (Some(address), Some(same)) = (direct_target, site.convention)
                         && same == convention
                     {
                         for arg in &site.args {
@@ -590,6 +605,16 @@ fn analyze_arity_with(
     convention: CallConvention,
     resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
 ) -> Option<BodyArity> {
+    analyze_arity_with_callees(image, entry, convention, resolve_slot_proto, None)
+}
+
+fn analyze_arity_with_callees(
+    image: &Image,
+    entry: u64,
+    convention: CallConvention,
+    resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
+    callees: Option<&dyn CalleeSource>,
+) -> Option<BodyArity> {
     let graph = crate::analysis::analyze_function_with_profile(
         image,
         entry,
@@ -640,7 +665,7 @@ fn analyze_arity_with(
             .local_plt_slot_target(slot)
             .or_else(|| image.elf_relro_code_slots().get(&slot).copied())
     };
-    Some(body_arity_with_slots(
+    Some(body_arity_full(
         &build.function,
         convention,
         &tail_jumps,
@@ -649,6 +674,7 @@ fn analyze_arity_with(
         graph_has_noreturn_or_trap,
         &resolve_slot,
         resolve_slot_proto,
+        callees,
     ))
 }
 
@@ -898,6 +924,147 @@ fn zeroed_in_entry(function: &Function, var: usize, convention: CallConvention) 
     true
 }
 
+/// Parse a narrow C `printf`-family format string and return the exact number
+/// of integer/pointer variadic arguments it consumes, or `None` if it uses any
+/// floating-point specifier, dynamic `*` width/precision, positional `n$`, `L`
+/// length modifier, or unrecognized conversion.
+fn printf_integer_vararg_count(fmt: &str) -> Option<usize> {
+    let bytes = fmt.as_bytes();
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < bytes.len() && matches!(bytes[i], b'$' | b'*') {
+            return None;
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'$' | b'*') {
+                return None;
+            }
+        }
+        if i < bytes.len() {
+            match bytes[i] {
+                b'h' => {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'h' {
+                        i += 1;
+                    }
+                }
+                b'l' => {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'l' {
+                        i += 1;
+                    }
+                }
+                b'j' | b'z' | b't' => {
+                    i += 1;
+                }
+                _ => {}
+            }
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        match bytes[i] {
+            b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'c' | b's' | b'p' | b'n' => {
+                count += 1;
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(count)
+}
+
+/// If `site` calls a known variadic `printf`-family prototype with a constant
+/// narrow format string whose conversions are strictly integer/pointer (0
+/// floats, 0 stack args), return its exact integer argument register mask.
+fn variadic_printf_integer_mask(
+    function: &Function,
+    site: &CallSite,
+    callees: &dyn CalleeSource,
+    callee: &Callee<'_>,
+    convention: CallConvention,
+) -> Option<u32> {
+    if !is_positional_c_abi(convention) {
+        return None;
+    }
+    let prototype = callees.prototype(callee)?;
+    if !prototype.variadic {
+        return None;
+    }
+    let row = super::protos::by_row_id(super::protos::RowId(prototype.row))?;
+    if !row.is_variadic() {
+        return None;
+    }
+    let (fmt_index, fixed_params) = match row.symbol() {
+        "printf" => (0usize, 1usize),
+        "__printf_chk" => (1usize, 2usize),
+        "fprintf" | "sprintf" | "dprintf" => (1usize, 2usize),
+        "__fprintf_chk" | "snprintf" => (2usize, 3usize),
+        "__sprintf_chk" => (3usize, 4usize),
+        "__snprintf_chk" => (4usize, 5usize),
+        _ => return None,
+    };
+    if row.params().len() != fixed_params {
+        return None;
+    }
+    let registers = argument_registers(convention);
+    let max_regs = registers.len().min(32);
+    let fmt_root = *registers.get(fmt_index)?;
+    let fmt_var = function.vars.iter().position(
+        |var| matches!(&var.variable, Variable::Register { root } if root == fmt_root),
+    )?;
+    let fmt_var = u16::try_from(fmt_var).ok()?;
+    let fmt_arg = site
+        .args
+        .iter()
+        .find(|arg| arg.loc == ArgLoc::Register(fmt_var))?;
+    let Op::Const(addr) = function.values.get(fmt_arg.value as usize)?.op else {
+        return None;
+    };
+    let (fmt, wide) = callees.string_at(u64::try_from(addr.get()).ok()?)?;
+    if wide {
+        return None;
+    }
+    let varargs = printf_integer_vararg_count(&fmt)?;
+    let total = fixed_params.checked_add(varargs)?;
+    if total > max_regs {
+        return None;
+    }
+    Some(if total == 0 {
+        0
+    } else if total == 32 {
+        u32::MAX
+    } else {
+        (1u32 << total) - 1
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn body_arity_with_slots(
     function: &Function,
@@ -909,8 +1076,77 @@ fn body_arity_with_slots(
     resolve_slot: &dyn Fn(u64) -> Option<u64>,
     resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
 ) -> BodyArity {
-    let (mut reads, used, variadic, reachable_overflow) =
-        scan_reads(function, convention, tail_jumps, true, resolve_slot);
+    body_arity_full(
+        function,
+        convention,
+        tail_jumps,
+        graph_complete,
+        graph_complete_extended,
+        graph_has_noreturn_or_trap,
+        resolve_slot,
+        resolve_slot_proto,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn body_arity_full(
+    function: &Function,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+    graph_complete: bool,
+    graph_complete_extended: bool,
+    graph_has_noreturn_or_trap: bool,
+    resolve_slot: &dyn Fn(u64) -> Option<u64>,
+    resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
+    callees: Option<&dyn CalleeSource>,
+) -> BodyArity {
+    // Pre-resolve direct/slot call sites whose exact integer mask is proved by
+    // a non-variadic prototype or a variadic `printf`-family literal format so
+    // `scan_reads` does not forward them to external/variadic symbols.
+    let mut resolved_call_protos: FastHashMap<ValueId, (u32, bool)> = FastHashMap::default();
+    if let Some(cs) = callees {
+        for block in &function.blocks {
+            for &id in &block.body {
+                let Some(Op::Call(site)) = function.values.get(id as usize).map(|v| &v.op) else {
+                    continue;
+                };
+                if site.convention != Some(convention) {
+                    continue;
+                }
+                let (callee, is_resolved_local) = match site.target {
+                    Target::Direct { address } => (Callee::Address(address), false),
+                    Target::Indirect { value } => {
+                        let Some(slot) = super::calls::loaded_slot(function, value) else {
+                            continue;
+                        };
+                        if let Some(local) = resolve_slot(slot) {
+                            (Callee::Address(local), true)
+                        } else {
+                            (Callee::Slot(slot), false)
+                        }
+                    }
+                };
+                if !is_resolved_local
+                    && let Some(mask) = prototype_integer_mask(cs, &callee, convention)
+                {
+                    resolved_call_protos.insert(id, (mask, false));
+                } else if let Some(mask) =
+                    variadic_printf_integer_mask(function, site, cs, &callee, convention)
+                {
+                    resolved_call_protos.insert(id, (mask, true));
+                }
+            }
+        }
+    }
+    let (mut reads, used, variadic, reachable_overflow) = scan_reads(
+        function,
+        convention,
+        tail_jumps,
+        true,
+        resolve_slot,
+        &|id| resolved_call_protos.contains_key(&id),
+    );
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
         function.vars.iter().position(
@@ -970,6 +1206,7 @@ fn body_arity_with_slots(
         exact_extended = false;
     }
     let mut has_unresolved_first_wave_indirect = false;
+    let mut checked_callees: Vec<u64> = Vec::new();
     let positional_c = is_positional_c_abi(convention);
     let separate_float_bank = matches!(
         convention,
@@ -998,11 +1235,20 @@ fn body_arity_with_slots(
                         Target::Direct { address } => Some(address),
                         Target::Indirect { .. } => slot_addr.and_then(resolve_slot),
                     };
-                    let resolved_import_mask = if resolved_slot.is_none() {
+                    let pre_proto = resolved_call_protos.get(&id).copied();
+                    let resolved_import_mask = if let Some((mask, _)) = pre_proto {
+                        Some(mask)
+                    } else if resolved_slot.is_none() {
                         slot_addr.and_then(resolve_slot_proto)
                     } else {
                         None
                     };
+                    if matches!(pre_proto, Some((_, true))) {
+                        // Keep archived `CALLEE_ARITY` (`exact = false`) on
+                        // variadic format-string proofs while enabling
+                        // `EXTENDED_ABI_ARITY`.
+                        exact = false;
+                    }
                     let mut indirect_unread_entry_bits = 0u32;
                     let mut call_forwarded_bits = 0u32;
                     for arg in &site.args {
@@ -1037,15 +1283,17 @@ fn body_arity_with_slots(
                         has_non_call_inexact = true;
                     } else {
                         if separate_float_bank
-                            && resolved_slot.is_some()
+                            && let Some(dest) = resolved_slot
                             && resolved_import_mask.is_none()
-                            && call_forwarded_bits == 0
                         {
                             let reach = reachable_without_call.get_or_insert_with(|| {
                                 blocks_reachable_without_call(function, convention)
                             });
                             if !seen_clobbering_call && reach[block_idx] {
-                                has_unforwarded_float_risk_call = true;
+                                checked_callees.push(dest);
+                                if call_forwarded_bits == 0 {
+                                    has_unforwarded_float_risk_call = true;
+                                }
                             }
                         }
                         if !is_direct {
@@ -1110,6 +1358,7 @@ fn body_arity_with_slots(
                 let slot_addr = super::calls::loaded_slot(function, *target);
                 if let Some(destination) = slot_addr.and_then(resolve_slot) {
                     has_tail_jump = true;
+                    checked_callees.push(destination);
                     if !reads.forwarded.iter().any(|&(addr, _)| addr == destination) {
                         has_unforwarded_tail_jump = true;
                     }
@@ -1156,19 +1405,42 @@ fn body_arity_with_slots(
                     .and_then(|last| function.insns.get((block.first_insn + last) as usize))
                     .is_some_and(|insn| tail_jumps.contains(&insn.address)) =>
             {
-                has_tail_jump = true;
-                if !reads.forwarded.iter().any(|&(addr, _)| addr == *destination) {
-                    has_unforwarded_tail_jump = true;
-                }
-                for &(loc, value) in values {
-                    let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
-                    let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
-                    if over {
-                        exact = false;
-                        exact_extended = false;
-                        has_non_call_inexact = true;
+                if let Some(import_mask) = callees.and_then(|cs| {
+                    prototype_integer_mask(cs, &Callee::Address(*destination), convention)
+                }) {
+                    has_return = true;
+                    reads.forwarded.retain(|&(addr, _)| addr != *destination);
+                    if !super::calls::unnamed_may_change(function, block_idx) {
+                        reads.direct |= unnamed & import_mask;
                     }
-                    reads.direct |= src_bits & !target_bit;
+                    for &(loc, value) in values {
+                        let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
+                        if (target_bit & import_mask) != 0 {
+                            let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
+                            if over {
+                                exact = false;
+                                exact_extended = false;
+                                has_non_call_inexact = true;
+                            }
+                            reads.direct |= src_bits;
+                        }
+                    }
+                } else {
+                    has_tail_jump = true;
+                    checked_callees.push(*destination);
+                    if !reads.forwarded.iter().any(|&(addr, _)| addr == *destination) {
+                        has_unforwarded_tail_jump = true;
+                    }
+                    for &(loc, value) in values {
+                        let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
+                        let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
+                        if over {
+                            exact = false;
+                            exact_extended = false;
+                            has_non_call_inexact = true;
+                        }
+                        reads.direct |= src_bits & !target_bit;
+                    }
                 }
             }
             _ => {
@@ -1219,6 +1491,12 @@ fn body_arity_with_slots(
     }
     let arg0_killed = (killed_args & 1) != 0 && (reads.direct & 1) == 0;
     let positional_no_tail_jump = positional_c && body_closed && !has_tail_jump;
+    checked_callees.sort_unstable();
+    checked_callees.dedup();
+    let closed_if_callees_exact = exact_extended
+        && !has_unresolved_first_wave_indirect
+        && (has_unforwarded_tail_jump || has_unforwarded_float_risk_call)
+        && !checked_callees.is_empty();
     if has_unresolved_first_wave_indirect
         || has_unforwarded_tail_jump
         || has_unforwarded_float_risk_call
@@ -1243,6 +1521,8 @@ fn body_arity_with_slots(
         noreturn_or_trap,
         has_return,
         positional_no_tail_jump,
+        checked_callees,
+        closed_if_callees_exact,
     }
 }
 
@@ -1288,10 +1568,13 @@ fn prototype_integer_arity(
         noreturn_or_trap: false,
         has_return: true,
         positional_no_tail_jump: is_positional_c_abi(convention),
+        checked_callees: Vec::new(),
+        closed_if_callees_exact: false,
     })
 }
 
-/// Resolve [`BodyArity`] across forwarded calls up to [`MAX_DEPTH`] and
+/// Resolve [`BodyArity`] across forwarded calls up to [`MAX_DEPTH`] (for
+/// archived `exact`) / [`MAX_ARITY_DEPTH`] (for `exact_extended`) and
 /// [`MAX_BODIES`]. `exact` stays true only when every forwarded call that
 /// could still add an unread register also resolves to an exact body.
 pub fn resolve_arity(
@@ -1319,23 +1602,27 @@ fn resolve_arity_arc(
         let mut mask = info.reads.direct;
         let mut exact = info.exact;
         let killed = info.killed_args | u32::from(info.arg0_killed);
-        let mut uncertain = if info.exact_extended {
-            0
-        } else {
-            !mask & !killed
-        };
+        let body_closed = info.exact_extended || info.closed_if_callees_exact;
+        let mut uncertain = if body_closed { 0 } else { !mask & !killed };
         let has_unresolved_forward = info
             .reads
             .forwarded
             .iter()
             .any(|&(_, handed)| handed & !mask != 0);
-        if chain.len() >= MAX_DEPTH {
-            if info.exact_extended {
+        if chain.len() >= MAX_DEPTH && has_unresolved_forward {
+            exact = false;
+        }
+        if chain.len() >= MAX_ARITY_DEPTH {
+            if body_closed {
                 for &(_, handed) in &info.reads.forwarded {
                     uncertain |= handed & !mask;
                 }
             }
-            let exact_extended = info.exact_extended && uncertain == 0;
+            let callees_exact = info.checked_callees.is_empty();
+            let exact_extended = body_closed && callees_exact && uncertain == 0;
+            if !exact_extended {
+                uncertain |= !mask & !killed;
+            }
             return Some((
                 CalleeArity {
                     reads: mask,
@@ -1345,15 +1632,24 @@ fn resolve_arity_arc(
                 uncertain,
             ));
         }
+        let mut callees_exact = true;
+        let mut checked_visited: Vec<u64> = Vec::new();
         chain.push(entry);
         for &(destination, handed) in &info.reads.forwarded {
             let needed = handed & !mask;
-            if needed == 0 {
+            let must_verify_callee =
+                body_closed && info.checked_callees.binary_search(&destination).is_ok();
+            if needed == 0 && !must_verify_callee {
                 continue;
             }
             if chain.contains(&destination) {
-                exact = false;
-                uncertain |= needed;
+                if needed != 0 {
+                    exact = false;
+                    uncertain |= needed;
+                }
+                if must_verify_callee {
+                    callees_exact = false;
+                }
                 continue;
             }
             match visit(destination, chain, body) {
@@ -1363,16 +1659,48 @@ fn resolve_arity_arc(
                         exact = false;
                     }
                     uncertain |= handed & child_uncertain & !mask;
+                    if must_verify_callee {
+                        checked_visited.push(destination);
+                        if !child.exact_extended {
+                            callees_exact = false;
+                        }
+                    }
                 }
                 None => {
-                    exact = false;
-                    uncertain |= needed;
+                    if needed != 0 {
+                        exact = false;
+                        uncertain |= needed;
+                    }
+                    if must_verify_callee {
+                        callees_exact = false;
+                    }
+                }
+            }
+        }
+        if body_closed && callees_exact {
+            for &destination in &info.checked_callees {
+                if checked_visited.contains(&destination) {
+                    continue;
+                }
+                if chain.contains(&destination) {
+                    callees_exact = false;
+                    break;
+                }
+                match visit(destination, chain, body) {
+                    Some((child, _)) if child.exact_extended => {}
+                    _ => {
+                        callees_exact = false;
+                        break;
+                    }
                 }
             }
         }
         chain.pop();
         uncertain &= !mask;
-        let exact_extended = info.exact_extended && uncertain == 0;
+        let exact_extended = body_closed && callees_exact && uncertain == 0;
+        if !exact_extended {
+            uncertain |= !mask & !killed;
+        }
         Some((
             CalleeArity {
                 reads: mask,
@@ -1666,8 +1994,14 @@ impl StoredReads {
         let resolve_slot_proto = |slot: u64| {
             prototype_integer_mask(callees, &Callee::Slot(slot), convention)
         };
-        let found =
-            analyze_arity_with(image, entry, convention, &resolve_slot_proto).map(Arc::new);
+        let found = analyze_arity_with_callees(
+            image,
+            entry,
+            convention,
+            &resolve_slot_proto,
+            Some(callees),
+        )
+        .map(Arc::new);
         if image.capture_failure().is_some() || super::cancel::requested() {
             return found;
         }
