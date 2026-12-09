@@ -5241,6 +5241,11 @@ impl Zword {
                     budget_ms
                 });
                 session.retry = retry(&binary_id);
+                // The reply budget the answer pages are shaped to; the
+                // presentation layers keep a rewritten declaration and its
+                // uses inside one answer at this size.
+                session.reply_bytes =
+                    Some(max_reply_bytes.unwrap_or(page_budget::DEFAULT_REPLY_BYTES));
                 let pdb = match pdb {
                     Some(true) => state.auto_pdb(
                         &session,
@@ -11040,7 +11045,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "List one row per function with a direct control transfer to the entry of a target named directly or selected by an address inside it, from path or binary_id. via says how each row transfers: call, tail_jump (a direct jump from another function), conditional_branch (the branch of a function into a block split out of it), call_through_slot or jump_through_slot (through a named import slot or thunk); via_counts appears when one caller does it in more than one way. subject.fragment_of names the function a split-off block belongs to: ask for that function's callers next. Rows include up to eight sites and call_site_count when longer; detail full adds extent and confidence. Page with next_offset. Uses the bounded xrefs index, which omits register and virtual-table calls. For an Objective-C method IMP, via objc_message_send rows are sends of its selector (objc_message_sends lists each with a confidence; objc_message_send counts and bounds them). Empty rows are inconclusive."
+        description = "List one row per function with a direct control transfer to the entry of a target named directly or selected by an address inside it, from path or binary_id. via says how each row transfers: call, tail_jump (a direct jump from another function), conditional_branch (the branch of a function into a block split out of it), call_through_slot or jump_through_slot (through a named import slot or thunk); via_counts appears when one caller does it in more than one way. subject.fragment_of names the function a split-off block belongs to: ask for that function's callers next. Rows include up to eight sites; when there are more, call_site_count gives the number found and call_sites_truncated with call_sites_listed marks the shorter list (brief and full alike); page the sites with xrefs. Detail full adds extent and confidence. Page with next_offset. Uses the bounded xrefs index, which omits register and virtual-table calls. For an Objective-C method IMP, via objc_message_send rows are sends of its selector (objc_message_sends lists each with a confidence; objc_message_send counts and bounds them). Empty rows are inconclusive."
     )]
     async fn callers(&self, Parameters(request): Parameters<ReferencesRequest>) -> CallToolResult {
         self.call_graph("callers", false, request).await
@@ -11052,7 +11057,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "List the targets a function named directly or selected by an address inside it transfers control to, from path or binary_id. Each row is the target of a direct call (via call), of a direct jump that leaves the function (tail_jump), of a conditional branch that leaves it (conditional_branch: usually a block split out of the function), or a pointer slot (call_through_slot, jump_through_slot) with import name and library when known, plus up to eight sites and call_site_count when longer. Page with next_offset. Uses the bounded xrefs index; register and virtual-table targets are omitted."
+        description = "List the targets a function named directly or selected by an address inside it transfers control to, from path or binary_id. Each row is the target of a direct call (via call), of a direct jump that leaves the function (tail_jump), of a conditional branch that leaves it (conditional_branch: usually a block split out of the function), or a pointer slot (call_through_slot, jump_through_slot) with import name and library when known, plus up to eight sites; when there are more, call_site_count gives the number found and call_sites_truncated with call_sites_listed marks the shorter list (brief and full alike); page the sites with xrefs. Page with next_offset. Uses the bounded xrefs index; register and virtual-table targets are omitted."
     )]
     async fn callees(&self, Parameters(request): Parameters<ReferencesRequest>) -> CallToolResult {
         self.call_graph("callees", true, request).await
@@ -11674,7 +11679,7 @@ impl Zword {
             destructive_hint = true,
             open_world_hint = false
         ),
-        description = "Ask a background sweep job to stop. The job claims nothing more, releases queued candidates unanalyzed, publishes the candidates it is analyzing, and finishes with stop_reason cancelled. Returns the job state; poll sweep_job_status with wait_ms until status is finished. Published results are kept. Resume with start_sweep and the same sweep_id."
+        description = "Ask a background sweep job to stop. The job claims nothing more, releases queued candidates unanalyzed, publishes the candidates it is analyzing, and finishes with stop_reason cancelled. wait_ms waits up to that many milliseconds for the job to finish before answering, so the reply can already be the finished state; without it, poll sweep_job_status. Published results are kept. Resume with start_sweep and the same sweep_id."
     )]
     async fn cancel_sweep(
         &self,
@@ -11686,6 +11691,10 @@ impl Zword {
             Ok(identity) => identity,
             Err(error) => return failure(error),
         };
+        let wait_ms = request.wait_ms.unwrap_or(0);
+        if wait_ms > MAX_JOB_WAIT_MS {
+            return failure(anyhow::anyhow!("wait_ms must be at most {MAX_JOB_WAIT_MS}"));
+        }
         let job = self
             .state
             .sweep_jobs
@@ -11705,6 +11714,20 @@ impl Zword {
             && let Some(stop) = current.as_ref()
         {
             stop.store(true, Ordering::SeqCst);
+        }
+        // The job finishes shortly after the flag: wait for it when asked,
+        // so the reply can already be the finished state. When every waiter
+        // slot is taken the cancel still stands and the reply is the
+        // immediate state, not `busy`: the side effect already happened.
+        if wait_ms > 0
+            && job.outcome().is_none()
+            && let Ok(waiter) = self.state.coalesced_waiters.clone().try_acquire_owned()
+        {
+            let waiting = job.clone();
+            cancellable_wait(waiter, Duration::from_millis(wait_ms), move |slice| {
+                waiting.job.wait(slice)
+            })
+            .await;
         }
         match bounded_result(job.describe(&binary_id, &sweep_id)) {
             Ok(result) => result,
@@ -20676,13 +20699,27 @@ mod tests {
         let binary_id = started["binary_id"].as_str().unwrap().to_owned();
         let sweep_id = started["sweep_id"].as_str().unwrap().to_owned();
 
-        // Cancel at once: the job cannot have published 401 results yet.
-        let cancelling = structured(
+        // Cancel at once: without wait_ms the reply is the immediate state
+        // (the job cannot have published 401 results yet). wait_ms then
+        // makes a cancel reply the finished state itself.
+        let immediate = structured(
             service
                 .cancel_sweep(sweep_job(&binary_id, &sweep_id, None))
                 .await,
         );
+        assert_eq!(immediate["cancel_requested"], true, "{immediate}");
+        assert!(
+            matches!(immediate["status"].as_str(), Some("running" | "finished")),
+            "{immediate}"
+        );
+        let cancelling = structured(
+            service
+                .cancel_sweep(sweep_job(&binary_id, &sweep_id, Some(MAX_JOB_WAIT_MS)))
+                .await,
+        );
         assert_eq!(cancelling["cancel_requested"], true);
+        assert_eq!(cancelling["status"], "finished", "{cancelling}");
+        assert_eq!(cancelling["stop_reason"], "cancelled", "{cancelling}");
         let stopped = structured(
             service
                 .sweep_job_status(sweep_job(&binary_id, &sweep_id, Some(MAX_JOB_WAIT_MS)))

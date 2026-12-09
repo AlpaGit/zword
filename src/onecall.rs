@@ -937,6 +937,10 @@ pub struct Session<'a> {
     pub budget: Budget,
     /// The call to repeat, echoed in a `preparing` result.
     pub retry: Value,
+    /// The bytes one reply may hold on the calling interface, when the
+    /// interface has a reply budget (the MCP server's answer pages). The
+    /// CLI prints one answer whole and leaves it unset.
+    pub reply_bytes: Option<usize>,
     /// Receives the reference scan's progress in thousandths.
     pub progress: Option<&'a AtomicU32>,
     opened: OnceCell<Opened>,
@@ -1049,6 +1053,7 @@ impl<'a> Session<'a> {
             cache: None,
             budget: Budget::new(None),
             retry: Value::Null,
+            reply_bytes: None,
             progress: None,
             opened: OnceCell::new(),
             loaded: OnceCell::new(),
@@ -3811,6 +3816,14 @@ pub fn call_graph(
             let mut row = group.row;
             row["call_sites"] = json!(group.sites);
             row["call_site_count"] = json!(group.count);
+            // The list is capped; the count is not. A row that hides sites
+            // says so instead of leaving a reader to conclude they do not
+            // exist (calls in cold blocks reached by early branches sort
+            // last and would otherwise vanish silently).
+            if group.count > group.sites.len() {
+                row["call_sites_truncated"] = json!(true);
+                row["call_sites_listed"] = json!(group.sites.len());
+            }
             if group.kinds.len() > 1 {
                 row["via_counts"] = json!(group.kinds);
             }
@@ -3833,18 +3846,35 @@ pub fn call_graph(
         }
         result["objc_message_send"] = objc.summary;
     }
-    result["note"] = json!(if total == 0 {
+    let truncated = rows
+        .iter()
+        .any(|row| row.get("call_sites_truncated").is_some());
+    let mut note = if total == 0 {
         "No direct call, jump, or conditional branch to the entry was found, and none through \
          a named import slot. Transfers through registers, virtual tables, and jump tables are \
          not covered, so this is not evidence of no caller or callee."
-    } else if complete {
+            .to_owned()
+    } else if result["status"] == "complete" {
         "Rows are inferred from a linear decode of each indexed function: direct calls, jumps \
          and conditional branches that leave their function, and transfers through named \
-         pointer slots; via says which. Transfers through registers and virtual tables are \
-         not listed."
+         pointer slots; via says which. call_sites lists at most eight sites per row and \
+         call_site_count counts the sites found; call_sites_truncated marks a row with more, \
+         whose sites xrefs pages. Transfers through registers and virtual tables are not \
+         listed."
+            .to_owned()
     } else {
-        PARTIAL_NOTE
-    });
+        PARTIAL_NOTE.to_owned()
+    };
+    // A truncated row must say so whatever else the answer says about the
+    // index: the count covers every site, the list covers eight, and xrefs
+    // pages the rest.
+    if truncated && total > 0 && !note.contains("call_sites_truncated") {
+        note.push_str(
+            " A row with call_sites_truncated lists at most eight sites: call_site_count counts \
+             every site found, and xrefs pages the truncated ones.",
+        );
+    }
+    result["note"] = json!(note);
     if result.get("objc_message_send").is_some()
         && let Some(note) = result["note"].as_str()
     {
@@ -6040,11 +6070,11 @@ fn decompile_function(
             &quick.graph.artifact_id,
         )
     {
-        // Which instructions stand behind the `__opaque` lines.
+        // Which instructions stand behind the `__opaque` lines, and how
+        // many there are: the count is the complete number even when the
+        // list shows every one of them.
         result["decompilation"]["unmodeled_instructions"] = json!(listed);
-        if total > listed.len() {
-            result["decompilation"]["unmodeled_instruction_count"] = json!(total);
-        }
+        result["decompilation"]["unmodeled_instruction_count"] = json!(total);
     }
     if let Some(offset) = next_offset {
         // The exact call that returns the next lines.
@@ -6810,6 +6840,8 @@ mod brief {
                 "via",
                 "via_counts",
                 "call_sites",
+                "call_sites_truncated",
+                "call_sites_listed",
                 "fragment_of",
                 "note",
             ],
@@ -6971,6 +7003,16 @@ mod brief {
                     out.extend(pick(&full, &["message", "next"]));
                 }
                 out.insert(key.into(), rows(&full, key, graph_row));
+                if out[key].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row.get("call_sites_truncated").is_some())
+                }) && let Some(note) = full.get("note")
+                {
+                    // The brief answer keeps the full answer's note (and so
+                    // its value) rather than synthesizing another: a brief
+                    // answer is the full answer with keys left out.
+                    out.insert("note".into(), note.clone());
+                }
                 out.insert("inferred".into(), json!([key]));
             }
             Tool::FindString => {
@@ -9713,6 +9755,121 @@ mod tests {
         .unwrap();
         assert_eq!(reopened["decompilation"]["artifact_id"], pin);
         assert_eq!(reopened["lines"], answer["lines"]);
+    }
+
+    /// `caller` at 0x1000 has ten direct calls to `target` at 0x1100.
+    fn many_calls_fixture(name: &str) -> (fixtures::Scratch, String) {
+        use crate::discovery::{
+            CandidateConfidence, CandidateEvidence, Discovery, DiscoveryStatus, FunctionCandidate,
+        };
+        let scratch = fixtures::Scratch::new(name);
+        let root = &scratch.0;
+        let mut code = vec![0x90_u8; 0x105];
+        for index in 0..10u64 {
+            let at = index as usize * 5;
+            code[at] = 0xe8;
+            let displacement = 0x1100_i64 - (0x1000 + at as i64 + 5);
+            code[at + 1..at + 5].copy_from_slice(&(displacement as i32).to_le_bytes());
+        }
+        code[0x32] = 0xc3;
+        code[0x100] = 0xc3;
+        let binary_id = import_fixture(root, &fixtures::elf64_code(&code));
+        let snapshot = store::open_snapshot(root, &binary_id).unwrap();
+        let image = crate::native_view::ImageSource::resolve_in_store(root, &snapshot)
+            .unwrap()
+            .open()
+            .unwrap();
+        let symbol = |address: u64, name: &str, size: u64| FunctionCandidate {
+            address,
+            arm_mode: None,
+            code_architecture: None,
+            name: Some(name.to_owned()),
+            confidence: CandidateConfidence::SymbolTable,
+            evidence: vec![CandidateEvidence::ElfSymbol {
+                declared_size: Some(size),
+                dynamic: false,
+            }],
+            extent: None,
+        };
+        let discovery = Discovery {
+            status: DiscoveryStatus::Complete,
+            scope: None,
+            limits: function_index::DISCOVERY_LIMITS,
+            candidates: vec![symbol(0x1000, "caller", 0x33), symbol(0x1100, "target", 1)],
+            inferred_macho_data: Vec::new(),
+            unexplored_ranges: Vec::new(),
+            limits_reached: Vec::new(),
+            decoded_instructions: 0,
+            decoded_bytes: 0,
+            scanned_bytes: 0,
+            warnings: Vec::new(),
+        };
+        function_index::build_from_discovery(root, &binary_id, &snapshot, &image, discovery)
+            .unwrap();
+        (scratch, binary_id)
+    }
+
+    #[test]
+    fn a_row_with_more_sites_than_the_list_marks_the_truncation() {
+        let (scratch, binary_id) = many_calls_fixture("onecall-many-sites");
+        let root = &scratch.0;
+        let open = opener(root, &binary_id);
+        let session = Session::new(root, &binary_id, &open);
+        let answer = call_graph(&session, &Subject::Address(0x1000), true, 0, 32).unwrap();
+        let [row] = answer["callees"].as_array().unwrap().as_slice() else {
+            panic!("{answer}")
+        };
+        assert_eq!(row["call_site_count"], 10, "{answer}");
+        assert_eq!(row["call_sites"].as_array().unwrap().len(), 8, "{answer}");
+        assert_eq!(row["call_sites_truncated"], true, "{answer}");
+        assert_eq!(row["call_sites_listed"], 8, "{answer}");
+        assert!(
+            answer["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("call_sites_truncated")),
+            "{answer}"
+        );
+        // The brief answer keeps the marking and says what it means.
+        let brief = shaped(Tool::Callees, Detail::Brief, answer.clone(), false);
+        let [row] = brief["callees"].as_array().unwrap().as_slice() else {
+            panic!("{brief}")
+        };
+        assert_eq!(row["call_sites_truncated"], true, "{brief}");
+        assert_eq!(row["call_site_count"], 10, "{brief}");
+        assert_eq!(brief["note"], answer["note"], "{brief}");
+        assert!(
+            brief["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("call_sites_truncated")),
+            "{brief}"
+        );
+    }
+
+    /// One unmodeled instruction: the count is present even though the list
+    /// shows every instruction (the old reply omitted it in that case).
+    #[test]
+    fn a_single_unmodeled_instruction_is_counted() {
+        // `xsetbv; ret`: one instruction the lifter does not model.
+        let scratch = fixtures::Scratch::new("onecall-unmodeled-one");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &fixtures::elf64_code(&[0x0f, 0x01, 0xd1, 0xc3]));
+        let open = opener(root, &binary_id);
+        let session = Session::new(root, &binary_id, &open);
+        let answer = decompile(
+            &session,
+            &Subject::Address(0x1000),
+            DecompileOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            answer["decompilation"]["unmodeled_instructions"],
+            json!([{"address": "0x1000", "text": "xsetbv"}]),
+            "{answer}"
+        );
+        assert_eq!(
+            answer["decompilation"]["unmodeled_instruction_count"], 1,
+            "{answer}"
+        );
     }
 
     /// `callers` lists every function with a direct transfer to the entry
