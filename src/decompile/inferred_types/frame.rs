@@ -854,6 +854,21 @@ impl Pass<'_> {
                             None => {
                                 refused.push(whole);
                                 no_object.push(offset);
+                                // No frame object of several fields here:
+                                // the field-types layer's structure, as
+                                // before the use-types layer, when the
+                                // region lays out as one (checked below,
+                                // apart from every frame object).
+                                if self.fields
+                                    && frame
+                                        .and_then(|frame| (frame.typed_slot)(offset))
+                                        .is_none()
+                                    && offset < 0
+                                    && end > offset
+                                    && end - offset <= structs::MAX_OFFSET
+                                {
+                                    struct_regions.push((offset, end));
+                                }
                             }
                         }
                     }
@@ -890,7 +905,12 @@ impl Pass<'_> {
                         let tend = toff + i64::from(tbits / 8);
                         cand_offset < tend && toff < end
                     });
-                    if hits_buffer || hits_taken {
+                    // Never the bytes of a frame object of the use-types
+                    // layer: one object is declared once.
+                    let hits_object = objects
+                        .iter()
+                        .any(|object| cand_offset < object.end && object.offset < end);
+                    if hits_buffer || hits_taken || hits_object {
                         continue;
                     }
                     let mut layout: BTreeMap<u64, u16> = BTreeMap::new();

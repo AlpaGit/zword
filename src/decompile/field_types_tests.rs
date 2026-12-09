@@ -608,3 +608,37 @@ fn an_escaped_frame_aggregate_recovers_a_stack_struct() {
     assert!(after.contains("return local_18.field_8;"), "{after}");
     assert!(!after.contains("*(uint"), "{after}");
 }
+
+#[test]
+fn an_escaped_region_no_frame_object_claims_keeps_its_stack_struct() {
+    // PE x86-64: sub rsp, 0x48; lea rcx, [rsp+0x28]; mov [rsp+0x20], rcx;
+    // call 0x140002000; movzx eax, byte [rsp+0x38]; add rax, [rsp+0x40];
+    // add rsp, 0x48; ret. The callee fills the object it is given, whose
+    // address is also kept as a number; the function reads a byte and a
+    // word of it. Two accesses do not make a frame object of a used
+    // address (`frame_object`): the field-types structure stays.
+    let code: &[u8] = &[
+        0x48, 0x83, 0xec, 0x48, // sub rsp, 0x48
+        0x48, 0x8d, 0x4c, 0x24, 0x28, // lea rcx, [rsp+0x28]
+        0x48, 0x89, 0x4c, 0x24, 0x20, // mov [rsp+0x20], rcx
+        0xe8, 0xed, 0x0f, 0x00, 0x00, // call 0x140002000
+        0x0f, 0xb6, 0x44, 0x24, 0x38, // movzx eax, byte [rsp+0x38]
+        0x48, 0x03, 0x44, 0x24, 0x40, // add rax, [rsp+0x40]
+        0x48, 0x83, 0xc4, 0x48, // add rsp, 0x48
+        0xc3, // ret
+    ];
+    let graph = graph_with("pe", &[(ENTRY, code, &[])], &[0x1_4000_2000]);
+    let before = text(&graph, profile::without_use_types(profile::before_mba_add()));
+    let after = text(&graph, profile::current());
+    let declared = |text: &str| {
+        text.lines()
+            .find(|line| line.trim_start().starts_with("struct s_140001000_1 local_"))
+            .map(str::to_owned)
+    };
+    // The use-types layer finds no frame object of several fields here; the
+    // field-types layer's structure stays, declared once.
+    let kept = declared(&before).expect("the field-types structure");
+    assert_eq!(declared(&after).as_deref(), Some(kept.as_str()), "{after}");
+    assert_eq!(after.matches("struct s_140001000_1 local_").count(), 1, "{after}");
+    assert!(!after.contains("*(uint8_t*)(rsp"), "{after}");
+}
