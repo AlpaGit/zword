@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! File-backed Windows exception continuations are reachable with a different
 //! entry state. Keep their blocks detached from the ordinary function CFG.
 
@@ -287,6 +288,13 @@ pub(super) fn append(
                         evidence
                             .call_targets
                             .truncate(crate::store::MAX_CALL_TARGETS);
+                        push_warning(
+                            &mut graph.warnings,
+                            format!(
+                                "{DETACHED_WARNING_PREFIX}Windows exception continuation call targets exceeded limit {}",
+                                crate::store::MAX_CALL_TARGETS
+                            ),
+                        );
                     }
                     for warning in detached.warnings {
                         push_warning(
@@ -602,6 +610,13 @@ pub(super) fn append_by_kind(
                             evidence
                                 .call_targets
                                 .truncate(crate::store::MAX_CALL_TARGETS);
+                            push_warning(
+                                &mut graph.warnings,
+                                format!(
+                                    "{DETACHED_WARNING_PREFIX}Windows exception continuation call targets exceeded limit {}",
+                                    crate::store::MAX_CALL_TARGETS
+                                ),
+                            );
                         }
                         for warning in detached.warnings {
                             push_warning(

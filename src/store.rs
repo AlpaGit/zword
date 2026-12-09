@@ -3745,10 +3745,15 @@ fn verify_existing_graph(path: PathBuf, block_digest: &str) -> Result<()> {
 }
 
 fn validate_graph_metadata(graph: &FunctionGraph) -> Result<()> {
-    if let Some(cleanup) = &graph.exception_cleanup
-        && cleanup.evidence.ordinary_block_count != graph.blocks.len()
-    {
-        bail!("exception cleanup has an inconsistent block partition");
+    if let Some(cleanup) = &graph.exception_cleanup {
+        if cleanup.evidence.ordinary_block_count != graph.blocks.len() {
+            bail!("exception cleanup has an inconsistent block partition");
+        }
+        if cleanup.evidence.call_targets.len() > MAX_CALL_TARGETS {
+            bail!(
+                "exception cleanup call target count exceeds current store limit {MAX_CALL_TARGETS}"
+            );
+        }
     }
     if graph.call_targets.len() > MAX_CALL_TARGETS {
         bail!("call target count exceeds current store limit {MAX_CALL_TARGETS}");
@@ -7353,6 +7358,29 @@ mod tests {
             .map(|i| 0x30_0000 + i * 0x10)
             .collect();
         assert!(save_function(&root, &binary_id, &oversized).is_err());
+
+        // Oversized exception_cleanup.evidence.call_targets is also rejected at write time.
+        let mut oversized_cleanup = small_graph(0x7000, 0x8000);
+        oversized_cleanup.exception_cleanup = Some(Box::new(crate::analysis::ExceptionCleanup {
+            evidence: crate::analysis::ExceptionCleanupEvidence {
+                ordinary_block_count: oversized_cleanup.blocks.len(),
+                code_end: 0x7010,
+                descriptor_file_offset: 0,
+                descriptor_bytes: String::new(),
+                lsda_address: None,
+                lsda_file_offset: None,
+                macho_lsda_type_table: None,
+                pe_scope_table: None,
+                go_recovery: None,
+                call_sites: Vec::new(),
+                status: AnalysisStatus::Partial,
+                call_targets: (0..(MAX_CALL_TARGETS as u64 + 1))
+                    .map(|i| 0x40_0000 + i * 0x10)
+                    .collect(),
+            },
+            blocks: Vec::new(),
+        }));
+        assert!(save_function(&root, &binary_id, &oversized_cleanup).is_err());
 
         let _ = fs::remove_dir_all(&scratch);
         Ok(())

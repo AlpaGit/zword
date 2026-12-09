@@ -993,8 +993,10 @@ pub(crate) fn claim_grouped_batch(
 ) -> Result<GroupedBatchClaims> {
     ensure!(group_size > 0, "invalid sweep group size");
     let mut statuses = scan_statuses()?;
-    let mut claims = Vec::with_capacity(max_rows);
+    // Declare group_locks before claims so an early Err drops per-candidate
+    // exclusive locks before releasing shared group locks.
     let mut group_locks = Vec::new();
+    let mut claims = Vec::with_capacity(max_rows);
     let mut next = first_index;
     let mut held_group: Option<usize> = None;
     while claims.len() < max_rows {
@@ -1961,7 +1963,23 @@ pub(crate) fn plan_publication_chunks<T>(rows: &[(usize, T)]) -> Vec<Range<usize
             chunks.push(cursor..run_end);
             cursor = run_end;
         } else {
-            let end = (cursor + MAX_BATCH_ROWS).min(rows.len());
+            let limit = (cursor + MAX_BATCH_ROWS).min(rows.len());
+            let mut end = run_end;
+            while end < limit {
+                // Stop before stealing rows from a following contiguous run
+                // longer than MAX_BATCH_ROWS, which belongs in its own `.crun`.
+                let mut next_run_end = end + 1;
+                while next_run_end < rows.len()
+                    && next_run_end - end <= MAX_BATCH_ROWS
+                    && rows[next_run_end].0 == rows[next_run_end - 1].0 + 1
+                {
+                    next_run_end += 1;
+                }
+                if next_run_end - end > MAX_BATCH_ROWS {
+                    break;
+                }
+                end = next_run_end.min(limit);
+            }
             chunks.push(cursor..end);
             cursor = end;
         }
@@ -3126,5 +3144,35 @@ mod tests {
             .unwrap();
         let err = index.verify_export_batches(results, &[name]).unwrap_err();
         assert!(format!("{err:#}").contains("digest mismatch"));
+    }
+
+    #[test]
+    fn plan_publication_chunks_does_not_steal_from_following_contiguous_run() {
+        // 1 straggler at index 5 followed by a 256-row contiguous run 100..356:
+        // the straggler must get its own 1-row .cbatch instead of stealing 31 rows
+        // from 100..356 and fragmenting the run.
+        let mut rows: Vec<(usize, ())> = vec![(5, ())];
+        rows.extend((100..100 + MAX_RUN_ROWS).map(|i| (i, ())));
+        assert_eq!(
+            plan_publication_chunks(&rows),
+            vec![0..1, 1..1 + MAX_RUN_ROWS]
+        );
+
+        // Two short fragments (1 + 10) before a long run: the two short fragments
+        // coalesce into one .cbatch (11 rows) and stop cleanly before the long run.
+        let mut mixed: Vec<(usize, ())> = vec![(2, ())];
+        mixed.extend((10..20).map(|i| (i, ())));
+        mixed.extend((100..100 + MAX_RUN_ROWS).map(|i| (i, ())));
+        assert_eq!(
+            plan_publication_chunks(&mixed),
+            vec![0..11, 11..11 + MAX_RUN_ROWS]
+        );
+
+        // 40 scattered stragglers still batch cleanly into 32 + 8.
+        let scattered: Vec<(usize, ())> = (0..40).map(|i| (i * 3, ())).collect();
+        assert_eq!(
+            plan_publication_chunks(&scattered),
+            vec![0..MAX_BATCH_ROWS, MAX_BATCH_ROWS..40]
+        );
     }
 }

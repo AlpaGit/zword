@@ -1131,11 +1131,21 @@ impl SweepRunner {
             while !collecting_private_bulk
                 && pipeline.as_ref().is_none_or(PublicationPipeline::ready)
             {
-                let capacity = if ready.len() >= container_rows
-                    || !ready.is_empty()
-                        && (idle
-                            || stop.is_some()
-                            || last_flush.elapsed() >= options.progress_interval)
+                let force_flush = idle
+                    || stop.is_some()
+                    || last_flush.elapsed() >= options.progress_interval
+                    || ready_bytes >= group_staged_bytes()
+                    || ready.len() >= 2 * container_rows;
+                let capacity = if ready.len() >= container_rows {
+                    if force_flush {
+                        container_rows.min(ready.len())
+                    } else {
+                        contiguous_drain_capacity(ready.keys().copied(), container_rows)
+                    }
+                } else if !ready.is_empty()
+                    && (idle
+                        || stop.is_some()
+                        || last_flush.elapsed() >= options.progress_interval)
                 {
                     container_rows.min(ready.len())
                 } else if ready_bytes >= group_staged_bytes()
@@ -4678,5 +4688,58 @@ mod tests {
         assert_eq!(store.rows(), store.reference_rows());
         store.assert_claims_released(&runner);
         Ok(())
+    }
+
+    #[test]
+    fn contiguous_drain_capacity_stops_before_gapped_tail_runs() {
+        // 768 contiguous rows followed by two gapped fragments (< 256 each):
+        // drain 768 so in-flight stragglers can fill the tail gaps.
+        let mut keys: Vec<usize> = (0..768).collect();
+        keys.extend(769..900);
+        keys.extend(901..1026);
+        assert_eq!(contiguous_drain_capacity(keys.iter().copied(), 1024), 768);
+
+        // Full 1024 contiguous rows drain all 1024.
+        let full: Vec<usize> = (0..1024).collect();
+        assert_eq!(contiguous_drain_capacity(full.iter().copied(), 1024), 1024);
+
+        // Scattered keys with no run >= 256 fall back to draining max_rows so
+        // publication never stalls.
+        let scattered: Vec<usize> = (0..1024).map(|i| i * 2).collect();
+        assert_eq!(
+            contiguous_drain_capacity(scattered.iter().copied(), 1024),
+            1024
+        );
+    }
+}
+
+/// Choose how many leading ready rows (up to `max_rows`) to drain when not
+/// forced: stop at the end of the last contiguous run of at least
+/// `MAX_RUN_ROWS` rows so in-flight stragglers can fill tail gaps instead of
+/// fragmenting `.crun` files. Falls back to `max_rows` when no such run exists.
+fn contiguous_drain_capacity(keys: impl Iterator<Item = usize>, max_rows: usize) -> usize {
+    let mut last_boundary = 0usize;
+    let mut run_start = 0usize;
+    let mut prev: Option<usize> = None;
+    let mut count = 0usize;
+    for key in keys.take(max_rows) {
+        if let Some(previous) = prev
+            && key != previous + 1
+        {
+            if count - run_start >= sweep_results::MAX_RUN_ROWS {
+                last_boundary = count;
+            }
+            run_start = count;
+        }
+        prev = Some(key);
+        count += 1;
+    }
+    if count - run_start >= sweep_results::MAX_RUN_ROWS {
+        last_boundary = count;
+    }
+    if last_boundary > 0 {
+        last_boundary
+    } else {
+        count
     }
 }
