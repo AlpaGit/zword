@@ -2456,13 +2456,19 @@ const MAX_STACK_CHAIN: usize = 256;
 /// at function entry: a chain of additions and subtractions of constants
 /// (pushes, pops, frame allocation and release) ending at the entry value.
 fn sp_entry_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
+    #[derive(Clone, Copy)]
+    enum SpStep {
+        Exact(i64),
+        ZeroDriftCycle,
+    }
     fn resolve(
         function: &Function,
         mut value: ValueId,
         sp: VarId,
         branch_depth: u8,
-        visiting: &mut Vec<ValueId>,
-    ) -> Option<i64> {
+        path_offset: i64,
+        visiting: &mut Vec<(ValueId, i64)>,
+    ) -> Option<SpStep> {
         let mut offset: i64 = 0;
         for _ in 0..MAX_STACK_CHAIN {
             let current = function.values.get(value as usize)?;
@@ -2475,7 +2481,7 @@ fn sp_entry_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64
                 _ => None,
             };
             match &current.op {
-                Op::LiveIn(var) if *var == sp => return Some(offset),
+                Op::LiveIn(var) if *var == sp => return Some(SpStep::Exact(offset)),
                 Op::Bin(BinaryOp::Add, a, b) => match (constant(*a), constant(*b)) {
                     (None, Some(c)) => {
                         offset = offset.checked_add(c)?;
@@ -2492,49 +2498,82 @@ fn sp_entry_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64
                     value = *a;
                 }
                 Op::Phi { inputs, .. } if branch_depth < 4 && !inputs.is_empty() => {
-                    if visiting.contains(&value) {
-                        return None;
+                    let here_offset = path_offset.checked_add(offset)?;
+                    if let Some(&(_, prior_offset)) =
+                        visiting.iter().find(|&&(id, _)| id == value)
+                    {
+                        // A back-edge to an active Phi is sound only when the
+                        // cycle's net stack adjustment is strictly zero (B7).
+                        return (here_offset == prior_offset).then_some(SpStep::ZeroDriftCycle);
                     }
-                    visiting.push(value);
+                    visiting.push((value, here_offset));
                     let mut agreed: Option<i64> = None;
                     let mut ok = true;
                     for &(_, input) in inputs.iter() {
-                        if input == value || visiting.contains(&input) {
+                        if input == value {
                             continue;
                         }
-                        let Some(branch_offset) =
-                            resolve(function, input, sp, branch_depth + 1, visiting)
-                        else {
-                            ok = false;
-                            break;
-                        };
-                        if let Some(prev) = agreed {
-                            if prev != branch_offset {
+                        match resolve(
+                            function,
+                            input,
+                            sp,
+                            branch_depth + 1,
+                            here_offset,
+                            visiting,
+                        ) {
+                            Some(SpStep::ZeroDriftCycle) => {}
+                            Some(SpStep::Exact(branch_offset)) => {
+                                if let Some(prev) = agreed {
+                                    if prev != branch_offset {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    agreed = Some(branch_offset);
+                                }
+                            }
+                            None => {
                                 ok = false;
                                 break;
                             }
-                        } else {
-                            agreed = Some(branch_offset);
                         }
                     }
                     visiting.pop();
                     return if ok {
-                        agreed.and_then(|base| base.checked_add(offset))
+                        agreed
+                            .and_then(|base| base.checked_add(offset))
+                            .map(SpStep::Exact)
                     } else {
                         None
                     };
                 }
                 Op::Select { t, f, .. } if branch_depth < 4 => {
-                    let a = resolve(function, *t, sp, branch_depth + 1, visiting)?;
-                    let b = resolve(function, *f, sp, branch_depth + 1, visiting)?;
-                    return (a == b).then(|| a.checked_add(offset)).flatten();
+                    let here_offset = path_offset.checked_add(offset)?;
+                    let a = resolve(function, *t, sp, branch_depth + 1, here_offset, visiting)?;
+                    let b = resolve(function, *f, sp, branch_depth + 1, here_offset, visiting)?;
+                    return match (a, b) {
+                        (SpStep::Exact(x), SpStep::Exact(y)) if x == y => {
+                            x.checked_add(offset).map(SpStep::Exact)
+                        }
+                        (SpStep::Exact(x), SpStep::ZeroDriftCycle)
+                        | (SpStep::ZeroDriftCycle, SpStep::Exact(x)) => {
+                            x.checked_add(offset).map(SpStep::Exact)
+                        }
+                        (SpStep::ZeroDriftCycle, SpStep::ZeroDriftCycle) => {
+                            Some(SpStep::ZeroDriftCycle)
+                        }
+                        _ => None,
+                    };
                 }
                 _ => return None,
             }
         }
         None
     }
-    resolve(function, value, sp, 0, &mut Vec::new())
+    match resolve(function, value, sp, 0, 0, &mut Vec::new()) {
+        Some(SpStep::Exact(offset)) => Some(offset),
+        _ => None,
+    }
 }
 
 /// `value` as an offset from the stack pointer at function entry.

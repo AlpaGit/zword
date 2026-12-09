@@ -176,7 +176,7 @@ fn parse_cie_range_encoding(bytes: &[u8], ptr_bytes: usize) -> Option<u8> {
     if aug.first() == Some(&b'z') {
         let data_end = cursor.uleb_span()?;
         let mut aug_cursor = Cursor {
-            bytes: &cursor.bytes[..data_end],
+            bytes: cursor.bytes.get(..data_end)?,
             at: cursor.at,
         };
         for &letter in &aug[1..] {
@@ -322,11 +322,12 @@ impl Cursor<'_> {
     }
 
     /// An unsigned LEB128 length, and the position that many bytes on. None
-    /// when the length does not fit the address space: a wrapped end would
-    /// be a position inside the record.
+    /// when the length does not fit the address space or runs past `bytes`:
+    /// a wrapped or out-of-bounds end must never slice out of bounds.
     fn uleb_span(&mut self) -> Option<usize> {
         let length = usize::try_from(self.uleb()?).ok()?;
-        self.at.checked_add(length)
+        let end = self.at.checked_add(length)?;
+        (end <= self.bytes.len()).then_some(end)
     }
 
     fn skip(&mut self, count: usize) -> Option<()> {
@@ -572,6 +573,21 @@ mod leb_tests {
             None
         );
         assert_eq!(super::cie_of(&[8, 0, 0, 0, 1, 0, 0, 0], u64::MAX - 1), None);
+
+        // Hostile CIE with 'z' augmentation whose ULEB128 length exceeds the
+        // buffer must return None without panicking (B2).
+        let hostile_cie = [
+            0x20, 0, 0, 0, // declared length = 32
+            0, 0, 0, 0,    // CIE ID = 0
+            1,             // version = 1
+            b'z', b'R', 0, // augmentation "zR"
+            1,             // code_align = 1
+            0x78,          // data_align = -8
+            16,            // return_column = 16
+            0x7f,          // augmentation data length = 127 (> remaining bytes)
+            0x1b,          // R encoding
+        ];
+        assert_eq!(super::parse_cie_range_encoding(&hostile_cie, 8), None);
     }
 }
 

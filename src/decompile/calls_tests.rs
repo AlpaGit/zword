@@ -3057,3 +3057,70 @@ fn multi_arm_leaf_switch_promotes_all_indirect_tail_jumps() {
         "leaf switch must not leave __jump_indirect:\n{rendered}"
     );
 }
+
+#[test]
+fn sp_entry_offset_rejects_nested_phi_loop_drift_and_accepts_zero_drift() {
+    use crate::decompile::hir::{Class, Const128, Op, Value};
+    use crate::decompile::origin::Basis;
+    use crate::ir::BinaryOp;
+
+    let mut f = crate::decompile::ssa_build::build(
+        &program(vec![adjust("rsp", -8), ret()]),
+        &Default::default(),
+    )
+    .expect("build base function")
+    .function;
+    let sp = register(&f, "rsp").expect("rsp var");
+    let push_val = |f: &mut Function, op: Op| -> u32 {
+        let id = f.values.len() as u32;
+        f.values.push(Value {
+            op,
+            bits: 64,
+            class: Class::Int,
+            origin: 0,
+            basis: Basis::Observed,
+            uses: 0,
+            tainted: false,
+            rule: None,
+        });
+        id
+    };
+    let c16 = push_val(&mut f, Op::Const(Const128::new(16)));
+    let v1 = push_val(&mut f, Op::LiveIn(sp));
+    let v1_m16 = push_val(&mut f, Op::Bin(BinaryOp::Subtract, v1, c16));
+    // Drifting nested loop: v2 = Phi([v1, v3]), v5 = Phi([v2, v1_m16]), v3 = v5 + 16.
+    // The cycle v2 -> v5 -> v3 -> v2 adds +16 per iteration and must return None (B7).
+    let v2 = push_val(&mut f, Op::Phi { var: sp, inputs: Box::new([]) });
+    let v5 = push_val(
+        &mut f,
+        Op::Phi {
+            var: sp,
+            inputs: Box::new([(0, v2), (1, v1_m16)]),
+        },
+    );
+    let v3 = push_val(&mut f, Op::Bin(BinaryOp::Add, v5, c16));
+    f.values[v2 as usize].op = Op::Phi {
+        var: sp,
+        inputs: Box::new([(0, v1), (1, v3)]),
+    };
+    assert_eq!(
+        sp_entry_offset(&f, v2, sp),
+        None,
+        "nested Phi cycle with +16 net stack drift must be rejected"
+    );
+
+    // Zero-drift loop at non-zero frame offset (-16):
+    // z_phi = Phi([v1_m16, z_back]), z_sub = z_phi - 16, z_back = z_sub + 16.
+    let z_phi = push_val(&mut f, Op::Phi { var: sp, inputs: Box::new([]) });
+    let z_sub = push_val(&mut f, Op::Bin(BinaryOp::Subtract, z_phi, c16));
+    let z_back = push_val(&mut f, Op::Bin(BinaryOp::Add, z_sub, c16));
+    f.values[z_phi as usize].op = Op::Phi {
+        var: sp,
+        inputs: Box::new([(0, v1_m16), (1, z_back)]),
+    };
+    assert_eq!(
+        sp_entry_offset(&f, z_phi, sp),
+        Some(-16),
+        "zero-drift loop at frame offset -16 must resolve to Some(-16)"
+    );
+}

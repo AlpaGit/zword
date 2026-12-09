@@ -2631,13 +2631,13 @@ fn open_batch_graph(located: batch_pack::Located, use_cache: bool) -> Result<Sto
         let opened = File::open(located.container())?;
         trust::admit_local_cached_file(root, located.container(), &opened)?;
     }
-    let artifact_id = located.artifact_id()?;
     if located.is_derived() {
-        return derived::open(&located, artifact_id, use_cache);
+        return derived::open(&located, use_cache);
     }
     let length = located.payload_bytes();
     // Paged reads pass `use_cache`; a whole-graph load streams the payload.
     let (encoded, payload) = located.open(MAX_MANIFEST_BYTES, use_cache)?;
+    let artifact_id = crate::fast_hash::sha256_hex(&encoded);
     let decode = |encoded: &[u8]| decode_manifest(encoded, &artifact_id, Some(length));
     let manifest = if use_cache {
         GRAPH_CACHE.get_or_decode(&artifact_id, length, encoded, decode)?
@@ -4812,10 +4812,11 @@ mod derived {
 
     pub(super) fn open(
         located: &batch_pack::Located,
-        artifact_id: String,
         use_cache: bool,
     ) -> Result<StoredGraph> {
         let container = located.container();
+        // Bound derived header read to 64 bytes before touching payload or cache (I1).
+        let (artifact_id, header, mut payload) = located.open_derived(64, false)?;
         let cached = GRAPHS.lock().ok().and_then(|graphs| {
             graphs
                 .iter()
@@ -4832,7 +4833,6 @@ mod derived {
                     .and_then(|name| name.to_str())
                     .context("batch container is outside an object directory")?;
                 validate_binary_id(binary_id)?;
-                let (header, mut payload) = located.open(64, false)?;
                 if header.first().copied().is_some_and(indexed_graph::is_version) {
                     payload.enable_indexed_reads(use_cache);
                     let (manifest, source) =

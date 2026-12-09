@@ -2241,19 +2241,19 @@ impl Located {
     }
 
     fn read_manifest(&self, reader: &mut SegmentReader, max_manifest_bytes: u64) -> Result<&[u8]> {
-        if let Some(bytes) = self.manifest.get() {
-            ensure!(
-                bytes.len() as u64 <= max_manifest_bytes.saturating_add(DERIVED_ID_BYTES as u64),
-                "batch container manifest exceeds {max_manifest_bytes} bytes"
-            );
-            return Ok(bytes);
-        }
-        let entry = self.entry();
         let limit = if self.is_derived() {
             max_manifest_bytes.saturating_add(DERIVED_ID_BYTES as u64)
         } else {
             max_manifest_bytes
         };
+        if let Some(bytes) = self.manifest.get() {
+            ensure!(
+                bytes.len() as u64 <= limit,
+                "batch container manifest exceeds {max_manifest_bytes} bytes"
+            );
+            return Ok(bytes);
+        }
+        let entry = self.entry();
         ensure!(
             entry.manifest_raw <= limit,
             "batch container manifest exceeds {max_manifest_bytes} bytes"

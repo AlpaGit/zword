@@ -229,7 +229,7 @@ fn bytes_to_hex(raw: &[u8]) -> String {
         out.push(HEX[(byte >> 4) as usize]);
         out.push(HEX[(byte & 0x0f) as usize]);
     }
-    // SAFETY: `HEX` contains ASCII digits and lowercase hex letters only.
+    // INVARIANT: `HEX` contains ASCII digits and lowercase hex letters only.
     String::from_utf8(out).expect("hex table is ASCII")
 }
 
@@ -327,6 +327,7 @@ fn encode_call_sites_v4(
     previous_call_end: &mut u64,
 ) {
     push_varint(extra, sites.len() as u64);
+    let mut reused_source = false;
     for site in sites {
         let mut head = 0_u8;
         if site.indirect {
@@ -335,7 +336,8 @@ fn encode_call_sites_v4(
         if site.tail {
             head |= CALL_TAIL;
         }
-        if line_source == Some(&site.source) {
+        if !reused_source && line_source == Some(&site.source) {
+            reused_source = true;
             head |= CALL_SAME_AS_SOURCE;
             extra.push(head);
             continue;
@@ -373,9 +375,12 @@ fn decode_call_sites_v4(
     previous_call_end: &mut u64,
 ) -> Result<Vec<CallSiteEvidence>> {
     let count = extra.varint_minimal()?;
-    // Each encoded CallSiteEvidence takes at least 1 byte in `extra`.
+    // At most one call site per line may reuse `line_source` (1 byte in
+    // `extra`); every other entry encodes head + address + size + len/delta
+    // (>= 4 bytes), bounding memory amplification strictly linearly in input.
+    let max_count = 1_u64 + (extra.0.len().saturating_sub(1) / 4) as u64;
     ensure!(
-        count > 0 && count <= extra.0.len() as u64,
+        count > 0 && count <= max_count,
         "call site count exceeds its stream"
     );
     let count = count as usize;
@@ -383,16 +388,19 @@ fn decode_call_sites_v4(
     sites
         .try_reserve_exact(count)
         .context("allocating decoded call sites")?;
+    let mut reused_source = false;
     for _ in 0..count {
         let head = extra.byte()?;
         ensure!(head & !CALL_ALLOWED_HEAD == 0, "invalid call site flags");
         let indirect = head & CALL_INDIRECT != 0;
         let tail = head & CALL_TAIL != 0;
         let source = if head & CALL_SAME_AS_SOURCE != 0 {
+            ensure!(!reused_source, "duplicate call site source reuse");
             ensure!(
                 head & CALL_TEXT_BYTES == 0,
                 "invalid call site source reuse flags"
             );
+            reused_source = true;
             line_source
                 .cloned()
                 .context("call site references missing line source")?
@@ -1228,5 +1236,72 @@ mod tests {
         oom_chunk.push(b'x');
         oom_chunk.extend_from_slice(&oom_extra);
         assert!(decode(&oom_chunk, 128).is_err());
+
+        // Hostile v4 chunk repeating CALL_SAME_AS_SOURCE must be rejected (B1)
+        // and duplicate matching call sites round-trip safely via delta encoding.
+        let dup_source = SourceSpan {
+            address: 0x1000,
+            size: 5,
+            bytes: "e800000000".to_owned(),
+        };
+        let dup_lines = vec![SourceLine {
+            text: "f();".to_owned(),
+            source: Some(dup_source.clone()),
+            tokens: Vec::new(),
+            stack_accesses: Vec::new(),
+            call_sites: vec![
+                CallSiteEvidence {
+                    source: dup_source.clone(),
+                    indirect: false,
+                    tail: false,
+                },
+                CallSiteEvidence {
+                    source: dup_source.clone(),
+                    indirect: true,
+                    tail: false,
+                },
+            ],
+        }];
+        let dup_encoded = joined(&encode(&dup_lines).unwrap());
+        let dup_decoded = decode(&dup_encoded, 128).unwrap();
+        assert_eq!(dup_decoded[0].call_sites, dup_lines[0].call_sites);
+
+        // Craft a raw v4 chunk with 2 CALL_SAME_AS_SOURCE bytes on one line.
+        let mut amp_extra = Vec::new();
+        push_varint(&mut amp_extra, 2);
+        amp_extra.push(CALL_SAME_AS_SOURCE);
+        amp_extra.push(CALL_SAME_AS_SOURCE);
+        amp_extra.extend_from_slice(&[0, 0, 0, 0]);
+        let mut amp_source = Vec::new();
+        push_varint(&mut amp_source, zigzag(0x1000));
+        push_varint(&mut amp_source, 5);
+        push_varint(&mut amp_source, zigzag(0));
+        let amp_bytes = vec![0xe8, 0, 0, 0, 0];
+        let mut amp_structure = Vec::new();
+        push_varint(&mut amp_structure, 1);
+        amp_structure.push(HAS_SOURCE | HAS_CALL_SITES);
+        let mut amp_header = vec![BINARY_EXTRA_VERSION];
+        push_varint(&mut amp_header, 1);
+        for len in [
+            amp_structure.len(),
+            1,
+            amp_source.len(),
+            0,
+            0,
+            amp_bytes.len(),
+            amp_extra.len(),
+        ] {
+            push_varint(&mut amp_header, len as u64);
+        }
+        let mut amp_chunk = amp_header;
+        amp_chunk.extend_from_slice(&amp_structure);
+        amp_chunk.push(b'x');
+        amp_chunk.extend_from_slice(&amp_source);
+        amp_chunk.extend_from_slice(&amp_bytes);
+        amp_chunk.extend_from_slice(&amp_extra);
+        assert!(
+            decode(&amp_chunk, 128).is_err(),
+            "duplicate CALL_SAME_AS_SOURCE must be rejected"
+        );
     }
 }
