@@ -1101,8 +1101,10 @@ pub(crate) fn native(
     // the builder observes the value there, so that it can be rendered.
     let pe_format = side.as_ref().is_none_or(|side| side.format == "pe");
     let renders_xmm_values = profile.renders_xmm_values() && pe_format;
-    let renders_sysv_xmm = profile.renders_xmm_values()
-        && profile.has_extended_abi_arity()
+    // On ELF/Mach-O x86-64, `for_graph_with_callees` does not select PE's
+    // row-74 `renders_xmm_values` flag; SysV XMM rendering is gated on
+    // `PassSet::EXTENDED_ABI_ARITY` instead.
+    let renders_sysv_xmm = profile.has_extended_abi_arity()
         && side.as_ref().is_some_and(|side| {
             matches!(side.format.as_str(), "elf" | "macho") && side.architecture == "x86_64"
         });

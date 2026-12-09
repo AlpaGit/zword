@@ -3003,6 +3003,105 @@ fn passed_through<'a>(
         .then_some(arg)
 }
 
+/// Classify the parameters of a non-variadic prototype into `(integer, float)`
+/// counts by stripping typedefs. Returns `None` if the prototype is unprototyped,
+/// variadic, missing from the table, or contains composite/unsupported parameter
+/// classes whose ABI register assignment is not purely scalar.
+pub(super) fn prototype_param_banks(prototype: Prototype) -> Option<(usize, usize)> {
+    if prototype.variadic {
+        return None;
+    }
+    let row = super::protos::by_row_id(super::protos::RowId(prototype.row))?;
+    if row.is_unprototyped() || row.is_variadic() {
+        return None;
+    }
+    let (mut int_count, mut float_count) = (0usize, 0usize);
+    for param in row.params() {
+        let mut ty = param.ty;
+        let mut depth = 0usize;
+        let kind = loop {
+            match ty.kind() {
+                super::protos::TypeKind::Typedef { target, .. } if depth < 16 => {
+                    ty = target;
+                    depth += 1;
+                }
+                other => break other,
+            }
+        };
+        match kind {
+            super::protos::TypeKind::Bool
+            | super::protos::TypeKind::Int(_)
+            | super::protos::TypeKind::Pointer { .. }
+            | super::protos::TypeKind::Enum(_)
+            | super::protos::TypeKind::Handle
+            | super::protos::TypeKind::VaList => int_count += 1,
+            super::protos::TypeKind::Float(_) => float_count += 1,
+            _ => return None,
+        }
+    }
+    Some((int_count, float_count))
+}
+
+/// Bitmask of integer argument registers consumed by a non-variadic prototype
+/// under `convention` (e.g. `pow(double, double)` -> `0`, `ldexp(double, int)`
+/// -> `0b1` on SysV AMD64 / AAPCS64 and `0b10` on Microsoft x64).
+pub(super) fn prototype_integer_arg_mask(
+    prototype: Prototype,
+    convention: CallConvention,
+) -> Option<u32> {
+    if prototype.variadic {
+        return None;
+    }
+    let arg_regs = argument_registers(convention);
+    if arg_regs.is_empty() {
+        return None;
+    }
+    let max_regs = arg_regs.len().min(32);
+    if convention == CallConvention::MicrosoftX64 {
+        let row = super::protos::by_row_id(super::protos::RowId(prototype.row))?;
+        if row.is_unprototyped() || row.is_variadic() {
+            return None;
+        }
+        let mut mask = 0u32;
+        for (pos, param) in row.params().enumerate() {
+            if pos >= max_regs {
+                break;
+            }
+            let mut ty = param.ty;
+            let mut depth = 0usize;
+            let kind = loop {
+                match ty.kind() {
+                    super::protos::TypeKind::Typedef { target, .. } if depth < 16 => {
+                        ty = target;
+                        depth += 1;
+                    }
+                    other => break other,
+                }
+            };
+            match kind {
+                super::protos::TypeKind::Bool
+                | super::protos::TypeKind::Int(_)
+                | super::protos::TypeKind::Pointer { .. }
+                | super::protos::TypeKind::Enum(_)
+                | super::protos::TypeKind::Handle
+                | super::protos::TypeKind::VaList => mask |= 1u32 << pos,
+                super::protos::TypeKind::Float(_) => {}
+                _ => return None,
+            }
+        }
+        return Some(mask);
+    }
+    let (int_count, _) = prototype_param_banks(prototype)?;
+    let count = int_count.min(max_regs);
+    if count == 0 {
+        Some(0)
+    } else if count >= 32 {
+        Some(u32::MAX)
+    } else {
+        Some((1u32 << count) - 1)
+    }
+}
+
 /// Append scalar floating-point arguments from System V AMD64's independent
 /// XMM0..XMM7 register bank (observed via `xmm_results::sites_for`).
 fn append_sysv_float_arguments(
@@ -3011,18 +3110,40 @@ fn append_sysv_float_arguments(
     site: &CallSite,
     convention: CallConvention,
     extended_abi_arity: bool,
+    prototype: Option<Prototype>,
+    source: Source,
 ) {
     if !extended_abi_arity || convention != CallConvention::SysvAmd64 {
         return;
     }
-    let mut fp_entries: Vec<Option<(VarId, ValueId, FloatLane)>> = Vec::with_capacity(8);
-    for root in super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS {
+    let proto_floats = (source == Source::Prototype)
+        .then_some(prototype)
+        .flatten()
+        .and_then(prototype_param_banks)
+        .map(|(_, float_count)| float_count);
+    if proto_floats == Some(0) {
+        return;
+    }
+    let limit = proto_floats.map_or(
+        super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS.len(),
+        |count| count.min(super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS.len()),
+    );
+    let mut fp_entries: Vec<Option<(VarId, ValueId, FloatLane)>> = Vec::with_capacity(limit);
+    for root in super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS
+        .iter()
+        .take(limit)
+    {
         let entry = register(function, root).and_then(|var| {
             let arg = site
                 .args
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
-            if arg.spare || float_held(function, arg) != Held::Set {
+            let h = float_held(function, arg);
+            if proto_floats.is_some() {
+                if h == Held::Unknown {
+                    return None;
+                }
+            } else if arg.spare || h != Held::Set {
                 return None;
             }
             let (value, lane) = float_lane(function, arg.value)?;
@@ -3030,16 +3151,25 @@ fn append_sysv_float_arguments(
         });
         fp_entries.push(entry);
     }
-    let fp_count = fp_entries
-        .iter()
-        .rposition(Option::is_some)
-        .map_or(0, |last| last + 1);
+    let fp_count = if proto_floats.is_some() {
+        fp_entries.len()
+    } else {
+        fp_entries
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |last| last + 1)
+    };
+    let confidence = if proto_floats.is_some() {
+        Confidence::High
+    } else {
+        Confidence::Medium
+    };
     for entry in fp_entries.into_iter().take(fp_count).flatten() {
         let (var, value, lane) = entry;
         args.push(RecoveredArg {
             place: ArgPlace::Register(var),
             value,
-            confidence: Confidence::Medium,
+            confidence,
             float: Some(lane),
         });
     }
@@ -3093,7 +3223,13 @@ fn arguments(
     let floats = float_arguments(function, site, convention, &state);
     let (count, source) = match prototype {
         Some(prototype) if !prototype.variadic => {
-            (usize::from(prototype.parameters), Source::Prototype)
+            let int_count = if convention == CallConvention::SysvAmd64 {
+                prototype_param_banks(prototype)
+                    .map_or(usize::from(prototype.parameters), |(ints, _)| ints)
+            } else {
+                usize::from(prototype.parameters)
+            };
+            (int_count, Source::Prototype)
         }
         _ => {
             // The last register the function set itself bounds the count:
@@ -3159,6 +3295,8 @@ fn arguments(
                     site,
                     convention,
                     extended_abi_arity,
+                    None,
+                    Source::Summary,
                 );
                 return (exact_args, Source::Summary);
             }
@@ -3224,9 +3362,19 @@ fn arguments(
             });
             continue;
         }
-        // An argument register left unknown ends the list: what follows it
-        // cannot be placed.
+        // An argument register left unknown ends the integer list: what
+        // follows it cannot be placed, but independent SysV XMM arguments
+        // still attach.
         let Some((arg, _)) = arg else {
+            append_sysv_float_arguments(
+                &mut args,
+                function,
+                site,
+                convention,
+                extended_abi_arity,
+                prototype,
+                source,
+            );
             return (args, source);
         };
         let ArgLoc::Register(var) = arg.loc;
@@ -3314,7 +3462,15 @@ fn arguments(
     }
     // Stack arguments exist only past a full set of register arguments.
     if args.len() < registers.len() || count < registers.len() {
-        append_sysv_float_arguments(&mut args, function, site, convention, extended_abi_arity);
+        append_sysv_float_arguments(
+            &mut args,
+            function,
+            site,
+            convention,
+            extended_abi_arity,
+            prototype,
+            source,
+        );
         return (args, source);
     }
     let wanted = match source {
@@ -3322,7 +3478,15 @@ fn arguments(
         _ => MAX_STACK_ARGUMENTS,
     };
     let (Some(frame), Some(base)) = (frame, outgoing_stack_base(convention)) else {
-        append_sysv_float_arguments(&mut args, function, site, convention, extended_abi_arity);
+        append_sysv_float_arguments(
+            &mut args,
+            function,
+            site,
+            convention,
+            extended_abi_arity,
+            prototype,
+            source,
+        );
         return (args, source);
     };
     let Some(sp_at_call) = site
@@ -3331,7 +3495,15 @@ fn arguments(
         .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
         .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))
     else {
-        append_sysv_float_arguments(&mut args, function, site, convention, extended_abi_arity);
+        append_sysv_float_arguments(
+            &mut args,
+            function,
+            site,
+            convention,
+            extended_abi_arity,
+            prototype,
+            source,
+        );
         return (args, source);
     };
     // Walk the stores that lead to the call's memory state. The walk ends
@@ -3388,7 +3560,15 @@ fn arguments(
             },
         });
     }
-    append_sysv_float_arguments(&mut args, function, site, convention, extended_abi_arity);
+    append_sysv_float_arguments(
+        &mut args,
+        function,
+        site,
+        convention,
+        extended_abi_arity,
+        prototype,
+        source,
+    );
     (args, source)
 }
 

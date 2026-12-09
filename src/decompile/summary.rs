@@ -107,6 +107,14 @@ fn register(function: &Function, root: &str) -> Option<VarId> {
 /// what a call left in it, for the sake of a later call that shows no such
 /// argument, does not read the register.
 fn real_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
+    real_uses_with(function, calls, true)
+}
+
+fn real_uses_without_stores(function: &Function, calls: &CallTable) -> Vec<bool> {
+    real_uses_with(function, calls, false)
+}
+
+fn real_uses_with(function: &Function, calls: &CallTable, include_stores: bool) -> Vec<bool> {
     let mut used = vec![false; function.values.len()];
     let mut work: Vec<ValueId> = Vec::new();
     let mark = |id: ValueId, used: &mut Vec<bool>, work: &mut Vec<ValueId>| {
@@ -119,7 +127,9 @@ fn real_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
     let mut operands = Vec::new();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
-            if function.is_root(id) {
+            if function.is_root(id)
+                && (include_stores || !matches!(function.value(id).op, Op::Store { .. }))
+            {
                 mark(id, &mut used, &mut work);
             }
         }
@@ -261,11 +271,22 @@ pub(super) fn summarize_with_go_floats(
                 float_argument_registers(convention)
             };
             if !fp_regs.is_empty() {
+                // On System V AMD64 (section 3.5.7), a variadic prologue reads
+                // AL (`rax`) and conditionally stores all 8 XMM0..XMM7 into the
+                // register save area for `va_arg`. Those stores are not real FP
+                // parameters; require a non-store use when `rax` is live-in.
+                let sysv_variadic = convention == CallConvention::SysvAmd64
+                    && register(function, "rax")
+                        .and_then(&live_in)
+                        .is_some_and(|value| used[value]);
+                let non_store_used =
+                    sysv_variadic.then(|| real_uses_without_stores(function, calls));
+                let fp_used = non_store_used.as_deref().unwrap_or(&used);
                 let fp_read: Vec<Option<(VarId, bool)>> = fp_regs
                     .iter()
                     .map(|root| {
                         let var = register(function, root)?;
-                        Some((var, live_in(var).is_some_and(|value| used[value])))
+                        Some((var, live_in(var).is_some_and(|value| fp_used[value])))
                     })
                     .collect();
                 let fp_count = fp_read

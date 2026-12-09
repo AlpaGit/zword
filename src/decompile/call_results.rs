@@ -287,14 +287,8 @@ fn really_read(function: &Function, callees: &dyn CalleeSource) -> Vec<bool> {
             if !arg_regs.is_empty() {
                 let known_mask = callees
                     .prototype(&Callee::Address(address))
-                    .filter(|proto| !proto.variadic && proto.parameters > 0)
-                    .map(|proto| {
-                        let count = usize::from(proto.parameters).min(arg_regs.len());
-                        if count >= 32 {
-                            u32::MAX
-                        } else {
-                            (1u32 << count) - 1
-                        }
+                    .and_then(|proto| {
+                        super::calls::prototype_integer_arg_mask(proto, convention)
                     })
                     .or_else(|| {
                         callees
