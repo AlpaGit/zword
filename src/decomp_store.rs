@@ -6465,9 +6465,12 @@ mod callee_log_tests {
             Some(&signature)
         );
         assert!(replay.body_signature(0x6000, current).is_none());
-        let mut invalid = bytes;
-        *invalid.last_mut().unwrap() = b'[';
+        let mut invalid = bytes.clone();
+        // v8 binary signatures end in UTF-8 string bytes (`"size_t"`); an invalid
+        // UTF-8 byte or a truncated payload must be rejected.
+        *invalid.last_mut().unwrap() = 0xff;
         assert!(CalleeLog::decode(&invalid, 0x1000).is_err());
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x1000).is_err());
         Ok(())
     }
 
