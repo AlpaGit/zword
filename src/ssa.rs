@@ -1232,6 +1232,8 @@ fn effect_access(
         | Effect::X86RotateCarry { .. }
         | Effect::X86DoubleShift { .. }
         | Effect::X86CompareExchange { .. }
+        | Effect::X86CompareExchange16B { .. }
+        | Effect::X86PackedStringIndex { .. }
         | Effect::X86CountBranch { .. }
         | Effect::X86String { .. }
         | Effect::X86System { .. }
@@ -1338,6 +1340,26 @@ fn x86_core_access(
                 Writes::Many(Box::new([target, rax, Variable::Flags]))
             };
         }
+        Effect::X86CompareExchange16B { address } => {
+            address_reads(address, &mut access.reads);
+            access.reads.extend(
+                ["rax", "rdx", "rbx", "rcx"]
+                    .into_iter()
+                    .map(register),
+            );
+            access.reads.insert(Variable::Flags);
+            access.reads.insert(Variable::Memory);
+            access.writes = Writes::Many(Box::new([
+                Variable::Memory,
+                register("rax"),
+                register("rdx"),
+                Variable::Flags,
+            ]));
+        }
+        Effect::X86PackedStringIndex { left, right, .. } => {
+            value_reads([left, right], &mut access.reads, remaining_nodes)?;
+            access.writes = Writes::Many(Box::new([register("rcx"), Variable::Flags]));
+        }
         Effect::X86CountBranch {
             counter, zero_flag, ..
         } => {
@@ -1398,6 +1420,10 @@ fn x86_core_access(
                 access.writes = writes_from(["rax", "rbx", "rcx", "rdx"].map(register).to_vec());
             }
             X86SystemOp::Rdtsc => {
+                access.writes = writes_from(["rax", "rdx"].map(register).to_vec());
+            }
+            X86SystemOp::Xgetbv => {
+                access.reads.insert(register("rcx"));
                 access.writes = writes_from(["rax", "rdx"].map(register).to_vec());
             }
             X86SystemOp::Syscall => {

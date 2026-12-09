@@ -162,12 +162,79 @@ fn scales_an_index(function: &Function, id: ValueId, budget: &mut u32) -> bool {
     }
 }
 
+/// Whether `id` computes a dynamic pointer base (loaded from memory, live-in
+/// parameter, or call result, optionally offset by a constant) rather than a
+/// static table address. Used to distinguish vtable / interface dispatch loads
+/// like `jmp [rax + rcx * 8]` from unrecovered static switch tables like
+/// `jmp [0x5000 + rcx * 8]`.
+fn has_dynamic_base(function: &Function, id: ValueId, depth: u8) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let Some(value) = function.values.get(id as usize) else {
+        return false;
+    };
+    match &value.op {
+        Op::Load { .. } | Op::LiveIn(_) | Op::CallResult { .. } | Op::SlotAddr(_) => true,
+        Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b) => {
+            if constant(function, *b, 0).is_some() {
+                has_dynamic_base(function, *a, depth + 1)
+            } else if constant(function, *a, 0).is_some() {
+                has_dynamic_base(function, *b, depth + 1)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `addr` is a dynamic indexed table slot `dynamic_base + index * scale`
+/// (e.g. a virtual method table or interface dispatch slot), as opposed to a
+/// static switch jump table `static_addr + index * scale`.
+fn is_dynamic_vtable_slot(function: &Function, mut addr: ValueId) -> bool {
+    // Peel outer constant displacements such as `(base + idx * 8) + 0x18`.
+    for _ in 0..4 {
+        match function.values.get(addr as usize).map(|v| &v.op) {
+            Some(Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b))
+                if constant(function, *b, 0).is_some() =>
+            {
+                addr = *a;
+            }
+            Some(Op::Bin(BinaryOp::Add, a, b)) if constant(function, *a, 0).is_some() => {
+                addr = *b;
+            }
+            _ => break,
+        }
+    }
+    let Some(value) = function.values.get(addr as usize) else {
+        return false;
+    };
+    let Op::Bin(BinaryOp::Add, a, b) = value.op else {
+        return false;
+    };
+    let is_scaled = |id: ValueId| -> bool {
+        let inner = match function.values.get(id as usize).map(|v| &v.op) {
+            Some(Op::Ext { v, .. }) => *v,
+            _ => id,
+        };
+        let is_const = |x: ValueId| matches!(function.values.get(x as usize).map(|v| &v.op), Some(Op::Const(_)));
+        matches!(
+            function.values.get(inner as usize).map(|v| &v.op),
+            Some(Op::Bin(BinaryOp::Multiply | BinaryOp::ShiftLeft, x, y))
+                if is_const(*x) != is_const(*y)
+        )
+    };
+    (is_scaled(a) && has_dynamic_base(function, b, 0))
+        || (is_scaled(b) && has_dynamic_base(function, a, 0))
+}
+
 /// Whether the target of a jump has a tail jump's shape: a load from a
-/// fixed address, or a pointer read or computed without indexing a table.
-/// A jump through a table entry may be a switch whose table was not
-/// recovered; it stays as it is. So does a jump to what a call returned:
-/// a resolver thunk's (a delay-load helper's), which forwards arguments it
-/// reloads from its own spills, and is printed as the jump it is.
+/// fixed address, a dynamic vtable/interface dispatch slot, a pointer
+/// returned by a resolver call (`call RhpResolveInterfaceMethod; jmp rax`),
+/// or a pointer read or computed without indexing a static jump table.
+/// A jump through a static table entry (`[0x5000 + idx * 8]`) may be a
+/// switch whose table was not recovered; it stays as it is.
 fn tail_target(function: &Function, mut target: ValueId) -> bool {
     #[cfg(test)]
     let _probe = crate::recursion_probe::enter("structure_tail::tail_target");
@@ -176,7 +243,15 @@ fn tail_target(function: &Function, mut target: ValueId) -> bool {
     // kilobytes of code, and one stack frame for each overflows the stack.
     for _ in 0..=MAX_AUTHENTICATIONS {
         match function.values.get(target as usize).map(|value| &value.op) {
-            Some(Op::Load { addr, .. }) if constant(function, *addr, 0).is_some() => return true,
+            Some(Op::Load { addr, .. })
+                if constant(function, *addr, 0).is_some()
+                    || is_dynamic_vtable_slot(function, *addr) =>
+            {
+                return true;
+            }
+            // A jump to the function pointer returned by a resolver helper
+            // (e.g. `call RhpResolveInterfaceMethod; jmp rax`) at entry stack.
+            Some(Op::CallResult { .. }) => return true,
             // An arm64e jump through an authenticated pointer (`braa`,
             // `braaz`): the target is the pointer the authentication
             // checked, judged as the jump through the pointer itself would
@@ -185,7 +260,7 @@ fn tail_target(function: &Function, mut target: ValueId) -> bool {
                 Some(pointer) => target = pointer,
                 None => return false,
             },
-            Some(Op::Const(_) | Op::CallResult { .. } | Op::Result { .. }) | None => return false,
+            Some(Op::Const(_) | Op::Result { .. }) | None => return false,
             Some(_) => return !scales_an_index(function, target, &mut 32),
         }
     }

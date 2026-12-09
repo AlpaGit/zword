@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Indirect jumps that leave the function as tail calls.
 
 use crate::decompile::emit::tests::{check_citations, check_traces, run, side, text};
@@ -54,8 +55,9 @@ fn a_jump_through_a_fixed_slot_with_the_entry_stack_is_a_tail_call() {
 }
 
 #[test]
-fn a_jump_to_what_a_call_returned_stays_an_indirect_jump() {
-    // A delay-load thunk: the resolver's result is the function to run.
+fn a_jump_to_what_a_call_returned_with_entry_stack_is_a_tail_call() {
+    // A resolver / interface dispatch thunk (`call RhpResolveInterfaceMethod;
+    // jmp rax`) at entry stack tail-calls the returned function pointer.
     let ir = function(vec![block(
         0,
         &[],
@@ -63,8 +65,57 @@ fn a_jump_to_what_a_call_returned_stays_an_indirect_jump() {
     )]);
     let output = run(&ir, Some(side("pe", "x86_64")));
     let text = text(&output);
-    assert!(text.contains("__jump_indirect"), "{text}");
-    assert!(!text.contains("tail call"), "{text}");
+    assert!(text.contains("/* tail call */"), "{text}");
+    assert!(!text.contains("__jump_indirect"), "{text}");
+}
+
+#[test]
+fn a_jump_through_a_dynamic_vtable_slot_is_a_tail_call() {
+    // `mov rax, [rdi]; jmp [rax + rcx * 8]`: dynamic vtable / method-table
+    // dispatch (not a static switch table) tail-calls cleanly.
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            write(
+                "rax",
+                Value::Read {
+                    location: Box::new(Location::Memory {
+                        address: crate::decompile::ssa_build::tests::based("rdi", 0),
+                        bits: 64,
+                    }),
+                },
+            ),
+            Effect::Branch {
+                target: ControlTarget::Indirect {
+                    value: Value::Read {
+                        location: Box::new(Location::Memory {
+                            address: crate::ir::EffectiveAddress::from(
+                                crate::ir::EffectiveAddressParts {
+                                    base: Some(crate::decompile::ssa_build::tests::slice(
+                                        "rax", 0, 64,
+                                    )),
+                                    index: Some(crate::decompile::ssa_build::tests::slice(
+                                        "rcx", 0, 64,
+                                    )),
+                                    scale: 8,
+                                    displacement: 0x18,
+                                    absolute: None,
+                                    ..absolute(0).into_parts()
+                                },
+                            ),
+                            bits: 64,
+                        }),
+                    },
+                },
+                condition: None,
+            },
+        ],
+    )]);
+    let output = run(&ir, Some(side("elf", "x86_64")));
+    let text = text(&output);
+    assert!(text.contains("/* tail call */"), "{text}");
+    assert!(!text.contains("__jump_indirect"), "{text}");
 }
 #[test]
 fn a_jump_with_a_frame_of_its_own_stays_an_indirect_jump() {

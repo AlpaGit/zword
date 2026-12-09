@@ -1865,7 +1865,7 @@ impl Machine {
                 }
                 // Processor identification data and the time-stamp counter
                 // are not determined by the IR.
-                X86SystemOp::Cpuid | X86SystemOp::Rdtsc => {
+                X86SystemOp::Cpuid | X86SystemOp::Rdtsc | X86SystemOp::Xgetbv => {
                     let roots: &[&str] = if *op == X86SystemOp::Cpuid {
                         &["rax", "rbx", "rcx", "rdx"]
                     } else {
@@ -1898,6 +1898,16 @@ impl Machine {
                 source,
                 bits,
             } => self.stage_x86_compare_exchange(staged, index, destination, source, *bits)?,
+            Effect::X86CompareExchange16B { address } => {
+                self.stage_x86_compare_exchange_16b(staged, index, address)?;
+            }
+            Effect::X86PackedStringIndex {
+                left,
+                right,
+                immediate,
+            } => {
+                self.stage_x86_packed_string_index(staged, index, left, right, *immediate)?;
+            }
             Effect::X86RotateCarry {
                 destination,
                 count,
@@ -2769,8 +2779,26 @@ impl Machine {
         if !matches!(bits, 16 | 32 | 64) {
             return unmodeled("bit test width");
         }
-        let (at, value) = self.location_value(target)?;
-        let position = self.value(bit)?.map(|position| position % u128::from(bits));
+        let raw_bit = self.value(bit)?;
+        let position = raw_bit.map(|position| position % u128::from(bits));
+        let (at, value) = match target {
+            Location::Memory { address, bits: width } if !matches!(bit, Value::Constant { .. }) => {
+                let base = self.address(address)?;
+                let adjusted = match (base, raw_bit) {
+                    (Some(base), Some(raw)) => {
+                        let shift = bits.trailing_zeros();
+                        let sign_shift = 128 - u32::from(bits);
+                        let signed_idx = ((raw << sign_shift) as i128) >> sign_shift;
+                        let word_off = signed_idx >> shift;
+                        let byte_off = word_off.wrapping_mul(i128::from(bits / 8));
+                        Some(u128::from((base as u64).wrapping_add(byte_off as u64)))
+                    }
+                    _ => None,
+                };
+                (adjusted, adjusted.and_then(|addr| self.load(addr as u64, *width)))
+            }
+            _ => self.location_value(target)?,
+        };
         let old = match (value, position) {
             (Some(value), Some(position)) => Some((value >> position) & 1 == 1),
             _ => None,
@@ -2911,6 +2939,120 @@ impl Machine {
                     self.stage_register(staged, effect, &rax, None, bits == 32)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn stage_x86_compare_exchange_16b(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        address: &EffectiveAddress,
+    ) -> Result<(), Unmodeled> {
+        let at = self.address(address)?;
+        let old_lo = at.and_then(|addr| self.load(addr as u64, 64));
+        let old_hi = at.and_then(|addr| self.load((addr as u64).wrapping_add(8), 64));
+        let exp_lo = self.register("rax").map(|v| v & mask(64));
+        let exp_hi = self.register("rdx").map(|v| v & mask(64));
+        let new_lo = self.register("rbx").map(|v| v & mask(64));
+        let new_hi = self.register("rcx").map(|v| v & mask(64));
+        let rax = RegisterSlice {
+            root: "rax".into(),
+            low_bit: 0,
+            bits: 64,
+        };
+        let rdx = RegisterSlice {
+            root: "rdx".into(),
+            low_bit: 0,
+            bits: 64,
+        };
+        let at_hi = at.map(|addr| u128::from((addr as u64).wrapping_add(8)));
+        match (exp_lo, exp_hi, old_lo, old_hi) {
+            (Some(el), Some(eh), Some(ol), Some(oh)) if el == ol && eh == oh => {
+                self.stage_flags(
+                    staged,
+                    effect,
+                    FlagsValue {
+                        zf: Some(true),
+                        ..self.flags
+                    },
+                );
+                self.stage_store(staged, effect, at, 64, new_lo)?;
+                self.stage_store(staged, effect, at_hi, 64, new_hi)?;
+            }
+            (Some(_), Some(_), Some(ol), Some(oh)) => {
+                self.stage_flags(
+                    staged,
+                    effect,
+                    FlagsValue {
+                        zf: Some(false),
+                        ..self.flags
+                    },
+                );
+                self.stage_register(staged, effect, &rax, Some(ol), false)?;
+                self.stage_register(staged, effect, &rdx, Some(oh), false)?;
+            }
+            _ => {
+                self.stage_flags(
+                    staged,
+                    effect,
+                    FlagsValue {
+                        zf: None,
+                        ..self.flags
+                    },
+                );
+                self.stage_store(staged, effect, at, 64, None)?;
+                self.stage_store(staged, effect, at_hi, 64, None)?;
+                self.stage_register(staged, effect, &rax, None, false)?;
+                self.stage_register(staged, effect, &rdx, None, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_x86_packed_string_index(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        left: &Value,
+        right: &Value,
+        immediate: u8,
+    ) -> Result<(), Unmodeled> {
+        let a = self.value(left)?;
+        let b = self.value(right)?;
+        let rcx = RegisterSlice {
+            root: "rcx".into(),
+            low_bit: 0,
+            bits: 64,
+        };
+        if let (Some(a), Some(b)) = (a, b) {
+            let (ecx, cf, zf, sf, of) =
+                crate::ir::x86_intrinsic::evaluate_pcmpistri(a, b, immediate);
+            self.stage_register(staged, effect, &rcx, Some(u128::from(ecx)), false)?;
+            self.stage_flags(
+                staged,
+                effect,
+                FlagsValue {
+                    cf: Some(cf),
+                    zf: Some(zf),
+                    sf: Some(sf),
+                    of: Some(of),
+                    af: Some(false),
+                    pf: Some(false),
+                    ..FlagsValue::default()
+                },
+            );
+        } else {
+            self.stage_register(staged, effect, &rcx, None, false)?;
+            self.stage_flags(
+                staged,
+                effect,
+                FlagsValue {
+                    af: Some(false),
+                    pf: Some(false),
+                    ..FlagsValue::default()
+                },
+            );
         }
         Ok(())
     }

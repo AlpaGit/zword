@@ -156,8 +156,10 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
         Vpsrldq if vex => lift_vex_byte_shift(instruction, BinaryOp::ShiftRight),
         // VEX extracts (legacy stay in x86_simd_shuffle).
         Vpextrb | Vpextrw | Vpextrd | Vpextrq | Vextractps if vex => lift_vex_pextr(instruction),
-        // Vector tests.
+        // Vector tests and SSE4.2 string/CRC32.
         Ptest | Vptest => lift_ptest(instruction, vex, None),
+        Pcmpistri | Vpcmpistri => lift_pcmpistri(instruction),
+        Crc32 if !vex => lift_crc32(instruction),
         Vtestps if vex => lift_ptest(instruction, true, Some(32)),
         Vtestpd if vex => lift_ptest(instruction, true, Some(64)),
         // Move masks (128 and 256).
@@ -2135,6 +2137,66 @@ fn lift_fma(instruction: &Instruction) -> Option<Vec<Effect>> {
     let mut effects = finish_vec(dst, true, lo_val, hi_val);
     push_float_status(&mut effects, status_op, &lo_args, hi_args.as_deref());
     Some(effects)
+}
+
+fn lift_pcmpistri(instruction: &Instruction) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 3 || instruction.op2_kind() != OpKind::Immediate8 {
+        return None;
+    }
+    let (left, left_hi) = read_vec(instruction, 0, false)?;
+    let (right, right_hi) = read_vec(instruction, 1, false)?;
+    if left_hi.is_some() || right_hi.is_some() {
+        return None;
+    }
+    Some(vec![Effect::X86PackedStringIndex {
+        left,
+        right,
+        immediate: instruction.immediate8(),
+    }])
+}
+
+fn lift_crc32(instruction: &Instruction) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 2 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let dst_slice = register_slice(instruction.op0_register())?;
+    if dst_slice.low_bit != 0 || !matches!(dst_slice.bits, 32 | 64) {
+        return None;
+    }
+    let acc_slice = RegisterSlice {
+        root: dst_slice.root.clone(),
+        low_bit: 0,
+        bits: 32,
+    };
+    let (data_bits, src) = match instruction.op1_kind() {
+        OpKind::Register => {
+            let src_slice = register_slice(instruction.op1_register())?;
+            if !matches!(src_slice.bits, 8 | 16 | 32 | 64) {
+                return None;
+            }
+            (src_slice.bits, read(Location::Register { slice: src_slice }))
+        }
+        OpKind::Memory => {
+            let bytes = instruction.memory_size().size();
+            let bits = u8::try_from(bytes.checked_mul(8)?).ok()?;
+            if !matches!(bits, 8 | 16 | 32 | 64) {
+                return None;
+            }
+            (bits, read(mem_loc(instruction, u16::from(bits), 0)?))
+        }
+        _ => return None,
+    };
+    let value = intrinsic(
+        X86IntrinsicOp::Crc32 { data_bits },
+        vec![read(Location::Register { slice: acc_slice.clone() }), src],
+    );
+    // Intel SDM: CRC32 writes the 32-bit result zero-extended to 64 bits even
+    // when the destination operand is a 64-bit register (REX.W).
+    Some(vec![write_loc(
+        Location::Register { slice: acc_slice },
+        value,
+        true,
+    )])
 }
 
 // --- AVX-512 EVEX vector and VEX opmask (k0..k7) lifting ---

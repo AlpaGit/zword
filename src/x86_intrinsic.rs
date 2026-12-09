@@ -233,6 +233,9 @@ pub enum X86IntrinsicOp {
     /// One half of VPERMD or VPERMPS: `[indices, low, high]`, the half of
     /// the index vector and both halves of the source.
     PermuteVar8x32 { high: bool, float: bool },
+    /// SSE4.2 CRC32 (Castagnoli polynomial 0x82f63b78): `[acc32, data]` where
+    /// `data` has `data_bits` (8, 16, 32, or 64) bits, returning a 32-bit CRC.
+    Crc32 { data_bits: u8 },
 }
 
 const STATUS_BITS: u16 = 64;
@@ -268,7 +271,7 @@ impl X86IntrinsicOp {
     /// The width of the result.
     pub(crate) fn result_bits(self) -> u16 {
         match self {
-            Self::MoveMask { .. } => 32,
+            Self::MoveMask { .. } | Self::Crc32 { .. } => 32,
             Self::Float { status: true, .. }
             | Self::FloatCompare { status: true, .. }
             | Self::FusedMultiply { status: true, .. } => STATUS_BITS,
@@ -341,6 +344,12 @@ impl X86IntrinsicOp {
                     &[MXCSR_BITS, 128, 128, 128]
                 }
             }
+            Self::Crc32 { data_bits } => match data_bits {
+                8 => &[32, 8],
+                16 => &[32, 16],
+                32 => &[32, 32],
+                _ => &[32, 64],
+            },
         }
     }
 
@@ -492,6 +501,7 @@ impl X86IntrinsicOp {
                 predicate, lane, ..
             } => predicate < 32 && one_of(lane, &[32, 64]),
             Self::FusedMultiply { lane, .. } => one_of(lane, &[32, 64]),
+            Self::Crc32 { data_bits } => one_of(data_bits, &[8, 16, 32, 64]),
             Self::ShuffleBytes
             | Self::ShuffleImmediate { .. }
             | Self::AlignRight
@@ -740,6 +750,12 @@ impl X86IntrinsicOp {
                 }
             }
             Self::CarrylessMultiply => "_mm_clmulepi64_si128",
+            Self::Crc32 { data_bits } => match data_bits {
+                8 => "_mm_crc32_u8",
+                16 => "_mm_crc32_u16",
+                32 => "_mm_crc32_u32",
+                _ => "_mm_crc32_u64",
+            },
             Self::Float { status: true, .. }
             | Self::FloatCompare { status: true, .. }
             | Self::FusedMultiply { status: true, .. } => "__mxcsr_status_after",
@@ -1221,6 +1237,22 @@ pub(crate) fn evaluate(op: X86IntrinsicOp, operands: &[u128]) -> Option<u128> {
                     result
                 }
             })
+        }
+        X86IntrinsicOp::Crc32 { data_bits } => {
+            let mut crc = operands[0] as u32;
+            let data = operands[1];
+            let bytes = u32::from(data_bits) / 8;
+            for byte in 0..bytes {
+                crc ^= ((data >> (byte * 8)) & 0xff) as u32;
+                for _ in 0..8 {
+                    let low = crc & 1;
+                    crc >>= 1;
+                    if low != 0 {
+                        crc ^= 0x82f6_3b78;
+                    }
+                }
+            }
+            u128::from(crc)
         }
         X86IntrinsicOp::Permute4x64 { high, .. } => {
             let (low, upper, imm) = (operands[0], operands[1], operands[2]);
@@ -1903,6 +1935,128 @@ fn fused_lanes(
     } else {
         result
     })
+}
+
+/// Evaluate SSE4.2 PCMPISTRI / VPCMPISTRI per Intel SDM Vol. 2.
+/// Returns `(ecx, cf, zf, sf, of)`.
+pub(crate) fn evaluate_pcmpistri(left: u128, right: u128, imm8: u8) -> (u32, bool, bool, bool, bool) {
+    let words = imm8 & 1 != 0;
+    let is_signed = imm8 & 2 != 0;
+    let agg = (imm8 >> 2) & 3;
+    let polarity = (imm8 >> 4) & 3;
+    let msb_index = imm8 & 0x40 != 0;
+    let count: u32 = if words { 8 } else { 16 };
+    let lane_bits: u32 = if words { 16 } else { 8 };
+    let lane_val = |v: u128, i: u32| -> u16 { get(v, i, lane_bits) as u16 };
+    let lane_signed = |v: u128, i: u32| -> i32 {
+        let raw = lane_val(v, i);
+        if words {
+            i32::from(raw as i16)
+        } else {
+            i32::from(raw as u8 as i8)
+        }
+    };
+    let len_of = |v: u128| -> u32 {
+        (0..count).find(|&i| lane_val(v, i) == 0).unwrap_or(count)
+    };
+    let len_a = len_of(left);
+    let len_b = len_of(right);
+
+    let mut res1: u32 = 0;
+    match agg {
+        // Equal any
+        0 => {
+            for j in 0..len_b {
+                let b = lane_val(right, j);
+                if (0..len_a).any(|i| lane_val(left, i) == b) {
+                    res1 |= 1u32 << j;
+                }
+            }
+        }
+        // Ranges (pairs (a[2k], a[2k+1]))
+        1 => {
+            for j in 0..len_b {
+                let mut hit = false;
+                let mut i = 0;
+                while i + 1 < len_a {
+                    if is_signed {
+                        let b = lane_signed(right, j);
+                        if b >= lane_signed(left, i) && b <= lane_signed(left, i + 1) {
+                            hit = true;
+                            break;
+                        }
+                    } else {
+                        let b = lane_val(right, j);
+                        if b >= lane_val(left, i) && b <= lane_val(left, i + 1) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    i += 2;
+                }
+                if hit {
+                    res1 |= 1u32 << j;
+                }
+            }
+        }
+        // Equal each
+        2 => {
+            for j in 0..count {
+                let matched = if j < len_a && j < len_b {
+                    lane_val(left, j) == lane_val(right, j)
+                } else {
+                    j >= len_a && j >= len_b
+                };
+                if matched {
+                    res1 |= 1u32 << j;
+                }
+            }
+        }
+        // Equal ordered (substring search)
+        _ => {
+            for j in 0..count {
+                let mut matched = true;
+                for k in 0..(count - j) {
+                    if k >= len_a {
+                        break;
+                    }
+                    if j + k >= len_b || lane_val(left, k) != lane_val(right, j + k) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    res1 |= 1u32 << j;
+                }
+            }
+        }
+    }
+
+    let full_mask = (1u32 << count) - 1;
+    let res2 = match polarity {
+        1 => (!res1) & full_mask,
+        3 => {
+            let valid_b = if len_b == 0 {
+                0
+            } else {
+                (1u32 << len_b) - 1
+            };
+            (res1 & !valid_b) | ((!res1) & valid_b)
+        }
+        _ => res1 & full_mask,
+    };
+    let ecx = if res2 == 0 {
+        count
+    } else if msb_index {
+        31 - res2.leading_zeros()
+    } else {
+        res2.trailing_zeros()
+    };
+    let cf = res2 != 0;
+    let zf = len_b < count;
+    let sf = len_a < count;
+    let of = (res2 & 1) != 0;
+    (ecx, cf, zf, sf, of)
 }
 
 #[cfg(test)]

@@ -162,6 +162,14 @@ impl<'a> Resolver<'a> {
                     self.observe(address, binding, *bits, Write, 1, &mut accesses);
                 }
             }
+            Effect::X86CompareExchange16B { address } => {
+                self.observe(address, binding, 128, Read, 1, &mut accesses);
+                self.observe(address, binding, 128, Write, 1, &mut accesses);
+            }
+            Effect::X86PackedStringIndex { left, right, .. } => {
+                self.observe_value(left, binding, &mut accesses);
+                self.observe_value(right, binding, &mut accesses);
+            }
             Effect::Aarch64Branch {
                 condition:
                     Aarch64Condition::Zero { value, .. } | Aarch64Condition::Bit { value, .. },

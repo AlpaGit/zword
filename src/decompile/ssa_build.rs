@@ -2300,6 +2300,43 @@ impl<S: Sink> Lower<'_, S> {
             update: None,
             bits,
         })?;
+        let raw_position = self.value(index, 0)?;
+        let adjusted_mem_addr = match target {
+            Location::Memory { address, bits: width } => {
+                if *width != bits {
+                    return Err(Stop::Malformed);
+                }
+                let base = self.address(address)?;
+                if matches!(index, Value::Constant { .. }) {
+                    Some(base)
+                } else {
+                    // Intel SDM: BT/BTS/BTR/BTC [mem], reg addresses a signed
+                    // bit string at base + (sext(reg) >> log2(bits)) * (bits / 8).
+                    let signed_idx = if raw_position.bits < base.bits {
+                        self.sink.emit(
+                            Op::Ext {
+                                signed: true,
+                                v: raw_position.id,
+                            },
+                            base.bits,
+                            Class::Int,
+                            Basis::Derived,
+                        )?
+                    } else {
+                        self.fit(raw_position, base.bits)?
+                    };
+                    let shift = self.sink.constant(u128::from(bits.trailing_zeros()), base.bits)?;
+                    let word_off =
+                        self.binary(BinaryOp::ShiftArithmeticRight, signed_idx, shift)?;
+                    let scale = self
+                        .sink
+                        .constant(u128::from((bits / 8).trailing_zeros()), base.bits)?;
+                    let byte_off = self.binary(BinaryOp::ShiftLeft, word_off, scale)?;
+                    Some(self.binary(BinaryOp::Add, base, byte_off)?)
+                }
+            }
+            Location::Register { .. } => None,
+        };
         let old = match target {
             Location::Register { slice } => {
                 if u16::from(slice.bits) != bits {
@@ -2307,18 +2344,12 @@ impl<S: Sink> Lower<'_, S> {
                 }
                 self.read_slice(slice)?
             }
-            Location::Memory {
-                address,
-                bits: width,
-            } => {
-                if *width != bits {
-                    return Err(Stop::Malformed);
-                }
-                self.load(address, bits)?
+            Location::Memory { .. } => {
+                let addr = adjusted_mem_addr.expect("memory target always produces address");
+                self.load_at(addr, bits)?
             }
         };
-        let position = self.value(index, 0)?;
-        let position = self.fit(position, bits)?;
+        let position = self.fit(raw_position, bits)?;
         let modulus = self.sink.constant(u128::from(bits - 1), bits)?;
         let position = self.binary(BinaryOp::And, position, modulus)?;
         let one = self.sink.constant(1, bits)?;
@@ -2335,9 +2366,9 @@ impl<S: Sink> Lower<'_, S> {
         };
         match target {
             Location::Register { slice } => self.write_slice(slice, new, bits == 32),
-            Location::Memory { address, .. } => {
-                let address = self.address(address)?;
-                self.store(address, new)
+            Location::Memory { .. } => {
+                let addr = adjusted_mem_addr.expect("memory target always produces address");
+                self.store(addr, new)
             }
         }
     }
@@ -3228,6 +3259,22 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             writes.extend([rax, Variable::Flags]);
         }
+        Effect::X86CompareExchange16B { address } => {
+            address_reads(address, &mut reads);
+            reads.extend(["rax", "rdx", "rbx", "rcx"].into_iter().map(register));
+            reads.insert(Variable::Flags);
+            reads.insert(Variable::Memory);
+            writes.extend([
+                Variable::Memory,
+                register("rax"),
+                register("rdx"),
+                Variable::Flags,
+            ]);
+        }
+        Effect::X86PackedStringIndex { left, right, .. } => {
+            value_reads([left, right], &mut reads)?;
+            writes.extend([register("rcx"), Variable::Flags]);
+        }
         Effect::X86String {
             op,
             element_bits,
@@ -3273,6 +3320,10 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 writes.extend(["rax", "rbx", "rcx", "rdx"].map(register));
             }
             X86SystemOp::Rdtsc => writes.extend(["rax", "rdx"].map(register)),
+            X86SystemOp::Xgetbv => {
+                reads.insert(register("rcx"));
+                writes.extend(["rax", "rdx"].map(register));
+            }
             X86SystemOp::Syscall => {
                 reads.extend(["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9", "rsp"].map(register));
                 reads.insert(Variable::Memory);

@@ -1944,6 +1944,10 @@ pub enum X86SystemOp {
     /// RDTSC loads the time-stamp counter into EDX:EAX, clearing the upper
     /// half of both roots. It changes no flags or memory.
     Rdtsc,
+    /// XGETBV reads ECX (extended control register index) and writes the
+    /// 64-bit value into EDX:EAX, clearing the upper half of both roots.
+    /// It changes no flags or memory.
+    Xgetbv,
     /// HLT stops instruction execution until an interrupt. It is privileged
     /// and raises #GP outside ring 0.
     Halt,
@@ -2500,6 +2504,20 @@ pub enum Effect {
         destination: Location,
         source: Value,
         bits: u16,
+    },
+    /// CMPXCHG16B m128: compares RDX:RAX with the 16-byte memory operand.
+    /// When equal, sets ZF = 1 and stores RCX:RBX; otherwise clears ZF = 0
+    /// and loads m128 into RDX:RAX. Other arithmetic flags are unchanged.
+    X86CompareExchange16B {
+        address: EffectiveAddress,
+    },
+    /// SSE4.2 PCMPISTRI / VPCMPISTRI: implicit-length packed string compare
+    /// returning the element index (0..=16 or 0..=8) in RCX (zero-extended
+    /// from ECX) and updating CF, ZF, SF, OF, AF=0, PF=0.
+    X86PackedStringIndex {
+        left: Value,
+        right: Value,
+        immediate: u8,
     },
     /// JRCXZ, JECXZ, LOOP, LOOPE or LOOPNE. Without `decrement` the branch
     /// is taken when the pre-instruction counter is zero. With `decrement`

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Scalar x86 bit tests, scans, and counts in the decoded feature profile.
 
 use iced_x86::{Instruction, Mnemonic, OpKind};
@@ -47,15 +48,13 @@ fn bit_test(instruction: &Instruction, update: Option<X86BitUpdate>) -> Option<E
             value: u64::from(instruction.immediate8()),
             bits: 8,
         },
-        OpKind::Register if matches!(target, Location::Register { .. }) => {
+        OpKind::Register => {
             let slice = register_slice(instruction.op1_register())?;
             if u16::from(slice.bits) != bits {
                 return None;
             }
             read(Location::Register { slice })
         }
-        // A register index with a memory base addresses a signed bit string,
-        // which can move the effective address outside the encoded operand.
         _ => return None,
     };
     Some(Effect::X86BitTest {
@@ -152,12 +151,16 @@ mod tests {
                 ..
             }
         ));
-        for bytes in [
-            &[0x48, 0x0f, 0xbb, 0x08][..],         // btc [rax],rcx
-            &[0xf0, 0x48, 0x0f, 0xba, 0x28, 0x23], // lock bts qword ptr [rax],35
-        ] {
-            assert!(lift(&decode(bytes)).is_none());
-        }
+        assert!(matches!(
+            effect(&[0x48, 0x0f, 0xbb, 0x08]), // btc [rax],rcx
+            Effect::X86BitTest {
+                target: Location::Memory { bits: 64, .. },
+                index: Value::Read { .. },
+                update: Some(X86BitUpdate::Complement),
+                bits: 64,
+            }
+        ));
+        assert!(lift(&decode(&[0xf0, 0x48, 0x0f, 0xba, 0x28, 0x23])).is_none());
     }
 
     #[test]

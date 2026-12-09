@@ -972,9 +972,25 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 update,
                 bits,
             } => {
-                let old = self.read(target)?;
-                let index = (self.value(index)? % u128::from(*bits)) as u32;
-                let bit = (old >> index) & 1 == 1;
+                let raw_index = self.value(index)?;
+                let bit_index = (raw_index % u128::from(*bits)) as u32;
+                let adjusted_addr = match target {
+                    Location::Memory { address, .. } if !matches!(index, Value::Constant { .. }) => {
+                        let base = self.address(address)?;
+                        let shift = bits.trailing_zeros();
+                        let sign_shift = 128 - u32::from(*bits);
+                        let signed_idx = ((raw_index << sign_shift) as i128) >> sign_shift;
+                        let word_off = signed_idx >> shift;
+                        let byte_off = word_off.wrapping_mul(i128::from(*bits / 8));
+                        Some(base.wrapping_add(byte_off as u64))
+                    }
+                    _ => None,
+                };
+                let old = match adjusted_addr {
+                    Some(addr) => self.load(addr, *bits)?,
+                    None => self.read(target)?,
+                };
+                let bit = (old >> bit_index) & 1 == 1;
                 let mut flags = self.machine.flags;
                 flags.cf = Some(bit);
                 flags.of = None;
@@ -983,11 +999,14 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 flags.pf = None;
                 if let Some(update) = update {
                     let new = match update {
-                        X86BitUpdate::Set => old | (1 << index),
-                        X86BitUpdate::Reset => old & !(1 << index),
-                        X86BitUpdate::Complement => old ^ (1 << index),
+                        X86BitUpdate::Set => old | (1 << bit_index),
+                        X86BitUpdate::Reset => old & !(1 << bit_index),
+                        X86BitUpdate::Complement => old ^ (1 << bit_index),
                     };
-                    self.update(target, new)?;
+                    match adjusted_addr {
+                        Some(addr) => self.store(addr, *bits, new)?,
+                        None => self.update(target, new)?,
+                    }
                 }
                 self.pending.push(Pending::Flags(flags));
             }
@@ -1161,6 +1180,46 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     }
                 }
             }
+            Effect::X86CompareExchange16B { address } => {
+                let at = self.address(address)?;
+                let old_lo = self.load(at, 64)?;
+                let old_hi = self.load(at.wrapping_add(8), 64)?;
+                let exp_lo = self.machine.register("rax") & mask(64);
+                let exp_hi = self.machine.register("rdx") & mask(64);
+                let equal = old_lo == exp_lo && old_hi == exp_hi;
+                let mut flags = self.machine.flags;
+                flags.zf = Some(equal);
+                self.pending.push(Pending::Flags(flags));
+                if equal {
+                    let new_lo = self.machine.register("rbx") & mask(64);
+                    let new_hi = self.machine.register("rcx") & mask(64);
+                    self.store(at, 64, new_lo)?;
+                    self.store(at.wrapping_add(8), 64, new_hi)?;
+                } else {
+                    self.write_root("rax", old_lo);
+                    self.write_root("rdx", old_hi);
+                }
+            }
+            Effect::X86PackedStringIndex {
+                left,
+                right,
+                immediate,
+            } => {
+                let a = self.value(left)?;
+                let b = self.value(right)?;
+                let (ecx, cf, zf, sf, of) =
+                    crate::ir::x86_intrinsic::evaluate_pcmpistri(a, b, *immediate);
+                self.write_root("rcx", u128::from(ecx));
+                self.pending.push(Pending::Flags(X86Flags {
+                    cf: Some(cf),
+                    zf: Some(zf),
+                    sf: Some(sf),
+                    of: Some(of),
+                    af: Some(false),
+                    pf: Some(false),
+                    df: self.machine.flags.df,
+                }));
+            }
             Effect::X86CountBranch {
                 target,
                 counter,
@@ -1196,9 +1255,11 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     | X86SystemOp::UndefinedOpcode
                     | X86SystemOp::Halt
                     | X86SystemOp::FastFail => Stop::Trap(format!("{op:?}")),
-                    X86SystemOp::Cpuid | X86SystemOp::Rdtsc => Stop::Unmodeled(format!(
-                        "{op:?}: the processor's identity and clock do not exist in the emulator"
-                    )),
+                    X86SystemOp::Cpuid | X86SystemOp::Rdtsc | X86SystemOp::Xgetbv => {
+                        Stop::Unmodeled(format!(
+                            "{op:?}: the processor's identity, clock, and XCR state do not exist in the emulator"
+                        ))
+                    }
                 });
             }
             Effect::X86Float {

@@ -1314,6 +1314,29 @@ fn render_instructions(
                         format!("x86_cmpxchg{kind}{bits}({target}, {rax}, {source})"),
                     )
                 }
+                Effect::X86CompareExchange16B { address } => {
+                    let addr = expression.address(address);
+                    let rax = expression.read(&Variable::Register { root: "rax".into() });
+                    let rdx = expression.read(&Variable::Register { root: "rdx".into() });
+                    let rbx = expression.read(&Variable::Register { root: "rbx".into() });
+                    let rcx = expression.read(&Variable::Register { root: "rcx".into() });
+                    expression.x86_outputs(
+                        4,
+                        format!("x86_cmpxchg16b({addr}, {rax}, {rdx}, {rbx}, {rcx})"),
+                    )
+                }
+                Effect::X86PackedStringIndex {
+                    left,
+                    right,
+                    immediate,
+                } => {
+                    let left = expression.value(left);
+                    let right = expression.value(right);
+                    expression.x86_outputs(
+                        2,
+                        format!("x86_pcmpistri({left}, {right}, {immediate:#x})"),
+                    )
+                }
                 Effect::X86CountBranch {
                     target,
                     counter,
@@ -1368,6 +1391,13 @@ fn render_instructions(
                         )
                     }
                     X86SystemOp::Rdtsc => expression.x86_outputs(2, "x86_rdtsc()".to_owned()),
+                    X86SystemOp::Xgetbv => {
+                        let xcr = expression.read(&Variable::Register { root: "rcx".into() });
+                        expression.x86_outputs(
+                            2,
+                            format!("x86_xgetbv(extract_bits({xcr}, 0, 32))"),
+                        )
+                    }
                     // IR schema 33 only, which the legacy renderer never reads.
                     X86SystemOp::FastFail
                     | X86SystemOp::WindowsSystemCall
