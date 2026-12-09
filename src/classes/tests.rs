@@ -683,9 +683,11 @@ fn corrupted_pe32_rtti_tables_never_panic_or_loop() {
 /// without overflowing an address and return.
 #[test]
 fn a_block_at_the_top_of_the_address_space_is_scanned_without_overflow() {
-    let image =
-        Image::open_snapshot_bytes(std::path::Path::new("pe32-rtti.bin"), pe32::msvc_rtti().finish(true).into())
-            .unwrap();
+    let image = Image::open_snapshot_bytes(
+        std::path::Path::new("pe32-rtti.bin"),
+        pe32::msvc_rtti().finish(true).into(),
+    )
+    .unwrap();
     let start = u64::MAX - 23;
     let mut bytes = vec![0_u8; 15];
     // A locator signature word, so the scan reads past its first test.

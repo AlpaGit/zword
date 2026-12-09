@@ -913,9 +913,8 @@ impl Pass<'_> {
                     // Nor a region whose inside the function compares as an
                     // address (as `frame_object` refuses): a comparison of
                     // `rsp - 0x10` with a field's address would not be one.
-                    let hits_compared = compared
-                        .iter()
-                        .any(|&(at, _)| at > cand_offset && at < end);
+                    let hits_compared =
+                        compared.iter().any(|&(at, _)| at > cand_offset && at < end);
                     if hits_buffer || hits_taken || hits_object || hits_compared {
                         continue;
                     }
@@ -1474,7 +1473,9 @@ impl Pass<'_> {
             }
             match value.op {
                 Op::Load { .. } => place.loads.push(id as ValueId),
-                Op::Store { v, .. } if place.store.is_none() => place.store = Some((id as ValueId, v)),
+                Op::Store { v, .. } if place.store.is_none() => {
+                    place.store = Some((id as ValueId, v))
+                }
                 _ => place.refused = true,
             }
         }

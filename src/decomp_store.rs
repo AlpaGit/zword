@@ -6381,9 +6381,13 @@ mod callee_log {
                     library,
                     name,
                     ordinal,
-                } => self.render.void_imports.iter().any(|(held, held_name, held_ordinal)| {
-                    held == library && held_name.as_deref() == name && *held_ordinal == ordinal
-                }),
+                } => self
+                    .render
+                    .void_imports
+                    .iter()
+                    .any(|(held, held_name, held_ordinal)| {
+                        held == library && held_name.as_deref() == name && *held_ordinal == ordinal
+                    }),
             }
         }
 
@@ -6444,13 +6448,37 @@ mod callee_log {
     /// A callee source that records the answers of another.
     pub(crate) struct Recording<'a> {
         inner: &'a dyn CalleeSource,
+        /// Whether the run also gives and keeps the answers recorded runs
+        /// lost before the `recorded-answers/v1` digest
+        /// (`callees::records_every_answer`). Under an earlier profile they
+        /// stay unanswered, so a sweep under an earlier key prints what it
+        /// printed.
+        every_answer: bool,
         log: RefCell<CalleeLog>,
     }
 
     impl<'a> Recording<'a> {
+        /// A recording that gives and keeps every answer.
+        #[cfg(test)]
         pub(crate) fn new(inner: &'a dyn CalleeSource) -> Self {
+            Self::with_every_answer(inner, true)
+        }
+
+        /// A recording for a run under `profile`.
+        pub(crate) fn for_profile(
+            inner: &'a dyn CalleeSource,
+            profile: &crate::decompile::profile::SemanticProfile,
+        ) -> Self {
+            Self::with_every_answer(
+                inner,
+                crate::decompile::callees::records_every_answer(profile),
+            )
+        }
+
+        fn with_every_answer(inner: &'a dyn CalleeSource, every_answer: bool) -> Self {
             Self {
                 inner,
+                every_answer,
                 log: RefCell::default(),
             }
         }
@@ -6495,6 +6523,9 @@ mod callee_log {
         }
 
         fn import_pointer(&self, slot: u64) -> Option<&ImportPointer> {
+            if !self.every_answer {
+                return None;
+            }
             let answer = self.inner.constant_literals()?.import_pointer(slot)?;
             // Cloned into the log, which outlives the source it records.
             self.log
@@ -6506,6 +6537,9 @@ mod callee_log {
         }
 
         fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
+            if !self.every_answer {
+                return None;
+            }
             let answer = self
                 .inner
                 .constant_literals()?
@@ -6527,7 +6561,7 @@ mod callee_log {
 
     impl CalleeSource for Recording<'_> {
         fn returns_void(&self, callee: &Callee<'_>) -> bool {
-            let answer = self.inner.returns_void(callee);
+            let answer = self.every_answer && self.inner.returns_void(callee);
             if answer {
                 let mut log = self.log.borrow_mut();
                 let render = &mut log.render;
@@ -6555,14 +6589,24 @@ mod callee_log {
         }
 
         fn local_plt_target(&self, address: u64) -> Option<u64> {
+            if !self.every_answer {
+                return None;
+            }
             let answer = self.inner.local_plt_target(address);
             if let Some(target) = answer {
-                self.log.borrow_mut().render.plt_targets.insert(address, target);
+                self.log
+                    .borrow_mut()
+                    .render
+                    .plt_targets
+                    .insert(address, target);
             }
             answer
         }
 
         fn string_at(&self, address: u64) -> Option<(String, bool)> {
+            if !self.every_answer {
+                return None;
+            }
             let answer = self.inner.string_at(address);
             if let Some(found) = &answer {
                 self.log
@@ -6575,6 +6619,9 @@ mod callee_log {
         }
 
         fn data_name(&self, address: u64) -> Option<String> {
+            if !self.every_answer {
+                return None;
+            }
             let answer = self.inner.data_name(address);
             if let Some(name) = &answer {
                 self.log
@@ -7055,6 +7102,43 @@ mod callee_log_tests {
         assert_eq!(replay.data_name(0x404000), Source.data_name(0x404000));
         // A damaged log is refused, not misread.
         assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x401000).is_err());
+        Ok(())
+    }
+
+    /// A sweep under a profile before the `recorded-answers/v1` digest
+    /// neither gives nor keeps those answers, so it prints what it printed
+    /// under its key; a run under the current profile gives and keeps them.
+    #[test]
+    fn only_runs_under_the_recorded_answers_digest_give_the_late_answers() -> anyhow::Result<()> {
+        struct Source;
+        impl CalleeSource for Source {
+            fn returns_void(&self, _callee: &Callee<'_>) -> bool {
+                true
+            }
+            fn local_plt_target(&self, _address: u64) -> Option<u64> {
+                Some(0x401200)
+            }
+            fn string_at(&self, _address: u64) -> Option<(String, bool)> {
+                Some(("%d items\n".to_owned(), false))
+            }
+            fn data_name(&self, _address: u64) -> Option<String> {
+                Some("g_table".to_owned())
+            }
+        }
+        let current = crate::decompile::profile::current();
+        let earlier = crate::decompile::profile::without_aapcs64_float_results(current);
+        let recording = Recording::for_profile(&Source, earlier);
+        assert!(!recording.returns_void(&Callee::Address(0x401100)));
+        assert_eq!(recording.local_plt_target(0x400f00), None);
+        assert_eq!(recording.string_at(0x402000), None);
+        assert_eq!(recording.data_name(0x404000), None);
+        assert_ne!(recording.into_log().encode_v2(0x401000)?[0], 12);
+        let recording = Recording::for_profile(&Source, current);
+        assert!(recording.returns_void(&Callee::Address(0x401100)));
+        assert_eq!(recording.local_plt_target(0x400f00), Some(0x401200));
+        assert_eq!(recording.string_at(0x402000), Source.string_at(0x402000));
+        assert_eq!(recording.data_name(0x404000), Source.data_name(0x404000));
+        assert_eq!(recording.into_log().encode_v2(0x401000)?[0], 12);
         Ok(())
     }
 
@@ -9078,12 +9162,19 @@ mod tests {
         let entry = folded.entry;
         let template = folded.blocks[0].instructions[0].clone();
         let mut instructions = Vec::new();
-        for (index, bytes) in ["0200018a", "030001aa", "4000038b", "c0035fd6"].iter().enumerate() {
+        for (index, bytes) in ["0200018a", "030001aa", "4000038b", "c0035fd6"]
+            .iter()
+            .enumerate()
+        {
             let mut record = template.clone();
             record.address = entry + 4 * index as u64;
             record.bytes = (*bytes).to_owned();
             record.flow = if index == 3 { "return" } else { "next" }.to_owned();
-            record.successors = if index == 3 { Vec::new() } else { vec![record.address + 4] };
+            record.successors = if index == 3 {
+                Vec::new()
+            } else {
+                vec![record.address + 4]
+            };
             instructions.push(record);
         }
         folded.instruction_count += instructions.len() - folded.blocks[0].instructions.len();
@@ -9098,15 +9189,23 @@ mod tests {
             let graph_id = crate::store::save_function(&root.0, BINARY_ID, &graph)?.artifact_id;
             let output = pipeline::run(&graph, &pipeline::Context::current());
             assert!(output.go_recovery.is_some() || output.macho_cleanup.is_some());
-            let saved =
-                save_output_for_sweep(&root.0, BINARY_ID, &graph_id, &output, Some(&CalleeLog::default()))?;
+            let saved = save_output_for_sweep(
+                &root.0,
+                BINARY_ID,
+                &graph_id,
+                &output,
+                Some(&CalleeLog::default()),
+            )?;
             let (_, manifest) = read_manifest(&root.0, BINARY_ID, owner, &saved.artifact_id)?;
             assert!(manifest.ir.derived);
-            let documents = [SemanticDocument::Ir, SemanticDocument::Ssa, SemanticDocument::Hir];
-            for document in documents
-                .into_iter()
-                .filter(|document| !matches!(document, SemanticDocument::Hir) || manifest.hir.is_some())
-            {
+            let documents = [
+                SemanticDocument::Ir,
+                SemanticDocument::Ssa,
+                SemanticDocument::Hir,
+            ];
+            for document in documents.into_iter().filter(|document| {
+                !matches!(document, SemanticDocument::Hir) || manifest.hir.is_some()
+            }) {
                 let mut offset = 0;
                 loop {
                     let page = read_semantic_document_page(

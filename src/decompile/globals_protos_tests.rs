@@ -523,8 +523,13 @@ fn a_recorded_run_and_its_replay_print_what_the_direct_decompile_prints() {
         ),
     ]);
     let dispatcher = profile::current();
-    let direct = decompile(&ir, "macho", &image, dispatcher).decompilation.text();
-    assert!(direct.contains("stack canary __stack_chk_guard is intact"), "{direct}");
+    let direct = decompile(&ir, "macho", &image, dispatcher)
+        .decompilation
+        .text();
+    assert!(
+        direct.contains("stack canary __stack_chk_guard is intact"),
+        "{direct}"
+    );
     assert!(direct.contains("= 0x1122334404000100;"), "{direct}");
 
     let options = super::ssa_build::BuildOptions {

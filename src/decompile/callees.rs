@@ -119,9 +119,7 @@ fn arc_contract_source_digest() -> &'static str {
 /// bump the suffix when either changes.
 pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_literal_answers(profile);
-    if !super::profile::profile(profile)
-        .is_some_and(super::profile::SemanticProfile::has_aapcs64_float_results)
-    {
+    if !super::profile::profile(profile).is_some_and(records_every_answer) {
         return digest;
     }
     // From the AAPCS64 floating-point results profile on, a recorded run
@@ -144,6 +142,13 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         hasher.update(b"\0recorded-answers/v1");
         Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
     })
+}
+
+/// Whether a recorded run under `profile` gives and keeps every answer the
+/// direct decompile reads, as the `recorded-answers/v1` digest says. An
+/// earlier profile's runs leave those answers unasked, as they always did.
+pub(crate) fn records_every_answer(profile: &super::profile::SemanticProfile) -> bool {
+    profile.has_aapcs64_float_results()
 }
 
 /// The digest before recorded runs kept every answer they use: the

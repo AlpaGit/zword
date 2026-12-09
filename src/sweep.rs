@@ -1496,9 +1496,8 @@ fn aapcs64_float_results_v1_newest_key(key: ProfileKey) -> ProfileKey {
 /// under an earlier key keep it and their bytes.
 fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = aapcs64_float_results_v1_semantic_key(key);
-    key.callee_sources = Some(
-        crate::decompile::callees::source_digest_for_profile(key.semantic_profile).to_owned(),
-    );
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(key.semantic_profile).to_owned());
     key
 }
 
@@ -5391,13 +5390,19 @@ fn analyze_candidate_with_scratch(
             let context = pipeline::Context::for_profile(semantic_profile);
             let (mut output, answers) = match (callees, decompile_scratch) {
                 (Some(callees), Some(scratch)) => {
-                    let recording = crate::decomp_store::Recording::new(callees.as_ref());
+                    let recording = crate::decomp_store::Recording::for_profile(
+                        callees.as_ref(),
+                        semantic_profile,
+                    );
                     let output =
                         pipeline::run_owned_with_scratch(graph, &context, &recording, scratch);
                     (output, Some(recording.into_log()))
                 }
                 (Some(callees), None) => {
-                    let recording = crate::decomp_store::Recording::new(callees.as_ref());
+                    let recording = crate::decomp_store::Recording::for_profile(
+                        callees.as_ref(),
+                        semantic_profile,
+                    );
                     let output = pipeline::run_owned_with(graph, &context, &recording);
                     (output, Some(recording.into_log()))
                 }
@@ -8397,7 +8402,10 @@ mod tests {
             // keys' v125 plans follow theirs.
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -8468,7 +8476,10 @@ mod tests {
             // readable-structure, inferred-types and readable-text keys.
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -8526,7 +8537,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -8585,7 +8599,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -8644,7 +8661,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -8703,7 +8723,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -8762,7 +8785,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -8821,7 +8847,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -8880,7 +8909,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -8941,7 +8973,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -8992,7 +9027,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -9041,7 +9079,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -9088,7 +9129,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -9134,7 +9178,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -9180,7 +9227,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -9225,7 +9275,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -9269,7 +9322,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -9310,7 +9366,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -9358,7 +9417,10 @@ mod tests {
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), aapcs64_float_results_v1_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(1),
+                    aapcs64_float_results_v1_newest_key(profile(name))
+                );
                 assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
                 assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
                 assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
@@ -9476,9 +9538,15 @@ mod tests {
             // A v125 plan of the AAPCS64 floating-point results layer made
             // before the recorded answers: its key with the marker.
             let float_results = aapcs64_float_results_v1_newest_key(profile(name));
-            assert_eq!(float_results.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
+            assert_eq!(
+                float_results.discovery.as_deref(),
+                Some(STUB_PADDING_DISCOVERY)
+            );
             assert_eq!(keys[2], float_results);
-            assert_eq!(keys[3], aapcs64_float_results_v1_semantic_key(profile(name)));
+            assert_eq!(
+                keys[3],
+                aapcs64_float_results_v1_semantic_key(profile(name))
+            );
             // A v125 plan made before the AAPCS64 floating-point results
             // layer: the mixed Boolean-arithmetic key with the marker.
             let mba_add = mba_add_newest_key(profile(name));

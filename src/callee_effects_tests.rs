@@ -776,7 +776,10 @@ fn aarch64_v2_consumes_bounded_opaque_handles_partial_trap_and_propagates_tail_j
     let (path_svc, image_svc) = aarch64_elf_image(&system_call);
     let key_svc = image_key(&image_svc);
     let svc = summarize_with_mode(&image_svc, key_svc, 0x1000, SummaryMode::Current);
-    assert!(!svc.kept.contains(&"x9"), "a svc path may write x9: {svc:?}");
+    assert!(
+        !svc.kept.contains(&"x9"),
+        "a svc path may write x9: {svc:?}"
+    );
     drop(image_svc);
     let _ = std::fs::remove_file(&path_svc);
 

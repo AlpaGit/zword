@@ -1366,13 +1366,21 @@ mod header_end_tests {
     #[test]
     fn the_header_end_is_found_across_any_split() {
         let request = b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody";
-        let end = request.windows(4).position(|four| four == b"\r\n\r\n").unwrap() + 4;
+        let end = request
+            .windows(4)
+            .position(|four| four == b"\r\n\r\n")
+            .unwrap()
+            + 4;
         for first in 0..=request.len() {
             for second in first..=request.len() {
                 let mut tail = [0_u8; 3];
-                let found = [&request[..first], &request[first..second], &request[second..]]
-                    .iter()
-                    .position(|read| !read.is_empty() && headers_end(&mut tail, read));
+                let found = [
+                    &request[..first],
+                    &request[first..second],
+                    &request[second..],
+                ]
+                .iter()
+                .position(|read| !read.is_empty() && headers_end(&mut tail, read));
                 let expected = if end <= first {
                     0
                 } else if end <= second {
@@ -1384,7 +1392,12 @@ mod header_end_tests {
             }
         }
         let mut tail = [0_u8; 3];
-        for read in [&b"GET / HTTP/1.1\r\n"[..], b"\r", b"X\n\r\n", b"Host: x\r\n"] {
+        for read in [
+            &b"GET / HTTP/1.1\r\n"[..],
+            b"\r",
+            b"X\n\r\n",
+            b"Host: x\r\n",
+        ] {
             assert!(!headers_end(&mut tail, read), "{read:?}");
         }
     }
