@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The decode-only reference index against hand-assembled fixtures.
 //!
 //! Every expected reference below is derived from the instruction encodings
@@ -604,13 +605,12 @@ fn unreached_gaps_that_decode_as_code_are_decoded_speculatively() -> Result<()> 
     // Decoded: jmp rax, call, ret, and g's ret: 2 + 5 + 1 + 1 bytes.
     assert_eq!(coverage.decoded_bytes, 9);
     assert_eq!(coverage.decoded_instructions, 4);
-    // Left alone: 0x08..0x20 and 0x21..0x40, and the 0x200 bytes of ELF
-    // and program headers that the fixture's executable LOAD maps before
-    // the text. Headers are not code and are not taken for it.
-    assert_eq!(
-        coverage.unexplored_bytes,
-        corpus::ELF_TEXT_OFFSET as u64 + 0x18 + 0x1f
-    );
+    // Left alone: 0x08..0x20 and 0x21..0x40. The ELF and program headers
+    // that the fixture's executable LOAD maps before the text lie outside
+    // every SHF_EXECINSTR section, and the section table covers the entry
+    // point: discovery reads only the sections, so the headers are neither
+    // taken for code nor counted as code left unexplored.
+    assert_eq!(coverage.unexplored_bytes, 0x18 + 0x1f);
     assert!(
         coverage
             .warnings

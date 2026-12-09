@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Function graphs under sweep profile v46: calls that do not return, dispatch
 //! tables whose guard is not the entry block, several tables in one function,
 //! and boundary confidence taken from the image's own tables.
@@ -492,7 +493,7 @@ fn table_targets_behind_a_later_guard_are_indexed_as_references() -> Result<()> 
 /// 0x14  48 01 d0              add  rax, rdx
 /// 0x17  3e ff e0              notrack jmp rax
 /// ```
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Dispatch {
     Direct,
     /// `Direct`, but the register is written as 64 bits (`mov r12, rdi`,
@@ -576,11 +577,14 @@ fn gcc_dispatch_forms_are_recovered_only_when_the_index_is_bounded() -> Result<(
         false,
     );
     let table = corpus::ELF_BASE + probe.extra[0].0 as u64;
-    let analyze = |form: Dispatch| -> Result<analysis::FunctionGraph> {
+    // `extent` is the size the symbol table declares for the function;
+    // `None` leaves the function without a symbol.
+    let analyze = |form: Dispatch, extent: Option<u64>| -> Result<analysis::FunctionGraph> {
+        let symbol = extent.map(|size| ("switch", 0, size));
         let (image, layout) = image(
             &scratch,
             &gcc_dispatch_code(form, table),
-            &[("switch", 0, 0x40)],
+            symbol.as_slice(),
             vec![gcc_dispatch_table(table)],
         )?;
         assert_eq!(layout.extra[0].0, probe.extra[0].0);
@@ -602,7 +606,7 @@ fn gcc_dispatch_forms_are_recovered_only_when_the_index_is_bounded() -> Result<(
             "al",
         ),
     ] {
-        let graph = analyze(form)?;
+        let graph = analyze(form, Some(0x40))?;
         assert_eq!(
             graph.status,
             AnalysisStatus::Complete,
@@ -629,7 +633,10 @@ fn gcc_dispatch_forms_are_recovered_only_when_the_index_is_bounded() -> Result<(
         assert_eq!(evidence.entries.len(), 3);
     }
 
-    // Without a bound on the whole index the jump stays unresolved, and
+    // Without a bound on the whole index no guard bounds the table. Where
+    // the symbol table declares the function's extent, the rows are read
+    // while their destinations stay inside it, an assumption the evidence
+    // states; for a function no symbol names the jump stays unresolved, and
     // nothing behind it is followed.
     for (form, head) in [
         (
@@ -645,8 +652,34 @@ fn gcc_dispatch_forms_are_recovered_only_when_the_index_is_bounded() -> Result<(
             vec![0x00, 0x02, 0x04, 0x06, 0x0d, 0x10, 0x14, 0x17, 0x30],
         ),
     ] {
-        let graph = analyze(form)?;
-        assert_eq!(graph.status, AnalysisStatus::Partial);
+        let graph = analyze(form, Some(0x40))?;
+        assert_eq!(graph.status, AnalysisStatus::Complete, "{form:?}");
+        let mut expected = head.clone();
+        expected.extend(cases);
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(addresses(&graph), expected, "{form:?}");
+        let jump = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|record| record.address == TEXT + 0x17)
+            .unwrap();
+        assert_eq!(jump.successors, [TEXT + 0x20, TEXT + 0x28, TEXT + 0x38]);
+        let evidence = jump.jump_table.as_ref().expect("the table is read");
+        assert_eq!(evidence.default_address, None, "{form:?}");
+        assert_eq!(evidence.entries.len(), 3);
+        assert!(
+            evidence.assumptions.iter().any(|assumption| {
+                assumption.starts_with("no guard bounds the selector")
+                    && assumption.contains("function extent the ELF function table declares")
+            }),
+            "{form:?}: {:?}",
+            evidence.assumptions
+        );
+
+        let graph = analyze(form, None)?;
+        assert_eq!(graph.status, AnalysisStatus::Partial, "{form:?}");
         assert!(
             graph
                 .blocks
@@ -1029,7 +1062,10 @@ fn general_dispatch_forms_are_recovered_with_their_evidence() -> Result<()> {
         );
     }
 
-    // When the compared memory may change before the reload, the jump
+    // When the compared memory may change before the reload, no guard
+    // bounds the table. Where the symbol table declares the function's
+    // extent, the rows are read while their destinations stay inside it, an
+    // assumption the evidence states; for a function no symbol names the jump
     // stays unresolved and nothing behind it is followed.
     let form = General::MemoryChanged;
     let probe = corpus::elf64(
@@ -1041,22 +1077,40 @@ fn general_dispatch_forms_are_recovered_with_their_evidence() -> Result<()> {
     );
     let start = corpus::ELF_BASE + probe.extra[0].0 as u64;
     let table = start.next_multiple_of(8);
-    let (image, _) = image(
-        &scratch,
-        &general_code(form, table),
-        &[("switch", 0, 0x40)],
-        vec![general_table(form, table, start)],
-    )?;
-    let graph = analysis::analyze_function(&image, TEXT, LIMITS)?;
-    assert_eq!(graph.status, AnalysisStatus::Partial);
-    assert!(
-        graph
+    for extent in [Some(0x40), None] {
+        let symbol = extent.map(|size| ("switch", 0, size));
+        let (image, _) = image(
+            &scratch,
+            &general_code(form, table),
+            symbol.as_slice(),
+            vec![general_table(form, table, start)],
+        )?;
+        let graph = analysis::analyze_function(&image, TEXT, LIMITS)?;
+        let evidence = graph
             .blocks
             .iter()
             .flat_map(|block| &block.instructions)
-            .all(|record| record.jump_table.is_none())
-    );
-    assert!(!addresses(&graph).contains(&0x20));
+            .find_map(|record| record.jump_table.as_ref());
+        if extent.is_none() {
+            assert_eq!(graph.status, AnalysisStatus::Partial);
+            assert!(evidence.is_none());
+            assert!(!addresses(&graph).contains(&0x20));
+            continue;
+        }
+        assert_eq!(graph.status, AnalysisStatus::Complete);
+        let evidence = evidence.expect("the table is read");
+        assert_eq!(evidence.default_address, None);
+        assert_eq!(evidence.entries.len(), 3);
+        assert!(
+            evidence.assumptions.iter().any(|assumption| {
+                assumption.starts_with("no guard bounds the selector")
+                    && assumption.contains("function extent the ELF function table declares")
+            }),
+            "{:?}",
+            evidence.assumptions
+        );
+        assert!(addresses(&graph).contains(&0x20));
+    }
     Ok(())
 }
 

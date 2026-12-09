@@ -3496,6 +3496,7 @@ impl Builder {
                     self.warn("symbol tables were read partially".to_owned());
                 }
                 let linked = collected.address_kind == "virtual_address";
+                let interposable = !macho && image.elf_exports_interposable();
                 for row in collected.rows {
                     use crate::symbols::SymbolRole;
                     if row.name.is_empty()
@@ -3562,6 +3563,15 @@ impl Builder {
                         && image.is_executable_address(address)
                     {
                         for slot in &row.slots {
+                            // A shared library's export may be another
+                            // module's at run time: its slot reaches this
+                            // definition only where the symbol cannot be
+                            // interposed (`Image::local_plt_slot_target`).
+                            if interposable
+                                && image.local_plt_slot_target(slot.address) != Some(address)
+                            {
+                                continue;
+                            }
                             self.export_plt_slots
                                 .push((slot.address, row.name.clone(), address));
                         }
@@ -3871,13 +3881,20 @@ impl Builder {
             .into_iter()
             .map(|(address, source, raw, library)| (address, entry(raw, library, source)))
             .collect();
-        let mut local_plt_targets = if image.info.format == "elf" {
-            collect_elf_local_plt_targets(&functions, |address| {
-                image.is_executable_address(address)
-            })
-        } else {
-            crate::fast_hash::FastHashMap::default()
-        };
+        // A PLT entry reaches the function of its name in this image only
+        // when no module loaded before the image can interpose the name: an
+        // executable is searched first, while a shared library's
+        // default-visibility export may be another module's at run time.
+        // The slots `Image::import_slots` binds to a definition nothing can
+        // interpose are followed below, through `direct_local_plt_targets`.
+        let mut local_plt_targets =
+            if image.info.format == "elf" && !image.elf_exports_interposable() {
+                collect_elf_local_plt_targets(&functions, |address| {
+                    image.is_executable_address(address)
+                })
+            } else {
+                crate::fast_hash::FastHashMap::default()
+            };
         let mut slot_local_targets = crate::fast_hash::FastHashMap::default();
         if image.info.format == "elf" {
             for (stub, target) in self.direct_local_plt_targets {

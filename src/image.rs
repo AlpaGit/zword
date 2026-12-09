@@ -1518,6 +1518,50 @@ impl Image {
             .and_then(|import| import.local_target)
     }
 
+    /// Whether an ELF shared library: `ET_DYN` with neither an interpreter
+    /// nor `DF_1_PIE` among the dynamic flags `dt_flags_1`.
+    fn elf_shared_library(&self, dt_flags_1: u64) -> bool {
+        const DF_1_PIE: u64 = 0x0800_0000;
+        self.elf_metadata.lifecycle_file_type == Some(elf::ET_DYN)
+            && !self.elf_metadata.has_interpreter
+            && dt_flags_1 & DF_1_PIE == 0
+    }
+
+    /// Whether a module loaded before this ELF may interpose its
+    /// default-visibility exports: it is a shared library
+    /// (`elf_shared_library`), the rule `elf_import_slots` applies to each
+    /// slot it binds to a local definition. An executable comes first in
+    /// the lookup scope, so a PLT entry for a name it defines reaches that
+    /// definition. A dynamic table that cannot be read leaves only the file
+    /// type and the interpreter to decide.
+    pub(crate) fn elf_exports_interposable(&self) -> bool {
+        const DT_FLAGS_1: u64 = 0x6fff_fffb;
+        if self.info.format != "elf" || !self.elf_shared_library(0) {
+            return false;
+        }
+        // Read once per image, by the callee names (at most 64 KiB, the
+        // bound of `elf_dynamic_bytes`); the flags are in no field kept.
+        let flags_1 = self
+            .elf_metadata
+            .little_endian_elf64
+            .then(|| self.elf_dynamic_bytes().ok().flatten())
+            .flatten()
+            .and_then(|(dynamic, endian)| {
+                dynamic
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .map_while(|row| {
+                        let tag = u64_at(row, 0, endian).ok()?;
+                        (tag != 0).then_some((tag, row))
+                    })
+                    .find(|&(tag, _)| tag == DT_FLAGS_1)
+                    .and_then(|(_, row)| u64_at(row, 8, endian).ok())
+            })
+            .unwrap_or(0);
+        self.elf_shared_library(flags_1)
+    }
+
     /// Limit import-specific stack-failure proofs on a fresh local preview.
     pub(crate) fn require_preview_stack_failure_proof(&mut self) {
         self.function_evidence.strict_preview_stack_failure =
@@ -2185,9 +2229,7 @@ impl Image {
         let dt_flags = tags.get(&30).copied().unwrap_or(0);
         let dt_flags_1 = tags.get(&0x6fff_fffb).copied().unwrap_or(0);
         let symbolic = tags.contains_key(&16) || (dt_flags & 0x2) != 0;
-        let is_shared_library = self.elf_metadata.lifecycle_file_type == Some(elf::ET_DYN)
-            && !self.elf_metadata.has_interpreter
-            && (dt_flags_1 & 0x0800_0000) == 0;
+        let is_shared_library = self.elf_shared_library(dt_flags_1);
         // x86-64 GLOB_DAT and JUMP_SLOT; AArch64 GLOB_DAT and JUMP_SLOT.
         let (wanted, jump_slot_type): (&[u64], u64) = match self.info.architecture.as_str() {
             "x86_64" => (&[6, 7], 7),
