@@ -3693,7 +3693,39 @@ pub(crate) fn stage_function_in_batch(
     // Graphs of the function-bounds profile (sweeps v46 and later) are
     // stored in the compact encoding of `graph_codec`, from which a reader
     // rebuilds the pack without the input.
+    const INDEXED_GRAPH_MIN_BLOCKS: usize = 257;
     let compact = profile.recovers_function_bounds();
+    let wants_indexed = compact
+        && graph.exception_cleanup.is_some()
+        && graph.block_count() >= INDEXED_GRAPH_MIN_BLOCKS
+        && derived::within_limits(graph);
+    if compact && !wants_indexed {
+        // Fast zero-clone path for the common compact sweep graph: hash the
+        // canonical manifest directly via thread-local scratch without cloning
+        // fields or allocating per-block hex Strings or an encoded manifest Vec.
+        let (manifest_digest, block_digest) = hash_graph_manifest_only(binary_id, graph, profile)?;
+        trust::attest(&manifest_digest);
+        if check_published {
+            let dir = function_dir(root, binary_id, graph.entry)?;
+            let existing = pinned_graph_path(&dir, &manifest_digest)?;
+            if fs::symlink_metadata(&existing).is_ok() {
+                verify_existing_graph(existing, &block_digest)?;
+                return Ok((manifest_digest, None));
+            }
+        }
+        if let Some(staged) = derived::stage(graph, &manifest_digest)? {
+            return Ok((manifest_digest, Some(staged)));
+        }
+        // Rare fallback when `derived::stage` declines: encode full pack.
+        let mut encoder = batch_pack::EntryEncoder::new();
+        let encoded = encode_graph(&mut encoder, binary_id, graph, profile)?;
+        let staged = encoder.finish(
+            graph.entry,
+            batch_pack::Kind::Graph,
+            encoded.encoded_manifest,
+        )?;
+        return Ok((encoded.manifest_digest, Some(staged)));
+    }
     let mut encoder = batch_pack::EntryEncoder::new();
     let encoded = if compact {
         encode_graph(&mut std::io::sink(), binary_id, graph, profile)?
@@ -3712,16 +3744,7 @@ pub(crate) fn stage_function_in_batch(
         }
     }
     if compact {
-        // Route small/medium exception-cleanup graphs (<= 256 blocks) through
-        // `derived::stage`, which already encodes `exception_cleanup` in
-        // `graph_codec` v3 without a per-block SHA-256 index. Keep `indexed_graph`
-        // (binary v5 metadata) for large > 256-block graphs needing paged block access.
-        const INDEXED_GRAPH_MIN_BLOCKS: usize = 257;
-        if graph.exception_cleanup.is_some()
-            && graph.block_count() >= INDEXED_GRAPH_MIN_BLOCKS
-            && derived::within_limits(graph)
-            && let Some(staged) = indexed_graph::stage(graph, &encoded)?
-        {
+        if wants_indexed && let Some(staged) = indexed_graph::stage(graph, &encoded)? {
             return Ok((encoded.manifest_digest, Some(staged)));
         }
         if let Some(staged) = derived::stage(graph, &encoded.manifest_digest)? {
@@ -3869,6 +3892,274 @@ fn encode_graph(
         block_digest,
         payload_bytes: offset,
     })
+}
+
+fn format_hex64(digest: &[u8; 32]) -> [u8; 64] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0_u8; 64];
+    for (index, &byte) in digest.iter().enumerate() {
+        out[index * 2] = DIGITS[usize::from(byte >> 4)];
+        out[index * 2 + 1] = DIGITS[usize::from(byte & 0x0f)];
+    }
+    out
+}
+
+struct HexDigest([u8; 64]);
+
+impl Serialize for HexDigest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        // INVARIANT: `format_hex64` writes only ASCII hex digits.
+        let text = std::str::from_utf8(&self.0).expect("hex digest is ASCII");
+        serializer.serialize_str(text)
+    }
+}
+
+struct BlockFileName([u8; 7 + 64 + 6]);
+
+impl BlockFileName {
+    fn from_digest(digest: &[u8; 64]) -> Self {
+        let mut buf = [0_u8; 77];
+        buf[..7].copy_from_slice(b"blocks-");
+        buf[7..71].copy_from_slice(digest);
+        buf[71..77].copy_from_slice(b".jsonl");
+        Self(buf)
+    }
+}
+
+impl Serialize for BlockFileName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        // INVARIANT: `BlockFileName` holds ASCII prefix, hex digits, and suffix only.
+        let text = std::str::from_utf8(&self.0).expect("block filename is ASCII");
+        serializer.serialize_str(text)
+    }
+}
+
+#[derive(Serialize)]
+struct BorrowedBlockLocation {
+    start: u64,
+    offset: u64,
+    length: u64,
+    sha256: HexDigest,
+}
+
+/// Zero-clone mirror of [`Manifest`] with identical field order and serde
+/// attributes, used to compute the canonical `manifest_digest` directly into
+/// a streaming SHA-256 writer during batch sweep staging.
+#[derive(Serialize)]
+struct BorrowedManifest<'a> {
+    store_version: u32,
+    binary_id: &'a str,
+    analyzer_version: &'a str,
+    loader_profile: &'a str,
+    limits: Limits,
+    schema_version: u32,
+    stage: &'a str,
+    format: &'a str,
+    architecture: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arm_mode: Option<crate::arm32::ArmMode>,
+    entry: u64,
+    status: &'a crate::analysis::AnalysisStatus,
+    boundary_confidence: &'a crate::analysis::BoundaryConfidence,
+    instruction_count: usize,
+    block_count: usize,
+    call_targets: &'a [u64],
+    call_targets_truncated: bool,
+    warnings: &'a [String],
+    warnings_truncated: bool,
+    block_file: BlockFileName,
+    block_index: &'a [BorrowedBlockLocation],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exception_cleanup: Option<&'a crate::analysis::ExceptionCleanupEvidence>,
+}
+
+struct GraphHashScratch {
+    block_buf: Vec<u8>,
+    block_index: Vec<BorrowedBlockLocation>,
+    manifest_buf: Vec<u8>,
+}
+
+impl Default for GraphHashScratch {
+    fn default() -> Self {
+        Self {
+            block_buf: Vec::with_capacity(4096),
+            block_index: Vec::with_capacity(32),
+            manifest_buf: Vec::with_capacity(16 * 1024),
+        }
+    }
+}
+
+thread_local! {
+    static GRAPH_HASH_SCRATCH: std::cell::RefCell<GraphHashScratch> =
+        std::cell::RefCell::new(GraphHashScratch::default());
+}
+
+struct GraphSha256Writer<'a> {
+    hash: Sha256,
+    buf: &'a mut Vec<u8>,
+    total: u64,
+    limit: u64,
+}
+
+impl<'a> GraphSha256Writer<'a> {
+    const CHUNK: usize = 16 * 1024;
+
+    fn new(buf: &'a mut Vec<u8>, limit: u64) -> Self {
+        buf.clear();
+        if buf.capacity() < Self::CHUNK {
+            buf.reserve(Self::CHUNK - buf.len());
+        }
+        Self {
+            hash: Sha256::new(),
+            buf,
+            total: 0,
+            limit,
+        }
+    }
+
+    fn flush_buf(&mut self) {
+        if !self.buf.is_empty() {
+            self.hash.update(&self.buf);
+            self.buf.clear();
+        }
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        self.flush_buf();
+        self.hash.finalize().into()
+    }
+}
+
+impl Write for GraphSha256Writer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let next = self.total.saturating_add(bytes.len() as u64);
+        if next > self.limit {
+            return Err(std::io::Error::other(format!(
+                "manifest exceeds {} bytes",
+                self.limit
+            )));
+        }
+        self.total = next;
+        if bytes.len() <= Self::CHUNK.saturating_sub(self.buf.len()) {
+            self.buf.extend_from_slice(bytes);
+            return Ok(());
+        }
+        self.flush_buf();
+        if bytes.len() >= Self::CHUNK {
+            self.hash.update(bytes);
+        } else {
+            self.buf.extend_from_slice(bytes);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_buf();
+        Ok(())
+    }
+}
+
+/// Compute `(manifest_digest, block_digest)` identically to [`encode_graph`]
+/// without writing blocks or cloning manifest fields.
+fn hash_graph_manifest_only(
+    binary_id: &str,
+    graph: &FunctionGraph,
+    profile: AnalysisProfile,
+) -> Result<(String, String)> {
+    let mut scratch = GRAPH_HASH_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    scratch.block_buf.clear();
+    scratch.block_index.clear();
+    scratch.manifest_buf.clear();
+
+    let result = (|| -> Result<(String, String)> {
+        let mut offset = 0_u64;
+        let mut whole_hasher = Sha256::new();
+        for block in graph.all_blocks() {
+            scratch.block_buf.clear();
+            serde_json::to_writer(&mut scratch.block_buf, block)?;
+            let length = u64::try_from(scratch.block_buf.len()).context("block size exceeds u64")?;
+            let next_offset = offset
+                .checked_add(length)
+                .and_then(|end| end.checked_add(1))
+                .context("block file offset overflow")?;
+            if next_offset > semantic_pack::MAX_PACK_BYTES {
+                bail!("packed graph payload exceeds the pack size limit");
+            }
+            whole_hasher.update(&scratch.block_buf);
+            whole_hasher.update(b"\n");
+            let block_raw: [u8; 32] = Sha256::digest(&scratch.block_buf).into();
+            scratch.block_index.push(BorrowedBlockLocation {
+                start: block.start,
+                offset,
+                length,
+                sha256: HexDigest(format_hex64(&block_raw)),
+            });
+            offset = next_offset;
+        }
+        let whole_raw: [u8; 32] = whole_hasher.finalize().into();
+        let whole_hex = format_hex64(&whole_raw);
+        let block_digest = std::str::from_utf8(&whole_hex)
+            .expect("hex digest is ASCII")
+            .to_owned();
+        let borrowed = BorrowedManifest {
+            store_version: STORE_VERSION,
+            binary_id,
+            analyzer_version: analyzer_version(
+                profile,
+                &graph.format,
+                &graph.architecture,
+                graph.arm_mode,
+            ),
+            loader_profile: executable_loader_profile(&graph.format),
+            limits: graph.limits,
+            schema_version: graph.schema_version,
+            stage: &graph.stage,
+            format: &graph.format,
+            architecture: &graph.architecture,
+            arm_mode: graph.arm_mode,
+            entry: graph.entry,
+            status: &graph.status,
+            boundary_confidence: &graph.boundary_confidence,
+            instruction_count: graph.instruction_count,
+            block_count: graph.block_count(),
+            call_targets: &graph.call_targets,
+            call_targets_truncated: graph.call_targets.len() == MAX_CALL_TARGETS
+                && graph
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == CALL_TARGETS_TRUNCATED_WARNING),
+            warnings: &graph.warnings,
+            warnings_truncated: false,
+            block_file: BlockFileName::from_digest(&whole_hex),
+            block_index: &scratch.block_index,
+            exception_cleanup: graph
+                .exception_cleanup
+                .as_ref()
+                .map(|cleanup| &cleanup.evidence),
+        };
+        let mut writer = GraphSha256Writer::new(&mut scratch.manifest_buf, MAX_MANIFEST_BYTES);
+        serde_json::to_writer(&mut writer, &borrowed)?;
+        let manifest_raw = writer.finish();
+        Ok((encode_sha256_hex(&manifest_raw), block_digest))
+    })();
+
+    // Cap retained scratch capacity so a giant function never bloats worker RSS.
+    if scratch.block_buf.capacity() > 64 * 1024 {
+        scratch.block_buf = Vec::with_capacity(4096);
+    }
+    if scratch.block_index.capacity() > 512 {
+        scratch.block_index = Vec::with_capacity(32);
+    }
+    if scratch.manifest_buf.capacity() > 64 * 1024 {
+        scratch.manifest_buf = Vec::with_capacity(16 * 1024);
+    }
+    GRAPH_HASH_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
+    result
 }
 
 pub(crate) fn pinned_graph_semantic_profile(
@@ -7466,6 +7757,45 @@ mod tests {
         assert_eq!(reloaded.block_count(), 260);
 
         let _ = fs::remove_dir_all(&scratch);
+        Ok(())
+    }
+
+    #[test]
+    fn hash_graph_manifest_only_matches_encode_graph_bit_for_bit() -> Result<()> {
+        let binary_id = "c".repeat(64);
+        let mut graph = small_graph(0x401000, 0x402000);
+        graph.warnings.push("indirect calls have unresolved targets".to_owned());
+        graph.arm_mode = Some(crate::arm32::ArmMode::Thumb);
+        let expected =
+            encode_graph(&mut std::io::sink(), &binary_id, &graph, AnalysisProfile::Current)?;
+        let actual = hash_graph_manifest_only(&binary_id, &graph, AnalysisProfile::Current)?;
+        assert_eq!(actual, (expected.manifest_digest, expected.block_digest));
+
+        graph.arm_mode = None;
+        graph.exception_cleanup = Some(Box::new(crate::analysis::ExceptionCleanup {
+            evidence: crate::analysis::ExceptionCleanupEvidence {
+                ordinary_block_count: graph.blocks.len(),
+                code_end: 0x401010,
+                descriptor_file_offset: 0x100,
+                descriptor_bytes: "0102".to_owned(),
+                lsda_address: Some(0x405000),
+                lsda_file_offset: Some(0x500),
+                macho_lsda_type_table: None,
+                pe_scope_table: None,
+                go_recovery: None,
+                call_sites: Vec::new(),
+                status: AnalysisStatus::Complete,
+                call_targets: vec![0x402000],
+            },
+            blocks: Vec::new(),
+        }));
+        let expected_eh =
+            encode_graph(&mut std::io::sink(), &binary_id, &graph, AnalysisProfile::Current)?;
+        let actual_eh = hash_graph_manifest_only(&binary_id, &graph, AnalysisProfile::Current)?;
+        assert_eq!(
+            actual_eh,
+            (expected_eh.manifest_digest, expected_eh.block_digest)
+        );
         Ok(())
     }
 }
