@@ -1281,6 +1281,9 @@ fn native_with_scratch(
             }
         }
     }
+    // Release oversized SSA construction buffers before simplification runs so
+    // giant functions do not overlap SSA and simplify scratch in peak RSS.
+    scratch.ssa.reset_capped();
     match built {
         Ok(build) => {
             let mut function = build.function;

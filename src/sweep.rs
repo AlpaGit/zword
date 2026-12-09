@@ -5104,14 +5104,21 @@ fn analyze_candidate_with_scratch(
             }
             None => {
                 let graph = match scratch.as_deref_mut() {
-                    Some(scratch) => analyze_function_with_profile_scratch(
-                        image,
-                        address,
-                        limits,
-                        profile,
-                        arm_mode,
-                        &mut scratch.analysis,
-                    )?,
+                    Some(scratch) => {
+                        let graph = analyze_function_with_profile_scratch(
+                            image,
+                            address,
+                            limits,
+                            profile,
+                            arm_mode,
+                            &mut scratch.analysis,
+                        )?;
+                        // Release oversized analysis buffers from giant
+                        // functions before decompilation allocates so peak
+                        // RSS stays max(stage) instead of sum(stages).
+                        scratch.analysis.reset_capped();
+                        graph
+                    }
                     None => analyze_function_with_profile(image, address, limits, profile, arm_mode)?,
                 };
                 result.graph_status = Some(graph.status);

@@ -1507,6 +1507,8 @@ pub(crate) fn run_with_scratch(
             Ok(mut cx) => {
                 cx.run();
                 let (rest, stopped) = cx.finish(&mut scratch.cx);
+                // Release oversized rule-engine scratch before SCCP allocates.
+                scratch.cx.reset_capped();
                 budget = rest;
                 if stopped.is_some() {
                     limit = stopped;
@@ -1514,6 +1516,7 @@ pub(crate) fn run_with_scratch(
                 }
             }
             Err((rest, LimitHit { stage })) => {
+                scratch.cx.reset_capped();
                 budget = rest;
                 limit = Some(stage);
                 break;
@@ -1528,6 +1531,7 @@ pub(crate) fn run_with_scratch(
         // changed something for the rules to work on.
         match sccp::run_with_scratch(function, &mut budget, &mut scratch.sccp) {
             Ok(outcome) => {
+                scratch.sccp.reset_capped();
                 stats.constants += outcome.constants;
                 stats.folded_branches += outcome.folded_branches;
                 stats.removed_blocks += outcome.removed_blocks;
@@ -1539,6 +1543,7 @@ pub(crate) fn run_with_scratch(
                 }
             }
             Err(LimitHit { stage }) => {
+                scratch.sccp.reset_capped();
                 limit = Some(stage);
                 break;
             }
@@ -1547,6 +1552,10 @@ pub(crate) fn run_with_scratch(
     // Dead-code elimination also removes the values the passes above
     // replaced, so it always runs; it is linear and needs no budget.
     let swept = dce::run_with_scratch(function, &scratch.records, &mut scratch.dce);
+    scratch.dce.reset_capped();
+    clear_vec_capped(&mut scratch.records.cited, MAX_SCRATCH_VALUES);
+    clear_vec_capped(&mut scratch.records.forwarded, MAX_SCRATCH_VALUES);
+    clear_vec_capped(&mut scratch.records.control, MAX_SCRATCH_VALUES);
     stats.dead_values = swept.removed_values;
     stats.eliminated_dead = swept.eliminated_dead;
     stats.eliminated_forwarded = swept.eliminated_forwarded;
@@ -1566,6 +1575,7 @@ pub(crate) fn run_with_scratch(
         stats.limit = Some(stage);
     }
     function.recount_with_scratch(&mut scratch.recount);
+    scratch.recount.reset_capped();
     let partial = !function.issues.is_empty()
         || function.unknown_count() > 0
         || function.blocks.iter().any(|block| {
