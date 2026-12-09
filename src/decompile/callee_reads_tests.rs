@@ -448,6 +448,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -460,6 +461,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         _ => None,
     });
@@ -486,6 +488,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -498,6 +501,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         _ => None,
     });
@@ -568,6 +572,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         _ => None,
     });
@@ -595,6 +600,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             killed_args: 1,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         _ => None,
     });
@@ -622,6 +628,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             killed_args: 1,
             noreturn_or_trap: false,
             has_return: false,
+            positional_no_tail_jump: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -634,6 +641,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
             killed_args: 1,
             noreturn_or_trap: true,
             has_return: false,
+            positional_no_tail_jump: false,
         }),
         _ => None,
     });
@@ -667,6 +675,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
                 killed_args: 1,
                 noreturn_or_trap: false,
                 has_return: false,
+                positional_no_tail_jump: false,
             }),
             0x2000 => Some(BodyArity {
                 reads: BodyReads::default(),
@@ -676,6 +685,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
                 killed_args: 1,
                 noreturn_or_trap: true,
                 has_return: false,
+                positional_no_tail_jump: false,
             }),
             _ => None,
         }
@@ -708,6 +718,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
             killed_args: 1,
             noreturn_or_trap: false,
             has_return: false,
+            positional_no_tail_jump: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads::default(),
@@ -717,6 +728,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
             killed_args: 1,
             noreturn_or_trap: true,
             has_return: false,
+            positional_no_tail_jump: false,
         }),
         0x3000 => Some(BodyArity {
             reads: BodyReads {
@@ -729,6 +741,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         _ => None,
     });
@@ -755,6 +768,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
             killed_args: 1,
             noreturn_or_trap: false,
             has_return: false,
+            positional_no_tail_jump: false,
         }),
         0x2000 | 0x3000 => Some(BodyArity {
             reads: BodyReads {
@@ -767,6 +781,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
             killed_args: 1,
             noreturn_or_trap: true,
             has_return: false,
+            positional_no_tail_jump: false,
         }),
         _ => None,
     });
@@ -798,6 +813,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             killed_args: 0b00_0111,
             noreturn_or_trap: false,
             has_return: false,
+            positional_no_tail_jump: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -810,6 +826,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         0x3000 => Some(BodyArity {
             reads: BodyReads {
@@ -822,6 +839,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         _ => None,
     });
@@ -850,6 +868,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             killed_args: 0b00_0001,
             noreturn_or_trap: false,
             has_return: false,
+            positional_no_tail_jump: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -862,6 +881,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         0x3000 => Some(BodyArity {
             reads: BodyReads {
@@ -874,6 +894,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         _ => None,
     });
@@ -900,6 +921,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             killed_args: 0b00_0111,
             noreturn_or_trap: false,
             has_return: false,
+            positional_no_tail_jump: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -912,6 +934,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         _ => None,
     });
@@ -939,6 +962,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             killed_args: 0b00_0001,
             noreturn_or_trap: false,
             has_return: false,
+            positional_no_tail_jump: false,
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -951,6 +975,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         0x3000 => Some(BodyArity {
             reads: BodyReads::default(),
@@ -960,6 +985,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             killed_args: 0,
             noreturn_or_trap: false,
             has_return: true,
+            positional_no_tail_jump: false,
         }),
         _ => None,
     });
@@ -999,6 +1025,7 @@ fn infinite_loop_with_callee_preserves_warning_is_not_noreturn_or_trap() {
         false,
         true,
         false,
+        &|_| None,
     );
     assert!(!without_trap.noreturn_or_trap);
 
@@ -1009,6 +1036,349 @@ fn infinite_loop_with_callee_preserves_warning_is_not_noreturn_or_trap() {
         false,
         true,
         true,
+        &|_| None,
     );
     assert!(with_trap.noreturn_or_trap);
+}
+
+#[test]
+fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+
+    let indirect_call = |value: crate::ir::Value| Effect::AbiCall {
+        target: crate::ir::ControlTarget::Indirect { value },
+        convention: CallConvention::SysvAmd64,
+        link_address: None,
+        go_evidence: None,
+    };
+    let fn_ptr = || load(crate::decompile::ssa_build::tests::absolute(0x7000));
+
+    // 1. Post-call indirect call (`zmalloc` pattern): reads rdi, calls a direct
+    //    allocator (`0x9000`), then on OOM calls an indirect handler (`*[0x7000]`)
+    //    passing a computed value in rdi. Because the prior call clobbered all
+    //    caller-saved entry registers on every path from entry, the post-call
+    //    indirect call cannot read unread entry arguments: `exact_extended` stays
+    //    true with `reads.direct = 0b1`, while archived `exact` stays false.
+    let zmalloc_ir = program(vec![
+        write("rbx", read("rdi")),
+        write("rdi", add(read("rbx"), constant(8))),
+        call(CallConvention::SysvAmd64, None),
+        write("rdi", read("rbx")),
+        indirect_call(fn_ptr()),
+        ret(),
+    ]);
+    let zmalloc_build = ssa_build::build(&zmalloc_ir, &options).expect("builds");
+    let zmalloc_arity = body_arity_with(
+        &zmalloc_build.function,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        false,
+        &|_| None,
+    );
+    assert_eq!(zmalloc_arity.reads.direct, 0b0001);
+    assert!(!zmalloc_arity.exact);
+    assert!(zmalloc_arity.exact_extended);
+
+    // 1b. Negative counterexample: a first-wave indirect call that DOES read
+    //     rdi and leaves rsi..r9 unclobbered MUST NOT keep `exact_extended`.
+    let first_wave_ir = program(vec![
+        write("rdi", add(read("rdi"), constant(1))),
+        indirect_call(fn_ptr()),
+        ret(),
+    ]);
+    let first_wave_build = ssa_build::build(&first_wave_ir, &options).expect("builds");
+    let first_wave_arity = body_arity_with(
+        &first_wave_build.function,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        false,
+        &|_| None,
+    );
+    assert!(!first_wave_arity.exact_extended);
+
+    // 2. 0-arg C helper (`sqlite3Initialize` pattern): kills arg0 (rdi) with
+    //    no entry reads and no tail jump, then calls an indirect function.
+    let init_ir = program(vec![
+        write("rdi", constant(2)),
+        indirect_call(fn_ptr()),
+        ret(),
+    ]);
+    let init_build = ssa_build::build(&init_ir, &options).expect("builds");
+    let init_arity = body_arity_with(
+        &init_build.function,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        false,
+        &|_| None,
+    );
+    assert_eq!(init_arity.reads.direct, 0);
+    assert!(init_arity.arg0_killed);
+    assert!(init_arity.positional_no_tail_jump);
+    assert!(!init_arity.exact);
+    assert!(init_arity.exact_extended);
+
+    // 2b. Direct callee that actually reads rsi still surfaces bit 1 (not
+    //     dropped to 0 args!).
+    let forwards_real_rsi = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x2000, 0b11_1110)],
+            },
+            exact: true,
+            exact_extended: true,
+            arg0_killed: true,
+            killed_args: 0b00_0001,
+            noreturn_or_trap: false,
+            has_return: true,
+            positional_no_tail_jump: true,
+        }),
+        0x2000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b00_0011,
+                forwarded: Vec::new(),
+            },
+            exact: false,
+            exact_extended: false,
+            arg0_killed: false,
+            killed_args: 0,
+            noreturn_or_trap: false,
+            has_return: true,
+            positional_no_tail_jump: false,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        forwards_real_rsi,
+        Some(CalleeArity {
+            reads: 0b00_0010,
+            exact: false,
+            exact_extended: false,
+        })
+    );
+
+    // 2c. 0-arg C helper calling a callee that hits LIMITS (`None`) resolves
+    //     to exact 0 args when `positional_no_tail_jump` and `arg0_killed`.
+    let zero_arg_with_big_callee = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x2000, 0b11_1110)],
+            },
+            exact: true,
+            exact_extended: true,
+            arg0_killed: true,
+            killed_args: 0b00_0001,
+            noreturn_or_trap: false,
+            has_return: true,
+            positional_no_tail_jump: true,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        zero_arg_with_big_callee,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: true,
+        })
+    );
+}
+
+#[test]
+fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    // 1. GOT/RELRO local slot resolution inside `callee_reads` (`panic_bounds_check`
+    //    calling `*GOT[0x6000]` -> `0x2000` `panic_fmt` with rdi, rsi stored and
+    //    overwritten, rdx forwarded unchanged, ending in NoReturn).
+    let panic_bounds_ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            store(based("rsp", -8), read("rdi")),
+            store(based("rsp", -16), read("rsi")),
+            write("rdi", constant(0x8000)),
+            write("rsi", add(read("rsp"), constant(0x10))),
+            Effect::AbiCall {
+                target: crate::ir::ControlTarget::Indirect {
+                    value: load(crate::decompile::ssa_build::tests::absolute(0x6000)),
+                },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+        ],
+    )]);
+    let pb_build = ssa_build::build(&panic_bounds_ir, &options).expect("builds");
+    let pb_without_slot = body_arity_with(
+        &pb_build.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        true,
+        &|_| None,
+    );
+    assert!(!pb_without_slot.exact_extended);
+    assert!(pb_without_slot.reads.forwarded.is_empty());
+
+    let pb_with_slot = body_arity_with(
+        &pb_build.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        true,
+        &|slot| (slot == 0x6000).then_some(0x2000),
+    );
+    assert!(pb_with_slot.exact_extended);
+    assert!(pb_with_slot.noreturn_or_trap);
+    assert!(pb_with_slot.positional_no_tail_jump);
+    assert_eq!(pb_with_slot.reads.direct, 0b0011);
+    assert!(
+        pb_with_slot
+            .reads
+            .forwarded
+            .iter()
+            .any(|&(dst, handed)| dst == 0x2000 && (handed & 0b0100) != 0 && (handed & 0b0001) == 0),
+        "expected GOT slot call to forward rdx while overwriting rdi: {:?}",
+        pb_with_slot.reads.forwarded
+    );
+
+    // 2. Full Rust panic chain: `panic_bounds_check` (0x1000) -> `panic_fmt`
+    //    (0x2000, reads 0b111, overwrites rdi) -> `rust_begin_unwind` (0x3000,
+    //    reads 0b1, overwrites rdi) -> `begin_panic_handler` (0x4000, exceeds
+    //    MAX_DEPTH / LIMITS). `panic_bounds_check` must resolve to exact 3 args
+    //    (`0b111`: index, len, location).
+    let panic_chain = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(pb_with_slot.clone()),
+        0x2000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b0111,
+                forwarded: vec![(0x3000, 0b11_1110)],
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: false,
+            killed_args: 0,
+            noreturn_or_trap: true,
+            has_return: false,
+            positional_no_tail_jump: true,
+        }),
+        0x3000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b0001,
+                forwarded: vec![(0x4000, 0b11_1110)],
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: false,
+            killed_args: 0,
+            noreturn_or_trap: true,
+            has_return: false,
+            positional_no_tail_jump: true,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        panic_chain,
+        Some(CalleeArity {
+            reads: 0b0111,
+            exact: false,
+            exact_extended: true,
+        })
+    );
+
+    // 3. Negative counterexamples for `noreturn_rebound`:
+    // 3a. A noreturn helper that forwards LiveIn(rdi) unchanged (`handed & 1 != 0`)
+    //     to an unclosed callee MUST NOT be promoted.
+    let forwards_arg0 = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b0001,
+                forwarded: vec![(0x2000, 0b00_0011)],
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: false,
+            killed_args: 0,
+            noreturn_or_trap: true,
+            has_return: false,
+            positional_no_tail_jump: true,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        forwards_arg0,
+        Some(CalleeArity {
+            reads: 0b0001,
+            exact: false,
+            exact_extended: false,
+        })
+    );
+
+    // 3b. A gapped read mask (`0b10` without `0b01`) MUST NOT be promoted.
+    let gapped_noreturn = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b0010,
+                forwarded: vec![(0x2000, 0b11_1100)],
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: true,
+            killed_args: 0b0001,
+            noreturn_or_trap: true,
+            has_return: false,
+            positional_no_tail_jump: true,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        gapped_noreturn,
+        Some(CalleeArity {
+            reads: 0b0010,
+            exact: false,
+            exact_extended: false,
+        })
+    );
+
+    // 3c. A noreturn tail-jump wrapper (`positional_no_tail_jump == false`)
+    //     with `reads.direct != 0` MUST NOT be promoted.
+    let tail_jump_noreturn = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b0001,
+                forwarded: vec![(0x2000, 0b11_1110)],
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: false,
+            killed_args: 0,
+            noreturn_or_trap: true,
+            has_return: false,
+            positional_no_tail_jump: false,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        tail_jump_noreturn,
+        Some(CalleeArity {
+            reads: 0b0001,
+            exact: false,
+            exact_extended: false,
+        })
+    );
 }

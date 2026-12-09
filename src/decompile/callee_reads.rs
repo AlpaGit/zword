@@ -112,6 +112,53 @@ pub struct BodyArity {
     pub noreturn_or_trap: bool,
     /// True when the body contains at least one normal `Terminator::Return`.
     pub has_return: bool,
+    /// True when the body has a complete, closed positional C/Rust ABI CFG
+    /// (`SysvAmd64 | MicrosoftX64 | Aapcs64`) with no tail jumps or non-call
+    /// inexactness.
+    pub positional_no_tail_jump: bool,
+}
+
+fn is_positional_c_abi(convention: CallConvention) -> bool {
+    matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::MicrosoftX64 | CallConvention::Aapcs64
+    )
+}
+
+/// Blocks reachable from entry (`block 0`) without crossing an `Op::Call` of
+/// `convention` (which clobbers every caller-saved integer and float argument
+/// register under positional C/Rust ABIs).
+fn blocks_reachable_without_call(function: &Function, convention: CallConvention) -> Vec<bool> {
+    let n = function.blocks.len();
+    let mut reachable = vec![false; n];
+    if n == 0 {
+        return reachable;
+    }
+    let mut stack = Vec::with_capacity(n.min(16));
+    reachable[0] = true;
+    stack.push(0usize);
+    while let Some(idx) = stack.pop() {
+        let block = &function.blocks[idx];
+        let has_clobbering_call = block.body.iter().any(|&id| {
+            matches!(
+                function.values.get(id as usize).map(|v| &v.op),
+                Some(Op::Call(site)) if site.convention == Some(convention)
+            )
+        });
+        if has_clobbering_call {
+            continue;
+        }
+        for &succ in &block.succs {
+            let succ_idx = succ as usize;
+            if let Some(slot) = reachable.get_mut(succ_idx)
+                && !*slot
+            {
+                *slot = true;
+                stack.push(succ_idx);
+            }
+        }
+    }
+    reachable
 }
 
 impl BodyReads {
@@ -143,7 +190,7 @@ pub fn body_reads(
     convention: CallConvention,
     tail_jumps: &[u64],
 ) -> BodyReads {
-    scan_reads(function, convention, tail_jumps, false).0
+    scan_reads(function, convention, tail_jumps, false, &|_| None).0
 }
 
 fn scan_reads(
@@ -151,6 +198,7 @@ fn scan_reads(
     convention: CallConvention,
     tail_jumps: &[u64],
     lazy_extract: bool,
+    resolve_slot: &dyn Fn(u64) -> Option<u64>,
 ) -> (BodyReads, Vec<bool>, bool) {
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
@@ -226,7 +274,13 @@ fn scan_reads(
                     if let Target::Indirect { value } = site.target {
                         operands.push(value);
                     }
-                    if let (Target::Direct { address }, Some(same)) = (site.target, site.convention)
+                    let direct_target = match site.target {
+                        Target::Direct { address } => Some(address),
+                        Target::Indirect { value } => {
+                            super::calls::loaded_slot(function, value).and_then(resolve_slot)
+                        }
+                    };
+                    if let (Some(address), Some(same)) = (direct_target, site.convention)
                         && same == convention
                     {
                         for arg in &site.args {
@@ -546,6 +600,11 @@ pub fn analyze_arity(image: &Image, entry: u64, convention: CallConvention) -> O
         ..BuildOptions::default()
     };
     let build = ssa_build::build(&ir, &options).ok()?;
+    let resolve_slot = |slot: u64| {
+        image
+            .local_plt_slot_target(slot)
+            .or_else(|| image.elf_relro_code_slots().get(&slot).copied())
+    };
     Some(body_arity_with(
         &build.function,
         convention,
@@ -553,6 +612,7 @@ pub fn analyze_arity(image: &Image, entry: u64, convention: CallConvention) -> O
         graph_complete,
         graph_complete_extended,
         graph_has_noreturn_or_trap,
+        &resolve_slot,
     ))
 }
 
@@ -667,6 +727,7 @@ pub fn body_arity(
         graph_complete,
         graph_complete,
         false,
+        &|_| None,
     )
 }
 
@@ -677,8 +738,10 @@ fn body_arity_with(
     graph_complete: bool,
     graph_complete_extended: bool,
     graph_has_noreturn_or_trap: bool,
+    resolve_slot: &dyn Fn(u64) -> Option<u64>,
 ) -> BodyArity {
-    let (mut reads, used, variadic) = scan_reads(function, convention, tail_jumps, true);
+    let (mut reads, used, variadic) =
+        scan_reads(function, convention, tail_jumps, true, resolve_slot);
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
         function.vars.iter().position(
@@ -716,7 +779,12 @@ fn body_arity_with(
     let mut has_noreturn = graph_has_noreturn_or_trap;
     let mut has_tail_jump = false;
     let mut has_unforwarded_tail_jump = false;
-    for block in &function.blocks {
+    let mut has_non_call_inexact = false;
+    let mut has_unresolved_first_wave_indirect = false;
+    let positional_c = is_positional_c_abi(convention);
+    let mut reachable_without_call: Option<Vec<bool>> = None;
+    for (block_idx, block) in function.blocks.iter().enumerate() {
+        let mut seen_clobbering_call = false;
         for &id in &block.body {
             let Some(value) = function.values.get(id as usize) else {
                 continue;
@@ -725,14 +793,17 @@ fn body_arity_with(
                 Op::OpaqueEffect { .. } => {
                     exact = false;
                     exact_extended = false;
+                    has_non_call_inexact = true;
                 }
                 Op::Call(site) => {
-                    if !matches!(site.target, Target::Direct { .. })
-                        || site.convention != Some(convention)
-                    {
-                        exact = false;
-                        exact_extended = false;
-                    }
+                    let is_direct = matches!(site.target, Target::Direct { .. });
+                    let resolved_slot = match site.target {
+                        Target::Direct { address } => Some(address),
+                        Target::Indirect { value } => {
+                            super::calls::loaded_slot(function, value).and_then(resolve_slot)
+                        }
+                    };
+                    let mut indirect_unread_entry_bits = 0u32;
                     for arg in &site.args {
                         let ArgLoc::Register(var) = arg.loc;
                         if let Some(arg_val) = function.values.get(arg.value as usize)
@@ -745,6 +816,39 @@ fn body_arity_with(
                         // Moving an entry argument into a different argument
                         // register for a call proves the source argument is read.
                         reads.direct |= src_bits & !target_bit;
+                        if resolved_slot.is_none() {
+                            indirect_unread_entry_bits |= src_bits;
+                        }
+                    }
+                    if site.convention != Some(convention) {
+                        exact = false;
+                        exact_extended = false;
+                        has_non_call_inexact = true;
+                    } else if !is_direct {
+                        // Preserve archived `CALLEE_ARITY` (`exact = false`)
+                        // on any indirect call while letting `EXTENDED_ABI_ARITY`
+                        // resolve verified local GOT/RELRO slots and post-call
+                        // indirect calls whose caller-saved entry registers were
+                        // already clobbered on every path from entry.
+                        exact = false;
+                        if resolved_slot.is_none() {
+                            if positional_c {
+                                let reach = reachable_without_call.get_or_insert_with(|| {
+                                    blocks_reachable_without_call(function, convention)
+                                });
+                                let post_call = seen_clobbering_call || !reach[block_idx];
+                                if !post_call
+                                    || (indirect_unread_entry_bits & !reads.direct) != 0
+                                {
+                                    has_unresolved_first_wave_indirect = true;
+                                }
+                            } else {
+                                exact_extended = false;
+                            }
+                        }
+                    }
+                    if site.convention == Some(convention) {
+                        seen_clobbering_call = true;
                     }
                 }
                 Op::Load { addr, .. } => {
@@ -755,6 +859,7 @@ fn body_arity_with(
                         exact = false;
                         exact_extended = false;
                         stack_arg_load = true;
+                        has_non_call_inexact = true;
                     }
                 }
                 _ => {}
@@ -793,12 +898,14 @@ fn body_arity_with(
             _ => {
                 exact = false;
                 exact_extended = false;
+                has_non_call_inexact = true;
             }
         }
     }
     if used_float_live_in {
         exact = false;
         exact_extended = false;
+        has_non_call_inexact = true;
     }
     let entry_has_opaque = function.blocks.first().is_some_and(|entry| {
         entry.body.iter().any(|&id| {
@@ -827,6 +934,13 @@ fn body_arity_with(
         }
     }
     let arg0_killed = (killed_args & 1) != 0 && (reads.direct & 1) == 0;
+    let positional_no_tail_jump =
+        positional_c && graph_complete_extended && issues_clean && !has_non_call_inexact && !has_tail_jump;
+    if has_unresolved_first_wave_indirect
+        && !(positional_no_tail_jump && reads.direct == 0 && arg0_killed)
+    {
+        exact_extended = false;
+    }
     // A body is proved `noreturn_or_trap` on its own only when its entire
     // closed CFG is complete (`exact_extended`), has at least one `NoReturn`/trap
     // exit, and has neither a `Return` nor a tail jump (a tail jump must be
@@ -841,6 +955,7 @@ fn body_arity_with(
         killed_args,
         noreturn_or_trap,
         has_return,
+        positional_no_tail_jump,
     }
 }
 
@@ -906,6 +1021,7 @@ fn prototype_integer_arity(
         killed_args: u32::from(count == 0),
         noreturn_or_trap: false,
         has_return: true,
+        positional_no_tail_jump: is_positional_c_abi(convention),
     })
 }
 
@@ -952,13 +1068,30 @@ fn resolve_arity_arc(
             .iter()
             .any(|&(_, handed)| handed & !mask != 0);
         if chain.len() >= MAX_DEPTH {
+            let mut rebound_arg0 = info.exact_extended && info.positional_no_tail_jump;
             if info.exact_extended {
                 for &(_, handed) in &info.reads.forwarded {
-                    uncertain |= handed & !mask;
+                    let edge_uncertain = handed & !mask;
+                    uncertain |= edge_uncertain;
+                    if edge_uncertain != 0 && (handed & 1) != 0 {
+                        rebound_arg0 = false;
+                    }
                 }
             }
+            let zero_arg_c = info.positional_no_tail_jump
+                && mask == 0
+                && info.arg0_killed
+                && (uncertain & 1) == 0
+                && rebound_arg0;
+            let noreturn_rebound = noreturn_or_trap
+                && info.positional_no_tail_jump
+                && (mask & (mask.wrapping_add(1))) == 0
+                && rebound_arg0;
             let exact_extended = info.exact_extended
-                && (uncertain == 0 || (noreturn_or_trap && mask == 0 && uncertain & 1 == 0));
+                && (uncertain == 0
+                    || (noreturn_or_trap && mask == 0 && (uncertain & 1) == 0)
+                    || zero_arg_c
+                    || noreturn_rebound);
             return Some((
                 CalleeArity {
                     reads: mask,
@@ -972,21 +1105,23 @@ fn resolve_arity_arc(
         }
         // Only check transitive `noreturn_or_trap` when the body is complete
         // (`exact_extended`), has no return path, has at least one forwarded
-        // target, and either has `mask == 0` with `arg0` not uncertain (where
-        // `noreturn_or_trap` can promote `exact_extended`) or is being queried
+        // target, and either can promote `exact_extended` or is being queried
         // recursively by an ancestor wrapper. Uses universal ALL semantics:
         // every forwarded target must be proved `noreturn_or_trap`.
         let mut all_forwarded_noreturn = info.exact_extended
             && !info.has_return
             && !noreturn_or_trap
             && !info.reads.forwarded.is_empty()
-            && (!chain.is_empty() || (mask == 0 && (uncertain & 1) == 0));
+            && (!chain.is_empty()
+                || (mask == 0 && (uncertain & 1) == 0)
+                || info.positional_no_tail_jump);
         let killed = info.killed_args | u32::from(info.arg0_killed);
         let mut all_uncertain_killed = info.exact_extended
             && mask == 0
             && info.arg0_killed
             && (uncertain & 1) == 0
             && !info.reads.forwarded.is_empty();
+        let mut all_uncertain_rebound_arg0 = info.exact_extended && info.positional_no_tail_jump;
         chain.push(entry);
         for &(destination, handed) in &info.reads.forwarded {
             let needed = handed & !mask;
@@ -999,6 +1134,7 @@ fn resolve_arity_arc(
                     exact = false;
                     uncertain |= needed;
                     all_uncertain_killed = false;
+                    all_uncertain_rebound_arg0 = false;
                 }
                 continue;
             }
@@ -1017,6 +1153,9 @@ fn resolve_arity_arc(
                         if (edge_uncertain & !killed) != 0 {
                             all_uncertain_killed = false;
                         }
+                        if edge_uncertain != 0 && (handed & 1) != 0 {
+                            all_uncertain_rebound_arg0 = false;
+                        }
                     }
                 }
                 None => {
@@ -1025,6 +1164,9 @@ fn resolve_arity_arc(
                         exact = false;
                         uncertain |= needed;
                         all_uncertain_killed = false;
+                        if (handed & 1) != 0 {
+                            all_uncertain_rebound_arg0 = false;
+                        }
                     }
                 }
             }
@@ -1036,9 +1178,20 @@ fn resolve_arity_arc(
         uncertain &= !mask;
         let killed_target_args =
             all_uncertain_killed && mask == 0 && info.arg0_killed && (uncertain & 1) == 0;
+        let zero_arg_c = info.positional_no_tail_jump
+            && mask == 0
+            && info.arg0_killed
+            && (uncertain & 1) == 0
+            && all_uncertain_rebound_arg0;
+        let noreturn_rebound = noreturn_or_trap
+            && info.positional_no_tail_jump
+            && (mask & (mask.wrapping_add(1))) == 0
+            && all_uncertain_rebound_arg0;
         let exact_extended = info.exact_extended
             && (uncertain == 0
-                || ((noreturn_or_trap || killed_target_args) && mask == 0 && uncertain & 1 == 0));
+                || ((noreturn_or_trap || killed_target_args) && mask == 0 && uncertain & 1 == 0)
+                || zero_arg_c
+                || noreturn_rebound);
         Some((
             CalleeArity {
                 reads: mask,

@@ -1786,7 +1786,7 @@ fn authenticated_pointer(function: &Function, value: ValueId) -> Option<ValueId>
 
 /// The address of the fixed slot an indirect target is loaded from, also
 /// through an authentication of the loaded pointer.
-fn loaded_slot(function: &Function, target: ValueId) -> Option<u64> {
+pub(crate) fn loaded_slot(function: &Function, target: ValueId) -> Option<u64> {
     let target = authenticated_pointer(function, target).unwrap_or(target);
     let Op::Load { addr, .. } = function.values.get(target as usize)?.op else {
         return None;
