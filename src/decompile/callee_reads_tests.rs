@@ -782,11 +782,10 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
 
 #[test]
 fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
-    // 1. Short tail-jump wrapper (like `sdsempty`): kills rdi, rsi, rdx
-    //    (bits 0..3) before jumping to a closed helper `_sdsnewlen` that reads
-    //    only rdi, rsi, rdx (0b111) and calls an allocator with an indirect OOM
-    //    callback (leaving higher bits 3..6 uncertain). Because every argument
-    //    read by the closed target is killed before the jump, arity is exact 0.
+    // 1. Short tail-jump wrapper: kills rdi, rsi, rdx (bits 0..3) before
+    //    jumping to a closed helper that reads only rdi, rsi, rdx and calls a
+    //    closed callee reading rdi, rsi. No uncertain register is forwarded,
+    //    so arity is exact 0.
     let tail_wrapper = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
@@ -817,8 +816,8 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
                 direct: 0b00_0011,
                 forwarded: Vec::new(),
             },
-            exact: false,
-            exact_extended: false,
+            exact: true,
+            exact_extended: true,
             arg0_killed: false,
             killed_args: 0,
             noreturn_or_trap: false,
@@ -830,8 +829,60 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
         tail_wrapper,
         Some(CalleeArity {
             reads: 0,
-            exact: false,
+            exact: true,
             exact_extended: true,
+        })
+    );
+
+    // 1b. Counterexample (I9): wrapper P kills rdi (0b1) and tail-jumps to
+    //     closed child C which reads rdi (0b1) and forwards unkilled rsi (0b10)
+    //     to uncertain grandchild G. Because G may read rsi, P MUST NOT be
+    //     promoted to exact 0 arguments.
+    let unkilled_grandchild = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: vec![(0x2000, 0b11_1110)],
+            },
+            exact: true,
+            exact_extended: true,
+            arg0_killed: true,
+            killed_args: 0b00_0001,
+            noreturn_or_trap: false,
+            has_return: false,
+        }),
+        0x2000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b00_0001,
+                forwarded: vec![(0x3000, 0b11_1110)],
+            },
+            exact: true,
+            exact_extended: true,
+            arg0_killed: false,
+            killed_args: 0,
+            noreturn_or_trap: false,
+            has_return: true,
+        }),
+        0x3000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0,
+                forwarded: Vec::new(),
+            },
+            exact: false,
+            exact_extended: false,
+            arg0_killed: false,
+            killed_args: 0,
+            noreturn_or_trap: false,
+            has_return: true,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        unkilled_grandchild,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: false,
         })
     );
 
@@ -920,4 +971,44 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
             exact_extended: false,
         })
     );
+}
+
+#[test]
+fn infinite_loop_with_callee_preserves_warning_is_not_noreturn_or_trap() {
+    // Regression for I9: a body with no Return and no tail jump (e.g. an
+    // infinite loop) whose graph has `graph_complete_extended = true` only
+    // because of a callee_preserves warning MUST NOT be marked `noreturn_or_trap`
+    // unless the graph actually carried a noreturn/trap warning or terminator.
+    let ir = function(vec![block(
+        0,
+        &[0],
+        vec![Effect::Branch {
+            target: crate::ir::ControlTarget::Direct { address: 0 },
+            condition: None,
+        }],
+    )]);
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    let build = ssa_build::build(&ir, &options).expect("builds");
+    let without_trap = body_arity_with(
+        &build.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        false,
+    );
+    assert!(!without_trap.noreturn_or_trap);
+
+    let with_trap = body_arity_with(
+        &build.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        true,
+    );
+    assert!(with_trap.noreturn_or_trap);
 }

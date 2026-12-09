@@ -193,15 +193,16 @@ fn rdynamic_elf64_with_local_plt_noreturn() -> Vec<u8> {
     bytes[0x1030..0x1037].copy_from_slice(&[0xe8, 0xcb, 0xff, 0xff, 0xff, 0x90, 0xc3]);
 
     // .dynamic at 0x5000 (file 0x2000)
-    let dyn_entries: [(u64, u64); 8] = [
-        (5, 0x5200),  // DT_STRTAB
-        (10, 0x40),   // DT_STRSZ
-        (6, 0x5100),  // DT_SYMTAB
-        (11, 24),     // DT_SYMENT
-        (23, 0x5300), // DT_JMPREL
-        (2, 24),      // DT_PLTRELSZ
-        (20, 7),      // DT_PLTREL = DT_RELA
-        (0, 0),       // DT_NULL
+    let dyn_entries: [(u64, u64); 9] = [
+        (5, 0x5200),                // DT_STRTAB
+        (10, 0x40),                 // DT_STRSZ
+        (6, 0x5100),                // DT_SYMTAB
+        (11, 24),                   // DT_SYMENT
+        (23, 0x5300),               // DT_JMPREL
+        (2, 24),                    // DT_PLTRELSZ
+        (20, 7),                    // DT_PLTREL = DT_RELA
+        (0x6fff_fffb, 0x0800_0000), // DT_FLAGS_1 = DF_1_PIE
+        (0, 0),                     // DT_NULL
     ];
     for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
         put64(&mut bytes, 0x2000 + i * 16, tag);
@@ -308,4 +309,95 @@ fn elf_rdynamic_local_plt_resolves_target_and_proves_noreturn_through_stub() {
     assert_eq!(local_die.role, crate::symbols::SymbolRole::Export);
     assert_eq!(local_die.slots.len(), 1);
     assert_eq!(local_die.slots[0].address, 0x6000);
+}
+
+#[test]
+fn elf_local_slots_reject_interposable_shared_library_special_shndx_and_rodata() {
+    let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+    // 1. Interposable ET_DYN shared library (no PT_INTERP, no DF_1_PIE,
+    //    STV_DEFAULT global symbol) must NOT resolve local_plt_slot_target.
+    let mut shared = rdynamic_elf64_with_local_plt_noreturn();
+    // Clear DT_FLAGS_1 entry (index 7 at file 0x2000 + 7 * 16).
+    put64(&mut shared, 0x2000 + 7 * 16, 0);
+    put64(&mut shared, 0x2000 + 7 * 16 + 8, 0);
+    let image = Image::open_snapshot_bytes(Path::new("shared.so"), Arc::from(shared.clone()))
+        .expect("open shared.so");
+    assert_eq!(image.local_plt_slot_target(0x6000), None);
+
+    // 1b. Same shared library with STV_PROTECTED (sym[5] = 3) resolves locally.
+    let mut protected = shared.clone();
+    protected[0x2100 + 24 + 5] = 3;
+    let image = Image::open_snapshot_bytes(Path::new("protected.so"), Arc::from(protected))
+        .expect("open protected.so");
+    assert_eq!(image.local_plt_slot_target(0x6000), Some(0x4020));
+
+    // 2. SHN_ABS (0xfff1) in PIE executable must be rejected.
+    let mut shn_abs = rdynamic_elf64_with_local_plt_noreturn();
+    put16(&mut shn_abs, 0x2100 + 24 + 6, 0xfff1);
+    let image = Image::open_snapshot_bytes(Path::new("shn_abs.elf"), Arc::from(shn_abs))
+        .expect("open shn_abs.elf");
+    assert_eq!(image.local_plt_slot_target(0x6000), None);
+
+    // 3. Non-zero r_addend on a slot relocation must not resolve local_target.
+    let mut nonzero_addend = rdynamic_elf64_with_local_plt_noreturn();
+    put64(&mut nonzero_addend, 0x2310, 8);
+    let image = Image::open_snapshot_bytes(Path::new("addend.elf"), Arc::from(nonzero_addend))
+        .expect("open addend.elf");
+    assert_eq!(image.local_plt_slot_target(0x6000), None);
+
+    // 4. Target lying in the RX PT_LOAD segment (0x4000..0x5000) but outside
+    //    SHF_EXECINSTR sections (.plt 0x4000..0x4020, .text 0x4020..0x4060),
+    //    such as .rodata at 0x4100, must be rejected by is_executable_code_address
+    //    and by local_plt_slot_target.
+    let mut rodata_target = rdynamic_elf64_with_local_plt_noreturn();
+    put64(&mut rodata_target, 0x2100 + 24 + 8, 0x4100);
+    let image = Image::open_snapshot_bytes(Path::new("rodata.elf"), Arc::from(rodata_target))
+        .expect("open rodata.elf");
+    assert!(image.is_executable_address(0x4100));
+    assert!(!image.is_executable_code_address(0x4100));
+    assert_eq!(image.local_plt_slot_target(0x6000), None);
+
+    // 5. DT_RELAENT != 24 must reject relocations cleanly.
+    let mut bad_relaent = rdynamic_elf64_with_local_plt_noreturn();
+    put64(&mut bad_relaent, 0x2000 + 8 * 16, 9); // DT_RELAENT
+    put64(&mut bad_relaent, 0x2000 + 8 * 16 + 8, 16);
+    put64(&mut bad_relaent, 0x2000 + 9 * 16, 0);
+    let image = Image::open_snapshot_bytes(Path::new("bad_relaent.elf"), Arc::from(bad_relaent))
+        .expect("open bad_relaent.elf");
+    assert_eq!(image.local_plt_slot_target(0x6000), None);
+}
+
+#[test]
+fn noreturn_arg_proof_cache_uses_exact_keys_and_per_target_cap() {
+    let bytes = rdynamic_elf64_with_local_plt_noreturn();
+    let image = Image::open_snapshot_bytes(Path::new("cache.elf"), Arc::from(bytes))
+        .expect("open cache.elf");
+    let proof_a = Some(crate::analysis::NoReturnProof {
+        instructions: 4,
+        call_free: true,
+        grounded: true,
+    });
+    let key_a: crate::image::ConstArgKey = [Some(0), Some(1), None, None, None, None];
+    let key_b: crate::image::ConstArgKey = [Some(0), Some(2), None, None, None, None];
+    image.record_noreturn_arg_proof(0x4020, 1, key_a, proof_a);
+    image.record_noreturn_arg_proof(0x4020, 1, key_b, None);
+    assert_eq!(image.noreturn_arg_proof(0x4020, 1, key_a), Some(proof_a));
+    assert_eq!(image.noreturn_arg_proof(0x4020, 1, key_b), Some(None));
+
+    // Hammer one noisy target (like an assert(file, line) helper) past the
+    // per-target cap (64) and verify a second target can still cache proofs.
+    for line in 0u64..128 {
+        let k = [Some(0x5000), Some(line), None, None, None, None];
+        image.record_noreturn_arg_proof(0x4030, 1, k, None);
+    }
+    assert!(
+        image
+            .noreturn_arg_proof(0x4030, 1, [Some(0x5000), Some(100), None, None, None, None])
+            .is_none(),
+        "noisy target must be capped at 64 entries"
+    );
+    image.record_noreturn_arg_proof(0x4040, 1, key_a, proof_a);
+    assert_eq!(image.noreturn_arg_proof(0x4040, 1, key_a), Some(proof_a));
 }

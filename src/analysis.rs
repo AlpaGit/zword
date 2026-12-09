@@ -4222,6 +4222,11 @@ fn x86_step_const_state(
         *flags = None;
         return;
     }
+    if instruction.is_invalid() {
+        *state = [None; 16];
+        *flags = None;
+        return;
+    }
     match instruction.mnemonic() {
         Mnemonic::Xor | Mnemonic::Sub
             if instruction.op_count() == 2
@@ -4393,7 +4398,7 @@ fn call_site_const_args(
     isa: InstructionSet,
     block: &Block,
     index: usize,
-) -> Option<([Option<u64>; 16], u64)> {
+) -> Option<([Option<u64>; 16], crate::image::ConstArgKey)> {
     if isa != InstructionSet::X86 {
         return None;
     }
@@ -4441,21 +4446,16 @@ fn call_site_const_args(
         &[7, 6, 2, 1, 8, 9] // RDI, RSI, RDX, RCX, R8, R9
     };
     let mut arg_state = [None; 16];
+    let mut arg_key: crate::image::ConstArgKey = [None; 6];
     let mut any = false;
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &idx in arg_indices {
+    for (slot, &idx) in arg_indices.iter().enumerate() {
         arg_state[idx] = state[idx];
-        hash ^= idx as u64;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-        if let Some(val) = state[idx] {
+        arg_key[slot] = state[idx];
+        if state[idx].is_some() {
             any = true;
-            hash ^= 1;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-            hash ^= val;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
     }
-    any.then_some((arg_state, hash))
+    any.then_some((arg_state, arg_key))
 }
 
 /// Forward constant-value reachability over an x86-64 proof graph, pruning
@@ -4638,13 +4638,13 @@ fn conditional_noreturn_call(
     if !image.noreturn_conditional_candidate(resolved, key) {
         return None;
     }
-    let (arg_state, arg_hash) = call_site_const_args(image, isa, block, index)?;
-    let proof = if let Some(cached) = image.noreturn_arg_proof(resolved, key, arg_hash) {
+    let (arg_state, arg_key) = call_site_const_args(image, isa, block, index)?;
+    let proof = if let Some(cached) = image.noreturn_arg_proof(resolved, key, arg_key) {
         cached
     } else {
         let (computed, _) =
             proves_no_return_inner(image, resolved, isa, sub_depth, Some(arg_state));
-        image.record_noreturn_arg_proof(resolved, key, arg_hash, computed);
+        image.record_noreturn_arg_proof(resolved, key, arg_key, computed);
         computed
     }?;
     let reason = if !proof.call_free && proof.grounded {

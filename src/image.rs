@@ -196,6 +196,19 @@ type PeLoaderWriteSplit = (Vec<Range<u64>>, Vec<Range<u64>>);
 
 /// Evidence about function ends and calls that do not return, read from the
 /// image's own tables the first time an analysis asks for it.
+/// Exact constant-argument key for conditional noreturn proofs (up to 6 ABI
+/// integer argument slots, eliminating hash collisions).
+pub(crate) type ConstArgKey = [Option<u64>; 6];
+
+#[derive(Default)]
+struct ArgProofCache {
+    entries: crate::fast_hash::FastHashMap<
+        (u64, u32, ConstArgKey),
+        Option<crate::analysis::NoReturnProof>,
+    >,
+    per_target: crate::fast_hash::FastHashMap<(u64, u32), u16>,
+}
+
 #[derive(Default)]
 struct FunctionEvidence {
     /// The tables every handle on the same verified capture shares.
@@ -207,11 +220,9 @@ struct FunctionEvidence {
     /// remembered without it would make a function's graph depend on which
     /// other functions were analyzed first.
     proofs: Mutex<ProofCache>,
-    /// Conditional constant-argument noreturn proofs keyed by
-    /// `(target, depth_key, arg_fingerprint)`.
-    arg_proofs: Mutex<
-        crate::fast_hash::FastHashMap<(u64, u32, u64), Option<crate::analysis::NoReturnProof>>,
-    >,
+    /// Conditional constant-argument noreturn proofs keyed by exact
+    /// `(target, depth_key, [Option<u64>; 6])` with a per-target cap.
+    arg_proofs: Mutex<ArgProofCache>,
     strict_preview_stack_failure: bool,
     macho_preview_chained_executable: OnceLock<bool>,
     macho_preview_linkage: OnceLock<Option<MachoPreviewLinkage>>,
@@ -1603,27 +1614,39 @@ impl Image {
         &self,
         target: u64,
         depth: u32,
-        arg_key: u64,
+        arg_key: ConstArgKey,
     ) -> Option<Option<crate::analysis::NoReturnProof>> {
         self.function_evidence
             .arg_proofs
             .lock()
             .ok()
-            .and_then(|proofs| proofs.get(&(target, depth, arg_key)).copied())
+            .and_then(|proofs| proofs.entries.get(&(target, depth, arg_key)).copied())
     }
 
     pub(crate) fn record_noreturn_arg_proof(
         &self,
         target: u64,
         depth: u32,
-        arg_key: u64,
+        arg_key: ConstArgKey,
         proof: Option<crate::analysis::NoReturnProof>,
     ) {
         const MAX_ARG_PROOFS: usize = 16_384;
-        if let Ok(mut proofs) = self.function_evidence.arg_proofs.lock()
-            && (proofs.len() < MAX_ARG_PROOFS || proofs.contains_key(&(target, depth, arg_key)))
-        {
-            proofs.insert((target, depth, arg_key), proof);
+        const MAX_ARG_PROOFS_PER_TARGET: u16 = 64;
+        if let Ok(mut cache) = self.function_evidence.arg_proofs.lock() {
+            let key = (target, depth, arg_key);
+            if let Some(slot) = cache.entries.get_mut(&key) {
+                *slot = proof;
+                return;
+            }
+            if cache.entries.len() >= MAX_ARG_PROOFS {
+                return;
+            }
+            let count = cache.per_target.entry((target, depth)).or_insert(0);
+            if *count >= MAX_ARG_PROOFS_PER_TARGET {
+                return;
+            }
+            *count += 1;
+            cache.entries.insert(key, proof);
         }
     }
 
@@ -1896,6 +1919,9 @@ impl Image {
             }
             tags.entry(tag).or_insert(u64_at(row, 8, endian)?);
         }
+        if tags.get(&9).is_some_and(|size| *size != RELA_BYTES) {
+            return Ok(slots);
+        }
         let mut remaining = MAX_RELOCATIONS;
         let tables = [
             (tags.get(&7), tags.get(&8), true),
@@ -1923,7 +1949,7 @@ impl Image {
                     let target = u64_at(entry, 16, endian)?;
                     if target != 0
                         && self.is_elf_relro_or_readonly(slot)
-                        && self.is_executable_address(target)
+                        && self.is_executable_code_address(target)
                         && self.elf_file_offset(slot, 8).is_some()
                     {
                         slots.entry(slot).or_insert(target);
@@ -2142,15 +2168,25 @@ impl Image {
         else {
             return Ok(slots);
         };
-        if tags.get(&11).is_some_and(|size| *size != SYMBOL_BYTES) {
+        if tags.get(&11).is_some_and(|size| *size != SYMBOL_BYTES)
+            || tags.get(&9).is_some_and(|size| *size != RELA_BYTES)
+        {
             return Ok(slots);
         }
+        let dt_flags = tags.get(&30).copied().unwrap_or(0);
+        let dt_flags_1 = tags.get(&0x6fff_fffb).copied().unwrap_or(0);
+        let bind_now =
+            tags.contains_key(&24) || (dt_flags & 0x8) != 0 || (dt_flags_1 & 0x1) != 0;
+        let symbolic = tags.contains_key(&16) || (dt_flags & 0x2) != 0;
+        let is_shared_library = self.elf_metadata.lifecycle_file_type == Some(elf::ET_DYN)
+            && !self.elf_metadata.has_interpreter
+            && (dt_flags_1 & 0x0800_0000) == 0;
         // x86-64 GLOB_DAT and JUMP_SLOT; AArch64 GLOB_DAT and JUMP_SLOT.
-        let wanted: &[u64] = match self.info.architecture.as_str() {
-            "x86_64" => &[6, 7],
-            "aarch64" => &[1025, 1026],
+        let (wanted, jump_slot_type): (&[u64], u64) = match self.info.architecture.as_str() {
+            "x86_64" => (&[6, 7], 7),
+            "aarch64" => (&[1025, 1026], 1026),
             // RISC-V R_RISCV_64 (GOT data) and R_RISCV_JUMP_SLOT.
-            crate::riscv::RV64_ARCHITECTURE => &[2, 5],
+            crate::riscv::RV64_ARCHITECTURE => (&[2, 5], 5),
             _ => return Ok(slots),
         };
         type Named = Option<(String, u64, u64, Option<u64>)>;
@@ -2177,10 +2213,12 @@ impl Image {
                 for (index, entry) in bytes.chunks_exact(RELA_BYTES as usize).enumerate() {
                     let slot = u64_at(entry, 0, endian)?;
                     let info = u64_at(entry, 8, endian)?;
+                    let rel_type = info & 0xffff_ffff;
                     let symbol = info >> 32;
-                    if symbol == 0 || !wanted.contains(&(info & 0xffff_ffff)) {
+                    if symbol == 0 || !wanted.contains(&rel_type) {
                         continue;
                     }
+                    let addend = u64_at(entry, 16, endian)?;
                     let named = names.entry(symbol).or_insert_with(|| {
                         let row = symbols.checked_add(symbol.checked_mul(SYMBOL_BYTES)?)?;
                         let symbol_file_offset = self.elf_file_offset(row, SYMBOL_BYTES)?;
@@ -2190,11 +2228,21 @@ impl Image {
                         }
                         let offset = u64::from(u32_at(&sym, 0, endian).ok()?);
                         let st_info = sym[4];
-                        let st_shndx = u16::from_le_bytes([sym[6], sym[7]]);
+                        let st_bind = st_info >> 4;
+                        let st_type = st_info & 0xf;
+                        let st_vis = sym[5] & 0x3;
+                        let st_shndx = u16_at(&sym, 6, endian).ok()?;
                         let st_value = u64_at(&sym, 8, endian).ok()?;
+                        let non_interposable = if is_shared_library {
+                            st_bind == 0 || st_vis != 0 || (symbolic && st_bind != 2)
+                        } else {
+                            st_bind != 2 || st_vis != 0
+                        };
                         let local_target = (st_shndx != 0
-                            && (st_info & 0xf) == 2
-                            && self.is_executable_address(st_value))
+                            && st_shndx < 0xff00
+                            && st_type == 2
+                            && non_interposable
+                            && self.is_executable_code_address(st_value))
                         .then_some(st_value);
                         let length = strings_size.checked_sub(offset)?.min(MAX_NAME_BYTES);
                         let name_address = strings.checked_add(offset)?;
@@ -2212,11 +2260,16 @@ impl Image {
                             local_target,
                         ))
                     });
-                    let Some((name, name_file_offset, symbol_file_offset, local_target)) =
+                    let Some((name, name_file_offset, symbol_file_offset, candidate_local_target)) =
                         named.clone()
                     else {
                         continue;
                     };
+                    let slot_protected = rel_type == jump_slot_type
+                        || self.is_elf_relro_or_readonly(slot)
+                        || bind_now;
+                    let local_target = candidate_local_target
+                        .filter(|_| addend == 0 && slot_protected);
                     let relocation = start + index as u64 * RELA_BYTES;
                     let (Some(slot_file_offset), Some(binding_file_offset)) = (
                         self.elf_file_offset(slot, 8),
@@ -4737,6 +4790,22 @@ impl Image {
                         .address
                         .saturating_add(segment.file_size.min(segment.memory_size))
         })
+    }
+
+    /// Like [`Self::is_executable_address`], but when an ELF image has a valid
+    /// `SHF_ALLOC | SHF_EXECINSTR` section table, requires `address` to lie in
+    /// one of those executable sections so `.rodata` pointers inside a merged
+    /// `RX` `PT_LOAD` segment are not treated as code.
+    pub(crate) fn is_executable_code_address(&self, address: u64) -> bool {
+        if !self.is_executable_address(address) {
+            return false;
+        }
+        if let Some(ranges) = self.elf_executable_section_ranges() {
+            return ranges
+                .get(ranges.partition_point(|range| range.end <= address))
+                .is_some_and(|range| range.contains(&address));
+        }
+        true
     }
 
     pub fn read_code(&self, address: u64, max_len: usize) -> Result<Vec<u8>> {

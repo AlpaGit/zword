@@ -529,6 +529,10 @@ pub fn analyze_arity(image: &Image, entry: u64, convention: CallConvention) -> O
                     )
                     || warning.starts_with("interrupt or exception at ")
             }));
+    let graph_has_noreturn_or_trap = graph.warnings.iter().any(|warning| {
+        warning.starts_with(crate::analysis::NORETURN_WARNING_PREFIX)
+            || warning.starts_with("interrupt or exception at ")
+    });
     // Pin the analysis IR schema to X86_SIMD_PROFILE (schema <= 50) rather than
     // `current()` so future IR schema bumps cannot drift archived profiles.
     let pinned = super::profile::profile(super::profile::X86_SIMD_PROFILE)?;
@@ -548,6 +552,7 @@ pub fn analyze_arity(image: &Image, entry: u64, convention: CallConvention) -> O
         &tail_jumps,
         graph_complete,
         graph_complete_extended,
+        graph_has_noreturn_or_trap,
     ))
 }
 
@@ -661,6 +666,7 @@ pub fn body_arity(
         tail_jumps,
         graph_complete,
         graph_complete,
+        false,
     )
 }
 
@@ -670,6 +676,7 @@ fn body_arity_with(
     tail_jumps: &[u64],
     graph_complete: bool,
     graph_complete_extended: bool,
+    graph_has_noreturn_or_trap: bool,
 ) -> BodyArity {
     let (mut reads, used, variadic) = scan_reads(function, convention, tail_jumps, true);
     let registers = argument_registers(convention);
@@ -706,7 +713,7 @@ fn body_arity_with(
     });
     let mut stack_arg_load = false;
     let mut has_return = false;
-    let mut has_noreturn = graph_complete_extended && !graph_complete;
+    let mut has_noreturn = graph_has_noreturn_or_trap;
     let mut has_tail_jump = false;
     let mut has_unforwarded_tail_jump = false;
     for block in &function.blocks {
@@ -996,7 +1003,7 @@ fn resolve_arity_arc(
                 continue;
             }
             match visit(destination, chain, body) {
-                Some((child, child_uncertain, child_noreturn, child_body_closed)) => {
+                Some((child, child_uncertain, child_noreturn, _child_body_closed)) => {
                     if !child_noreturn {
                         all_forwarded_noreturn = false;
                     }
@@ -1007,11 +1014,7 @@ fn resolve_arity_arc(
                         }
                         let edge_uncertain = handed & child_uncertain & !mask;
                         uncertain |= edge_uncertain;
-                        if edge_uncertain != 0
-                            && !(child_body_closed
-                                && child.reads != 0
-                                && (child.reads & !killed) == 0)
-                        {
+                        if (edge_uncertain & !killed) != 0 {
                             all_uncertain_killed = false;
                         }
                     }
@@ -1079,7 +1082,8 @@ impl<K: Eq + std::hash::Hash, V: Clone> ShardedCache<K, V> {
 
     #[inline]
     fn shard(&self, address: u64) -> &CacheShard<K, V> {
-        &self.shards[((address >> 4) as usize) & (CACHE_SHARDS - 1)]
+        const FIBONACCI_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+        &self.shards[(address.wrapping_mul(FIBONACCI_MIX) >> 59) as usize & (CACHE_SHARDS - 1)]
     }
 
     #[inline]

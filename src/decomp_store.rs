@@ -3992,6 +3992,46 @@ mod callee_log {
     // report `other_version` / stale instead of failing on trailing bytes.
     const CALLEE_ARITY_VERSION: u8 = 6;
     const DARWIN_STACK_CHECK_ARITY_VERSION: u8 = 7;
+    const MAX_CONVENTION_TAG: u8 = 31;
+
+    /// Stable 6-bit wire tag (`1..=31`, with `0` reserved for legacy untagged
+    /// logs) so `callee_arities` keeps answers separate when multiple calling
+    /// conventions coexist in one image (for example Go and SysV).
+    fn convention_tag(convention: CallConvention) -> u8 {
+        match convention {
+            CallConvention::SysvAmd64 => 1,
+            CallConvention::MicrosoftX64 => 2,
+            CallConvention::Aapcs64 => 3,
+            CallConvention::MipsO32 => 4,
+            CallConvention::RiscvLp64 => 5,
+            CallConvention::Ppc64ElfV2 => 6,
+            CallConvention::Ppc64ElfV1 => 7,
+            CallConvention::Ppc32Sysv => 8,
+            CallConvention::Sparc32 => 9,
+            CallConvention::Sparc64 => 10,
+            CallConvention::AvrGcc => 11,
+            CallConvention::XtensaCall0 => 12,
+            CallConvention::XtensaWindowed => 13,
+            CallConvention::XtensaCall4 => 14,
+            CallConvention::XtensaCall8 => 15,
+            CallConvention::XtensaCall12 => 16,
+            CallConvention::Mips32O32 => 17,
+            CallConvention::Mips32O32Be => 18,
+            CallConvention::MipsN32 => 19,
+            CallConvention::MipsN32Be => 20,
+            CallConvention::MipsN64 => 21,
+            CallConvention::MipsN64Be => 22,
+            CallConvention::GoInternalAmd64 => 23,
+            CallConvention::GoInternalArm64 => 24,
+            CallConvention::GoStackI386 => 25,
+            CallConvention::GoUnresolved => 26,
+            CallConvention::GoMorestackAmd64 => 27,
+            CallConvention::GoMorestackArm64 => 28,
+            CallConvention::GoWriteBarrierAmd64 => 29,
+            CallConvention::GoWriteBarrierArm64 => 30,
+            CallConvention::I386(_) => 31,
+        }
+    }
 
     /// Whether `bytes` is a callee log of another version than this
     /// build's.
@@ -4063,10 +4103,11 @@ mod callee_log {
         /// which are then written even when empty, only when there is one.
         unread_results: BTreeMap<u64, String>,
         /// `CalleeSource::callee_arity` answers (`PassSet::CALLEE_ARITY` and
-        /// `PassSet::EXTENDED_ABI_ARITY`), by callee address. Encoded after
-        /// unread results, which are then written even when empty, only when
-        /// there is one.
-        callee_arities: BTreeMap<u64, CalleeArity>,
+        /// `PassSet::EXTENDED_ABI_ARITY`), keyed by `(callee address, convention_tag)`.
+        /// `convention_tag == 0` is reserved for legacy untagged logs. Encoded
+        /// after unread results, which are then written even when empty, only
+        /// when there is one.
+        callee_arities: BTreeMap<(u64, u8), CalleeArity>,
         /// `CalleeSource::slot_local_target` answers (ELF RELRO / GOT slots
         /// bound to a local executable function), by slot address. Encoded
         /// after `callee_arities`, which is then written even when empty, only
@@ -4152,9 +4193,11 @@ mod callee_log {
             if has_arities {
                 push_varint(out, self.callee_arities.len() as u64);
                 let mut previous = entry;
-                for (&address, &arity) in &self.callee_arities {
+                for (&(address, conv_tag), &arity) in &self.callee_arities {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
-                    let flags = u8::from(arity.exact) | (u8::from(arity.exact_extended) << 1);
+                    let flags = u8::from(arity.exact)
+                        | (u8::from(arity.exact_extended) << 1)
+                        | (conv_tag << 2);
                     out.push(flags);
                     push_varint(out, u64::from(arity.reads));
                     previous = address;
@@ -4269,17 +4312,36 @@ mod callee_log {
             let callee_arities = if input.0.is_empty() {
                 BTreeMap::new()
             } else {
-                let answers = read_keyed(input, entry, |input| {
+                let count = input.count()?;
+                let mut answers = BTreeMap::new();
+                let mut previous = entry;
+                let mut previous_key: Option<(u64, u8)> = None;
+                for _ in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
                     let flags = input.byte()?;
-                    ensure!(flags <= 0b11, "callee answer has invalid arity flags");
+                    let conv_tag = flags >> 2;
+                    ensure!(
+                        conv_tag <= MAX_CONVENTION_TAG,
+                        "callee answer has invalid arity convention tag"
+                    );
+                    let key = (address, conv_tag);
+                    ensure!(
+                        previous_key.is_none_or(|prev| key > prev),
+                        "callee arity answers are not in canonical order"
+                    );
                     let reads =
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
-                    Ok(CalleeArity {
-                        reads,
-                        exact: flags & 1 != 0,
-                        exact_extended: flags & 2 != 0,
-                    })
-                })?;
+                    answers.insert(
+                        key,
+                        CalleeArity {
+                            reads,
+                            exact: flags & 1 != 0,
+                            exact_extended: flags & 2 != 0,
+                        },
+                    );
+                    previous = address;
+                    previous_key = Some(key);
+                }
                 ensure!(
                     !answers.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty callee arity section"
@@ -4619,6 +4681,15 @@ mod callee_log {
                 Extension::decode(&mut input, entry)?
             };
             ensure!(input.0.is_empty(), "callee answers have trailing bytes");
+            if matches!(
+                version,
+                CALLEE_ARITY_VERSION | DARWIN_STACK_CHECK_ARITY_VERSION
+            ) {
+                ensure!(
+                    !extension.callee_arities.is_empty() || !extension.slot_local_targets.is_empty(),
+                    "callee answers declare arity version with empty arity tables"
+                );
+            }
             Ok(Self {
                 darwin_stack_checks,
                 names,
@@ -4728,8 +4799,13 @@ mod callee_log {
             self.argument_reads.get(&address).copied()
         }
 
-        fn callee_arity(&self, address: u64, _convention: CallConvention) -> Option<CalleeArity> {
-            self.extension.callee_arities.get(&address).copied()
+        fn callee_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
+            let tag = convention_tag(convention);
+            self.extension
+                .callee_arities
+                .get(&(address, tag))
+                .or_else(|| self.extension.callee_arities.get(&(address, 0)))
+                .copied()
         }
 
         fn resource_note(&self, query: u64) -> Option<String> {
@@ -5004,7 +5080,7 @@ mod callee_log {
                     .borrow_mut()
                     .extension
                     .callee_arities
-                    .insert(address, arity);
+                    .insert((address, convention_tag(convention)), arity);
             }
             answer
         }
@@ -5315,6 +5391,79 @@ mod callee_log_tests {
         let mut legacy_v4 = bytes_v6;
         legacy_v4[0] = 4;
         assert_eq!(CalleeLog::decode(&legacy_v4, 0x1000)?, log_v6);
+
+        // v6/v7 with empty arity tables must be rejected (M5).
+        let empty_v4 = CalleeLog::default().encode(0x1000)?;
+        assert_eq!(empty_v4[0], 4);
+        let mut empty_v6 = empty_v4.clone();
+        empty_v6[0] = 6;
+        assert!(
+            CalleeLog::decode(&empty_v6, 0x1000).is_err(),
+            "v6 log with empty arity tables must be rejected"
+        );
+        let empty_v7 = Recording::new(&Arities { darwin_check: true });
+        assert!(empty_v7.darwin_stack_check_slot(0x2000));
+        let mut bytes_v5 = empty_v7.into_log().encode(0x1000)?;
+        assert_eq!(bytes_v5[0], 5);
+        bytes_v5[0] = 7;
+        assert!(
+            CalleeLog::decode(&bytes_v5, 0x1000).is_err(),
+            "v7 log with empty arity tables must be rejected"
+        );
+
+        // Multiple calling conventions for the same callee address stay
+        // distinct across encode/decode (M5).
+        struct MultiConv;
+        impl CalleeSource for MultiConv {
+            fn callee_arity(
+                &self,
+                address: u64,
+                convention: CallConvention,
+            ) -> Option<CalleeArity> {
+                if address != 0x3000 {
+                    return None;
+                }
+                match convention {
+                    CallConvention::SysvAmd64 => Some(CalleeArity {
+                        reads: 0b01,
+                        exact: true,
+                        exact_extended: true,
+                    }),
+                    CallConvention::GoInternalAmd64 => Some(CalleeArity {
+                        reads: 0b111,
+                        exact: false,
+                        exact_extended: true,
+                    }),
+                    _ => None,
+                }
+            }
+        }
+        let rec_multi = Recording::new(&MultiConv);
+        let _ = rec_multi.callee_arity(0x3000, CallConvention::SysvAmd64);
+        let _ = rec_multi.callee_arity(0x3000, CallConvention::GoInternalAmd64);
+        let log_multi = rec_multi.into_log();
+        let bytes_multi = log_multi.encode(0x1000)?;
+        let replay_multi = CalleeLog::decode(&bytes_multi, 0x1000)?;
+        assert_eq!(
+            replay_multi.callee_arity(0x3000, CallConvention::SysvAmd64),
+            Some(CalleeArity {
+                reads: 0b01,
+                exact: true,
+                exact_extended: true,
+            })
+        );
+        assert_eq!(
+            replay_multi.callee_arity(0x3000, CallConvention::GoInternalAmd64),
+            Some(CalleeArity {
+                reads: 0b111,
+                exact: false,
+                exact_extended: true,
+            })
+        );
+        assert_eq!(
+            replay_multi.callee_arity(0x3000, CallConvention::MicrosoftX64),
+            None
+        );
         Ok(())
     }
 
