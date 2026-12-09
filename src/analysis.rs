@@ -2242,7 +2242,7 @@ fn annotate_callee_preserves(
         if record.flow == "call"
             && !record.successors.is_empty()
             && let Some(target) = direct_record_target(isa, record)
-            && image.is_executable_address(target)
+            && image.is_executable_code_address(target)
         {
             targets.insert(target);
         }
@@ -3094,7 +3094,7 @@ fn fragment_exits(image: &Image, graph: &FunctionGraph, isa: InstructionSet) -> 
         };
         if record.flow != "branch"
             || own.contains(&target)
-            || !image.is_executable_address(target)
+            || !image.is_executable_code_address(target)
             || direct_record_target(isa, record) != Some(target)
         {
             continue;

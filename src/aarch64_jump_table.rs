@@ -520,6 +520,9 @@ fn infer_general(
         if inclusive_limit
             && instruction == (0xf100_001f | (limit << 10) | ((selector as u32) << 5))
         {
+            if computed.is_some_and(|(target, _, _)| target == selector) {
+                return None;
+            }
             let next = word(instructions.next()?, address)?;
             address = address.checked_add(4)?;
             let s = selector as u32;
@@ -532,7 +535,9 @@ fn infer_general(
         // ADRP Xd, #page.
         if instruction & 0x9f00_0000 == 0x9000_0000 {
             let destination = register(instruction)?;
-            if loaded.is_some_and(|(_, _, row)| row == destination) {
+            if loaded.is_some_and(|(_, _, row)| row == destination)
+                || computed.is_some_and(|(target, _, _)| target == destination)
+            {
                 return None;
             }
             let page = (pc & !0xfff).checked_add_signed(adr_immediate(instruction) * 4096)?;
@@ -542,7 +547,9 @@ fn infer_general(
         // ADD Xd, Xn, #imm12 (unshifted) completing an ADRP (either hoisted or in-block).
         if instruction & 0xffc0_0000 == 0x9100_0000 {
             let destination = register(instruction)?;
-            if loaded.is_some_and(|(_, _, row)| row == destination) {
+            if loaded.is_some_and(|(_, _, row)| row == destination)
+                || computed.is_some_and(|(target, _, _)| target == destination)
+            {
                 return None;
             }
             let Value::AdrpPage(page) = registers[register(instruction >> 5)?] else {
@@ -555,7 +562,9 @@ fn infer_general(
         // ADR Xd, #offset.
         if instruction & 0x9f00_0000 == 0x1000_0000 {
             let destination = register(instruction)?;
-            if loaded.is_some_and(|(_, _, row)| row == destination) {
+            if loaded.is_some_and(|(_, _, row)| row == destination)
+                || computed.is_some_and(|(target, _, _)| target == destination)
+            {
                 return None;
             }
             registers[destination] = Value::Address(adr(instruction, pc)?);
@@ -570,7 +579,9 @@ fn infer_general(
                 return None;
             }
             let destination = register(instruction)?;
-            if loaded.is_some_and(|(_, _, row)| row == destination) {
+            if loaded.is_some_and(|(_, _, row)| row == destination)
+                || computed.is_some_and(|(target, _, _)| target == destination)
+            {
                 return None;
             }
             registers[destination] = Value::ZeroExtendedSelector;
@@ -1455,5 +1466,40 @@ mod gcc_signed_dispatch_tests {
         assert_eq!(jt.encoding, "aarch64_pc_relative_i16_scaled4");
         let targets: Vec<u64> = jt.entries.iter().map(|e| e.target_address).collect();
         assert_eq!(targets, vec![0x4024, 0x4028, 0x4020]);
+    }
+
+    #[test]
+    fn rejects_dispatch_when_computed_target_is_overwritten_before_br() {
+        // Regression for I14: after `add x3, x4, x3, lsl #2` sets `computed`,
+        // an intervening `adr x3, 0x4028` overwrites x3 before `br x3`.
+        // `infer_general` MUST NOT attribute `br x3` to the old jump table.
+        let code = [
+            0x7100_083f,                // cmp w1, #2
+            0x5400_0108,                // b.hi +32 (0x4004 -> 0x4024)
+            0x9000_0003u32 | (1 << 29), // adrp x3, 0x5000
+            0x9100_0063,                // add x3, x3, #0
+            0x78a1_5863,                // ldrsh x3, [x3, w1, uxtw #1]
+            0x1000_00a4,                // adr x4, +20 (0x4014 -> 0x4028)
+            0x8b03_0883,                // add x3, x4, x3, lsl #2
+            0x1000_0063,                // adr x3, +12 (0x401c -> 0x4028) overwrites x3!
+            0xd61f_0060,                // br x3
+            0xd65f_03c0,                // ret (0x4024)
+            0xd65f_03c0,                // ret (0x4028)
+            0xd65f_03c0,                // ret (0x402c)
+        ];
+        let mut rodata = Vec::new();
+        for v in [0i16, 1i16, -1i16] {
+            rodata.extend_from_slice(&v.to_le_bytes());
+        }
+        let image = synthetic_aarch64_elf(&code, &rodata);
+        let graph = analyze_function(&image, 0x4000, TEST_LIMITS).expect("analyze");
+        assert!(
+            graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .all(|i| i.jump_table.is_none()),
+            "overwritten target register must invalidate jump table recovery"
+        );
     }
 }

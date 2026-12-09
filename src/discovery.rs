@@ -431,7 +431,9 @@ pub(crate) fn native_entry_candidate(image: &Image) -> Result<Option<FunctionCan
         return Ok(None);
     };
     let Some(address) = image.native_entry().filter(|&address| {
-        address != 0 && address < isa.address_space_end() && image.is_executable_address(address)
+        address != 0
+            && address < isa.address_space_end()
+            && image.is_executable_code_address(address)
     }) else {
         return Ok(None);
     };
@@ -1624,7 +1626,7 @@ impl Traversal<'_> {
             Some(ranges) => ranges
                 .get(ranges.partition_point(|range| range.end <= address))
                 .is_some_and(|range| range.start <= address),
-            None => self.image.is_executable_address(address),
+            None => self.image.is_executable_code_address(address),
         }
     }
 
@@ -2035,7 +2037,7 @@ impl Traversal<'_> {
                                     .checked_sub(target)
                                     .is_some_and(|distance| (16..=256).contains(&distance))
                                 && target.is_multiple_of(16)
-                                && self.image.is_executable_address(target)
+                                && self.is_code_address(target)
                                 && !self.decoded.is_interior(target)
                             {
                                 self.candidate(
@@ -2627,9 +2629,14 @@ impl Traversal<'_> {
         }
     }
 
-    /// `[start, end)` of every exception-directory row with a declared size.
+    /// Sorted `[start, end)` ranges of declared functions (PE exception
+    /// directory, ELF symbols with non-zero size, ELF `.eh_frame` FDEs, Go
+    /// pclntab functions, and R5900 frames), merging strictly overlapping ranges
+    /// while preserving exact adjacent boundaries so `range.0 < addr < range.1`
+    /// binary search is exact.
     fn declared_ranges(&self) -> Vec<(u64, u64)> {
-        self.candidates
+        let mut ranges: Vec<(u64, u64)> = self
+            .candidates
             .values()
             .filter_map(|candidate| {
                 candidate
@@ -2639,11 +2646,44 @@ impl Traversal<'_> {
                         CandidateEvidence::PeExceptionDirectory {
                             declared_size: Some(size),
                             ..
-                        } => Some((candidate.address, candidate.address.checked_add(*size)?)),
+                        }
+                        | CandidateEvidence::ElfSymbol {
+                            declared_size: Some(size),
+                            ..
+                        } if *size > 0 => Some((candidate.address, candidate.address.checked_add(*size)?)),
+                        CandidateEvidence::GoRuntimeFunction { declared_size, .. }
+                        | CandidateEvidence::R5900Frame { declared_size, .. }
+                            if *declared_size > 0 =>
+                        {
+                            Some((candidate.address, candidate.address.checked_add(*declared_size)?))
+                        }
                         _ => None,
                     })
             })
-            .collect()
+            .collect();
+        if self.image.info.format == "elf" {
+            for (&start, end) in self.image.function_extents() {
+                if let Some(end) = *end
+                    && end > start
+                {
+                    ranges.push((start, end));
+                }
+            }
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut()
+                && start < last.1
+            {
+                if end > last.1 {
+                    last.1 = end;
+                }
+            } else {
+                merged.push((start, end));
+            }
+        }
+        merged
     }
 
     /// Follow a guarded static `.rdata` jump table at a PE x86-64 indirect
@@ -2651,178 +2691,7 @@ impl Traversal<'_> {
     /// switches without `endbr64`) are explored without creating false function
     /// candidates.
     fn pe_switch_targets(&self, recent: &[iced_x86::Instruction]) -> Option<Vec<u64>> {
-        use iced_x86::{Code, Mnemonic, OpKind, Register};
-        const MAX_DISCOVERY_SWITCH_ENTRIES: usize = 512;
-        let jump = *recent.last()?;
-        if jump.code() != Code::Jmp_rm64 {
-            return None;
-        }
-        // Find the most recent `cmp ..., imm` immediately followed by `ja` in `recent`.
-        let mut count: Option<usize> = None;
-        let mut guard_end = 0usize;
-        for i in (0..recent.len().saturating_sub(2)).rev() {
-            let cmp = recent[i];
-            let br = recent[i + 1];
-            if cmp.mnemonic() == Mnemonic::Cmp
-                && matches!(br.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
-                && cmp.next_ip() == br.ip()
-                && matches!(
-                    cmp.op1_kind(),
-                    OpKind::Immediate8
-                        | OpKind::Immediate16
-                        | OpKind::Immediate32
-                        | OpKind::Immediate8to16
-                        | OpKind::Immediate8to32
-                        | OpKind::Immediate8to64
-                        | OpKind::Immediate32to64
-                )
-            {
-                let upper = match cmp.code() {
-                    Code::Cmp_rm8_imm8 | Code::Cmp_AL_imm8 => u64::from(cmp.immediate(1) as u8),
-                    _ => u64::from(cmp.immediate(1) as u32),
-                };
-                let c = usize::try_from(upper.checked_add(1)?).ok()?;
-                if (2..=MAX_DISCOVERY_SWITCH_ENTRIES).contains(&c) {
-                    count = Some(c);
-                    guard_end = i + 2;
-                    break;
-                }
-            }
-        }
-        let count = count?;
-        let dispatch = &recent[guard_end..];
-        // Collect any RIP-relative LEA constant base registers in the dispatch sequence.
-        let mut lea_bases: [(Register, u64); 4] = [(Register::None, 0); 4];
-        let mut lea_len = 0usize;
-        for insn in dispatch {
-            if insn.code() == Code::Lea_r64_m
-                && insn.is_ip_rel_memory_operand()
-                && lea_len < lea_bases.len()
-            {
-                lea_bases[lea_len] = (insn.op0_register(), insn.ip_rel_memory_address());
-                lea_len += 1;
-            }
-        }
-        let find_base = |reg: Register| -> Option<u64> {
-            lea_bases[..lea_len]
-                .iter()
-                .rev()
-                .find_map(|&(r, addr)| (r == reg).then_some(addr))
-        };
-
-        // Case 1: `jmp qword ptr [idx*8 + disp]` or `jmp qword ptr [base + idx*8 + disp]`
-        if jump.op0_kind() == OpKind::Memory && jump.memory_index_scale() == 8 {
-            let base = if jump.memory_base() == Register::None {
-                0
-            } else {
-                find_base(jump.memory_base())?
-            };
-            let table = base.wrapping_add(jump.memory_displacement64());
-            let (_, bytes) = self
-                .image
-                .read_static_dispatch_table(table, count * 8)
-                .or_else(|_| self.image.read_pe_absolute_dispatch_table(table, count * 8))
-                .ok()?;
-            let mut targets = Vec::with_capacity(count);
-            for row in bytes.as_chunks::<8>().0 {
-                let target = u64::from_le_bytes(*row);
-                if !self.is_code_address(target) {
-                    return None;
-                }
-                targets.push(target);
-            }
-            targets.sort_unstable();
-            targets.dedup();
-            return Some(targets);
-        }
-
-        if jump.op0_kind() != OpKind::Register || dispatch.len() < 2 {
-            return None;
-        }
-        let target_reg = jump.op0_register();
-        let prev = dispatch[dispatch.len() - 2];
-
-        // Case 2: `mov target, qword ptr [idx*8 + disp]` (or `[base + idx*8]`); `jmp target`
-        if prev.code() == Code::Mov_r64_rm64
-            && prev.op0_register() == target_reg
-            && prev.op1_kind() == OpKind::Memory
-            && prev.memory_index_scale() == 8
-        {
-            let base = if prev.memory_base() == Register::None {
-                0
-            } else {
-                find_base(prev.memory_base())?
-            };
-            let table = base.wrapping_add(prev.memory_displacement64());
-            let (_, bytes) = self
-                .image
-                .read_static_dispatch_table(table, count * 8)
-                .or_else(|_| self.image.read_pe_absolute_dispatch_table(table, count * 8))
-                .ok()?;
-            let mut targets = Vec::with_capacity(count);
-            for row in bytes.as_chunks::<8>().0 {
-                let target = u64::from_le_bytes(*row);
-                if !self.is_code_address(target) {
-                    return None;
-                }
-                targets.push(target);
-            }
-            targets.sort_unstable();
-            targets.dedup();
-            return Some(targets);
-        }
-
-        // Case 3: `movsxd target, dword ptr [base + idx*4]`; `add target, base`; `jmp target`
-        // (MinGW GCC / Clang signed 32-bit `.rdata` relative jump table) or
-        // `mov target32, dword ptr [base + idx*4 + disp]`; `add target, base`; `jmp target`
-        // (MSVC unsigned 32-bit RVA jump table).
-        if matches!(prev.code(), Code::Add_r64_rm64 | Code::Add_rm64_r64)
-            && prev.op0_kind() == OpKind::Register
-            && prev.op1_kind() == OpKind::Register
-            && prev.op0_register() == target_reg
-            && dispatch.len() >= 3
-        {
-            let base_reg = prev.op1_register();
-            let base_addr = find_base(base_reg)?;
-            let load = dispatch[dispatch.len() - 3];
-            let signed = match load.code() {
-                Code::Movsxd_r64_rm32 if load.op0_register() == target_reg => true,
-                Code::Mov_r32_rm32
-                    if load.op0_register().full_register() == target_reg =>
-                {
-                    false
-                }
-                _ => return None,
-            };
-            if load.op1_kind() != OpKind::Memory
-                || load.memory_base() != base_reg
-                || load.memory_index_scale() != 4
-            {
-                return None;
-            }
-            let table = base_addr.wrapping_add(load.memory_displacement64());
-            let (_, bytes) = self
-                .image
-                .read_static_dispatch_table(table, count * 4)
-                .ok()?;
-            let mut targets = Vec::with_capacity(count);
-            for row in bytes.as_chunks::<4>().0 {
-                let word = u32::from_le_bytes(*row);
-                let target = if signed {
-                    base_addr.checked_add_signed(i64::from(word as i32))?
-                } else {
-                    base_addr.checked_add(u64::from(word))?
-                };
-                if !self.is_code_address(target) {
-                    return None;
-                }
-                targets.push(target);
-            }
-            targets.sort_unstable();
-            targets.dedup();
-            return Some(targets);
-        }
-        None
+        pe_switch_targets_for(self.image, |addr| self.is_code_address(addr), recent)
     }
 
     /// Seed functions referenced by ELF64 `R_X86_64_RELATIVE` / `R_AARCH64_RELATIVE`
@@ -2840,6 +2709,7 @@ impl Traversal<'_> {
             if !self.is_code_address(target)
                 || !self.isa.is_aligned(target)
                 || self.decoded.is_interior(target)
+                || self.decoded.is_start(target)
                 || self.candidates.contains_key(&target)
             {
                 continue;
@@ -3129,30 +2999,36 @@ impl Traversal<'_> {
                             // import address table row (`ff 25 <disp32>` or
                             // `48 ff 25 <disp32>`), after INT3/NOP padding, at
                             // gap start, or as an 8-byte MinGW `ff 25 ... 90 90` stub.
-                            let iat_stub = if suffix.len() >= 6 && suffix.starts_with(&[0xff, 0x25])
-                            {
-                                address.checked_add(6).and_then(|next| {
-                                    next.checked_add_signed(i64::from(i32::from_le_bytes([
-                                        suffix[2], suffix[3], suffix[4], suffix[5],
-                                    ])))
-                                })
-                            } else if suffix.len() >= 7
-                                && suffix.starts_with(&[0x48, 0xff, 0x25])
-                            {
-                                address.checked_add(7).and_then(|next| {
-                                    next.checked_add_signed(i64::from(i32::from_le_bytes([
-                                        suffix[3], suffix[4], suffix[5], suffix[6],
-                                    ])))
-                                })
-                            } else {
-                                None
-                            };
+                            let (iat_stub, iat_8byte_nop) =
+                                if suffix.len() >= 6 && suffix.starts_with(&[0xff, 0x25]) {
+                                    let target = address.checked_add(6).and_then(|next| {
+                                        next.checked_add_signed(i64::from(i32::from_le_bytes([
+                                            suffix[2], suffix[3], suffix[4], suffix[5],
+                                        ])))
+                                    });
+                                    let padded = address.is_multiple_of(8)
+                                        && suffix.len() >= 8
+                                        && suffix[6..8] == [0x90, 0x90];
+                                    (target, padded)
+                                } else if suffix.len() >= 7
+                                    && suffix.starts_with(&[0x48, 0xff, 0x25])
+                                {
+                                    let target = address.checked_add(7).and_then(|next| {
+                                        next.checked_add_signed(i64::from(i32::from_le_bytes([
+                                            suffix[3], suffix[4], suffix[5], suffix[6],
+                                        ])))
+                                    });
+                                    let padded = address.is_multiple_of(8)
+                                        && suffix.len() >= 8
+                                        && suffix[7] == 0x90;
+                                    (target, padded)
+                                } else {
+                                    (None, false)
+                                };
                             let iat_boundary = padding >= 1
                                 || nop_padding >= 1
                                 || address == gap.start
-                                || (address.is_multiple_of(8)
-                                    && suffix.len() >= 8
-                                    && suffix[6..8] == [0x90, 0x90]);
+                                || iat_8byte_nop;
                             if iat_boundary
                                 && let Some(slot) = iat_stub
                                 && matches!(self.image.pe_import_index(),
@@ -3203,6 +3079,7 @@ impl Traversal<'_> {
                             // function candidate (e.g. NativeAOT `__unbox`
                             // and C++ multiple-inheritance `this`-adjusters).
                             let thunk_hit = if address.is_multiple_of(4)
+                                && (address == gap.start || nop_padding >= 1 || padding >= 1)
                                 && suffix.len() >= 9
                                 && matches!(
                                     &suffix[0..3],
@@ -3715,6 +3592,253 @@ impl CodeChunks {
 #[cfg(test)]
 #[path = "discovery/padding_tests.rs"]
 mod padding_tests;
+
+fn pe_switch_targets_for(
+    image: &Image,
+    is_code: impl Fn(u64) -> bool,
+    recent: &[iced_x86::Instruction],
+) -> Option<Vec<u64>> {
+    use iced_x86::{Code, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
+    const MAX_DISCOVERY_SWITCH_ENTRIES: usize = 512;
+    let jump = *recent.last()?;
+    if jump.code() != Code::Jmp_rm64 {
+        return None;
+    }
+    // Find the most recent `cmp reg, imm` immediately followed by `ja` in `recent`.
+    let mut guard: Option<(usize, Register, usize)> = None;
+    for i in (0..recent.len().saturating_sub(2)).rev() {
+        let cmp = recent[i];
+        let br = recent[i + 1];
+        if cmp.mnemonic() == Mnemonic::Cmp
+            && cmp.op0_kind() == OpKind::Register
+            && matches!(br.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
+            && cmp.next_ip() == br.ip()
+            && matches!(
+                cmp.op1_kind(),
+                OpKind::Immediate8
+                    | OpKind::Immediate16
+                    | OpKind::Immediate32
+                    | OpKind::Immediate8to16
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32to64
+            )
+        {
+            let upper = match cmp.code() {
+                Code::Cmp_rm8_imm8 | Code::Cmp_AL_imm8 => u64::from(cmp.immediate(1) as u8),
+                _ => u64::from(cmp.immediate(1) as u32),
+            };
+            let c = usize::try_from(upper.checked_add(1)?).ok()?;
+            let cmp_reg = cmp.op0_register().full_register();
+            if cmp_reg != Register::None && (2..=MAX_DISCOVERY_SWITCH_ENTRIES).contains(&c) {
+                guard = Some((c, cmp_reg, i + 2));
+                break;
+            }
+        }
+    }
+    let (count, cmp_reg, guard_end) = guard?;
+    let dispatch = &recent[guard_end..];
+
+    // Track live RIP-relative LEA base registers and registers known to
+    // hold the guarded index `0..count` across `dispatch`, invalidating any
+    // register overwritten by intervening instructions (I15).
+    let eval_prefix = |slice: &[iced_x86::Instruction]| -> ([(Register, u64); 4], [Register; 4]) {
+        let mut factory = InstructionInfoFactory::new();
+        let mut lea_bases = [(Register::None, 0u64); 4];
+        let mut index_regs = [Register::None; 4];
+        index_regs[0] = cmp_reg;
+        let clear_reg = |reg: Register, bases: &mut [(Register, u64); 4], idxs: &mut [Register; 4]| {
+            for slot in bases.iter_mut() {
+                if slot.0 == reg {
+                    *slot = (Register::None, 0);
+                }
+            }
+            for slot in idxs.iter_mut() {
+                if *slot == reg {
+                    *slot = Register::None;
+                }
+            }
+        };
+        for insn in slice {
+            let is_rip_lea = insn.code() == Code::Lea_r64_m && insn.is_ip_rel_memory_operand();
+            let is_index_copy = matches!(
+                insn.code(),
+                Code::Mov_r64_rm64
+                    | Code::Mov_rm64_r64
+                    | Code::Mov_r32_rm32
+                    | Code::Mov_rm32_r32
+                    | Code::Movzx_r32_rm8
+                    | Code::Movzx_r64_rm8
+                    | Code::Movzx_r32_rm16
+                    | Code::Movzx_r64_rm16
+            ) && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Register
+                && index_regs.contains(&insn.op1_register().full_register());
+            if is_rip_lea {
+                let dst = insn.op0_register().full_register();
+                clear_reg(dst, &mut lea_bases, &mut index_regs);
+                if let Some(slot) = lea_bases.iter_mut().find(|s| s.0 == Register::None) {
+                    *slot = (dst, insn.ip_rel_memory_address());
+                }
+                continue;
+            }
+            if is_index_copy {
+                let dst = insn.op0_register().full_register();
+                clear_reg(dst, &mut lea_bases, &mut index_regs);
+                if let Some(slot) = index_regs.iter_mut().find(|s| **s == Register::None) {
+                    *slot = dst;
+                }
+                continue;
+            }
+            let info = factory.info(insn);
+            for used in info.used_registers() {
+                if matches!(
+                    used.access(),
+                    OpAccess::Write
+                        | OpAccess::CondWrite
+                        | OpAccess::ReadWrite
+                        | OpAccess::ReadCondWrite
+                ) {
+                    let written = used.register().full_register();
+                    if written != Register::None {
+                        clear_reg(written, &mut lea_bases, &mut index_regs);
+                    }
+                }
+            }
+        }
+        (lea_bases, index_regs)
+    };
+    let lookup_base = |bases: &[(Register, u64); 4], reg: Register| -> Option<u64> {
+        let full = reg.full_register();
+        bases
+            .iter()
+            .find_map(|&(r, addr)| (r != Register::None && r == full).then_some(addr))
+    };
+    let has_index = |idxs: &[Register; 4], reg: Register| -> bool {
+        let full = reg.full_register();
+        full != Register::None && idxs.contains(&full)
+    };
+
+    // Case 1: `jmp qword ptr [idx*8 + disp]` or `jmp qword ptr [base + idx*8 + disp]`
+    if jump.op0_kind() == OpKind::Memory && jump.memory_index_scale() == 8 {
+        let (lea_bases, index_regs) = eval_prefix(&dispatch[..dispatch.len() - 1]);
+        if !has_index(&index_regs, jump.memory_index()) {
+            return None;
+        }
+        let base = if jump.memory_base() == Register::None {
+            0
+        } else {
+            lookup_base(&lea_bases, jump.memory_base())?
+        };
+        let table = base.wrapping_add(jump.memory_displacement64());
+        let (_, bytes) = image
+            .read_static_dispatch_table(table, count * 8)
+            .or_else(|_| image.read_pe_absolute_dispatch_table(table, count * 8))
+            .ok()?;
+        let mut targets = Vec::with_capacity(count);
+        for row in bytes.as_chunks::<8>().0 {
+            let target = u64::from_le_bytes(*row);
+            if !is_code(target) {
+                return None;
+            }
+            targets.push(target);
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        return Some(targets);
+    }
+
+    if jump.op0_kind() != OpKind::Register || dispatch.len() < 2 {
+        return None;
+    }
+    let target_reg = jump.op0_register();
+    let prev = dispatch[dispatch.len() - 2];
+
+    // Case 2: `mov target, qword ptr [idx*8 + disp]` (or `[base + idx*8]`); `jmp target`
+    if prev.code() == Code::Mov_r64_rm64
+        && prev.op0_register() == target_reg
+        && prev.op1_kind() == OpKind::Memory
+        && prev.memory_index_scale() == 8
+    {
+        let (lea_bases, index_regs) = eval_prefix(&dispatch[..dispatch.len() - 2]);
+        if !has_index(&index_regs, prev.memory_index()) {
+            return None;
+        }
+        let base = if prev.memory_base() == Register::None {
+            0
+        } else {
+            lookup_base(&lea_bases, prev.memory_base())?
+        };
+        let table = base.wrapping_add(prev.memory_displacement64());
+        let (_, bytes) = image
+            .read_static_dispatch_table(table, count * 8)
+            .or_else(|_| image.read_pe_absolute_dispatch_table(table, count * 8))
+            .ok()?;
+        let mut targets = Vec::with_capacity(count);
+        for row in bytes.as_chunks::<8>().0 {
+            let target = u64::from_le_bytes(*row);
+            if !is_code(target) {
+                return None;
+            }
+            targets.push(target);
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        return Some(targets);
+    }
+
+    // Case 3: `movsxd target, dword ptr [base + idx*4]`; `add target, base`; `jmp target`
+    // (MinGW GCC / Clang signed 32-bit `.rdata` relative jump table) or
+    // `mov target32, dword ptr [base + idx*4 + disp]`; `add target, base`; `jmp target`
+    // (MSVC unsigned 32-bit RVA jump table).
+    if matches!(prev.code(), Code::Add_r64_rm64 | Code::Add_rm64_r64)
+        && prev.op0_kind() == OpKind::Register
+        && prev.op1_kind() == OpKind::Register
+        && prev.op0_register() == target_reg
+        && dispatch.len() >= 3
+    {
+        let base_reg = prev.op1_register();
+        if base_reg.full_register() == target_reg.full_register() {
+            return None;
+        }
+        let (lea_bases, index_regs) = eval_prefix(&dispatch[..dispatch.len() - 3]);
+        let base_addr = lookup_base(&lea_bases, base_reg)?;
+        let load = dispatch[dispatch.len() - 3];
+        let signed = match load.code() {
+            Code::Movsxd_r64_rm32 if load.op0_register() == target_reg => true,
+            Code::Mov_r32_rm32 if load.op0_register().full_register() == target_reg => false,
+            _ => return None,
+        };
+        if load.op1_kind() != OpKind::Memory
+            || load.memory_base() != base_reg
+            || load.memory_index_scale() != 4
+            || !has_index(&index_regs, load.memory_index())
+        {
+            return None;
+        }
+        let table = base_addr.wrapping_add(load.memory_displacement64());
+        let (_, bytes) = image
+            .read_static_dispatch_table(table, count * 4)
+            .ok()?;
+        let mut targets = Vec::with_capacity(count);
+        for row in bytes.as_chunks::<4>().0 {
+            let word = u32::from_le_bytes(*row);
+            let target = if signed {
+                base_addr.checked_add_signed(i64::from(word as i32))?
+            } else {
+                base_addr.checked_add(u64::from(word))?
+            };
+            if !is_code(target) {
+                return None;
+            }
+            targets.push(target);
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        return Some(targets);
+    }
+    None
+}
 
 #[cfg(test)]
 mod tests {
@@ -4789,6 +4913,73 @@ mod tests {
         assert!(
             addrs.contains(&0x104c),
             "second __unbox adjustment thunk missing: {addrs:?}"
+        );
+    }
+
+    #[test]
+    fn unpadded_unbox_sequence_inside_gap_is_not_promoted() {
+        // Regression for I15: an unpadded `add rdi, 8; jmp target` in the middle
+        // of non-padding code must NOT be promoted to a function candidate.
+        let mut code = vec![0x90_u8; 0x80];
+        // 0x1000: call 0x1020; ret
+        code[0x00..0x06].copy_from_slice(&[0xe8, 0x1b, 0x00, 0x00, 0x00, 0xc3]);
+        // 0x1020: xor eax, eax; ret
+        code[0x20..0x23].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+        // 0x103c: non-padding instruction (`mov eax, 1`) directly preceding
+        // 0x1040: `add rdi, 8; jmp 0x1020` (no NOP/INT3 before 0x1040).
+        code[0x3b..0x40].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]);
+        let rel = (0x1020_i64 - 0x1049_i64) as i32;
+        code[0x40..0x44].copy_from_slice(&[0x48, 0x83, 0xc7, 0x08]);
+        code[0x44] = 0xe9;
+        code[0x45..0x49].copy_from_slice(&rel.to_le_bytes());
+
+        let image = sectionless_image(0x1000, 62, &code);
+        let found = discover(&image, DiscoveryLimits::default());
+        let addrs: BTreeSet<u64> = found.candidates.iter().map(|c| c.address).collect();
+        assert!(
+            !addrs.contains(&0x1040),
+            "unpadded add+jmp must not be promoted: {addrs:?}"
+        );
+    }
+
+    #[test]
+    fn pe_switch_targets_rejects_overwritten_index_or_base() {
+        use iced_x86::{Decoder, DecoderOptions};
+        // Build a synthetic image with a 2-entry table at 0x2000 pointing to 0x1020, 0x1024.
+        let mut code = vec![0x90_u8; 0x100];
+        code[0x20] = 0xc3;
+        code[0x24] = 0xc3;
+        let image = sectionless_image(0x1000, 62, &code);
+        let is_code = |addr: u64| image.is_executable_code_address(addr);
+
+        let decode_seq = |bytes: &[u8], start_ip: u64| -> Vec<iced_x86::Instruction> {
+            let mut dec = Decoder::with_ip(64, bytes, start_ip, DecoderOptions::NONE);
+            let mut out = Vec::new();
+            while dec.can_decode() {
+                out.push(dec.decode());
+            }
+            out
+        };
+
+        // Case A: cmp eax, 1; ja +0x10; xor eax, eax (overwrites index!); jmp [rax*8 + 0x1000]
+        // `cmp eax, 1` (83 f8 01); `ja +0x10` (77 10); `xor eax, eax` (31 c0); `jmp [rax*8+0x1000]` (ff 24 c5 00 10 00 00)
+        let overwritten_idx = decode_seq(
+            &[0x83, 0xf8, 0x01, 0x77, 0x10, 0x31, 0xc0, 0xff, 0x24, 0xc5, 0x00, 0x10, 0x00, 0x00],
+            0x1000,
+        );
+        assert!(
+            pe_switch_targets_for(&image, is_code, &overwritten_idx).is_none(),
+            "overwritten index register must be rejected"
+        );
+
+        // Case B: cmp ecx, 1; ja +0x10; jmp [rax*8 + 0x1000] (mismatched index register!)
+        let mismatched_idx = decode_seq(
+            &[0x83, 0xf9, 0x01, 0x77, 0x10, 0xff, 0x24, 0xc5, 0x00, 0x10, 0x00, 0x00],
+            0x1000,
+        );
+        assert!(
+            pe_switch_targets_for(&image, is_code, &mismatched_idx).is_none(),
+            "mismatched index register must be rejected"
         );
     }
 }
