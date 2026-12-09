@@ -1375,7 +1375,7 @@ struct State {
     read_requests: Arc<Semaphore>,
     read_waiters: Arc<Semaphore>,
     coalesced_waiters: Arc<Semaphore>,
-    flights: Mutex<HashMap<FlightKey, FlightResult>>,
+    flights: Mutex<HashMap<(FlightKey, (usize, usize)), FlightResult>>,
     // Weak entries retain a gate only while requests share it.
     gates: Mutex<HashMap<WorkKey, Weak<Semaphore>>>,
     verified_paths: Mutex<HashMap<String, Verification>>,
@@ -5306,10 +5306,17 @@ impl Zword {
                         if value["next_call"]["arguments"]["assume_entry"] == true {
                             continuation["arguments"]["assume_entry"] = json!(true);
                         }
-                        return decompile_budget::fit_decompile_reply(
+                        let extra_label = untrusted_label_bytes().saturating_add(
+                            current_reply_extra_overhead().map_or_else(
+                                || reply_extra_label_bytes(state.store_provenance.as_ref()),
+                                |(bytes, _)| bytes,
+                            ),
+                        );
+                        return decompile_budget::fit_decompile_reply_with_overhead(
                             value,
                             reply_offset,
                             budget,
+                            extra_label,
                             continuation,
                         );
                     }
@@ -12259,12 +12266,18 @@ impl Zword {
         snapshot: Option<String>,
         operation: impl FnOnce(&Arc<State>, Option<PathBuf>) -> Result<Value> + Send + 'static,
     ) -> CallToolResult {
+        // Capture caller `resolved_input` overhead before spawning so the
+        // spawned task inherits it into `run_admitted` and two callers with
+        // different `resolved_input` label sizes never coalesce onto a page
+        // sized too large for the longer caller (B7).
+        let resolved_overhead = RESOLVED_INPUT_OVERHEAD.try_with(|&v| v).unwrap_or((0, 0));
+        let flight_key = (key.clone(), resolved_overhead);
         let (mut response, _waiter) = {
             let Ok(mut flights) = self.state.flights.lock() else {
                 return failure(anyhow::anyhow!("in-flight request map lock poisoned"));
             };
             let lane = key.lane();
-            if let Some(response) = flights.get(&key) {
+            if let Some(response) = flights.get(&flight_key) {
                 let waiters = match lane {
                     Lane::Read => &self.state.read_waiters,
                     Lane::Heavy | Lane::Sweep => &self.state.coalesced_waiters,
@@ -12278,9 +12291,9 @@ impl Zword {
                     return busy();
                 };
                 let (sender, response) = watch::channel(None);
-                flights.insert(key.clone(), response.clone());
+                flights.insert(flight_key.clone(), response.clone());
                 let service = self.clone();
-                tokio::spawn(async move {
+                tokio::spawn(RESOLVED_INPUT_OVERHEAD.scope(resolved_overhead, async move {
                     let result = match service.state.probe_cache(&key).await {
                         Ok(Some(cached)) => cached,
                         Ok(None) => {
@@ -12296,8 +12309,8 @@ impl Zword {
                         .lock()
                         .unwrap_or_else(|err| err.into_inner());
                     sender.send_replace(Some(Arc::new(result)));
-                    flights.remove(&key);
-                });
+                    flights.remove(&flight_key);
+                }));
                 (response, None)
             }
         };
@@ -14035,12 +14048,13 @@ fn truncate_oversized_decompilation_line(
         line.insert("control_source_omitted".to_owned(), Value::from(true));
     }
     if let Some(obj) = value.as_object_mut()
-        && obj
-            .get("instruction_evidence")
-            .and_then(Value::as_array)
-            .is_some_and(|e| !e.is_empty())
+        && obj.get("instruction_evidence").is_some_and(|e| match e {
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(map) => !map.is_empty(),
+            _ => false,
+        })
     {
-        obj.insert("instruction_evidence".to_owned(), Value::Array(Vec::new()));
+        obj.remove("instruction_evidence");
         obj.insert("instruction_evidence_omitted".to_owned(), Value::from(true));
     }
     if fits(value) {
@@ -14091,20 +14105,73 @@ fn fit_reply_page_with_overhead(
     let identity = reply_budget_identity(&page);
     // `label_untrusted_text`, `label_store_provenance`, and `label_resolved_input`
     // add fields after the page is sized, so leave room for them and keep the
-    // whole reply within the budget the client asked for.
-    let label = untrusted_label_bytes().saturating_add(extra_overhead);
-    let result = page_budget::fit_offset_page(page, rows, offset, budget.saturating_sub(label));
-    if let Err(error) = &result
-        && let Some(reason) = error.downcast_ref::<page_budget::ReplyBudgetExceeded>()
-    {
-        return Ok(reply_budget_retry(
-            &identity,
-            reason.offset,
-            budget,
-            reason.required_bytes + label,
-        ));
+    // whole reply within both the client budget and `MAX_RESPONSE_BYTES`
+    // (including JSON string escaping for `structured_content = true`, I10).
+    let (extra_bytes, extra_escapes) = match current_reply_extra_overhead() {
+        Some((b, e)) => (b.max(extra_overhead), e.max(extra_overhead / 4)),
+        None => (extra_overhead, extra_overhead / 4),
+    };
+    let (untrusted_bytes, untrusted_escapes) = untrusted_label_bytes_and_escapes();
+    let label = untrusted_bytes.saturating_add(extra_bytes);
+    let reserved_escapes = untrusted_escapes.saturating_add(extra_escapes);
+    let mut effective_budget = budget.saturating_sub(label);
+    let may_hit_wire_limit = budget
+        .saturating_mul(3)
+        .saturating_add(*STRUCTURED_RESULT_OVERHEAD)
+        > MAX_RESPONSE_BYTES;
+    if !may_hit_wire_limit {
+        let result = page_budget::fit_offset_page(page, rows, offset, effective_budget);
+        if let Err(error) = &result
+            && let Some(reason) = error.downcast_ref::<page_budget::ReplyBudgetExceeded>()
+        {
+            return Ok(reply_budget_retry(
+                &identity,
+                reason.offset,
+                budget,
+                reason.required_bytes.saturating_add(label),
+            ));
+        }
+        return result;
     }
-    result
+    loop {
+        let result = page_budget::fit_offset_page(page.clone(), rows, offset, effective_budget);
+        match result {
+            Ok(fitted) => {
+                if fits_decompilation_budget(&fitted, effective_budget, label, reserved_escapes) {
+                    return Ok(fitted);
+                }
+                let (bytes, escapes) = json_byte_and_escape_len(&fitted);
+                let total_bytes = bytes.saturating_add(label);
+                let total_escapes = escapes.saturating_add(reserved_escapes);
+                let wire = 2usize
+                    .saturating_mul(total_bytes)
+                    .saturating_add(total_escapes)
+                    .saturating_add(*STRUCTURED_RESULT_OVERHEAD);
+                let overflow = wire.saturating_sub(MAX_RESPONSE_BYTES);
+                let shrink = overflow.div_ceil(2).max(1);
+                if effective_budget <= shrink {
+                    return Ok(reply_budget_retry(
+                        &identity,
+                        offset,
+                        budget,
+                        bytes.saturating_add(label).saturating_add(shrink),
+                    ));
+                }
+                effective_budget = effective_budget.saturating_sub(shrink);
+            }
+            Err(error) => {
+                if let Some(reason) = error.downcast_ref::<page_budget::ReplyBudgetExceeded>() {
+                    return Ok(reply_budget_retry(
+                        &identity,
+                        reason.offset,
+                        budget,
+                        reason.required_bytes.saturating_add(label),
+                    ));
+                }
+                return Err(error);
+            }
+        }
+    }
 }
 
 fn bounded_result(value: Value) -> Result<CallToolResult> {
@@ -19000,6 +19067,65 @@ mod tests {
             line_text.contains(RESOURCE_ONLY_CLI),
             "normal decompilation line must not be rewritten by name_the_resource_tool: {line_text}"
         );
+
+        // 9. Object-shaped `instruction_evidence` (as attached by
+        //    `read_decompilation`) is omitted before truncating line text (I10).
+        let mut obj_ev_page = serde_json::to_value(&chunk_page(0))?;
+        obj_ev_page["lines"].as_array_mut().unwrap().truncate(1);
+        obj_ev_page["lines"][0]["text"] = json!("int x = 1;");
+        obj_ev_page["instruction_evidence"] = json!({
+            "source": "saved_graph",
+            "instructions": vec!["mov eax, 1".to_owned(); 200_000]
+        });
+        let fitted_ev =
+            fit_decompilation_reply_page(obj_ev_page, 0, page_budget::MAX_REPLY_BYTES)?;
+        assert_eq!(fitted_ev["instruction_evidence_omitted"], true);
+        assert!(fitted_ev.get("instruction_evidence").is_none());
+        assert!(
+            fitted_ev["lines"][0].get("truncated").is_none(),
+            "dropping oversized object instruction_evidence must keep line text intact"
+        );
+
+        // 10. `fit_reply_page_with_overhead` respects structured wire escape
+        //     budget on quote-dense rows near MAX_RESPONSE_BYTES / 2 (I10).
+        let quote_rows = json!({
+            "binary_id": "a".repeat(64),
+            "functions": vec!["\"\\".repeat(50_000); 14],
+        });
+        let fitted_rows = fit_reply_page_with_overhead(
+            quote_rows,
+            "functions",
+            0,
+            page_budget::MAX_REPLY_BYTES,
+            0,
+        )?;
+        let fitted_rows_result = bounded_result(fitted_rows)?;
+        assert!(serde_json::to_vec(&fitted_rows_result)?.len() <= MAX_RESPONSE_BYTES);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_coalesced_propagates_and_isolates_resolved_input_overhead() -> Result<()> {
+        let service = test_service();
+        let key = FlightKey::Analyze {
+            binary_id: "b".repeat(64),
+            address: 0x2000,
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        let observed = RESOLVED_INPUT_OVERHEAD
+            .scope((4096, 128), async {
+                service
+                    .run_coalesced(key.clone(), None, |_, _| {
+                        let (bytes, escapes) = current_reply_extra_overhead().unwrap_or((0, 0));
+                        Ok(json!({ "bytes": bytes, "escapes": escapes }))
+                    })
+                    .await
+            })
+            .await;
+        let payload = structured(observed);
+        assert_eq!(payload["bytes"], 4096);
+        assert_eq!(payload["escapes"], 128);
         Ok(())
     }
 

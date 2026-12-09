@@ -8,15 +8,15 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub(crate) const MAX_SCRATCH_VALUES: usize = 1_024;
-pub(crate) const MAX_SCRATCH_BLOCKS: usize = 128;
-pub(crate) const MAX_SCRATCH_MAP_CAP: usize = 512;
-pub(crate) const MAX_SCRATCH_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_SCRATCH_VALUES: usize = 4_096;
+pub(crate) const MAX_SCRATCH_BLOCKS: usize = 512;
+pub(crate) const MAX_SCRATCH_MAP_CAP: usize = 2_048;
+pub(crate) const MAX_SCRATCH_BYTES: usize = 64 * 1024;
 /// Byte ceiling for a single reused `Vec` or `VecDeque` so structs with large
 /// element sizes (e.g. decoded instruction records or SSA plans) never pin
-/// megabytes per worker thread.
-const MAX_SCRATCH_VEC_BYTES: usize = 32 * 1024;
-/// Maximum `u64` words kept in a reused `BitMatrix` (16 KiB = 2,048 words).
+/// megabytes per worker thread while keeping medium functions hot (I9).
+const MAX_SCRATCH_VEC_BYTES: usize = 128 * 1024;
+/// Maximum `u64` words kept in a reused `BitMatrix` (64 KiB = 8,192 words).
 pub(crate) const MAX_SCRATCH_BIT_WORDS: usize = MAX_SCRATCH_BYTES / std::mem::size_of::<u64>();
 
 #[inline]
@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(hot_vec.capacity(), 64);
 
         // Large-element vecs are bounded by MAX_SCRATCH_VEC_BYTES even below element cap.
-        let mut wide = Vec::<[u8; 256]>::with_capacity(512);
+        let mut wide = Vec::<[u8; 256]>::with_capacity(MAX_SCRATCH_VEC_BYTES / 256 + 1);
         wide.push([0u8; 256]);
         clear_vec_capped(&mut wide, MAX_SCRATCH_VALUES);
         assert!(wide.is_empty());

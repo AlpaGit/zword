@@ -1,29 +1,46 @@
 // Added in the AlpaGit/zword fork; see "About this fork" in README.md.
-//! Fast deterministic non-cryptographic hasher for internal integer-keyed
-//! maps and sets (zero external dependencies).
-//!
-//! Only use [`FastHashMap`] / [`FastHashSet`] on trusted internal keys (such
-//! as IR/HIR value IDs, block IDs, variable IDs, and decoded instruction
-//! addresses), never on untrusted attacker-controlled strings where HashDoS
-//! resistance is required.
+//! Fast non-cryptographic hasher for internal integer-keyed maps and sets
+//! (zero external dependencies), initialized with a per-process random seed so
+//! bucket placement cannot be precomputed offline against hostile binaries.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
 
 use sha2_fast::{Digest as _, Sha256 as FastSha256};
 
 const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
-/// Multiplicative integer mixer (FxHash) with zero external dependencies.
-#[derive(Default, Clone, Copy)]
+#[inline]
+fn process_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| RandomState::new().hash_one(FX_SEED))
+}
+
+/// Multiplicative integer mixer (FxHash) with zero external dependencies,
+/// seeded once per process from `RandomState` to block offline HashDoS.
+#[derive(Clone, Copy)]
 pub struct FxHasher {
     hash: u64,
 }
 
 impl FxHasher {
     #[inline]
+    pub fn with_seed(seed: u64) -> Self {
+        Self { hash: seed }
+    }
+
+    #[inline]
     fn mix(&mut self, word: u64) {
         self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+    }
+}
+
+impl Default for FxHasher {
+    #[inline]
+    fn default() -> Self {
+        Self::with_seed(process_seed())
     }
 }
 
@@ -119,7 +136,18 @@ impl Hasher for FxHasher {
     }
 }
 
-pub type FastBuildHasher = BuildHasherDefault<FxHasher>;
+#[derive(Clone, Copy, Default)]
+pub struct FastBuildHasher;
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher::default()
+    }
+}
+
 pub type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
 pub type FastHashSet<T> = HashSet<T, FastBuildHasher>;
 
