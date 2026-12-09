@@ -720,3 +720,11 @@ fn aarch64_current_summarizes_nested_callees_above_32_instructions() {
     drop(image);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn aarch64_x18_candidate_is_restricted_to_elf_current() {
+    assert!(candidates_for("aarch64", "elf", SummaryMode::Current).contains(&"x18"));
+    assert!(!candidates_for("aarch64", "elf", SummaryMode::Legacy).contains(&"x18"));
+    assert!(!candidates_for("aarch64", "macho", SummaryMode::Current).contains(&"x18"));
+    assert!(!candidates_for("aarch64", "pe", SummaryMode::Current).contains(&"x18"));
+}

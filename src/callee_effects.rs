@@ -85,19 +85,19 @@ pub(crate) enum SummaryMode {
 /// the platform convention does not preserve, except the integer result
 /// register (the call's result), and on AArch64 the intra-procedure-call
 /// registers x16 and x17 (a linker veneer may change them) and the link
-/// register. Under `SummaryMode::Current`, AArch64 also includes `x18`: on
+/// register. Under `SummaryMode::Current`, ELF AArch64 also includes `x18`: on
 /// Linux ELF GCC `-fipa-ra` allocates it as an ordinary temporary across
-/// local calls, and on Darwin/Windows ARM64 a callee proven not to touch
-/// `x18` (with no unsummarized call) is still sound to preserve.
+/// local calls, while Darwin and Windows ARM64 reserve `x18` as the platform
+/// register and keep `x1..x15` under their archived analyzer version.
 fn candidates_for(architecture: &str, format: &str, mode: SummaryMode) -> &'static [&'static str] {
     match (format, architecture, mode) {
         ("pe", "x86_64", _) => &["rcx", "rdx", "r8", "r9", "r10", "r11"],
         ("elf" | "macho", "x86_64", _) => &["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
-        ("elf" | "macho" | "pe", "aarch64", SummaryMode::Current) => &[
+        ("elf", "aarch64", SummaryMode::Current) => &[
             "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
             "x14", "x15", "x18",
         ],
-        ("elf" | "macho" | "pe", "aarch64", SummaryMode::Legacy) => &[
+        ("elf" | "macho" | "pe", "aarch64", _) => &[
             "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
             "x14", "x15",
         ],

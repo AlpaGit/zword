@@ -1722,12 +1722,23 @@ pub(crate) fn analyze_function_with_profile_scratch(
     inferred_arm_mode: Option<ArmMode>,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
-    // Only `Current` enables the extended AArch64 callee-effects summary
-    // (`x18`, schema 61 lifting, non-recursive `noreturn`/jump-table callee
-    // analysis, and `NoReturn`-only path exclusion). Archived sweeps arrive as
-    // `PreAarch64CalleeEffects`, `PrePeUnwindInCode`, or earlier.
-    let extended_aarch64_callees = matches!(profile, AnalysisProfile::Current)
-        && crate::aarch64::is_aarch64(&image.info.architecture);
+    let elf_aarch64 =
+        image.info.format == "elf" && crate::aarch64::is_aarch64(&image.info.architecture);
+    // Only `Current` on ELF AArch64 enables the extended AArch64 callee-effects
+    // summary (`x18`, schema 61 lifting, non-recursive `noreturn`/jump-table
+    // callee analysis, and `NoReturn`-only path exclusion), matching
+    // `store::analyzer_version` (`ELF_AARCH64_CALLEE_EFFECTS_ANALYZER`).
+    // Archived sweeps arrive as `PreAarch64CalleeEffects`, `PrePeUnwindInCode`,
+    // or earlier, and Mach-O/PE AArch64 keep their existing analyzer version.
+    let extended_aarch64_callees = matches!(profile, AnalysisProfile::Current) && elf_aarch64;
+    // Stack-verified AArch64 tail-jump splitting was introduced for ELF AArch64
+    // in sweep v128 (`PreAarch64CalleeEffects`) and kept in `Current`. Earlier
+    // sweeps (`PrePeUnwindInCode` and older) and Mach-O/PE AArch64 did not
+    // enable it and share their archived `analyzer_version`.
+    let aarch64_tail_jumps = matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::PreAarch64CalleeEffects
+    ) && elf_aarch64;
     // Only `Current` and `PreAarch64CalleeEffects` read PE x64 unwind records
     // in read-only code. Sweeps v112 to v123 arrive as `PrePeUnwindInCode`.
     let unwind_in_code = matches!(
@@ -1757,6 +1768,7 @@ pub(crate) fn analyze_function_with_profile_scratch(
         matches!(profile, AnalysisProfile::Current),
         unwind_in_code,
         extended_aarch64_callees,
+        aarch64_tail_jumps,
         scratch,
     )
 }
@@ -1809,6 +1821,7 @@ pub(crate) fn analyze_for_callee_summary(
         MAX_NORETURN_DEPTH,
         false,
         None,
+        image.info.format == "elf",
         &mut scratch,
     )?;
     graph.format = image.info.format.clone();
@@ -1840,6 +1853,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         false,
         false,
         false,
+        false,
         &mut scratch,
     )
 }
@@ -1855,6 +1869,7 @@ fn analyze_function_as(
     prove_fh4_rethrows: bool,
     unwind_in_code: bool,
     extended_aarch64_callees: bool,
+    aarch64_tail_jumps: bool,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
     if matches!(profile, AnalysisProfile::I386Abi) {
@@ -1867,6 +1882,7 @@ fn analyze_function_as(
             pe_handler_kinds,
             prove_fh4_rethrows,
             unwind_in_code,
+            false,
             false,
             scratch,
         )?;
@@ -2086,6 +2102,7 @@ fn analyze_function_as(
                 MAX_NORETURN_DEPTH,
                 defer_x86_text,
                 early_stack_failure,
+                aarch64_tail_jumps,
                 scratch,
             )
         };
@@ -2997,6 +3014,7 @@ fn refine(
     depth: u32,
     defer_x86_text: bool,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
+    aarch64_tail_jumps: bool,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
     let profile = analysis_profile.decoding();
@@ -3131,7 +3149,7 @@ fn refine(
         tables.clear();
         (graph, omitted_non_relaxed) = analyze(&tables, &noreturn)?;
     }
-    let tail = tail_jumps(image, &graph, isa, profile);
+    let tail = tail_jumps(image, &graph, isa, aarch64_tail_jumps);
     if !tail.is_empty() {
         noreturn.extend(tail);
         (graph, omitted_non_relaxed) = analyze(&tables, &noreturn)?;
@@ -3259,11 +3277,11 @@ fn tail_jumps(
     image: &Image,
     graph: &FunctionGraph,
     isa: InstructionSet,
-    profile: AnalysisProfile,
+    aarch64_tail_jumps: bool,
 ) -> Vec<(u64, String)> {
     let enabled = match isa {
         InstructionSet::X86 => true,
-        InstructionSet::Aarch64 => matches!(profile, AnalysisProfile::Current),
+        InstructionSet::Aarch64 => aarch64_tail_jumps,
         _ => false,
     };
     if !enabled {
@@ -3635,7 +3653,13 @@ fn aarch64_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
                 }
                 if mode == 1 || mode == 3 {
                     let opc = word >> 30;
-                    let scale = if is_simd { 2 + opc } else { 2 + (opc >> 1) };
+                    let scale = if is_simd {
+                        2 + opc
+                    } else if opc == 1 && !load {
+                        4
+                    } else {
+                        2 + (opc >> 1)
+                    };
                     if scale <= 4 {
                         let imm7 = ((((word >> 15) & 0x7f) as i32) << 25) >> 25;
                         let delta = i64::from(imm7) << scale;
@@ -3673,8 +3697,13 @@ fn aarch64_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
             if rd < SP {
                 state[rd] = None;
             } else {
+                // 32-bit ADD/SUB immediate (`WSP`), ADD/SUB extended register,
+                // logical immediate (`AND`/`ORR`/`EOR`), and MTE `ADDG`/`SUBG`
+                // can all write `SP`/`WSP`.
                 let writes_sp = matches!(word & 0x7fe0_0000, 0x0b20_0000 | 0x4b20_0000)
-                    || matches!(word & 0x7f80_0000, 0x1200_0000 | 0x3200_0000 | 0x5200_0000);
+                    || matches!(word & 0x7f80_0000, 0x1100_0000 | 0x5100_0000)
+                    || matches!(word & 0x7f80_0000, 0x1200_0000 | 0x3200_0000 | 0x5200_0000)
+                    || matches!(word & 0xffc0_0000, 0x9180_0000 | 0xd180_0000);
                 if writes_sp {
                     state[SP] = None;
                 }
@@ -3689,6 +3718,11 @@ fn aarch64_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
                 && ((word >> 5) & 31) as usize == SP
             {
                 state[SP] = None;
+            }
+            // MTE STG/STZG/ST2G/STZ2G pre/post-index writeback updates Rn.
+            if word & 0xff20_0400 == 0xd920_0400 {
+                let rn = ((word >> 5) & 31) as usize;
+                state[rn] = None;
             }
         }
         for successor in &graph.blocks[at].successors {
@@ -7370,6 +7404,137 @@ mod tests {
             InstructionSet::Aarch64,
         );
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn aarch64_stack_offsets_clears_sp_on_wsp_addg_and_mte_writeback() {
+        // Each snippet starts at SP=0, runs a single SP-mutating instruction
+        // that does not preserve a known offset, then executes `ret`.
+        let cases: [(&str, u32); 4] = [
+            // add wsp, wsp, #16 (32-bit immediate, zeroes upper 32 bits of SP)
+            ("add wsp", 0x1100_43ff),
+            // sub wsp, wsp, #16
+            ("sub wsp", 0x5100_43ff),
+            // addg sp, sp, #16, #1 (MTE tagged pointer arithmetic)
+            ("addg sp", 0x9181_07ff),
+            // stg x0, [sp, #-16]! (MTE pre-index writeback on SP)
+            ("stg pre-index", 0xd921_ffe0),
+        ];
+        let limits = Limits {
+            max_instructions: 16,
+            max_blocks: 8,
+        };
+        for (label, word) in cases {
+            let bytes: Vec<u8> = [word, 0xd65f_03c0_u32]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let code = TestCode(bytes);
+            let graph = analyze_seeded(
+                &code,
+                0x1000,
+                &[],
+                limits,
+                InstructionSet::Aarch64,
+                &[],
+                &BTreeMap::new(),
+                None,
+                AnalysisProfile::Current,
+            )
+            .expect(label);
+            let offsets = aarch64_stack_offsets(&graph);
+            assert_eq!(offsets.get(&0x1000), Some(&0), "{label} entry");
+            assert_eq!(
+                offsets.get(&0x1004),
+                None,
+                "{label} must clear tracked SP offset"
+            );
+        }
+    }
+
+    #[test]
+    fn aarch64_tail_jumps_respect_archived_profiles() {
+        // Minimal ELF AArch64 image with a thunk at 0x1008 jumping below its
+        // entry to 0x1000:
+        // 0x1000: ret (0xd65f_03c0)
+        // 0x1004: nop (0xd503_201f)
+        // 0x1008: b 0x1000 (0x17ff_fffe)
+        let words: [u32; 4] = [0xd65f_03c0, 0xd503_201f, 0x17ff_fffe, 0xd503_201f];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut bytes = vec![0_u8; 0x100 + code.len()];
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        bytes[16..18].copy_from_slice(&2_u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&183_u16.to_le_bytes()); // EM_AARCH64
+        bytes[24..32].copy_from_slice(&0x1000_u64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[64..68].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[68..72].copy_from_slice(&5_u32.to_le_bytes());
+        bytes[72..80].copy_from_slice(&0x100_u64.to_le_bytes());
+        bytes[80..88].copy_from_slice(&0x1000_u64.to_le_bytes());
+        bytes[96..104].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        bytes[104..112].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        bytes[0x100..].copy_from_slice(&code);
+        let path = std::env::temp_dir().join(format!(
+            "zword-analysis-aarch64-tail-profiles-{}.elf",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let image = Image::open(&path).expect("opens synthetic aarch64 elf");
+        let limits = Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        let current = analyze_function_with_profile(
+            &image,
+            0x1008,
+            limits,
+            AnalysisProfile::Current,
+            None,
+        )
+        .unwrap();
+        assert!(
+            current
+                .warnings
+                .iter()
+                .any(|w| w.starts_with(TAIL_JUMP_WARNING_PREFIX)),
+            "Current ELF AArch64 splits tail jump: {:?}",
+            current.warnings
+        );
+        let v128 = analyze_function_with_profile(
+            &image,
+            0x1008,
+            limits,
+            AnalysisProfile::PreAarch64CalleeEffects,
+            None,
+        )
+        .unwrap();
+        assert!(
+            v128.warnings
+                .iter()
+                .any(|w| w.starts_with(TAIL_JUMP_WARNING_PREFIX)),
+            "PreAarch64CalleeEffects (v128) keeps ELF AArch64 tail jump: {:?}",
+            v128.warnings
+        );
+        let pre_v128 = analyze_function_with_profile(
+            &image,
+            0x1008,
+            limits,
+            AnalysisProfile::PrePeUnwindInCode,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !pre_v128
+                .warnings
+                .iter()
+                .any(|w| w.starts_with(TAIL_JUMP_WARNING_PREFIX)),
+            "PrePeUnwindInCode must not split AArch64 tail jump: {:?}",
+            pre_v128.warnings
+        );
+        drop(image);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

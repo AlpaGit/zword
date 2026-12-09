@@ -91,7 +91,9 @@ pub(super) fn lift_bounded_opaque(word: u32) -> Option<(LiftStatus, Vec<Effect>)
     }
 
     // Belt-and-suspenders: reject any system/barrier/hint opcode even if it
-    // somehow appeared outside 101x.
+    // somehow appeared outside 101x, and reject implicit-destination PAuth
+    // instructions (`AUTIASPPCR`, `PACIASPPC`, etc.) whose operand 0 is a
+    // source modifier rather than the written register (`x30` / `x17`).
     if matches!(
         insn.opcode,
         Opcode::MRS
@@ -106,6 +108,18 @@ pub(super) fn lift_bounded_opaque(word: u32) -> Option<(LiftStatus, Vec<Effect>)
             | Opcode::SB
             | Opcode::SSBB
             | Opcode::PSSBB
+            | Opcode::AUTIASPPCR
+            | Opcode::AUTIBSPPCR
+            | Opcode::AUTIASPPC
+            | Opcode::AUTIBSPPC
+            | Opcode::AUTIA171615
+            | Opcode::AUTIB171615
+            | Opcode::PACIASPPC
+            | Opcode::PACIBSPPC
+            | Opcode::PACNBIASPPC
+            | Opcode::PACNBIBSPPC
+            | Opcode::PACIA171615
+            | Opcode::PACIB171615
     ) {
         return None;
     }
@@ -2074,5 +2088,27 @@ mod tests {
                 memory_writeback(3, -8)
             ]
         );
+    }
+
+    #[test]
+    fn autiasppcr_and_autibsppcr_stay_opaque_under_bounded_opaque() {
+        // 0xDAC1_9000 = autiasppcr x0; 0xDAC1_9400 = autibsppcr x0
+        // Operand 0 is the source modifier Rn, while the written register is
+        // implicitly x30 (LR). BoundedOpaque must reject both.
+        for word in [0xdac1_9000_u32, 0xdac1_9400_u32] {
+            let record = instruction_record(word, 0x1000);
+            let lifted = lift_record(
+                &record,
+                true,
+                true,
+                crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION,
+            );
+            assert_eq!(lifted.status, LiftStatus::Opaque, "{word:08x}");
+            assert!(
+                matches!(lifted.effects.as_slice(), [Effect::Opaque { .. }]),
+                "{word:08x} must stay Effect::Opaque, got {:?}",
+                lifted.effects
+            );
+        }
     }
 }

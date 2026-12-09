@@ -2255,6 +2255,7 @@ impl Machine {
                             self.segments.insert(segment, None);
                         }
                         Key::Flags => self.flags = FlagsValue::default(),
+                        Key::Nzcv => self.nzcv = FlagsValue::default(),
                         Key::Memory => self.clobber_memory(),
                         _ => {}
                     }

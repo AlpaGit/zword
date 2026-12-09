@@ -2615,3 +2615,39 @@ fn go_amd64_calls_clear_direction_flag_in_reference_evaluator() {
         }
     }
 }
+
+#[test]
+fn bounded_opaque_nzcv_clears_nzcv_in_reference_evaluator() {
+    use crate::ir::{BinaryOp, FlagRule};
+    let mut ir = straight_line(vec![
+        exact(vec![Effect::Flags {
+            op: BinaryOp::Subtract,
+            rule: FlagRule::Aarch64Subtract,
+            left: crate::ir::Value::Constant {
+                value: 5,
+                bits: 64,
+            },
+            right: crate::ir::Value::Constant {
+                value: 5,
+                bits: 64,
+            },
+            bits: 64,
+        }]),
+        exact(vec![Effect::BoundedOpaque {
+            reason: "msr nzcv, x0".to_owned(),
+            registers: Vec::new(),
+            segment_bases: Vec::new(),
+            flags: true,
+            direction_flag: false,
+            memory: false,
+        }]),
+        exact(vec![Effect::Return { stack_pop_bytes: 0 }]),
+    ]);
+    ir.schema_version = crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION;
+    let trace = run_ir(&ir, 1, 16).unwrap();
+    assert_eq!(
+        trace.machine.variable(&Variable::Nzcv),
+        V::Flags(FlagsValue::default()),
+        "BoundedOpaque with flags=true on AArch64 must clear NZCV"
+    );
+}
