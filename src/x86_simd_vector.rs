@@ -111,6 +111,8 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
         {
             lift_vector_move(instruction, true)
         }
+        Vpmaskmovd if vex => lift_vpmaskmov(instruction, 32),
+        Vpmaskmovq if vex => lift_vpmaskmov(instruction, 64),
         Vmovd if vex => lift_vex_mov_dq(instruction, 32),
         Vmovq if vex => lift_vex_mov_dq(instruction, 64),
         Vmovss if vex => lift_vex_mov_scalar_fp(instruction, 32),
@@ -2350,27 +2352,149 @@ fn finish_evex_vec(dst: usize, vals: Vec<Value>) -> Vec<Effect> {
     effects
 }
 
+fn lift_vpmaskmov(instruction: &Instruction, lane: u8) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 3 {
+        return None;
+    }
+    match (
+        instruction.op0_kind(),
+        instruction.op1_kind(),
+        instruction.op2_kind(),
+    ) {
+        (OpKind::Register, OpKind::Register, OpKind::Memory) => {
+            let (dst, wide) = vec_reg(instruction, 0)?;
+            let (mask_lo, mask_hi) = read_vec(instruction, 1, wide)?;
+            let (mem_lo, mem_hi) = read_vec(instruction, 2, wide)?;
+            let op = X86IntrinsicOp::MaskLoad { lane };
+            let lo = intrinsic(op, vec![mask_lo, mem_lo]);
+            let hi = mask_hi
+                .zip(mem_hi)
+                .map(|(m, v)| intrinsic(op, vec![m, v]));
+            Some(finish_vec(dst, true, lo, hi))
+        }
+        (OpKind::Memory, OpKind::Register, OpKind::Register) => {
+            let (_, wide) = vec_reg(instruction, 1)?;
+            let (mask_lo, mask_hi) = read_vec(instruction, 1, wide)?;
+            let (src_lo, src_hi) = read_vec(instruction, 2, wide)?;
+            let (old_lo, old_hi) = read_vec(instruction, 0, wide)?;
+            let op = X86IntrinsicOp::MaskStore { lane };
+            let lo = intrinsic(op, vec![old_lo, mask_lo, src_lo]);
+            if !wide {
+                return Some(vec![write_loc(mem_loc(instruction, 128, 0)?, lo, false)]);
+            }
+            let hi = intrinsic(op, vec![old_hi?, mask_hi?, src_hi?]);
+            let address = effective_address_with_absolute(instruction, true)?;
+            if address.segment.is_some() {
+                return None;
+            }
+            Some(vec![Effect::StorePair {
+                address,
+                element_bits: 128,
+                first: lo,
+                second: Box::new(hi),
+            }])
+        }
+        _ => None,
+    }
+}
+
 fn lift_vex_opmask(instruction: &Instruction) -> Option<Vec<Effect>> {
     use Mnemonic::*;
-    let (mov_bits, bin_op) = match instruction.mnemonic() {
-        Kmovb => (Some(8u8), None),
-        Kmovw => (Some(16), None),
-        Kmovd => (Some(32), None),
-        Kmovq => (Some(64), None),
-        Kandb => (None, Some((8u8, BinaryOp::And))),
-        Kandw => (None, Some((16, BinaryOp::And))),
-        Kandd => (None, Some((32, BinaryOp::And))),
-        Kandq => (None, Some((64, BinaryOp::And))),
-        Korb => (None, Some((8, BinaryOp::Or))),
-        Korw => (None, Some((16, BinaryOp::Or))),
-        Kord => (None, Some((32, BinaryOp::Or))),
-        Korq => (None, Some((64, BinaryOp::Or))),
-        Kxorb => (None, Some((8, BinaryOp::Xor))),
-        Kxorw => (None, Some((16, BinaryOp::Xor))),
-        Kxord => (None, Some((32, BinaryOp::Xor))),
-        Kxorq => (None, Some((64, BinaryOp::Xor))),
+    let (mov_bits, not_bits, shift_op, bin_op) = match instruction.mnemonic() {
+        Kmovb => (Some(8u8), None, None, None),
+        Kmovw => (Some(16), None, None, None),
+        Kmovd => (Some(32), None, None, None),
+        Kmovq => (Some(64), None, None, None),
+        Knotb => (None, Some(8u8), None, None),
+        Knotw => (None, Some(16), None, None),
+        Knotd => (None, Some(32), None, None),
+        Knotq => (None, Some(64), None, None),
+        Kshiftlb => (None, None, Some((8u8, true)), None),
+        Kshiftlw => (None, None, Some((16, true)), None),
+        Kshiftld => (None, None, Some((32, true)), None),
+        Kshiftlq => (None, None, Some((64, true)), None),
+        Kshiftrb => (None, None, Some((8, false)), None),
+        Kshiftrw => (None, None, Some((16, false)), None),
+        Kshiftrd => (None, None, Some((32, false)), None),
+        Kshiftrq => (None, None, Some((64, false)), None),
+        Kandb => (None, None, None, Some((8u8, BinaryOp::And))),
+        Kandw => (None, None, None, Some((16, BinaryOp::And))),
+        Kandd => (None, None, None, Some((32, BinaryOp::And))),
+        Kandq => (None, None, None, Some((64, BinaryOp::And))),
+        Korb => (None, None, None, Some((8, BinaryOp::Or))),
+        Korw => (None, None, None, Some((16, BinaryOp::Or))),
+        Kord => (None, None, None, Some((32, BinaryOp::Or))),
+        Korq => (None, None, None, Some((64, BinaryOp::Or))),
+        Kxorb => (None, None, None, Some((8, BinaryOp::Xor))),
+        Kxorw => (None, None, None, Some((16, BinaryOp::Xor))),
+        Kxord => (None, None, None, Some((32, BinaryOp::Xor))),
+        Kxorq => (None, None, None, Some((64, BinaryOp::Xor))),
         _ => return None,
     };
+    if let Some(bits) = not_bits {
+        if instruction.op_count() != 2 {
+            return None;
+        }
+        let dst_k = k_reg(instruction, 0)?;
+        let src = read_k_masked(k_reg(instruction, 1)?, bits);
+        let mask = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        return Some(vec![write_loc(
+            k_loc(dst_k),
+            binary(
+                BinaryOp::Xor,
+                src,
+                Value::Constant {
+                    value: mask,
+                    bits: 64,
+                },
+                64,
+            ),
+            false,
+        )]);
+    }
+    if let Some((bits, left)) = shift_op {
+        if instruction.op_count() != 3 {
+            return None;
+        }
+        let dst_k = k_reg(instruction, 0)?;
+        let src = read_k_masked(k_reg(instruction, 1)?, bits);
+        let shift = imm8(instruction, 2)?;
+        let val = if shift >= bits {
+            Value::Constant { value: 0, bits: 64 }
+        } else {
+            let shifted = binary(
+                if left {
+                    BinaryOp::ShiftLeft
+                } else {
+                    BinaryOp::ShiftRight
+                },
+                src,
+                Value::Constant {
+                    value: u64::from(shift),
+                    bits: 64,
+                },
+                64,
+            );
+            if left && bits < 64 {
+                binary(
+                    BinaryOp::And,
+                    shifted,
+                    Value::Constant {
+                        value: (1u64 << bits) - 1,
+                        bits: 64,
+                    },
+                    64,
+                )
+            } else {
+                shifted
+            }
+        };
+        return Some(vec![write_loc(k_loc(dst_k), val, false)]);
+    }
     if let Some(bits) = mov_bits {
         if instruction.op_count() != 2 {
             return None;
@@ -2459,15 +2583,21 @@ fn lift_vex_opmask(instruction: &Instruction) -> Option<Vec<Effect>> {
 }
 
 fn lift_evex(instruction: &Instruction) -> Option<Vec<Effect>> {
-    if instruction.op_mask() != Register::None
-        || instruction.zeroing_masking()
-        || instruction.is_broadcast()
+    use Mnemonic::*;
+    if instruction.is_broadcast()
         || instruction.rounding_control() != RoundingControl::None
         || instruction.suppress_all_exceptions()
     {
         return None;
     }
-    use Mnemonic::*;
+    match instruction.mnemonic() {
+        Vpcompressd => return lift_evex_compress(instruction, 32),
+        Vpcompressq => return lift_evex_compress(instruction, 64),
+        _ => {}
+    }
+    if instruction.op_mask() != Register::None || instruction.zeroing_masking() {
+        return None;
+    }
     match instruction.mnemonic() {
         Vmovdqu8 | Vmovdqu16 | Vmovdqu32 | Vmovdqu64 | Vmovdqa32 | Vmovdqa64 | Vmovups
         | Vmovupd | Vmovaps | Vmovapd | Vmovntdq | Vmovntps | Vmovntpd | Vmovntdqa => {
@@ -2572,6 +2702,184 @@ fn lift_evex(instruction: &Instruction) -> Option<Vec<Effect>> {
         Vpcmpud => lift_evex_cmp_mask(instruction, 32, false, None),
         Vpcmpq => lift_evex_cmp_mask(instruction, 64, true, None),
         Vpcmpuq => lift_evex_cmp_mask(instruction, 64, false, None),
+        Vpsllw => lift_evex_lane_shift(instruction, X86Shift::Left, 16),
+        Vpslld => lift_evex_lane_shift(instruction, X86Shift::Left, 32),
+        Vpsllq => lift_evex_lane_shift(instruction, X86Shift::Left, 64),
+        Vpsrlw => lift_evex_lane_shift(instruction, X86Shift::RightLogical, 16),
+        Vpsrld => lift_evex_lane_shift(instruction, X86Shift::RightLogical, 32),
+        Vpsrlq => lift_evex_lane_shift(instruction, X86Shift::RightLogical, 64),
+        Vpsraw => lift_evex_lane_shift(instruction, X86Shift::RightArithmetic, 16),
+        Vpsrad => lift_evex_lane_shift(instruction, X86Shift::RightArithmetic, 32),
+        Vpsraq => lift_evex_lane_shift(instruction, X86Shift::RightArithmetic, 64),
+        Vpsllvd => lift_evex_binary_intrinsic(
+            instruction,
+            X86IntrinsicOp::ShiftVariable {
+                shift: X86Shift::Left,
+                lane: 32,
+            },
+        ),
+        Vpsllvq => lift_evex_binary_intrinsic(
+            instruction,
+            X86IntrinsicOp::ShiftVariable {
+                shift: X86Shift::Left,
+                lane: 64,
+            },
+        ),
+        Vpsrlvd => lift_evex_binary_intrinsic(
+            instruction,
+            X86IntrinsicOp::ShiftVariable {
+                shift: X86Shift::RightLogical,
+                lane: 32,
+            },
+        ),
+        Vpsrlvq => lift_evex_binary_intrinsic(
+            instruction,
+            X86IntrinsicOp::ShiftVariable {
+                shift: X86Shift::RightLogical,
+                lane: 64,
+            },
+        ),
+        Vpsravd => lift_evex_binary_intrinsic(
+            instruction,
+            X86IntrinsicOp::ShiftVariable {
+                shift: X86Shift::RightArithmetic,
+                lane: 32,
+            },
+        ),
+        Vpsravq => lift_evex_binary_intrinsic(
+            instruction,
+            X86IntrinsicOp::ShiftVariable {
+                shift: X86Shift::RightArithmetic,
+                lane: 64,
+            },
+        ),
+        _ => None,
+    }
+}
+
+fn lift_evex_lane_shift(
+    instruction: &Instruction,
+    shift: X86Shift,
+    lane: u8,
+) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 3 {
+        return None;
+    }
+    let (dst, lanes) = evex_vec_reg(instruction, 0)?;
+    let src = read_evex_vec(instruction, 1, lanes)?;
+    if instruction.op_kind(2) == OpKind::Immediate8 {
+        let imm = imm8_val(imm8(instruction, 2)?);
+        let op = X86IntrinsicOp::ShiftImmediate { shift, lane };
+        let vals = src
+            .into_iter()
+            .map(|a| intrinsic(op, vec![a, imm.clone()]))
+            .collect();
+        return Some(finish_evex_vec(dst, vals));
+    }
+    let count = read_evex_vec(instruction, 2, 1)?.into_iter().next()?;
+    let op = X86IntrinsicOp::ShiftByCount { shift, lane };
+    let vals = src
+        .into_iter()
+        .map(|a| intrinsic(op, vec![a, count.clone()]))
+        .collect();
+    Some(finish_evex_vec(dst, vals))
+}
+
+fn lift_evex_compress(instruction: &Instruction, lane: u8) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 2 {
+        return None;
+    }
+    let (src_idx, lanes) = evex_vec_reg(instruction, 1)?;
+    let mask_val = match instruction.op_mask() {
+        Register::None => Value::Constant {
+            value: u64::MAX,
+            bits: 64,
+        },
+        reg if reg.is_k() && reg.number() < 8 => {
+            let total_lanes = (lanes * (128 / usize::from(lane))) as u8;
+            read_k_masked(reg.number(), total_lanes)
+        }
+        _ => return None,
+    };
+    let src_quarters: Vec<Value> = (0..lanes)
+        .map(|q| read_evex_quarter(src_idx, q))
+        .collect();
+    let quarters = lanes as u8;
+    match instruction.op0_kind() {
+        OpKind::Register => {
+            let (dst, dst_lanes) = evex_vec_reg(instruction, 0)?;
+            if dst_lanes != lanes {
+                return None;
+            }
+            let zeroing = instruction.zeroing_masking();
+            let mut vals = Vec::with_capacity(lanes);
+            for q in 0..lanes {
+                let mut operands = Vec::with_capacity(lanes + usize::from(!zeroing) + 1);
+                operands.push(mask_val.clone());
+                if !zeroing {
+                    operands.push(read_evex_quarter(dst, q));
+                }
+                operands.extend(src_quarters.iter().cloned());
+                vals.push(intrinsic(
+                    X86IntrinsicOp::Compress {
+                        lane,
+                        quarters,
+                        quarter: q as u8,
+                        zeroing,
+                    },
+                    operands,
+                ));
+            }
+            Some(finish_evex_vec(dst, vals))
+        }
+        OpKind::Memory => {
+            if instruction.zeroing_masking() {
+                return None;
+            }
+            let mut vals = Vec::with_capacity(lanes);
+            for q in 0..lanes {
+                let old = read(mem_loc(instruction, 128, (q as i64) * 16)?);
+                let mut operands = Vec::with_capacity(lanes + 2);
+                operands.push(mask_val.clone());
+                operands.push(old);
+                operands.extend(src_quarters.iter().cloned());
+                vals.push(intrinsic(
+                    X86IntrinsicOp::Compress {
+                        lane,
+                        quarters,
+                        quarter: q as u8,
+                        zeroing: false,
+                    },
+                    operands,
+                ));
+            }
+            if lanes == 1 {
+                return Some(vec![write_loc(
+                    mem_loc(instruction, 128, 0)?,
+                    vals.into_iter().next()?,
+                    false,
+                )]);
+            }
+            let address = effective_address_with_absolute(instruction, true)?;
+            if address.segment.is_some() {
+                return None;
+            }
+            if lanes == 2 {
+                let mut iter = vals.into_iter();
+                return Some(vec![Effect::StorePair {
+                    address,
+                    element_bits: 128,
+                    first: iter.next()?,
+                    second: Box::new(iter.next()?),
+                }]);
+            }
+            Some(vec![Effect::StoreMemoryLanes {
+                address,
+                register_bits: 128,
+                lane_bits: 64,
+                values: vals,
+            }])
+        }
         _ => None,
     }
 }

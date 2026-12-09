@@ -3837,12 +3837,23 @@ pub(crate) fn graph_has_x86_simd(graph: &FunctionGraph) -> bool {
             .flat_map(|block| &block.instructions)
             .any(|record| {
                 if record.flow != "next"
-                    || record.size < 3
+                    || record.size < 2
                     || record.bytes.len() != record.size as usize * 2
                 {
                     return false;
                 }
-                if !x86_simd_vector::candidate_hex(record.bytes.as_bytes()) {
+                let is_simd = record.size >= 3
+                    && x86_simd_vector::candidate_hex(record.bytes.as_bytes());
+                let is_mem_shift_cl = !is_simd
+                    && record
+                        .bytes
+                        .as_bytes()
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .take(4)
+                        .any(|b| b.eq_ignore_ascii_case(b"d2") || b.eq_ignore_ascii_case(b"d3"));
+                if !is_simd && !is_mem_shift_cl {
                     return false;
                 }
                 let mut bytes = [0; 15];
@@ -3857,6 +3868,16 @@ pub(crate) fn graph_has_x86_simd(graph: &FunctionGraph) -> bool {
                         .decode();
                 if instruction.is_invalid() || instruction.len() != length {
                     return false;
+                }
+                if is_mem_shift_cl {
+                    return instruction.op_count() == 2
+                        && instruction.op0_kind() == OpKind::Memory
+                        && instruction.op1_kind() == OpKind::Register
+                        && instruction.op1_register() == Register::CL
+                        && matches!(
+                            instruction.mnemonic(),
+                            Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar
+                        );
                 }
                 if graph.format == "pe"
                     && vex_extract_candidate(record)
@@ -4175,13 +4196,21 @@ fn lift_sequential(instruction: &Instruction, schema_version: u32) -> (LiftStatu
         | Mnemonic::Cmovge
         | Mnemonic::Cmovle
         | Mnemonic::Cmovg => lift_cmov(instruction),
-        Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shlx => {
-            lift_shift(instruction, BinaryOp::X86ShiftLeft)
-        }
-        Mnemonic::Shr | Mnemonic::Shrx => lift_shift(instruction, BinaryOp::X86ShiftRight),
-        Mnemonic::Sar | Mnemonic::Sarx => {
-            lift_shift(instruction, BinaryOp::X86ShiftArithmeticRight)
-        }
+        Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shlx => lift_shift(
+            instruction,
+            BinaryOp::X86ShiftLeft,
+            schema_version >= X86_SIMD_IR_SCHEMA_VERSION,
+        ),
+        Mnemonic::Shr | Mnemonic::Shrx => lift_shift(
+            instruction,
+            BinaryOp::X86ShiftRight,
+            schema_version >= X86_SIMD_IR_SCHEMA_VERSION,
+        ),
+        Mnemonic::Sar | Mnemonic::Sarx => lift_shift(
+            instruction,
+            BinaryOp::X86ShiftArithmeticRight,
+            schema_version >= X86_SIMD_IR_SCHEMA_VERSION,
+        ),
         Mnemonic::Lea => lift_lea(instruction),
         Mnemonic::Add => lift_binary(instruction, BinaryOp::Add, true),
         Mnemonic::Sub => lift_binary(instruction, BinaryOp::Subtract, true),
@@ -4397,7 +4426,11 @@ fn lift_inc_dec(
     )
 }
 
-fn lift_shift(instruction: &Instruction, op: BinaryOp) -> (LiftStatus, Vec<Effect>) {
+fn lift_shift(
+    instruction: &Instruction,
+    op: BinaryOp,
+    allow_zero_mem_shift: bool,
+) -> (LiftStatus, Vec<Effect>) {
     let Some(destination) = operand_location(instruction, 0) else {
         return unsupported("shift destination is not modeled");
     };
@@ -4419,7 +4452,8 @@ fn lift_shift(instruction: &Instruction, op: BinaryOp) -> (LiftStatus, Vec<Effec
             Value::Constant { value, .. } if (value & count_mask) == 0 => None,
             _ => Some(FlagRule::X86Shift),
         };
-        if matches!(destination, Location::Memory { .. })
+        if !allow_zero_mem_shift
+            && matches!(destination, Location::Memory { .. })
             && !matches!(&count, Value::Constant { value, .. } if (value & count_mask) != 0)
         {
             return unsupported("a zero shift count may suppress a memory write");

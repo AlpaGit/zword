@@ -321,3 +321,91 @@ fn decompiles_avx512_evex_parse_string_sequence_without_opaque() {
     assert!(text.contains("_mm_cmpeq_epi8("), "{text}");
     assert!(text.contains("_mm_movemask_epi8("), "{text}");
 }
+
+#[test]
+fn lifts_vpmaskmov_vpcompress_knot_evex_shifts_and_schema50_mem_shift_cl() {
+    use crate::ir::x86_intrinsic::{X86IntrinsicOp, evaluate};
+
+    // VPMASKMOVQ / VPMASKMOVD load and store (128-bit and 256-bit), KNOTB/W/D/Q,
+    // VPCOMPRESSQ/D (reg {k}{z}, reg {k}, mem {k}), EVEX VPSLLQ/VPSRAQ, and SHL [rax], cl.
+    let insns: &[(&[u8], &str)] = &[
+        (&[0xc4, 0xe2, 0xf5, 0x8c, 0x00], "next"),         // vpmaskmovq ymm0, ymm1, [rax]
+        (&[0xc4, 0xe2, 0xf5, 0x8e, 0x02], "next"),         // vpmaskmovq [rdx], ymm1, ymm0
+        (&[0xc4, 0xe2, 0x71, 0x8c, 0x00], "next"),         // vpmaskmovd xmm0, xmm1, [rax]
+        (&[0xc4, 0xe2, 0x71, 0x8e, 0x02], "next"),         // vpmaskmovd [rdx], xmm1, xmm0
+        (&[0xc5, 0xf9, 0x44, 0xc9], "next"),               // knotb k1, k1
+        (&[0xc5, 0xf8, 0x44, 0xd1], "next"),               // knotw k2, k1
+        (&[0x62, 0xf2, 0xfd, 0xca, 0x8b, 0xc8], "next"),   // vpcompressq zmm0 {k2}{z}, zmm1
+        (&[0x62, 0xf2, 0x7d, 0x29, 0x8b, 0x02], "next"),   // vpcompressd [rdx] {k1}, ymm0
+        (&[0x62, 0xf1, 0xf5, 0x48, 0x73, 0xf1, 0x03], "next"), // vpsllq zmm1, zmm1, 3
+        (&[0x62, 0xf1, 0xf5, 0x48, 0x72, 0xe1, 0x02], "next"), // vpsraq zmm1, zmm1, 2
+        (&[0x48, 0xd3, 0x20], "next"),                     // shl qword ptr [rax], cl
+        (&[0xc5, 0xf8, 0x77], "next"),                     // vzeroupper
+        (&[0xc3], "return"),
+    ];
+    let graph = graph_from_insns("elf", insns);
+    assert!(graph_has_x86_simd(&graph));
+    let ir = lift_function_for_schema(&graph, X86_SIMD_IR_SCHEMA_VERSION);
+    for insn in &ir.blocks[0].instructions {
+        assert_eq!(
+            insn.status,
+            LiftStatus::Exact,
+            "instruction {} at 0x{:x} stayed {:?}",
+            insn.bytes,
+            insn.address,
+            insn.status
+        );
+    }
+    let output = pipeline::run(&graph, &pipeline::Context::current());
+    let text = output.decompilation.text();
+    assert!(!text.contains("__opaque"), "{text}");
+
+    // Legacy schema < 50 must still leave `shl qword ptr [rax], cl` opaque.
+    let shift_only = graph_from_insns("elf", &[(&[0x48, 0xd3, 0x20], "next"), (&[0xc3], "return")]);
+    assert!(graph_has_x86_simd(&shift_only));
+    let legacy = lift_function_for_schema(&shift_only, crate::ir::IR_SCHEMA_VERSION);
+    assert_eq!(legacy.blocks[0].instructions[0].status, LiftStatus::Opaque);
+    let current_ir = lift_function_for_schema(&shift_only, X86_SIMD_IR_SCHEMA_VERSION);
+    assert_eq!(current_ir.blocks[0].instructions[0].status, LiftStatus::Exact);
+
+    // Exact evaluation of MaskLoad, MaskStore, and Compress (256-bit, zeroing & merging).
+    let mask = (1u128 << 63) | 0u128; // lane 0 active, lane 1 inactive
+    let mem = 0x1111_2222_3333_4444u128 | (0x5555_6666_7777_8888u128 << 64);
+    assert_eq!(
+        evaluate(X86IntrinsicOp::MaskLoad { lane: 64 }, &[mask, mem]),
+        Some(0x1111_2222_3333_4444u128)
+    );
+    let src = 0xaaaa_bbbb_cccc_ddddu128 | (0xeeee_ffff_0000_1111u128 << 64);
+    assert_eq!(
+        evaluate(X86IntrinsicOp::MaskStore { lane: 64 }, &[mem, mask, src]),
+        Some(0xaaaa_bbbb_cccc_ddddu128 | (0x5555_6666_7777_8888u128 << 64))
+    );
+    // Compress 4x64 across 2 quarters with mask 0b1010 (lanes 1 and 3 active):
+    let q0 = 10u128 | (20u128 << 64);
+    let q1 = 30u128 | (40u128 << 64);
+    let old_q1 = 77u128 | (88u128 << 64);
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::Compress {
+                lane: 64,
+                quarters: 2,
+                quarter: 0,
+                zeroing: true,
+            },
+            &[0b1010, q0, q1],
+        ),
+        Some(20u128 | (40u128 << 64))
+    );
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::Compress {
+                lane: 64,
+                quarters: 2,
+                quarter: 1,
+                zeroing: false,
+            },
+            &[0b1010, old_q1, q0, q1],
+        ),
+        Some(old_q1)
+    );
+}

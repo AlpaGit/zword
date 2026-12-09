@@ -236,6 +236,22 @@ pub enum X86IntrinsicOp {
     /// SSE4.2 CRC32 (Castagnoli polynomial 0x82f63b78): `[acc32, data]` where
     /// `data` has `data_bits` (8, 16, 32, or 64) bits, returning a 32-bit CRC.
     Crc32 { data_bits: u8 },
+    /// VPMASKMOVD / VPMASKMOVQ load (128-bit half): `[mask, mem]`; each lane
+    /// whose mask sign bit is set takes `mem`, otherwise 0.
+    MaskLoad { lane: u8 },
+    /// VPMASKMOVD / VPMASKMOVQ store (128-bit half): `[old_mem, mask, src]`;
+    /// each lane whose mask sign bit is set takes `src`, otherwise `old_mem`.
+    MaskStore { lane: u8 },
+    /// One 128-bit output quarter of VPCOMPRESSD / VPCOMPRESSQ across
+    /// `quarters` (1, 2, or 4) 128-bit input quarters:
+    /// `[mask64, src_0..]` when `zeroing`, or `[mask64, old_dst_q, src_0..]`
+    /// when merging.
+    Compress {
+        lane: u8,
+        quarters: u8,
+        quarter: u8,
+        zeroing: bool,
+    },
 }
 
 const STATUS_BITS: u16 = 64;
@@ -350,6 +366,18 @@ impl X86IntrinsicOp {
                 32 => &[32, 32],
                 _ => &[32, 64],
             },
+            Self::MaskLoad { .. } => &[128, 128],
+            Self::MaskStore { .. } => &[128, 128, 128],
+            Self::Compress {
+                quarters, zeroing, ..
+            } => match (quarters, zeroing) {
+                (1, true) => &[64, 128],
+                (1, false) => &[64, 128, 128],
+                (2, true) => &[64, 128, 128],
+                (2, false) => &[64, 128, 128, 128],
+                (4, true) => &[64, 128, 128, 128, 128],
+                _ => &[64, 128, 128, 128, 128, 128],
+            },
         }
     }
 
@@ -441,20 +469,10 @@ impl X86IntrinsicOp {
                     lane == 128
                 }
             }
-            Self::ShiftByCount { shift, lane } | Self::ShiftImmediate { shift, lane } => {
-                if shift == X86Shift::RightArithmetic {
-                    one_of(lane, &[16, 32])
-                } else {
-                    one_of(lane, &[16, 32, 64])
-                }
+            Self::ShiftByCount { lane, .. } | Self::ShiftImmediate { lane, .. } => {
+                one_of(lane, &[16, 32, 64])
             }
-            Self::ShiftVariable { shift, lane } => {
-                if shift == X86Shift::RightArithmetic {
-                    lane == 32
-                } else {
-                    one_of(lane, &[32, 64])
-                }
-            }
+            Self::ShiftVariable { lane, .. } => one_of(lane, &[32, 64]),
             Self::MoveMask { lane } => one_of(lane, &[8, 32, 64]),
             Self::Absolute { lane } => one_of(lane, &[8, 16, 32]),
             Self::Extend { from, to, .. } => {
@@ -502,6 +520,13 @@ impl X86IntrinsicOp {
             } => predicate < 32 && one_of(lane, &[32, 64]),
             Self::FusedMultiply { lane, .. } => one_of(lane, &[32, 64]),
             Self::Crc32 { data_bits } => one_of(data_bits, &[8, 16, 32, 64]),
+            Self::MaskLoad { lane } | Self::MaskStore { lane } => one_of(lane, &[32, 64]),
+            Self::Compress {
+                lane,
+                quarters,
+                quarter,
+                ..
+            } => one_of(lane, &[32, 64]) && one_of(quarters, &[1, 2, 4]) && quarter < quarters,
             Self::ShuffleBytes
             | Self::ShuffleImmediate { .. }
             | Self::AlignRight
@@ -647,7 +672,7 @@ impl X86IntrinsicOp {
                     lane,
                 ),
                 X86Shift::RightArithmetic => {
-                    by_lane(["", "_mm_sra_epi16", "_mm_sra_epi32", ""], lane)
+                    by_lane(["", "_mm_sra_epi16", "_mm_sra_epi32", "_mm_sra_epi64"], lane)
                 }
             },
             Self::ShiftImmediate { shift, lane } => match shift {
@@ -659,16 +684,19 @@ impl X86IntrinsicOp {
                     ["", "_mm_srli_epi16", "_mm_srli_epi32", "_mm_srli_epi64"],
                     lane,
                 ),
-                X86Shift::RightArithmetic => {
-                    by_lane(["", "_mm_srai_epi16", "_mm_srai_epi32", ""], lane)
-                }
+                X86Shift::RightArithmetic => by_lane(
+                    ["", "_mm_srai_epi16", "_mm_srai_epi32", "_mm_srai_epi64"],
+                    lane,
+                ),
             },
             Self::ShiftVariable { shift, lane } => match shift {
                 X86Shift::Left => by_lane(["", "", "_mm_sllv_epi32", "_mm_sllv_epi64"], lane),
                 X86Shift::RightLogical => {
                     by_lane(["", "", "_mm_srlv_epi32", "_mm_srlv_epi64"], lane)
                 }
-                X86Shift::RightArithmetic => "_mm_srav_epi32",
+                X86Shift::RightArithmetic => {
+                    by_lane(["", "", "_mm_srav_epi32", "_mm_srav_epi64"], lane)
+                }
             },
             Self::MoveMask { lane } => by_lane(
                 [
@@ -755,6 +783,26 @@ impl X86IntrinsicOp {
                 16 => "_mm_crc32_u16",
                 32 => "_mm_crc32_u32",
                 _ => "_mm_crc32_u64",
+            },
+            Self::MaskLoad { lane } => {
+                if lane == 32 {
+                    "_mm_maskload_epi32"
+                } else {
+                    "_mm_maskload_epi64"
+                }
+            }
+            Self::MaskStore { lane } => {
+                if lane == 32 {
+                    "_mm_maskstore_epi32"
+                } else {
+                    "_mm_maskstore_epi64"
+                }
+            }
+            Self::Compress { lane, zeroing, .. } => match (lane, zeroing) {
+                (32, true) => "_mm_maskz_compress_epi32",
+                (32, false) => "_mm_mask_compress_epi32",
+                (_, true) => "_mm_maskz_compress_epi64",
+                (_, false) => "_mm_mask_compress_epi64",
             },
             Self::Float { status: true, .. }
             | Self::FloatCompare { status: true, .. }
@@ -1253,6 +1301,65 @@ pub(crate) fn evaluate(op: X86IntrinsicOp, operands: &[u128]) -> Option<u128> {
                 }
             }
             u128::from(crc)
+        }
+        X86IntrinsicOp::MaskLoad { lane: l } => {
+            let l = lane(l);
+            let sign = 1u128 << (l - 1);
+            zip_lanes(operands[0], operands[1], l, |m, v| {
+                if m & sign != 0 { v } else { 0 }
+            })
+        }
+        X86IntrinsicOp::MaskStore { lane: l } => {
+            let l = lane(l);
+            let sign = 1u128 << (l - 1);
+            let (old_mem, m, src) = (operands[0], operands[1], operands[2]);
+            (0..128 / l).fold(0, |result, i| {
+                let val = if get(m, i, l) & sign != 0 {
+                    get(src, i, l)
+                } else {
+                    get(old_mem, i, l)
+                };
+                result | put(val, i, l)
+            })
+        }
+        X86IntrinsicOp::Compress {
+            lane: l,
+            quarters,
+            quarter,
+            zeroing,
+        } => {
+            let l = lane(l);
+            let per_q = 128 / l;
+            let mask_bits = operands[0] as u64;
+            let (old_dst, src_start) = if zeroing {
+                (0u128, 1usize)
+            } else {
+                (operands[1], 2usize)
+            };
+            let mut packed = [0u128; 16];
+            let mut count = 0usize;
+            for q in 0..usize::from(quarters) {
+                let src = operands[src_start + q];
+                for i in 0..per_q {
+                    let bit = q * (per_q as usize) + (i as usize);
+                    if (mask_bits >> bit) & 1 != 0 {
+                        packed[count] = get(src, i, l);
+                        count += 1;
+                    }
+                }
+            }
+            let out_base = usize::from(quarter) * (per_q as usize);
+            (0..per_q).fold(0, |result, i| {
+                let idx = out_base + (i as usize);
+                let val = if idx < count {
+                    packed[idx]
+                } else if zeroing {
+                    0
+                } else {
+                    get(old_dst, i, l)
+                };
+                result | put(val, i, l)
+            })
         }
         X86IntrinsicOp::Permute4x64 { high, .. } => {
             let (low, upper, imm) = (operands[0], operands[1], operands[2]);
