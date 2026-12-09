@@ -118,6 +118,39 @@ fn arc_contract_source_digest() -> &'static str {
 /// (`entry_signature`) and the built-in rows of `library_types::known`;
 /// bump the suffix when either changes.
 pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_literal_answers(profile);
+    if !super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::has_aapcs64_float_results)
+    {
+        return digest;
+    }
+    // From the AAPCS64 floating-point results profile on, a recorded run
+    // also keeps in its callee log the answers it used to lose: the
+    // use-types layer's import pointers and read-only values
+    // (`LiteralSource::import_pointer`, `read_only_value`), documented void
+    // results, local PLT targets, strings and data names at call arguments
+    // (`CalleeSource::returns_void`, `local_plt_target`, `string_at`,
+    // `data_name`), as the direct decompile reads them. A log written before
+    // holds none of them, so it is never read for them.
+    static LITERAL_ANSWER_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = LITERAL_ANSWER_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0recorded-answers/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// The digest before recorded runs kept every answer they use: the
+/// use-types layer's and those before it.
+pub(crate) fn source_digest_before_literal_answers(
+    profile: super::profile::ProfileId,
+) -> &'static str {
     let digest = source_digest_before_use_types(profile);
     if !super::profile::profile(profile).is_some_and(super::profile::SemanticProfile::has_use_types)
     {

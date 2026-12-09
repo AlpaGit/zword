@@ -2943,37 +2943,9 @@ fn derive_document(
         let mut hasher = Sha256::new();
         // The stored detached documents are independent of the ordinary IR,
         // SSA and HIR. Rebuild only those documents with the recorded answers.
-        let ordinary =
-            if profile::base_profile_id(profile.id) == profile::GO_PANIC_RECOVERY_PROFILE {
-                profile::native()
-            } else {
-                profile::ordinary_for_macho_cleanup(profile.id).unwrap_or(profile)
-            };
-        let ordinary = if profile.has_call_site_evidence() {
-            profile::with_call_site_evidence(ordinary)
-        } else {
-            ordinary
-        };
-        let ordinary = if profile.is_readable() {
-            profile::with_readable(ordinary)
-        } else {
-            ordinary
-        };
-        let ordinary = if profile.has_explicit_call_arguments() {
-            profile::with_explicit_call_arguments(ordinary)
-        } else {
-            ordinary
-        };
-        let ordinary = if profile.has_aarch64_signed_add() {
-            profile::with_aarch64_signed_add(ordinary)
-        } else {
-            ordinary
-        };
-        let ordinary = if profile.has_precise_noreturn() {
-            profile::with_precise_noreturn(ordinary)
-        } else {
-            ordinary
-        };
+        // Under every twin offset and layer of the recorded profile: the
+        // ordinary documents were written under all of them.
+        let ordinary = profile::ordinary_with_layers(profile);
         let context = crate::decompile::pipeline::Context::for_profile(ordinary);
         let output = match &manifest.callees {
             Some(blob) => {
@@ -4500,7 +4472,7 @@ fn sync_directory(_directory: &Path) -> Result<()> {
 /// ```
 mod callee_log {
     use std::cell::RefCell;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
     use anyhow::{Context, Result, bail, ensure};
@@ -4510,7 +4482,7 @@ mod callee_log {
         Callee, CalleeSource, MsvcX64Helper, ObjcArcRegister, Pe32ImportThunk, Prototype, Start,
     };
     use crate::decompile::library_types::BodySignature;
-    use crate::decompile::literals::{LiteralSource, StringWindow};
+    use crate::decompile::literals::{ImportPointer, LiteralSource, StringWindow};
     use crate::decompile::names::AddressName;
     use crate::decompile::return_uses::UnreadResult;
     use crate::ir::CallConvention;
@@ -4542,6 +4514,16 @@ mod callee_log {
     // replay use version 10 (or 11 with Darwin stack-check).
     const RENDER_ANSWERS_VERSION: u8 = 10;
     const DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION: u8 = 11;
+    // Logs that hold an answer section added after version 10 (the
+    // Microsoft x64 run-time routines, the PE32 import thunks, the import
+    // pointers and read-only values of the use-types layer) use version 12
+    // (or 13 with Darwin stack-check answers): the version-10 layout, in
+    // which the render section is optional. A build that knows none of
+    // those sections reports such a log as another version's
+    // (`other_version`). Logs of versions 6 to 11 that hold the routines or
+    // the thunks, written before version 12, stay readable.
+    const LATE_SECTIONS_VERSION: u8 = 12;
+    const DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION: u8 = 13;
     const MAX_CONVENTION_TAG: u8 = 35;
     /// Maximum reconstructed `StringWindow` length (`literals::MAX_STRING_BYTES + 2` is 4098).
     const MAX_STRING_WINDOW_LEN: u32 = 8192;
@@ -4606,6 +4588,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
                     | RENDER_ANSWERS_VERSION
                     | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
+                    | LATE_SECTIONS_VERSION
+                    | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION
             )
         })
     }
@@ -4738,6 +4722,22 @@ mod callee_log {
         address_names: BTreeMap<u64, AddressName>,
         data_symbols: BTreeMap<u64, (u64, String)>,
         string_windows: BTreeMap<(u64, u32, bool), RecordedStringWindow>,
+        /// `LiteralSource::import_pointer` answers (version 12 on).
+        import_pointers: BTreeMap<u64, ImportPointer>,
+        /// `LiteralSource::read_only_value` answers by address and width
+        /// (version 12 on).
+        read_only_values: BTreeMap<(u64, u16), u64>,
+        /// The callees `CalleeSource::returns_void` answered true for, by
+        /// kind (version 12 on).
+        void_addresses: BTreeSet<u64>,
+        void_slots: BTreeSet<u64>,
+        void_imports: BTreeSet<ImportKey>,
+        /// `CalleeSource::local_plt_target` answers (version 12 on).
+        plt_targets: BTreeMap<u64, u64>,
+        /// `CalleeSource::string_at` answers (version 12 on).
+        strings: BTreeMap<u64, (String, bool)>,
+        /// `CalleeSource::data_name` answers (version 12 on).
+        data_names: BTreeMap<u64, String>,
     }
 
     impl RenderAnswers {
@@ -4747,6 +4747,15 @@ mod callee_log {
         const FLAG_DATA_SYMBOLS: u64 = 1 << 3;
         const FLAG_STRING_WINDOWS: u64 = 1 << 4;
         const ALL_FLAGS: u64 = (1 << 5) - 1;
+        const FLAG_IMPORT_POINTERS: u64 = 1 << 5;
+        const FLAG_READ_ONLY_VALUES: u64 = 1 << 6;
+        const FLAG_VOID_ADDRESSES: u64 = 1 << 7;
+        const FLAG_VOID_SLOTS: u64 = 1 << 8;
+        const FLAG_VOID_IMPORTS: u64 = 1 << 9;
+        const FLAG_PLT_TARGETS: u64 = 1 << 10;
+        const FLAG_STRINGS: u64 = 1 << 11;
+        const FLAG_DATA_NAMES: u64 = 1 << 12;
+        const ALL_LATE_FLAGS: u64 = (1 << 13) - 1;
 
         fn is_empty(&self) -> bool {
             !self.has_literal_source
@@ -4754,6 +4763,19 @@ mod callee_log {
                 && self.address_names.is_empty()
                 && self.data_symbols.is_empty()
                 && self.string_windows.is_empty()
+                && !self.has_late_answers()
+        }
+
+        /// Whether the answers need version 12.
+        fn has_late_answers(&self) -> bool {
+            !self.import_pointers.is_empty()
+                || !self.read_only_values.is_empty()
+                || !self.void_addresses.is_empty()
+                || !self.void_slots.is_empty()
+                || !self.void_imports.is_empty()
+                || !self.plt_targets.is_empty()
+                || !self.strings.is_empty()
+                || !self.data_names.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -4772,6 +4794,24 @@ mod callee_log {
             }
             if !self.string_windows.is_empty() {
                 flags |= Self::FLAG_STRING_WINDOWS;
+            }
+            if !self.import_pointers.is_empty() {
+                flags |= Self::FLAG_IMPORT_POINTERS;
+            }
+            if !self.read_only_values.is_empty() {
+                flags |= Self::FLAG_READ_ONLY_VALUES;
+            }
+            for (empty, flag) in [
+                (self.void_addresses.is_empty(), Self::FLAG_VOID_ADDRESSES),
+                (self.void_slots.is_empty(), Self::FLAG_VOID_SLOTS),
+                (self.void_imports.is_empty(), Self::FLAG_VOID_IMPORTS),
+                (self.plt_targets.is_empty(), Self::FLAG_PLT_TARGETS),
+                (self.strings.is_empty(), Self::FLAG_STRINGS),
+                (self.data_names.is_empty(), Self::FLAG_DATA_NAMES),
+            ] {
+                if !empty {
+                    flags |= flag;
+                }
             }
             push_varint(out, flags);
             if !self.function_starts.is_empty() {
@@ -4844,12 +4884,97 @@ mod callee_log {
                     previous = address;
                 }
             }
+            if !self.import_pointers.is_empty() {
+                push_varint(out, self.import_pointers.len() as u64);
+                let mut previous = entry;
+                for (&slot, import) in &self.import_pointers {
+                    push_varint(out, zigzag(slot.wrapping_sub(previous) as i64));
+                    push_str(out, &import.name);
+                    push_str(out, &import.raw);
+                    match &import.library {
+                        Some(library) => {
+                            out.push(1);
+                            push_str(out, library);
+                        }
+                        None => out.push(0),
+                    }
+                    previous = slot;
+                }
+            }
+            if !self.read_only_values.is_empty() {
+                push_varint(out, self.read_only_values.len() as u64);
+                let mut previous = entry;
+                for (&(address, bits), &value) in &self.read_only_values {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    // 8, 16, 32 or 64 bits as 0 to 3.
+                    out.push(bits.trailing_zeros() as u8 - 3);
+                    push_varint(out, value);
+                    previous = address;
+                }
+            }
+            for set in [&self.void_addresses, &self.void_slots] {
+                if !set.is_empty() {
+                    push_varint(out, set.len() as u64);
+                    let mut previous = entry;
+                    for &address in set {
+                        push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                        previous = address;
+                    }
+                }
+            }
+            if !self.void_imports.is_empty() {
+                push_varint(out, self.void_imports.len() as u64);
+                for (library, name, ordinal) in &self.void_imports {
+                    push_str(out, library);
+                    match name {
+                        Some(name) => {
+                            out.push(1);
+                            push_str(out, name);
+                        }
+                        None => out.push(0),
+                    }
+                    match ordinal {
+                        Some(ordinal) => {
+                            out.push(1);
+                            push_varint(out, u64::from(*ordinal));
+                        }
+                        None => out.push(0),
+                    }
+                }
+            }
+            if !self.plt_targets.is_empty() {
+                push_varint(out, self.plt_targets.len() as u64);
+                let mut previous = entry;
+                for (&stub, &target) in &self.plt_targets {
+                    push_varint(out, zigzag(stub.wrapping_sub(previous) as i64));
+                    push_varint(out, zigzag(target.wrapping_sub(stub) as i64));
+                    previous = stub;
+                }
+            }
+            if !self.strings.is_empty() {
+                push_varint(out, self.strings.len() as u64);
+                let mut previous = entry;
+                for (&address, (text, wide)) in &self.strings {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    out.push(u8::from(*wide));
+                    push_str(out, text);
+                    previous = address;
+                }
+            }
+            if !self.data_names.is_empty() {
+                push_names(out, &self.data_names, entry);
+            }
         }
 
-        fn decode(input: &mut Reader<'_>, entry: u64) -> Result<Self> {
+        fn decode(input: &mut Reader<'_>, entry: u64, late: bool) -> Result<Self> {
             let flags = input.varint()?;
+            let all = if late {
+                Self::ALL_LATE_FLAGS
+            } else {
+                Self::ALL_FLAGS
+            };
             ensure!(
-                flags != 0 && (flags & !Self::ALL_FLAGS) == 0,
+                flags != 0 && (flags & !all) == 0,
                 "callee render answers have invalid section flags"
             );
             let has_literal_source = (flags & Self::FLAG_LITERAL_SOURCE) != 0;
@@ -4961,13 +5086,131 @@ mod callee_log {
             } else {
                 BTreeMap::new()
             };
+            let import_pointers = if (flags & Self::FLAG_IMPORT_POINTERS) != 0 {
+                let map = read_keyed(input, entry, |input| {
+                    let name = input.string()?;
+                    let raw = input.string()?;
+                    let library = match input.byte()? {
+                        0 => None,
+                        1 => Some(input.string()?),
+                        _ => bail!("invalid import pointer library flag"),
+                    };
+                    Ok(ImportPointer { name, raw, library })
+                })?;
+                ensure!(!map.is_empty(), "empty import_pointers section");
+                map
+            } else {
+                BTreeMap::new()
+            };
+            let read_only_values = if (flags & Self::FLAG_READ_ONLY_VALUES) != 0 {
+                let count = input.count()?;
+                ensure!(count > 0, "empty read_only_values section");
+                let mut map = BTreeMap::new();
+                let mut previous = entry;
+                let mut previous_key: Option<(u64, u16)> = None;
+                for _ in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let width = input.byte()?;
+                    ensure!(width <= 3, "invalid read_only_value width");
+                    let bits = 8_u16 << width;
+                    let value = input.varint()?;
+                    ensure!(
+                        bits == 64 || value >> bits == 0,
+                        "read_only_value exceeds its width"
+                    );
+                    let key = (address, bits);
+                    ensure!(
+                        previous_key.is_none_or(|prev| key > prev),
+                        "read_only_values are not in canonical order"
+                    );
+                    map.insert(key, value);
+                    previous = address;
+                    previous_key = Some(key);
+                }
+                map
+            } else {
+                BTreeMap::new()
+            };
+            let void_addresses = Self::read_set(input, entry, flags & Self::FLAG_VOID_ADDRESSES)?;
+            let void_slots = Self::read_set(input, entry, flags & Self::FLAG_VOID_SLOTS)?;
+            let void_imports = if (flags & Self::FLAG_VOID_IMPORTS) != 0 {
+                let count = input.count()?;
+                ensure!(count > 0, "empty void_imports section");
+                let mut set = BTreeSet::new();
+                let mut previous: Option<ImportKey> = None;
+                for _ in 0..count {
+                    let library = input.string()?;
+                    let name = input.option(Reader::string)?;
+                    let ordinal = input.option(|input| {
+                        u16::try_from(input.varint()?).context("import ordinal is too large")
+                    })?;
+                    let key = (library, name, ordinal);
+                    ensure!(
+                        previous.as_ref().is_none_or(|previous| *previous < key),
+                        "void_imports are not in import order"
+                    );
+                    previous = Some(key.clone());
+                    set.insert(key);
+                }
+                set
+            } else {
+                BTreeSet::new()
+            };
+            let plt_targets = if (flags & Self::FLAG_PLT_TARGETS) != 0 {
+                let map = read_keyed(input, entry, |input| Ok(unzigzag(input.varint()?)))?;
+                ensure!(!map.is_empty(), "empty plt_targets section");
+                map.into_iter()
+                    .map(|(stub, delta)| (stub, stub.wrapping_add(delta as u64)))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+            let strings = if (flags & Self::FLAG_STRINGS) != 0 {
+                let map = read_keyed(input, entry, |input| {
+                    let wide = match input.byte()? {
+                        0 => false,
+                        1 => true,
+                        _ => bail!("invalid string_at wide flag"),
+                    };
+                    Ok((input.string()?, wide))
+                })?;
+                ensure!(!map.is_empty(), "empty strings section");
+                map
+            } else {
+                BTreeMap::new()
+            };
+            let data_names = if (flags & Self::FLAG_DATA_NAMES) != 0 {
+                let map = read_keyed(input, entry, Reader::string)?;
+                ensure!(!map.is_empty(), "empty data_names section");
+                map
+            } else {
+                BTreeMap::new()
+            };
             Ok(Self {
                 has_literal_source,
                 function_starts,
                 address_names,
                 data_symbols,
                 string_windows,
+                import_pointers,
+                read_only_values,
+                void_addresses,
+                void_slots,
+                void_imports,
+                plt_targets,
+                strings,
+                data_names,
             })
+        }
+
+        /// A set of addresses, present when `flag` is set.
+        fn read_set(input: &mut Reader<'_>, entry: u64, flag: u64) -> Result<BTreeSet<u64>> {
+            if flag == 0 {
+                return Ok(BTreeSet::new());
+            }
+            let map = read_keyed(input, entry, |_| Ok(()))?;
+            ensure!(!map.is_empty(), "empty address set section");
+            Ok(map.into_keys().collect())
         }
     }
 
@@ -5735,7 +5978,18 @@ mod callee_log {
             }
         }
 
+        /// Whether the log holds a section added after version 10, which
+        /// only version 12 carries.
+        fn has_late_sections(&self) -> bool {
+            !self.extension.msvc_x64_helpers.is_empty()
+                || !self.extension.pe32_thunks.is_empty()
+                || self.render.has_late_answers()
+        }
+
         pub(crate) fn encode(&self, entry: u64) -> Result<Vec<u8>> {
+            if self.has_late_sections() {
+                return self.encode_layout10(entry, true);
+            }
             let has_binary_sigs = !self.extension.body_signatures.is_empty()
                 || !self.extension.unread_results.is_empty();
             let has_arities = !self.extension.callee_arities.is_empty()
@@ -5776,17 +6030,28 @@ mod callee_log {
         /// non-empty so offline replay reproduces every rendered token and
         /// line without touching `input.bin`.
         pub(crate) fn encode_v2(&self, entry: u64) -> Result<Vec<u8>> {
+            if self.has_late_sections() {
+                return self.encode_layout10(entry, true);
+            }
             if self.render.is_empty() {
                 return self.encode(entry);
             }
-            let version = if self.darwin_stack_checks.is_empty() {
-                RENDER_ANSWERS_VERSION
-            } else {
-                DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
+            self.encode_layout10(entry, false)
+        }
+
+        /// The version-10 layout: version 10 (11), or with `late` version 12
+        /// (13), where the render section is written only when not empty.
+        fn encode_layout10(&self, entry: u64, late: bool) -> Result<Vec<u8>> {
+            let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (false, true) => RENDER_ANSWERS_VERSION,
+                (false, false) => DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION,
+                (true, true) => LATE_SECTIONS_VERSION,
+                (true, false) => DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION,
             };
             let mut out = self.encode_header(version, entry);
             self.encode_core(&mut out, entry);
-            let mut section_flags = 0x04_u8;
+            let render = !self.render.is_empty();
+            let mut section_flags = if render { 0x04_u8 } else { 0 };
             if !self.inferred_names.is_empty() {
                 section_flags |= 0x01;
             }
@@ -5803,7 +6068,9 @@ mod callee_log {
                 push_varint(&mut out, ext.len() as u64);
                 out.extend_from_slice(&ext);
             }
-            self.render.encode(&mut out, entry);
+            if render {
+                self.render.encode(&mut out, entry);
+            }
             ensure!(
                 out.len() as u64 <= super::MAX_CALLEE_LOG_BYTES,
                 "serialized artifact exceeds storage limit"
@@ -5814,25 +6081,31 @@ mod callee_log {
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
             let mut input = Reader(bytes);
             let version = input.byte()?;
-            let has_render = matches!(
+            let late = matches!(
                 version,
-                RENDER_ANSWERS_VERSION | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
+                LATE_SECTIONS_VERSION | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION
             );
-            let binary_sigs = matches!(
-                version,
-                BINARY_SIG_VERSION
-                    | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
-                    | RENDER_ANSWERS_VERSION
-                    | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
-            );
+            let has_render = late
+                || matches!(
+                    version,
+                    RENDER_ANSWERS_VERSION | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
+                );
+            let binary_sigs = has_render
+                || matches!(
+                    version,
+                    BINARY_SIG_VERSION | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
+                );
             let darwin_stack_checks = match version {
-                VERSION | CALLEE_ARITY_VERSION | BINARY_SIG_VERSION | RENDER_ANSWERS_VERSION => {
-                    BTreeMap::new()
-                }
+                VERSION
+                | CALLEE_ARITY_VERSION
+                | BINARY_SIG_VERSION
+                | RENDER_ANSWERS_VERSION
+                | LATE_SECTIONS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
                 | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
-                | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION => {
+                | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
+                | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
                     slots
@@ -5868,8 +6141,9 @@ mod callee_log {
             })?;
             let (inferred_names, extension, render) = if has_render {
                 let section_flags = input.byte()?;
+                // Version 10 always holds render answers; version 12 may not.
                 ensure!(
-                    (section_flags & 0x04) != 0 && (section_flags & !0x07) == 0,
+                    (late || (section_flags & 0x04) != 0) && (section_flags & !0x07) == 0,
                     "callee answers have invalid v10 section flags"
                 );
                 let inferred_names = if (section_flags & 0x01) != 0 {
@@ -5896,7 +6170,11 @@ mod callee_log {
                 } else {
                     Extension::default()
                 };
-                let render = RenderAnswers::decode(&mut input, entry)?;
+                let render = if (section_flags & 0x04) != 0 {
+                    RenderAnswers::decode(&mut input, entry, late)?
+                } else {
+                    RenderAnswers::default()
+                };
                 (inferred_names, extension, render)
             } else {
                 let inferred_names = if input.0.is_empty() {
@@ -5941,7 +6219,7 @@ mod callee_log {
                     "callee answers declare binary signature version with empty signature tables"
                 );
             }
-            Ok(Self {
+            let log = Self {
                 darwin_stack_checks,
                 names,
                 slot_names,
@@ -5955,7 +6233,13 @@ mod callee_log {
                 inferred_names,
                 extension,
                 render,
-            })
+            };
+            // One encoding per log: version 12 only for a late section.
+            ensure!(
+                !late || log.has_late_sections(),
+                "callee answers declare version 12 without a late section"
+            );
+            Ok(log)
         }
     }
 
@@ -6089,6 +6373,32 @@ mod callee_log {
             self.render.function_starts.get(&address).cloned()
         }
 
+        fn returns_void(&self, callee: &Callee<'_>) -> bool {
+            match *callee {
+                Callee::Address(address) => self.render.void_addresses.contains(&address),
+                Callee::Slot(slot) => self.render.void_slots.contains(&slot),
+                Callee::Import {
+                    library,
+                    name,
+                    ordinal,
+                } => self.render.void_imports.iter().any(|(held, held_name, held_ordinal)| {
+                    held == library && held_name.as_deref() == name && *held_ordinal == ordinal
+                }),
+            }
+        }
+
+        fn local_plt_target(&self, address: u64) -> Option<u64> {
+            self.render.plt_targets.get(&address).copied()
+        }
+
+        fn string_at(&self, address: u64) -> Option<(String, bool)> {
+            self.render.strings.get(&address).cloned()
+        }
+
+        fn data_name(&self, address: u64) -> Option<String> {
+            self.render.data_names.get(&address).cloned()
+        }
+
         fn constant_literals(&self) -> Option<&dyn LiteralSource> {
             self.render.has_literal_source.then_some(self as &dyn LiteralSource)
         }
@@ -6117,6 +6427,17 @@ mod callee_log {
 
         fn data_symbol(&self, address: u64) -> Option<(u64, String)> {
             self.render.data_symbols.get(&address).cloned()
+        }
+
+        fn import_pointer(&self, slot: u64) -> Option<&ImportPointer> {
+            self.render.import_pointers.get(&slot)
+        }
+
+        fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
+            self.render
+                .read_only_values
+                .get(&(address, bits))
+                .map(|&value| u128::from(value))
         }
     }
 
@@ -6172,9 +6493,99 @@ mod callee_log {
                 .insert(address, answer.clone());
             Some(answer)
         }
+
+        fn import_pointer(&self, slot: u64) -> Option<&ImportPointer> {
+            let answer = self.inner.constant_literals()?.import_pointer(slot)?;
+            // Cloned into the log, which outlives the source it records.
+            self.log
+                .borrow_mut()
+                .render
+                .import_pointers
+                .insert(slot, answer.clone());
+            Some(answer)
+        }
+
+        fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
+            let answer = self
+                .inner
+                .constant_literals()?
+                .read_only_value(address, bits)?;
+            // The answer is at most `bits` (64 at most) wide: a wider one, or
+            // a width outside 8 to 64, is not recorded and not given, so a
+            // replay answers as the run did.
+            let recorded = u64::try_from(answer).ok().filter(|_| {
+                matches!(bits, 8 | 16 | 32 | 64) && (bits == 64 || answer >> bits == 0)
+            })?;
+            self.log
+                .borrow_mut()
+                .render
+                .read_only_values
+                .insert((address, bits), recorded);
+            Some(answer)
+        }
     }
 
     impl CalleeSource for Recording<'_> {
+        fn returns_void(&self, callee: &Callee<'_>) -> bool {
+            let answer = self.inner.returns_void(callee);
+            if answer {
+                let mut log = self.log.borrow_mut();
+                let render = &mut log.render;
+                match *callee {
+                    Callee::Address(address) => {
+                        render.void_addresses.insert(address);
+                    }
+                    Callee::Slot(slot) => {
+                        render.void_slots.insert(slot);
+                    }
+                    Callee::Import {
+                        library,
+                        name,
+                        ordinal,
+                    } => {
+                        render.void_imports.insert((
+                            library.to_owned(),
+                            name.map(str::to_owned),
+                            ordinal,
+                        ));
+                    }
+                }
+            }
+            answer
+        }
+
+        fn local_plt_target(&self, address: u64) -> Option<u64> {
+            let answer = self.inner.local_plt_target(address);
+            if let Some(target) = answer {
+                self.log.borrow_mut().render.plt_targets.insert(address, target);
+            }
+            answer
+        }
+
+        fn string_at(&self, address: u64) -> Option<(String, bool)> {
+            let answer = self.inner.string_at(address);
+            if let Some(found) = &answer {
+                self.log
+                    .borrow_mut()
+                    .render
+                    .strings
+                    .insert(address, found.clone());
+            }
+            answer
+        }
+
+        fn data_name(&self, address: u64) -> Option<String> {
+            let answer = self.inner.data_name(address);
+            if let Some(name) = &answer {
+                self.log
+                    .borrow_mut()
+                    .render
+                    .data_names
+                    .insert(address, name.clone());
+            }
+            answer
+        }
+
         fn constant_literals(&self) -> Option<&dyn LiteralSource> {
             if self.inner.constant_literals().is_some() {
                 self.log.borrow_mut().render.has_literal_source = true;
@@ -6586,6 +6997,67 @@ mod callee_log_tests {
     /// Row 86's PE32 import thunk answers replay from the log, after the
     /// run-time routines, written empty when none were asked; a log with
     /// only run-time routines keeps its bytes.
+    /// The void results, local PLT targets, strings and data names a run
+    /// asks for are recorded and replayed, so a sweep prints what the direct
+    /// decompile prints (audit I1 of 071bebb); they take version 12.
+    #[test]
+    fn void_plt_string_and_data_answers_round_trip() -> anyhow::Result<()> {
+        struct Source;
+        impl CalleeSource for Source {
+            fn returns_void(&self, callee: &Callee<'_>) -> bool {
+                match *callee {
+                    Callee::Address(address) => address == 0x401100,
+                    Callee::Slot(slot) => slot == 0x403000,
+                    Callee::Import { name, .. } => name == Some("free"),
+                }
+            }
+            fn local_plt_target(&self, address: u64) -> Option<u64> {
+                (address == 0x400f00).then_some(0x401200)
+            }
+            fn string_at(&self, address: u64) -> Option<(String, bool)> {
+                (address == 0x402000).then(|| ("%d items\n".to_owned(), false))
+            }
+            fn data_name(&self, address: u64) -> Option<String> {
+                (address == 0x404000).then(|| "g_table".to_owned())
+            }
+        }
+        let free = Callee::Import {
+            library: "libc.so.6",
+            name: Some("free"),
+            ordinal: None,
+        };
+        let recording = Recording::new(&Source);
+        assert!(recording.returns_void(&Callee::Address(0x401100)));
+        assert!(!recording.returns_void(&Callee::Address(0x401000)));
+        assert!(recording.returns_void(&Callee::Slot(0x403000)));
+        assert!(recording.returns_void(&free));
+        assert_eq!(recording.local_plt_target(0x400f00), Some(0x401200));
+        assert_eq!(recording.string_at(0x402000), Source.string_at(0x402000));
+        assert_eq!(recording.data_name(0x404000), Source.data_name(0x404000));
+        assert_eq!(recording.data_name(0x404008), None);
+        let log = recording.into_log();
+        let bytes = log.encode_v2(0x401000)?;
+        assert_eq!(bytes[0], 12);
+        let replay = CalleeLog::decode(&bytes, 0x401000)?;
+        assert_eq!(replay, log);
+        for callee in [
+            Callee::Address(0x401100),
+            Callee::Address(0x401000),
+            Callee::Slot(0x403000),
+            Callee::Slot(0x403008),
+            free,
+        ] {
+            assert_eq!(replay.returns_void(&callee), Source.returns_void(&callee));
+        }
+        assert_eq!(replay.local_plt_target(0x400f00), Some(0x401200));
+        assert_eq!(replay.local_plt_target(0x400f10), None);
+        assert_eq!(replay.string_at(0x402000), Source.string_at(0x402000));
+        assert_eq!(replay.data_name(0x404000), Source.data_name(0x404000));
+        // A damaged log is refused, not misread.
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x401000).is_err());
+        Ok(())
+    }
+
     #[test]
     fn pe32_thunk_answers_round_trip_after_the_run_time_routines() -> anyhow::Result<()> {
         use crate::decompile::calls::{MsvcX64Helper, Pe32ImportThunk};
@@ -6619,6 +7091,10 @@ mod callee_log_tests {
         assert!(recording.pe32_import_thunk(0x401000).is_none());
         let log = recording.into_log();
         let bytes = log.encode(0x401000)?;
+        // A section added after version 10 takes version 12 (audit I1), which
+        // a build that knows none of them reports as another version's.
+        assert_eq!(bytes[0], 12);
+        assert_eq!(log.encode_v2(0x401000)?, bytes);
         let replay = CalleeLog::decode(&bytes, 0x401000)?;
         assert_eq!(replay, log);
         for address in [0x401040, 0x401050, 0x401000] {
@@ -8584,6 +9060,72 @@ mod tests {
             blob.pack_offset + 1,
         )?;
         assert!(read().is_err());
+        Ok(())
+    }
+
+    /// A Go panic recovery or Mach-O cleanup function swept under today's
+    /// dispatcher keeps the v1 layout (`uses_compact_store_v2`), whose IR,
+    /// SSA and HIR documents are derived again on read: every one of them
+    /// derives to the bytes the sweep recorded.
+    #[test]
+    fn go_recovery_and_macho_cleanup_documents_derive_under_the_current_dispatcher() -> Result<()> {
+        use crate::decompile::pipeline;
+
+        // The cleanup fixture with `and x2, x0, x1; orr x3, x0, x1;
+        // add x0, x2, x3` before its `ret`: an addition the mixed
+        // Boolean-arithmetic layer folds, so the layers change its documents.
+        let mut folded = crate::decompile::macho_cleanup::tests::fixture();
+        let entry = folded.entry;
+        let template = folded.blocks[0].instructions[0].clone();
+        let mut instructions = Vec::new();
+        for (index, bytes) in ["0200018a", "030001aa", "4000038b", "c0035fd6"].iter().enumerate() {
+            let mut record = template.clone();
+            record.address = entry + 4 * index as u64;
+            record.bytes = (*bytes).to_owned();
+            record.flow = if index == 3 { "return" } else { "next" }.to_owned();
+            record.successors = if index == 3 { Vec::new() } else { vec![record.address + 4] };
+            instructions.push(record);
+        }
+        folded.instruction_count += instructions.len() - folded.blocks[0].instructions.len();
+        folded.blocks[0].instructions = instructions;
+        for graph in [
+            go_recovery::tests::fixture(),
+            crate::decompile::macho_cleanup::tests::fixture(),
+            folded,
+        ] {
+            let root = TestStore::new()?;
+            let owner = graph.entry;
+            let graph_id = crate::store::save_function(&root.0, BINARY_ID, &graph)?.artifact_id;
+            let output = pipeline::run(&graph, &pipeline::Context::current());
+            assert!(output.go_recovery.is_some() || output.macho_cleanup.is_some());
+            let saved =
+                save_output_for_sweep(&root.0, BINARY_ID, &graph_id, &output, Some(&CalleeLog::default()))?;
+            let (_, manifest) = read_manifest(&root.0, BINARY_ID, owner, &saved.artifact_id)?;
+            assert!(manifest.ir.derived);
+            let documents = [SemanticDocument::Ir, SemanticDocument::Ssa, SemanticDocument::Hir];
+            for document in documents
+                .into_iter()
+                .filter(|document| !matches!(document, SemanticDocument::Hir) || manifest.hir.is_some())
+            {
+                let mut offset = 0;
+                loop {
+                    let page = read_semantic_document_page(
+                        &root.0,
+                        BINARY_ID,
+                        owner,
+                        &saved.artifact_id,
+                        document,
+                        offset,
+                        MAX_SEMANTIC_PAGE_BYTES,
+                    )
+                    .with_context(|| format!("{document:?} of {owner:#x}"))?;
+                    match page.next_offset {
+                        Some(next) => offset = next as u64,
+                        None => break,
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
