@@ -163,7 +163,7 @@ struct Cache {
     /// that reads one.
     capture: Option<u64>,
     /// By callee, nested depth, and summary mode.
-    summaries: std::collections::HashMap<(u64, u32, SummaryMode), (Arc<Fingerprint>, Summary)>,
+    summaries: crate::fast_hash::FastHashMap<(u64, u32, SummaryMode), (Arc<Fingerprint>, Summary)>,
     /// Fingerprint bytes held in `summaries`.
     bytes: usize,
 }
@@ -172,7 +172,7 @@ thread_local! {
     static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(Cache {
         image: 0,
         capture: None,
-        summaries: std::collections::HashMap::new(),
+        summaries: crate::fast_hash::FastHashMap::default(),
         bytes: 0,
     });
 }
@@ -224,7 +224,7 @@ fn fingerprint_bytes(fingerprint: &Fingerprint) -> usize {
 /// again and found equal ([`Fingerprint`]).
 pub(crate) fn image_key(image: &crate::image::Image) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = crate::fast_hash::FxHasher::default();
     if let Some(entry) = image.info.entry {
         image
             .read_code(entry, CHECKED_BYTES)

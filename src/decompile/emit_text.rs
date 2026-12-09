@@ -416,6 +416,7 @@ fn type_name(bits: u16) -> Cow<'static, str> {
         16 => Cow::Borrowed("uint16_t"),
         32 => Cow::Borrowed("uint32_t"),
         64 => Cow::Borrowed("uint64_t"),
+        80 => Cow::Borrowed("uint80_t"),
         128 => Cow::Borrowed("uint128_t"),
         bits => Cow::Owned(format!("uint{bits}_t")),
     }

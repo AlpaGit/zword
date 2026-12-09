@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Provenance shared by every stage of the native decompiler pipeline.
 //!
 //! An origin is an interned, sorted, deduplicated set of instruction indexes
@@ -10,6 +11,8 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
+
+use crate::fast_hash::{FastHashMap, FxHasher};
 
 /// Index into `hir::Function::insns`.
 pub type InsnIx = u32;
@@ -38,9 +41,9 @@ pub struct OriginTable {
     sets: Vec<OriginSet>,
     pool: Vec<InsnIx>,
     #[serde(skip)]
-    memo: HashMap<(OriginId, OriginId), OriginId>,
+    memo: FastHashMap<(OriginId, OriginId), OriginId>,
     #[serde(skip)]
-    singles: HashMap<InsnIx, OriginId>,
+    singles: FastHashMap<InsnIx, OriginId>,
     /// The interned sets of several instructions, by a hash of their
     /// members and truncation flag: the first set that hashed there. The
     /// members themselves are read from the pool, so no set is held twice.
@@ -72,7 +75,7 @@ impl Hasher for SetHashKey {
 }
 
 fn set_hash(members: &[InsnIx], truncated: bool) -> u64 {
-    let mut hasher = std::hash::DefaultHasher::new();
+    let mut hasher = FxHasher::default();
     members.hash(&mut hasher);
     truncated.hash(&mut hasher);
     hasher.finish()
@@ -93,8 +96,8 @@ impl OriginTable {
                 truncated: false,
             }],
             pool: Vec::new(),
-            memo: HashMap::new(),
-            singles: HashMap::new(),
+            memo: FastHashMap::default(),
+            singles: FastHashMap::default(),
             interned: HashMap::default(),
             collided: Vec::new(),
         }

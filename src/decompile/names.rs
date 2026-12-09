@@ -37,8 +37,6 @@
 //! is inferred from its uses, as for every constant literal (basis
 //! `assumed`). An inferred function start says so in its comment.
 
-use std::collections::HashSet;
-
 use crate::fast_hash::{FastHashMap, FastHashSet};
 
 use super::calls::{ArgPlace, CallTable, Callee, CalleeSource, Source};
@@ -269,7 +267,11 @@ pub(crate) fn resolve(
     // Addresses of data however they are used, for the field-types layer
     // (`Constants::image_address`): an offset added to one is an index.
     let data = std::cell::RefCell::new(FastHashSet::default());
-    let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &HashSet<String>| {
+    let hook = |id: ValueId,
+                address: u64,
+                bits: u16,
+                uses: Uses,
+                reserved: &super::literals::ReservedNames| {
         if uses.other {
             return None;
         }
@@ -394,7 +396,7 @@ fn shown(
     address: u64,
     bits: u16,
     uses: Uses,
-    reserved: &HashSet<String>,
+    reserved: &super::literals::ReservedNames,
 ) -> Option<Shown> {
     let as_value = uses.value || uses.compare;
     let cast = |text: String| {

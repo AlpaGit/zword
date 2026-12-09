@@ -1,7 +1,9 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+use crate::fast_hash::FastHashMap;
 
 use crate::ir::{
     ARM32_CONTROL_IR_SCHEMA_VERSION, Aarch64Condition, Arm32Condition, BinaryOp, ControlTarget,
@@ -68,7 +70,7 @@ pub(super) struct Resolver<'a> {
     ssa_blocks: &'a BTreeMap<u64, &'a SsaBlock>,
     ssa: &'a FunctionSsa,
     schema_version: u32,
-    facts: HashMap<DefinitionId, Option<Address>>,
+    facts: FastHashMap<DefinitionId, Option<Address>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -83,7 +85,7 @@ impl<'a> Resolver<'a> {
             ssa_blocks,
             ssa,
             schema_version,
-            facts: HashMap::new(),
+            facts: FastHashMap::default(),
         }
     }
 

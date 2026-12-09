@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The readable-declarations layer (`PassSet::READABLE_DECLARATIONS`,
 //! docs/pseudocode-semantics.md "Readable declarations"): fewer and typed
 //! declarations over the readable-structure layer.
@@ -21,7 +22,7 @@
 //! Every type the layer prints is inferred and listed in the reply's
 //! `library_types` metadata with its evidence.
 
-use std::collections::HashMap;
+use crate::fast_hash::FastHashMap;
 
 use super::hir::{Function, Op, RetLoc, Terminator, ValueId};
 use super::library_types::{VoidCallee, VoidExits};
@@ -42,7 +43,7 @@ pub(crate) fn forget_void_results(
     if results.is_empty() {
         return Vec::new();
     }
-    let mut users: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut users: FastHashMap<ValueId, Vec<ValueId>> = FastHashMap::default();
     for block in &function.blocks {
         for &id in block.phis.iter().chain(&block.body) {
             function.value(id).op.for_each_operand(|operand| {

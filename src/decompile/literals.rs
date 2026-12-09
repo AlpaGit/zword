@@ -26,8 +26,6 @@
 //! The work is bounded per function: at most [`MAX_CONSTANTS`] constants
 //! are looked up and at most [`MAX_BYTES`] section bytes read.
 
-use std::collections::HashSet;
-
 use crate::fast_hash::{FastHashMap, FastHashSet};
 
 use super::calls::CalleeSource;
@@ -220,7 +218,8 @@ pub(crate) struct Uses {
 /// A later layer's rule for a constant no rule here prints (the names
 /// layer, `super::names`): the constant, its address and width, how it is
 /// used, and the names the text already gives a meaning.
-pub(crate) type Hook<'a> = &'a dyn Fn(ValueId, u64, u16, Uses, &HashSet<String>) -> Option<Shown>;
+pub(crate) type Hook<'a> =
+    &'a dyn Fn(ValueId, u64, u16, Uses, &ReservedNames) -> Option<Shown>;
 
 /// A later layer's rule for length-sliced strings (`PassSet::SLICED_STRINGS`),
 /// tried when NUL-terminated string detection fails or truncates a packed pool.
@@ -291,6 +290,9 @@ pub(crate) fn resolve_hooked_with_sliced(
             function.value(id).op.for_each_operand(&mut visit);
         }
         block.term.for_each_operand(&mut visit);
+    }
+    if candidates.is_empty() {
+        return out;
     }
     let reserved = reserved_names(function);
     for id in candidates {
@@ -424,7 +426,7 @@ fn function_name(
     address: u64,
     bits: u16,
     value: bool,
-    reserved: &HashSet<String>,
+    reserved: &ReservedNames,
 ) -> Option<Shown> {
     let (name, inferred) = callees.function_start(address)?;
     let generated = format!("sub_{address:x}");
@@ -826,12 +828,18 @@ pub(crate) fn identifier(name: &str) -> bool {
         && !name.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// Names the text already gives a meaning: C keywords and type names, the
-/// function's register names, and the forms of its variables, parameters,
-/// labels and unknown values.
-fn reserved_names(function: &Function) -> HashSet<String> {
-    const WORDS: &[&str] = &[
+/// Names the text already gives a meaning: sorted static C keywords and type
+/// names (searched without allocating) plus the function's own variable names.
+pub(crate) struct ReservedNames {
+    vars: FastHashSet<String>,
+}
+
+impl ReservedNames {
+    // Strictly sorted in ASCII order for binary search.
+    const WORDS: &'static [&'static str] = &[
+        "NULL",
         "auto",
+        "bool",
         "break",
         "case",
         "char",
@@ -843,52 +851,60 @@ fn reserved_names(function: &Function) -> HashSet<String> {
         "else",
         "enum",
         "extern",
+        "false",
+        "flags_t",
         "float",
         "for",
         "goto",
         "if",
         "inline",
         "int",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "int8_t",
+        "intptr_t",
         "long",
+        "memory",
         "register",
         "restrict",
         "return",
         "short",
         "signed",
+        "size_t",
         "sizeof",
         "static",
         "struct",
         "switch",
+        "true",
         "typedef",
+        "uint128_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "uint8_t",
+        "uintptr_t",
         "union",
         "unsigned",
         "void",
         "volatile",
         "while",
-        "bool",
-        "true",
-        "false",
-        "flags_t",
-        "uint8_t",
-        "uint16_t",
-        "uint32_t",
-        "uint64_t",
-        "uint128_t",
-        "int8_t",
-        "int16_t",
-        "int32_t",
-        "int64_t",
-        "uintptr_t",
-        "intptr_t",
-        "size_t",
-        "NULL",
-        "memory",
     ];
-    let mut names: HashSet<String> = WORDS.iter().map(|&word| word.to_owned()).collect();
-    for var in 0..function.vars.len() {
-        names.insert(function.var_name(var as u16));
+
+    #[inline]
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        Self::WORDS.binary_search(&name).is_ok() || self.vars.contains(name)
     }
-    names
+}
+
+fn reserved_names(function: &Function) -> ReservedNames {
+    debug_assert!(ReservedNames::WORDS.windows(2).all(|w| w[0] < w[1]));
+    let mut vars = FastHashSet::default();
+    vars.reserve(function.vars.len());
+    for var in 0..function.vars.len() {
+        vars.insert(function.var_name(var as u16));
+    }
+    ReservedNames { vars }
 }
 
 /// Whether a name is one of the generated forms (`v12`, `sub_401000`,

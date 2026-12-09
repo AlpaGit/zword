@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Objective-C message sends of one decompiled function: the selector and,
 //! where it is soundly known, the class of the receiver at each call to
 //! `objc_msgSend`, its super, struct-return and floating-point variants, and
@@ -25,7 +26,7 @@
 //! call, which is printed as before (see `docs/pseudocode-semantics.md`),
 //! and names the method a function implements above its definition.
 
-use std::collections::HashMap;
+use crate::fast_hash::FastHashMap;
 
 use super::calls::{ArgPlace, CallTable, CalleeSource, RecoveredCall};
 use super::hir::{ArgLoc, CallSite, Function, Op, Terminator, ValueId, VarId};
@@ -211,8 +212,8 @@ fn root_of(function: &Function, var: VarId) -> Option<&str> {
 
 /// The recorded call site of every call and tail call, by the instruction
 /// call recovery gives it (`calls::recover`).
-fn call_sites(function: &Function) -> HashMap<InsnIx, &CallSite> {
-    let mut out = HashMap::new();
+fn call_sites(function: &Function) -> FastHashMap<InsnIx, &CallSite> {
+    let mut out = FastHashMap::default();
     for block in &function.blocks {
         for &id in &block.body {
             let value = function.value(id);

@@ -191,7 +191,7 @@ struct ImageTables {
 }
 
 type ProofCache =
-    std::collections::HashMap<(u64, u32), (Option<crate::analysis::NoReturnProof>, bool)>;
+    crate::fast_hash::FastHashMap<(u64, u32), (Option<crate::analysis::NoReturnProof>, bool)>;
 type PeLoaderWriteSplit = (Vec<Range<u64>>, Vec<Range<u64>>);
 
 /// Evidence about function ends and calls that do not return, read from the

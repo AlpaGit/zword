@@ -531,7 +531,7 @@ fn the_summary_cache_stays_within_its_byte_bound() {
     let mut cache = Cache {
         image: 1,
         capture: None,
-        summaries: std::collections::HashMap::new(),
+        summaries: crate::fast_hash::FastHashMap::default(),
         bytes: 0,
     };
     // Fingerprints of 40% of the bound each: the third starts the cache

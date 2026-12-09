@@ -8,26 +8,56 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub(crate) const MAX_SCRATCH_VALUES: usize = 4_096;
-pub(crate) const MAX_SCRATCH_BLOCKS: usize = 512;
-pub(crate) const MAX_SCRATCH_MAP_CAP: usize = 4_096;
-pub(crate) const MAX_SCRATCH_BYTES: usize = 64 * 1024;
-/// Maximum `u64` words kept in a reused `BitMatrix` (64 KiB = 8,192 words).
+pub(crate) const MAX_SCRATCH_VALUES: usize = 1_024;
+pub(crate) const MAX_SCRATCH_BLOCKS: usize = 128;
+pub(crate) const MAX_SCRATCH_MAP_CAP: usize = 512;
+pub(crate) const MAX_SCRATCH_BYTES: usize = 16 * 1024;
+/// Byte ceiling for a single reused `Vec` or `VecDeque` so structs with large
+/// element sizes (e.g. decoded instruction records or SSA plans) never pin
+/// megabytes per worker thread.
+const MAX_SCRATCH_VEC_BYTES: usize = 32 * 1024;
+/// Maximum `u64` words kept in a reused `BitMatrix` (16 KiB = 2,048 words).
 pub(crate) const MAX_SCRATCH_BIT_WORDS: usize = MAX_SCRATCH_BYTES / std::mem::size_of::<u64>();
 
 #[inline]
+const fn byte_capped_vec<T>(max_cap: usize) -> usize {
+    let elem = std::mem::size_of::<T>();
+    if elem == 0 {
+        return max_cap;
+    }
+    let by_bytes = MAX_SCRATCH_VEC_BYTES / elem;
+    let bounded = if by_bytes < 16 { 16 } else { by_bytes };
+    if bounded < max_cap { bounded } else { max_cap }
+}
+
+#[inline]
+const fn byte_capped_map<K, V>(max_cap: usize) -> usize {
+    // Each hashbrown bucket stores `(K, V)` plus a 1-byte control tag at up to
+    // 7/8 load factor; bound the retained table to `MAX_SCRATCH_BYTES`.
+    let slot = std::mem::size_of::<(K, V)>() + 1;
+    let by_bytes = (MAX_SCRATCH_BYTES / slot) * 7 / 8;
+    let bounded = if by_bytes < 16 { 16 } else { by_bytes };
+    if bounded < max_cap { bounded } else { max_cap }
+}
+
+#[inline]
 pub(crate) fn clear_vec_capped<T>(buf: &mut Vec<T>, max_cap: usize) {
+    let limit = byte_capped_vec::<T>(max_cap);
     buf.clear();
-    if buf.capacity() > max_cap {
-        buf.shrink_to(max_cap);
+    if buf.capacity() > limit {
+        // Release oversized allocations from giant functions completely back to
+        // the allocator instead of pinning a large shrunk chunk in every
+        // worker's thread arena.
+        *buf = Vec::new();
     }
 }
 
 #[inline]
 pub(crate) fn clear_deque_capped<T>(buf: &mut VecDeque<T>, max_cap: usize) {
+    let limit = byte_capped_vec::<T>(max_cap);
     buf.clear();
-    if buf.capacity() > max_cap {
-        buf.shrink_to(max_cap);
+    if buf.capacity() > limit {
+        *buf = VecDeque::new();
     }
 }
 
@@ -37,9 +67,10 @@ where
     K: Eq + std::hash::Hash,
     S: std::hash::BuildHasher,
 {
+    let limit = byte_capped_map::<K, V>(max_cap);
     map.clear();
-    if map.capacity() > max_cap {
-        map.shrink_to(max_cap);
+    if map.capacity() > limit {
+        map.shrink_to_fit();
     }
 }
 
@@ -49,9 +80,10 @@ where
     T: Eq + std::hash::Hash,
     S: std::hash::BuildHasher,
 {
+    let limit = byte_capped_map::<T, ()>(max_cap);
     set.clear();
-    if set.capacity() > max_cap {
-        set.shrink_to(max_cap);
+    if set.capacity() > limit {
+        set.shrink_to_fit();
     }
 }
 
@@ -90,13 +122,27 @@ mod tests {
         vec.extend(0..MAX_SCRATCH_VALUES * 2);
         clear_vec_capped(&mut vec, MAX_SCRATCH_VALUES);
         assert!(vec.is_empty());
-        assert!(vec.capacity() <= MAX_SCRATCH_VALUES);
+        assert_eq!(vec.capacity(), 0);
+
+        // Normal-sized buffers stay hot (reused without freeing).
+        let mut hot_vec = Vec::<u32>::with_capacity(64);
+        hot_vec.extend(0..32);
+        clear_vec_capped(&mut hot_vec, MAX_SCRATCH_VALUES);
+        assert!(hot_vec.is_empty());
+        assert_eq!(hot_vec.capacity(), 64);
+
+        // Large-element vecs are bounded by MAX_SCRATCH_VEC_BYTES even below element cap.
+        let mut wide = Vec::<[u8; 256]>::with_capacity(512);
+        wide.push([0u8; 256]);
+        clear_vec_capped(&mut wide, MAX_SCRATCH_VALUES);
+        assert!(wide.is_empty());
+        assert_eq!(wide.capacity(), 0);
 
         let mut deque = VecDeque::with_capacity(MAX_SCRATCH_BLOCKS * 3);
         deque.extend(0..MAX_SCRATCH_BLOCKS * 2);
         clear_deque_capped(&mut deque, MAX_SCRATCH_BLOCKS);
         assert!(deque.is_empty());
-        assert!(deque.capacity() <= MAX_SCRATCH_BLOCKS);
+        assert_eq!(deque.capacity(), 0);
 
         let mut map = crate::fast_hash::FastHashMap::default();
         for i in 0..(MAX_SCRATCH_MAP_CAP * 2) {
@@ -104,7 +150,7 @@ mod tests {
         }
         clear_map_capped(&mut map, MAX_SCRATCH_MAP_CAP);
         assert!(map.is_empty());
-        assert!(map.capacity() <= MAX_SCRATCH_MAP_CAP * 2);
+        assert_eq!(map.capacity(), 0);
 
         let mut set = crate::fast_hash::FastHashSet::default();
         for i in 0..(MAX_SCRATCH_MAP_CAP * 2) {
@@ -112,7 +158,7 @@ mod tests {
         }
         clear_set_capped(&mut set, MAX_SCRATCH_MAP_CAP);
         assert!(set.is_empty());
-        assert!(set.capacity() <= MAX_SCRATCH_MAP_CAP * 2);
+        assert_eq!(set.capacity(), 0);
     }
 
     #[test]

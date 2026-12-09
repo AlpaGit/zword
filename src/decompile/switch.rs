@@ -25,6 +25,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::fast_hash::FastHashMap;
+
 use crate::ir::BinaryOp;
 use crate::jump_table::{JumpTableEvidence, SelectorProof};
 
@@ -136,8 +138,8 @@ fn admitted(function: &Function, guard: BlockId, dispatch: BlockId) -> Option<(V
 }
 
 /// The table bytes, by address, from the evidence.
-fn table_bytes(evidence: &JumpTableEvidence) -> Option<HashMap<u64, u8>> {
-    let mut bytes = HashMap::new();
+fn table_bytes(evidence: &JumpTableEvidence) -> Option<FastHashMap<u64, u8>> {
+    let mut bytes = FastHashMap::default();
     if let Some(remap) = &evidence.index_remap {
         if remap.bytes.len() != evidence.entries.len().checked_mul(2)?
             || evidence.entries.len() > MAX_CASES as usize
@@ -161,7 +163,7 @@ fn table_bytes(evidence: &JumpTableEvidence) -> Option<HashMap<u64, u8>> {
 }
 
 fn insert_bytes(
-    image: &mut HashMap<u64, u8>,
+    image: &mut FastHashMap<u64, u8>,
     address: u64,
     text: &str,
     reject_conflicts: bool,
@@ -185,11 +187,11 @@ struct Evaluate<'a> {
     function: &'a Function,
     sel: ValueId,
     value: u128,
-    table: &'a HashMap<u64, u8>,
+    table: &'a FastHashMap<u64, u8>,
     /// The table bytes read so far, by address.
     read: BTreeMap<u64, u8>,
     nodes: usize,
-    memo: HashMap<ValueId, u128>,
+    memo: FastHashMap<ValueId, u128>,
 }
 
 impl Evaluate<'_> {
@@ -418,7 +420,7 @@ fn recover_one(
         _ if high.checked_add(1)? > evidence.entries.len() as u64 => return None,
         _ => None,
     };
-    let destination: HashMap<u64, u64> = evidence
+    let destination: FastHashMap<u64, u64> = evidence
         .entries
         .iter()
         .map(|entry| (u64::from(entry.index), entry.target_address))
@@ -441,7 +443,7 @@ fn recover_one(
             table: &table,
             read: std::mem::take(&mut read),
             nodes: 0,
-            memo: HashMap::new(),
+            memo: FastHashMap::default(),
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;

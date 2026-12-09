@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The return-types layer (`PassSet::RETURN_TYPES`, docs/pseudocode-semantics.md
 //! "Return types"): a function whose every caller in the image ignores what
 //! it leaves in the return registers is declared `void`.
@@ -41,8 +42,9 @@
 //! `callers`). A function the image's own name tables give a documented
 //! prototype keeps it.
 
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+
+use crate::fast_hash::{FastHashMap, FastHashSet};
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
@@ -387,7 +389,7 @@ impl CallerIndex {
     /// follow is a read.
     pub fn after_call(&self, next: u64) -> Option<Outcome> {
         let mut factory = InstructionInfoFactory::new();
-        let mut callees = HashMap::new();
+        let mut callees = FastHashMap::default();
         self.walk(next, LIVE_ALL, Mode::Caller, 0, &mut factory, &mut callees)
     }
 
@@ -406,10 +408,10 @@ impl CallerIndex {
         mode: Mode,
         depth: usize,
         factory: &mut InstructionInfoFactory,
-        callees: &mut HashMap<u64, Option<bool>>,
+        callees: &mut FastHashMap<u64, Option<bool>>,
     ) -> Option<Outcome> {
         let mut outcome = Outcome::default();
-        let mut seen: HashSet<(u64, u8)> = HashSet::new();
+        let mut seen: FastHashSet<(u64, u8)> = FastHashSet::default();
         let mut work: Vec<(u64, u8)> = vec![(start, live)];
         let mut steps = 0usize;
         while let Some((mut address, mut live)) = work.pop() {
@@ -664,7 +666,7 @@ pub(crate) fn forget_unread_result(
         return None;
     }
     // A jump to the entry must be the function's own.
-    let own: HashSet<u64> = function.insns.iter().map(|insn| insn.address).collect();
+    let own: FastHashSet<u64> = function.insns.iter().map(|insn| insn.address).collect();
     if !unread.jumps.iter().all(|jump| own.contains(jump)) {
         return None;
     }

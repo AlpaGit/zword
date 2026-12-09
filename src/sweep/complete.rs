@@ -7,7 +7,7 @@
 //! while the coordinator refills the queue. Both publication paths use the
 //! same claim and batch protocol as a sweep slice.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
@@ -789,7 +789,8 @@ impl SweepRunner {
 
         // Claims are declared before the pool so that workers stop first.
         let mut completed = Vec::new();
-        let mut in_flight: HashMap<usize, InFlight<'_>> = HashMap::new();
+        let mut in_flight: crate::fast_hash::FastHashMap<usize, InFlight<'_>> =
+            crate::fast_hash::FastHashMap::default();
         let mut waiting: Vec<(Instant, usize, Held<'_>)> = Vec::new();
         let mut ready: BTreeMap<usize, ReadyRow<'_>> = BTreeMap::new();
         // Bytes of the packs staged in `ready`.
@@ -1913,7 +1914,7 @@ impl SweepRunner {
     fn dispatch<'a>(
         &self,
         pool: &Pool,
-        in_flight: &mut HashMap<usize, InFlight<'a>>,
+        in_flight: &mut crate::fast_hash::FastHashMap<usize, InFlight<'a>>,
         index: usize,
         held: Held<'a>,
     ) {
