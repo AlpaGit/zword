@@ -110,7 +110,13 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     // so vector instructions lift as named Intel intrinsics rather than
     // expanded bit-vector expressions.
     if schema_version >= super::X86_SIMD_IR_SCHEMA_VERSION
-        && let Some(effects) = super::x86_simd_vector::lift(instruction)
+        && let Some(effects) =
+            super::x86_simd_vector::lift_for_schema(instruction, schema_version)
+    {
+        return exact(effects);
+    }
+    if schema_version >= super::X86_AVX512_X87_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_x87::lift(instruction)
     {
         return exact(effects);
     }

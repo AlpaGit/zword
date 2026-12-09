@@ -75,6 +75,15 @@ pub(super) fn candidate_hex(hex: &[u8]) -> bool {
 /// Lift one SSE/SSSE3/SSE4/AVX/AVX2/FMA3/AVX-512 instruction under IR schema 50,
 /// or return `None` to fall through to earlier x86 lifters.
 pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
+    lift_for_schema(instruction, crate::ir::X86_SIMD_IR_SCHEMA_VERSION)
+}
+
+/// Lift one SSE/AVX/AVX2/AVX-512 instruction under `schema_version`, keeping
+/// schema `<= 50` bit-identical while enabling schema 51 EVEX integer families.
+pub(super) fn lift_for_schema(
+    instruction: &Instruction,
+    schema_version: u32,
+) -> Option<Vec<Effect>> {
     let vex = match instruction.encoding() {
         EncodingKind::Legacy => false,
         EncodingKind::VEX => {
@@ -83,7 +92,7 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
             }
             true
         }
-        EncodingKind::EVEX => return lift_evex(instruction),
+        EncodingKind::EVEX => return lift_evex(instruction, schema_version),
         _ => return None,
     };
     // Reject MMX and high AVX-512 registers (16..31).
@@ -2588,20 +2597,31 @@ fn lift_vex_opmask(instruction: &Instruction) -> Option<Vec<Effect>> {
     None
 }
 
-fn lift_evex(instruction: &Instruction) -> Option<Vec<Effect>> {
+fn lift_evex(instruction: &Instruction, schema_version: u32) -> Option<Vec<Effect>> {
     use Mnemonic::*;
-    if instruction.is_broadcast()
-        || instruction.rounding_control() != RoundingControl::None
+    let avx512_ext = schema_version >= crate::ir::X86_AVX512_X87_IR_SCHEMA_VERSION;
+    if instruction.rounding_control() != RoundingControl::None
         || instruction.suppress_all_exceptions()
     {
         return None;
     }
+    if !avx512_ext && instruction.is_broadcast() {
+        return None;
+    }
     match instruction.mnemonic() {
-        Vpcompressd => return lift_evex_compress(instruction, 32),
-        Vpcompressq => return lift_evex_compress(instruction, 64),
+        Vpcompressd if !instruction.is_broadcast() => return lift_evex_compress(instruction, 32),
+        Vpcompressq if !instruction.is_broadcast() => return lift_evex_compress(instruction, 64),
         _ => {}
     }
-    if instruction.op_mask() != Register::None || instruction.zeroing_masking() {
+    if avx512_ext {
+        if let Some(effects) = lift_evex_schema51(instruction) {
+            return Some(effects);
+        }
+    }
+    if instruction.is_broadcast()
+        || instruction.op_mask() != Register::None
+        || instruction.zeroing_masking()
+    {
         return None;
     }
     match instruction.mnemonic() {
@@ -3059,6 +3079,366 @@ fn lift_evex_cmp_mask(
         );
     }
     Some(vec![write_loc(k_loc(dst_k), result, false)])
+}
+
+/// Read an EVEX vector operand or a `{1toN}` broadcast memory operand.
+fn read_evex_vec_or_broadcast(
+    instruction: &Instruction,
+    op_index: u32,
+    lanes: usize,
+    broadcast_lane: u8,
+) -> Option<Vec<Value>> {
+    if instruction.is_broadcast() && instruction.op_kind(op_index) == OpKind::Memory {
+        let scalar = read(mem_loc(instruction, u16::from(broadcast_lane), 0)?);
+        let bcast = intrinsic(
+            X86IntrinsicOp::Broadcast {
+                lane: broadcast_lane,
+                float: false,
+            },
+            vec![scalar],
+        );
+        return Some(vec![bcast; lanes]);
+    }
+    if instruction.is_broadcast() {
+        return None;
+    }
+    read_evex_vec(instruction, op_index, lanes)
+}
+
+/// Extract the opmask bits for quarter `q` of an EVEX operation with `lane`-bit
+/// elements.
+fn evex_quarter_mask(mask_val: &Value, q: usize, lane: u8) -> Value {
+    let shift = (q * (128 / usize::from(lane))) as u64;
+    if shift == 0 {
+        mask_val.clone()
+    } else {
+        binary(
+            BinaryOp::ShiftRight,
+            mask_val.clone(),
+            Value::Constant {
+                value: shift,
+                bits: 64,
+            },
+            64,
+        )
+    }
+}
+
+/// Apply optional `{k1..k7}` merging or `{k1..k7}{z}` zeroing masking to EVEX
+/// quarter results.
+fn apply_evex_mask(
+    instruction: &Instruction,
+    dst: usize,
+    lane: u8,
+    vals: Vec<Value>,
+) -> Option<Vec<Value>> {
+    let mask_reg = instruction.op_mask();
+    if mask_reg == Register::None {
+        if instruction.zeroing_masking() {
+            return None;
+        }
+        return Some(vals);
+    }
+    if !mask_reg.is_k() || mask_reg.number() >= 8 {
+        return None;
+    }
+    let lanes = vals.len();
+    let total_bits = (lanes * (128 / usize::from(lane))) as u8;
+    let mask_val = read_k_masked(mask_reg.number(), total_bits);
+    let zeroing = instruction.zeroing_masking();
+    let mut out = Vec::with_capacity(lanes);
+    for (q, val) in vals.into_iter().enumerate() {
+        let qmask = evex_quarter_mask(&mask_val, q, lane);
+        let blended = if zeroing {
+            intrinsic(
+                X86IntrinsicOp::OpmaskBlend {
+                    lane,
+                    zeroing: true,
+                },
+                vec![qmask, val],
+            )
+        } else {
+            intrinsic(
+                X86IntrinsicOp::OpmaskBlend {
+                    lane,
+                    zeroing: false,
+                },
+                vec![qmask, read_evex_quarter(dst, q), val],
+            )
+        };
+        out.push(blended);
+    }
+    Some(out)
+}
+
+/// Schema 51 EVEX integer families: masked/zero-masked `vmovdqu*`/`vmovdqa*`,
+/// `vpminsd`/`vpminsq`/`vpmaxsd`/`vpmaxsq`/`vpminud`/`vpminuq`/`vpmaxud`/`vpmaxuq`,
+/// `vpshufd`, `vpblendmb/w/d/q`, `vpmovsxdq`/`vpmovzxdq`, and masked/broadcast
+/// `vpaddd/q`/`vpsubd/q`/`vpandd/q`/`vpord/q`/`vpxord/q`.
+fn lift_evex_schema51(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Mnemonic::*;
+    let has_mask = instruction.op_mask() != Register::None || instruction.zeroing_masking();
+    let has_bcast = instruction.is_broadcast();
+    match instruction.mnemonic() {
+        Vmovdqu8 | Vmovdqu16 | Vmovdqu32 | Vmovdqu64 | Vmovdqa32 | Vmovdqa64 if has_mask && !has_bcast => {
+            let lane = match instruction.mnemonic() {
+                Vmovdqu8 => 8,
+                Vmovdqu16 => 16,
+                Vmovdqu32 | Vmovdqa32 => 32,
+                _ => 64,
+            };
+            lift_evex_masked_move(instruction, lane)
+        }
+        Vpblendmb => lift_evex_blendm(instruction, 8),
+        Vpblendmw => lift_evex_blendm(instruction, 16),
+        Vpblendmd => lift_evex_blendm(instruction, 32),
+        Vpblendmq => lift_evex_blendm(instruction, 64),
+        Vpminsd => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Minimum, lane: 32 }, 32),
+        Vpminsq => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Minimum, lane: 64 }, 64),
+        Vpmaxsd => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Maximum, lane: 32 }, 32),
+        Vpmaxsq => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Maximum, lane: 64 }, 64),
+        Vpminud => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::MinimumUnsigned, lane: 32 }, 32),
+        Vpminuq => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::MinimumUnsigned, lane: 64 }, 64),
+        Vpmaxud => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::MaximumUnsigned, lane: 32 }, 32),
+        Vpmaxuq => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::MaximumUnsigned, lane: 64 }, 64),
+        Vpshufd => lift_evex_pshufd(instruction),
+        Vpmovsxdq if !has_bcast => lift_evex_extend_dq(instruction, true),
+        Vpmovzxdq if !has_bcast => lift_evex_extend_dq(instruction, false),
+        Vpaddd if has_mask || has_bcast => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Add, lane: 32 }, 32),
+        Vpaddq if has_mask || has_bcast => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Add, lane: 64 }, 64),
+        Vpsubd if has_mask || has_bcast => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Subtract, lane: 32 }, 32),
+        Vpsubq if has_mask || has_bcast => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Subtract, lane: 64 }, 64),
+        Vpandd if has_mask || has_bcast => lift_evex_logic_ext(instruction, BinaryOp::And, 32),
+        Vpandq if has_mask || has_bcast => lift_evex_logic_ext(instruction, BinaryOp::And, 64),
+        Vpord if has_mask || has_bcast => lift_evex_logic_ext(instruction, BinaryOp::Or, 32),
+        Vporq if has_mask || has_bcast => lift_evex_logic_ext(instruction, BinaryOp::Or, 64),
+        Vpxord if has_mask || has_bcast => lift_evex_logic_ext(instruction, BinaryOp::Xor, 32),
+        Vpxorq if has_mask || has_bcast => lift_evex_logic_ext(instruction, BinaryOp::Xor, 64),
+        _ => None,
+    }
+}
+
+fn lift_evex_masked_move(instruction: &Instruction, lane: u8) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 2 {
+        return None;
+    }
+    let mask_reg = instruction.op_mask();
+    if !mask_reg.is_k() || mask_reg.number() >= 8 {
+        return None;
+    }
+    match (instruction.op0_kind(), instruction.op1_kind()) {
+        (OpKind::Register, OpKind::Register | OpKind::Memory) => {
+            let (dst, lanes) = evex_vec_reg(instruction, 0)?;
+            let vals = read_evex_vec(instruction, 1, lanes)?;
+            let masked = apply_evex_mask(instruction, dst, lane, vals)?;
+            Some(finish_evex_vec(dst, masked))
+        }
+        (OpKind::Memory, OpKind::Register) => {
+            if instruction.zeroing_masking() {
+                return None;
+            }
+            let (src, lanes) = evex_vec_reg(instruction, 1)?;
+            let total_bits = (lanes * (128 / usize::from(lane))) as u8;
+            let mask_val = read_k_masked(mask_reg.number(), total_bits);
+            let mut vals = Vec::with_capacity(lanes);
+            for q in 0..lanes {
+                let old = read(mem_loc(instruction, 128, (q as i64) * 16)?);
+                let qmask = evex_quarter_mask(&mask_val, q, lane);
+                vals.push(intrinsic(
+                    X86IntrinsicOp::OpmaskBlend {
+                        lane,
+                        zeroing: false,
+                    },
+                    vec![qmask, old, read_evex_quarter(src, q)],
+                ));
+            }
+            if lanes == 1 {
+                return Some(vec![write_loc(
+                    mem_loc(instruction, 128, 0)?,
+                    vals.into_iter().next()?,
+                    false,
+                )]);
+            }
+            let address = effective_address_with_absolute(instruction, true)?;
+            if address.segment.is_some() {
+                return None;
+            }
+            if lanes == 2 {
+                let mut iter = vals.into_iter();
+                return Some(vec![Effect::StorePair {
+                    address,
+                    element_bits: 128,
+                    first: iter.next()?,
+                    second: Box::new(iter.next()?),
+                }]);
+            }
+            Some(vec![Effect::StoreMemoryLanes {
+                address,
+                register_bits: 128,
+                lane_bits: 64,
+                values: vals,
+            }])
+        }
+        _ => None,
+    }
+}
+
+fn lift_evex_blendm(instruction: &Instruction, lane: u8) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 3 {
+        return None;
+    }
+    let (dst, lanes) = evex_vec_reg(instruction, 0)?;
+    let a = read_evex_vec(instruction, 1, lanes)?;
+    let b = read_evex_vec_or_broadcast(instruction, 2, lanes, lane)?;
+    let mask_reg = instruction.op_mask();
+    if mask_reg == Register::None {
+        if instruction.zeroing_masking() {
+            return None;
+        }
+        return Some(finish_evex_vec(dst, b));
+    }
+    if !mask_reg.is_k() || mask_reg.number() >= 8 {
+        return None;
+    }
+    let total_bits = (lanes * (128 / usize::from(lane))) as u8;
+    let mask_val = read_k_masked(mask_reg.number(), total_bits);
+    let zeroing = instruction.zeroing_masking();
+    let mut vals = Vec::with_capacity(lanes);
+    for (q, (av, bv)) in a.into_iter().zip(b).enumerate() {
+        let qmask = evex_quarter_mask(&mask_val, q, lane);
+        let blended = if zeroing {
+            intrinsic(
+                X86IntrinsicOp::OpmaskBlend {
+                    lane,
+                    zeroing: true,
+                },
+                vec![qmask, bv],
+            )
+        } else {
+            intrinsic(
+                X86IntrinsicOp::OpmaskBlend {
+                    lane,
+                    zeroing: false,
+                },
+                vec![qmask, av, bv],
+            )
+        };
+        vals.push(blended);
+    }
+    Some(finish_evex_vec(dst, vals))
+}
+
+fn lift_evex_binary_ext(
+    instruction: &Instruction,
+    op: X86IntrinsicOp,
+    lane: u8,
+) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 3 {
+        return None;
+    }
+    let (dst, lanes) = evex_vec_reg(instruction, 0)?;
+    let a = read_evex_vec(instruction, 1, lanes)?;
+    let b = read_evex_vec_or_broadcast(instruction, 2, lanes, lane)?;
+    let vals: Vec<Value> = a
+        .into_iter()
+        .zip(b)
+        .map(|(x, y)| intrinsic(op, vec![x, y]))
+        .collect();
+    let masked = apply_evex_mask(instruction, dst, lane, vals)?;
+    Some(finish_evex_vec(dst, masked))
+}
+
+fn lift_evex_logic_ext(
+    instruction: &Instruction,
+    op: BinaryOp,
+    lane: u8,
+) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 3 {
+        return None;
+    }
+    let (dst, lanes) = evex_vec_reg(instruction, 0)?;
+    let a = read_evex_vec(instruction, 1, lanes)?;
+    let b = read_evex_vec_or_broadcast(instruction, 2, lanes, lane)?;
+    let vals: Vec<Value> = a
+        .into_iter()
+        .zip(b)
+        .map(|(x, y)| binary(op, x, y, 128))
+        .collect();
+    let masked = apply_evex_mask(instruction, dst, lane, vals)?;
+    Some(finish_evex_vec(dst, masked))
+}
+
+fn lift_evex_pshufd(instruction: &Instruction) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 3 || instruction.op2_kind() != OpKind::Immediate8 {
+        return None;
+    }
+    let (dst, lanes) = evex_vec_reg(instruction, 0)?;
+    let src = read_evex_vec_or_broadcast(instruction, 1, lanes, 32)?;
+    let imm = imm8_val(imm8(instruction, 2)?);
+    let op = X86IntrinsicOp::ShuffleImmediate {
+        shuffle: X86ImmediateShuffle::Dwords,
+    };
+    let vals: Vec<Value> = src
+        .into_iter()
+        .map(|a| intrinsic(op, vec![a, imm.clone()]))
+        .collect();
+    let masked = apply_evex_mask(instruction, dst, 32, vals)?;
+    Some(finish_evex_vec(dst, masked))
+}
+
+fn lift_evex_extend_dq(instruction: &Instruction, signed: bool) -> Option<Vec<Effect>> {
+    if instruction.op_count() != 2 {
+        return None;
+    }
+    let (dst, lanes) = evex_vec_reg(instruction, 0)?;
+    let op = X86IntrinsicOp::Extend {
+        signed,
+        from: 32,
+        to: 64,
+    };
+    // Each 128-bit output quarter consumes one 64-bit input slice (two i32 -> two i64).
+    let slices: Vec<Value> = match instruction.op1_kind() {
+        OpKind::Register => {
+            let (src, src_lanes) = evex_vec_reg(instruction, 1)?;
+            let needed_src_lanes = match lanes {
+                1 | 2 => 1,
+                4 => 2,
+                _ => return None,
+            };
+            if src_lanes != needed_src_lanes {
+                return None;
+            }
+            let mut out = Vec::with_capacity(lanes);
+            for q in 0..lanes {
+                let src_q = q / 2;
+                let low_bit = ((q % 2) * 64) as u8;
+                let root = if src_q == 0 {
+                    XMM_ROOTS[src].into()
+                } else {
+                    YMMH_ROOTS[src].into()
+                };
+                out.push(read(Location::Register {
+                    slice: RegisterSlice {
+                        root,
+                        low_bit,
+                        bits: 64,
+                    },
+                }));
+            }
+            out
+        }
+        OpKind::Memory => {
+            let mut out = Vec::with_capacity(lanes);
+            for q in 0..lanes {
+                out.push(read(mem_loc(instruction, 64, (q as i64) * 8)?));
+            }
+            out
+        }
+        _ => return None,
+    };
+    let vals: Vec<Value> = slices.into_iter().map(|s| intrinsic(op, vec![s])).collect();
+    let masked = apply_evex_mask(instruction, dst, 64, vals)?;
+    Some(finish_evex_vec(dst, masked))
 }
 
 #[cfg(test)]

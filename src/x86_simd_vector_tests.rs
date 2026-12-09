@@ -453,3 +453,222 @@ fn lifts_vpmaskmov_vpcompress_knot_evex_shifts_and_schema50_mem_shift_cl() {
         Some(old_q1)
     );
 }
+
+#[test]
+fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
+    use crate::decompile::{DecompilationStatus, calls::NoCallees, pipeline, profile};
+    use crate::ir::x86_intrinsic::{X86IntrinsicOp, X86LaneOp, X87ArithOp, evaluate};
+    use crate::ir::{
+        LiftStatus, X86_AVX512_X87_IR_SCHEMA_VERSION, X86_SIMD_IR_SCHEMA_VERSION,
+        graph_has_x86_avx512_or_x87, lift_function_for_schema,
+    };
+
+    let decode_one = |bytes: &[u8]| {
+        let insn = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
+        assert!(!insn.is_invalid(), "invalid encoding {bytes:02x?}");
+        assert_eq!(insn.len(), bytes.len(), "length mismatch for {bytes:02x?}");
+        insn
+    };
+
+    // 1. Six EVEX AVX-512 integer families: schema 50 returns None, schema 51 lifts Exact.
+    let evex_cases: &[(&str, &[u8])] = &[
+        // vmovdqu32 zmm0 {k1}{z}, [rdi]
+        ("vmovdqu32_zmm_maskz_load", &[0x62, 0xf1, 0x7e, 0xc9, 0x6f, 0x07]),
+        // vmovdqu64 [rdi] {k1}, zmm0
+        ("vmovdqu64_zmm_mask_store", &[0x62, 0xf1, 0xfe, 0x49, 0x7f, 0x07]),
+        // vpminsd zmm0, zmm1, zmm2
+        ("vpminsd_zmm", &[0x62, 0xf2, 0x75, 0x48, 0x39, 0xc2]),
+        // vpminsq zmm0, zmm1, zmm2
+        ("vpminsq_zmm", &[0x62, 0xf2, 0xf5, 0x48, 0x39, 0xc2]),
+        // vpmaxsd ymm0, ymm1, dword bcst [rdi]
+        ("vpmaxsd_ymm_bcst", &[0x62, 0xf2, 0x75, 0x38, 0x3d, 0x07]),
+        // vpmaxsq xmm0 {k1}, xmm1, xmm2
+        ("vpmaxsq_xmm_mask", &[0x62, 0xf2, 0xf5, 0x09, 0x3d, 0xc2]),
+        // vpshufd zmm0, zmm1, 0x1b
+        ("vpshufd_zmm", &[0x62, 0xf1, 0x7d, 0x48, 0x70, 0xc1, 0x1b]),
+        // vpblendmd zmm0 {k1}, zmm1, zmm2
+        ("vpblendmd_zmm", &[0x62, 0xf2, 0x75, 0x49, 0x64, 0xc2]),
+        // vpblendmq ymm0 {k1}{z}, ymm1, ymm2
+        ("vpblendmq_ymm_z", &[0x62, 0xf2, 0xf5, 0xa9, 0x64, 0xc2]),
+        // vpmovsxdq zmm0, ymm1
+        ("vpmovsxdq_zmm", &[0x62, 0xf2, 0x7d, 0x48, 0x25, 0xc1]),
+        // vpmovsxdq xmm0, qword ptr [rdi]
+        ("vpmovsxdq_xmm_mem", &[0x62, 0xf2, 0x7d, 0x08, 0x25, 0x07]),
+    ];
+    for &(name, bytes) in evex_cases {
+        let insn = decode_one(bytes);
+        assert!(
+            lift(&insn).is_none(),
+            "{name}: archived schema 50 must remain unchanged"
+        );
+        let effects = lift_for_schema(&insn, X86_AVX512_X87_IR_SCHEMA_VERSION)
+            .unwrap_or_else(|| panic!("{name}: expected schema 51 lift"));
+        assert!(!effects.is_empty(), "{name}: empty effects");
+    }
+
+    // Verify 128/256-bit EVEX writes zero upper zmm2_/zmm3_ halves.
+    let ymm_blend = decode_one(&[0x62, 0xf2, 0xf5, 0xa9, 0x64, 0xc2]);
+    let ymm_effects = lift_for_schema(&ymm_blend, X86_AVX512_X87_IR_SCHEMA_VERSION).unwrap();
+    assert_eq!(ymm_effects.len(), 4);
+    assert!(matches!(
+        &ymm_effects[2],
+        Effect::Write {
+            destination: Location::Register { slice },
+            value: Value::Constant { value: 0, bits: 128 },
+            ..
+        } if slice.root == "zmm2_0"
+    ));
+    assert!(matches!(
+        &ymm_effects[3],
+        Effect::Write {
+            destination: Location::Register { slice },
+            value: Value::Constant { value: 0, bits: 128 },
+            ..
+        } if slice.root == "zmm3_0"
+    ));
+
+    // Evaluate 64-bit signed min/max and OpmaskBlend.
+    let a = (-5_i64 as u64 as u128) | ((100_u64 as u128) << 64);
+    let b = (3_u64 as u128) | ((-20_i64 as u64 as u128) << 64);
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::Minimum,
+                lane: 64,
+            },
+            &[a, b],
+        ),
+        Some((-5_i64 as u64 as u128) | ((-20_i64 as u64 as u128) << 64))
+    );
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::Maximum,
+                lane: 64,
+            },
+            &[a, b],
+        ),
+        Some((3_u64 as u128) | ((100_u64 as u128) << 64))
+    );
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::OpmaskBlend {
+                lane: 64,
+                zeroing: false,
+            },
+            &[0b10, a, b],
+        ),
+        Some((-5_i64 as u64 as u128) | ((-20_i64 as u64 as u128) << 64))
+    );
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::OpmaskBlend {
+                lane: 64,
+                zeroing: true,
+            },
+            &[0b10, b],
+        ),
+        Some((-20_i64 as u64 as u128) << 64)
+    );
+
+    // 2. x87 evaluator checks: 80-bit extended round-trip + arithmetic + int/f32 conversions.
+    for sample in [0.0_f64, -0.0, 1.0, -42.5, std::f64::consts::PI, 1e100, -1e-100] {
+        let bits = u128::from(sample.to_bits());
+        let raw80 = evaluate(X86IntrinsicOp::X87Store80, &[bits]).unwrap();
+        let back = evaluate(X86IntrinsicOp::X87Load80, &[raw80]).unwrap();
+        assert_eq!(back, bits, "f80 round-trip failed for {sample}");
+    }
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::X87Arith {
+                arith: X87ArithOp::Add
+            },
+            &[u128::from(1.5_f64.to_bits()), u128::from(2.25_f64.to_bits())],
+        ),
+        Some(u128::from(3.75_f64.to_bits()))
+    );
+    assert_eq!(
+        evaluate(X86IntrinsicOp::X87FromInt, &[(-17_i64 as u64).into()]),
+        Some(u128::from((-17.0_f64).to_bits()))
+    );
+    assert_eq!(
+        evaluate(
+            X86IntrinsicOp::X87ToInt { truncate: true },
+            &[u128::from((-17.9_f64).to_bits())],
+        ),
+        Some((-17_i64 as u64).into())
+    );
+
+    // 3. End-to-end x87 function (no SSE/AVX): schema 50 stays partial/opaque,
+    //    schema 51 (selected automatically via `graph_has_x86_avx512_or_x87`)
+    //    lifts Exact and decompiles Complete!
+    //   fld tbyte ptr [rdi]   ; db 2f
+    //   fabs                  ; d9 e1
+    //   fldz                  ; d9 ee
+    //   faddp st(1), st(0)    ; de c1
+    //   fstp tbyte ptr [rsi]  ; db 3e
+    //   ret                   ; c3
+    let x87_fn: &[u8] = &[0xdb, 0x2f, 0xd9, 0xe1, 0xd9, 0xee, 0xde, 0xc1, 0xdb, 0x3e, 0xc3];
+    let graph = crate::analysis::test_x64_graph(x87_fn, 0x401000, 0x401000);
+    assert!(graph_has_x86_avx512_or_x87(&graph));
+    let ir50 = lift_function_for_schema(&graph, X86_SIMD_IR_SCHEMA_VERSION);
+    assert!(
+        ir50.blocks[0]
+            .instructions
+            .iter()
+            .take(5)
+            .all(|i| i.status != LiftStatus::Exact),
+        "schema 50 must not lift x87 instructions as Exact"
+    );
+    let ir51 = lift_function_for_schema(&graph, X86_AVX512_X87_IR_SCHEMA_VERSION);
+    assert!(
+        ir51.blocks[0]
+            .instructions
+            .iter()
+            .all(|i| i.status == LiftStatus::Exact),
+        "schema 51 must lift basic x87 sequence as Exact"
+    );
+    let selected = profile::for_graph(profile::current(), &graph);
+    assert_eq!(selected.ir_schema, X86_AVX512_X87_IR_SCHEMA_VERSION);
+    let out = pipeline::run_owned_with(
+        graph,
+        &pipeline::Context::for_profile(selected),
+        &NoCallees,
+    );
+    assert_eq!(
+        out.decompilation.status,
+        DecompilationStatus::Complete,
+        "expected Complete x87 decompilation, got:\n{}",
+        out.decompilation
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // 4. x87 fucomip comparison setting EFLAGS + sete al:
+    //   fld qword ptr [rdi]  ; dd 07
+    //   fld1                 ; d9 e8
+    //   fucomip st(0), st(1) ; df e9
+    //   fstp st(0)           ; dd d8
+    //   seta al              ; 0f 97 c0
+    //   movzx eax, al        ; 0f b6 c0
+    //   ret                  ; c3
+    let x87_cmp: &[u8] = &[
+        0xdd, 0x07, 0xd9, 0xe8, 0xdf, 0xe9, 0xdd, 0xd8, 0x0f, 0x97, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3,
+    ];
+    let cmp_graph = crate::analysis::test_x64_graph(x87_cmp, 0x402000, 0x402000);
+    let cmp_selected = profile::for_graph(profile::current(), &cmp_graph);
+    assert_eq!(cmp_selected.ir_schema, X86_AVX512_X87_IR_SCHEMA_VERSION);
+    let cmp_out = pipeline::run_owned_with(
+        cmp_graph,
+        &pipeline::Context::for_profile(cmp_selected),
+        &NoCallees,
+    );
+    assert_eq!(
+        cmp_out.decompilation.status,
+        DecompilationStatus::Complete,
+        "expected Complete x87 fucomip decompilation"
+    );
+}

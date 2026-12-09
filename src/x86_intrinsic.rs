@@ -135,6 +135,17 @@ impl X86FloatArith {
     }
 }
 
+/// Scalar x87 arithmetic operation on 64-bit IEEE-754 double values.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X87ArithOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    SquareRoot,
+}
+
 /// One operation. `lane` is the lane width in bits; `float` chooses the
 /// floating-point name of an operation that does not depend on the lane
 /// type (`_mm_unpacklo_ps` for `_mm_unpacklo_epi32`). Operands are listed
@@ -252,6 +263,24 @@ pub enum X86IntrinsicOp {
         quarter: u8,
         zeroing: bool,
     },
+    /// AVX-512 opmask lane blend / masked move:
+    /// - `zeroing: true`: `[mask_bits (64), src (128)]` -> lane `i` is `src[i]` if bit `i` of mask is 1 else `0`.
+    /// - `zeroing: false`: `[mask_bits (64), fallback (128), src (128)]` -> lane `i` is `src[i]` if bit `i` of mask is 1 else `fallback[i]`.
+    OpmaskBlend { lane: u8, zeroing: bool },
+    /// x87 80-bit extended memory load (`[raw80 (80)]`) -> 64-bit IEEE double.
+    X87Load80,
+    /// x87 80-bit extended memory store (`[val (64)]`) -> 80-bit extended float.
+    X87Store80,
+    /// x87 32-bit float to 64-bit double (`[val (32)]`) -> 64 bits.
+    X87FromF32,
+    /// x87 64-bit double to 32-bit float (`[val (64)]`) -> 32 bits.
+    X87ToF32,
+    /// x87 signed 64-bit integer to 64-bit double (`[val (64)]`) -> 64 bits.
+    X87FromInt,
+    /// x87 64-bit double to signed 64-bit integer (`[val (64)]`) -> 64 bits.
+    X87ToInt { truncate: bool },
+    /// x87 scalar floating-point arithmetic (`[a (64), b (64)]` or `[a (64)]` for sqrt) -> 64 bits.
+    X87Arith { arith: X87ArithOp },
 }
 
 const STATUS_BITS: u16 = 64;
@@ -287,7 +316,13 @@ impl X86IntrinsicOp {
     /// The width of the result.
     pub(crate) fn result_bits(self) -> u16 {
         match self {
-            Self::MoveMask { .. } | Self::Crc32 { .. } => 32,
+            Self::MoveMask { .. } | Self::Crc32 { .. } | Self::X87ToF32 => 32,
+            Self::X87Store80 => 80,
+            Self::X87Load80
+            | Self::X87FromF32
+            | Self::X87FromInt
+            | Self::X87ToInt { .. }
+            | Self::X87Arith { .. } => 64,
             Self::Float { status: true, .. }
             | Self::FloatCompare { status: true, .. }
             | Self::FusedMultiply { status: true, .. } => STATUS_BITS,
@@ -378,6 +413,18 @@ impl X86IntrinsicOp {
                 (4, true) => &[64, 128, 128, 128, 128],
                 _ => &[64, 128, 128, 128, 128, 128],
             },
+            Self::OpmaskBlend { zeroing: true, .. } => &[64, 128],
+            Self::OpmaskBlend { zeroing: false, .. } => &[64, 128, 128],
+            Self::X87Load80 => &[80],
+            Self::X87FromF32 => &[32],
+            Self::X87Store80
+            | Self::X87ToF32
+            | Self::X87FromInt
+            | Self::X87ToInt { .. }
+            | Self::X87Arith {
+                arith: X87ArithOp::SquareRoot,
+            } => &[64],
+            Self::X87Arith { .. } => &[64, 64],
         }
     }
 
@@ -446,9 +493,10 @@ impl X86IntrinsicOp {
                 | SubtractSaturate
                 | SubtractSaturateUnsigned
                 | AverageUnsigned => one_of(lane, &[8, 16]),
-                Minimum | MinimumUnsigned | Maximum | MaximumUnsigned | Sign => {
-                    one_of(lane, &[8, 16, 32])
+                Minimum | MinimumUnsigned | Maximum | MaximumUnsigned => {
+                    one_of(lane, &[8, 16, 32, 64])
                 }
+                Sign => one_of(lane, &[8, 16, 32]),
                 MultiplyLow | HorizontalAdd | HorizontalSubtract => one_of(lane, &[16, 32]),
                 MultiplyHigh | MultiplyHighUnsigned | MultiplyHighRound | MultiplyAdd => lane == 16,
                 MultiplyEven | MultiplyEvenUnsigned => lane == 32,
@@ -527,7 +575,15 @@ impl X86IntrinsicOp {
                 quarter,
                 ..
             } => one_of(lane, &[32, 64]) && one_of(quarters, &[1, 2, 4]) && quarter < quarters,
-            Self::ShuffleBytes
+            Self::OpmaskBlend { lane, .. } => one_of(lane, &[8, 16, 32, 64]),
+            Self::X87Load80
+            | Self::X87Store80
+            | Self::X87FromF32
+            | Self::X87ToF32
+            | Self::X87FromInt
+            | Self::X87ToInt { .. }
+            | Self::X87Arith { .. }
+            | Self::ShuffleBytes
             | Self::ShuffleImmediate { .. }
             | Self::AlignRight
             | Self::InsertFloat
@@ -601,14 +657,42 @@ impl X86IntrinsicOp {
                     ],
                     lane,
                 ),
-                Minimum => by_lane(["_mm_min_epi8", "_mm_min_epi16", "_mm_min_epi32", ""], lane),
-                MinimumUnsigned => {
-                    by_lane(["_mm_min_epu8", "_mm_min_epu16", "_mm_min_epu32", ""], lane)
-                }
-                Maximum => by_lane(["_mm_max_epi8", "_mm_max_epi16", "_mm_max_epi32", ""], lane),
-                MaximumUnsigned => {
-                    by_lane(["_mm_max_epu8", "_mm_max_epu16", "_mm_max_epu32", ""], lane)
-                }
+                Minimum => by_lane(
+                    [
+                        "_mm_min_epi8",
+                        "_mm_min_epi16",
+                        "_mm_min_epi32",
+                        "_mm_min_epi64",
+                    ],
+                    lane,
+                ),
+                MinimumUnsigned => by_lane(
+                    [
+                        "_mm_min_epu8",
+                        "_mm_min_epu16",
+                        "_mm_min_epu32",
+                        "_mm_min_epu64",
+                    ],
+                    lane,
+                ),
+                Maximum => by_lane(
+                    [
+                        "_mm_max_epi8",
+                        "_mm_max_epi16",
+                        "_mm_max_epi32",
+                        "_mm_max_epi64",
+                    ],
+                    lane,
+                ),
+                MaximumUnsigned => by_lane(
+                    [
+                        "_mm_max_epu8",
+                        "_mm_max_epu16",
+                        "_mm_max_epu32",
+                        "_mm_max_epu64",
+                    ],
+                    lane,
+                ),
                 AverageUnsigned => by_lane(["_mm_avg_epu8", "_mm_avg_epu16", "", ""], lane),
                 MultiplyLow => by_lane(["", "_mm_mullo_epi16", "_mm_mullo_epi32", ""], lane),
                 MultiplyHigh => "_mm_mulhi_epi16",
@@ -803,6 +887,30 @@ impl X86IntrinsicOp {
                 (32, false) => "_mm_mask_compress_epi32",
                 (_, true) => "_mm_maskz_compress_epi64",
                 (_, false) => "_mm_mask_compress_epi64",
+            },
+            Self::OpmaskBlend { lane, zeroing } => match (lane, zeroing) {
+                (8, true) => "_mm_maskz_mov_epi8",
+                (16, true) => "_mm_maskz_mov_epi16",
+                (32, true) => "_mm_maskz_mov_epi32",
+                (_, true) => "_mm_maskz_mov_epi64",
+                (8, false) => "_mm_mask_blend_epi8",
+                (16, false) => "_mm_mask_blend_epi16",
+                (32, false) => "_mm_mask_blend_epi32",
+                (_, false) => "_mm_mask_blend_epi64",
+            },
+            Self::X87Load80 => "__x87_load_f80",
+            Self::X87Store80 => "__x87_store_f80",
+            Self::X87FromF32 => "__x87_from_f32",
+            Self::X87ToF32 => "__x87_to_f32",
+            Self::X87FromInt => "__x87_from_i64",
+            Self::X87ToInt { truncate: false } => "__x87_to_i64",
+            Self::X87ToInt { truncate: true } => "__x87_trunc_i64",
+            Self::X87Arith { arith } => match arith {
+                X87ArithOp::Add => "__x87_add",
+                X87ArithOp::Subtract => "__x87_sub",
+                X87ArithOp::Multiply => "__x87_mul",
+                X87ArithOp::Divide => "__x87_div",
+                X87ArithOp::SquareRoot => "__x87_sqrt",
             },
             Self::Float { status: true, .. }
             | Self::FloatCompare { status: true, .. }
@@ -1360,6 +1468,58 @@ pub(crate) fn evaluate(op: X86IntrinsicOp, operands: &[u128]) -> Option<u128> {
                 };
                 result | put(val, i, l)
             })
+        }
+        X86IntrinsicOp::OpmaskBlend { lane: l, zeroing } => {
+            let l = lane(l);
+            let mask_bits = operands[0] as u64;
+            let (fallback, src) = if zeroing {
+                (0u128, operands[1])
+            } else {
+                (operands[1], operands[2])
+            };
+            (0..128 / l).fold(0, |result, i| {
+                let val = if (mask_bits >> i) & 1 != 0 {
+                    get(src, i, l)
+                } else if zeroing {
+                    0
+                } else {
+                    get(fallback, i, l)
+                };
+                result | put(val, i, l)
+            })
+        }
+        X86IntrinsicOp::X87Load80 => {
+            let lo = (operands[0] & u128::from(u64::MAX)) as u64;
+            let hi = ((operands[0] >> 64) & 0xffff) as u16;
+            u128::from(f80_to_f64_bits(lo, hi))
+        }
+        X86IntrinsicOp::X87Store80 => {
+            let (lo, hi) = f64_to_f80_parts(operands[0] as u64);
+            u128::from(lo) | (u128::from(hi) << 64)
+        }
+        X86IntrinsicOp::X87FromF32 => u128::from(f64::from(f32::from_bits(operands[0] as u32)).to_bits()),
+        X86IntrinsicOp::X87ToF32 => u128::from((f64::from_bits(operands[0] as u64) as f32).to_bits()),
+        X86IntrinsicOp::X87FromInt => u128::from((operands[0] as i64 as f64).to_bits()),
+        X86IntrinsicOp::X87ToInt { truncate } => {
+            let v = f64::from_bits(operands[0] as u64);
+            let rounded = if truncate { v.trunc() } else { v.round_ties_even() };
+            let out: i64 = if !rounded.is_finite() || rounded < (i64::MIN as f64) || rounded >= 9223372036854775808.0 {
+                i64::MIN
+            } else {
+                rounded as i64
+            };
+            u128::from(out as u64)
+        }
+        X86IntrinsicOp::X87Arith { arith } => {
+            let a = f64::from_bits(operands[0] as u64);
+            let r = match arith {
+                X87ArithOp::Add => a + f64::from_bits(operands[1] as u64),
+                X87ArithOp::Subtract => a - f64::from_bits(operands[1] as u64),
+                X87ArithOp::Multiply => a * f64::from_bits(operands[1] as u64),
+                X87ArithOp::Divide => a / f64::from_bits(operands[1] as u64),
+                X87ArithOp::SquareRoot => a.sqrt(),
+            };
+            u128::from(r.to_bits())
         }
         X86IntrinsicOp::Permute4x64 { high, .. } => {
             let (low, upper, imm) = (operands[0], operands[1], operands[2]);
@@ -2164,6 +2324,62 @@ pub(crate) fn evaluate_pcmpistri(left: u128, right: u128, imm8: u8) -> (u32, boo
     let sf = len_a < count;
     let of = (res2 & 1) != 0;
     (ecx, cf, zf, sf, of)
+}
+
+/// Convert an x87 80-bit extended floating-point value (`significand` bits 0..64,
+/// `sign_exp` bits 64..80) to IEEE-754 binary64 bits.
+fn f80_to_f64_bits(significand: u64, sign_exp: u16) -> u64 {
+    let sign = u64::from(sign_exp >> 15) << 63;
+    let exp = i32::from(sign_exp & 0x7fff);
+    if exp == 0 {
+        return sign;
+    }
+    if exp == 0x7fff {
+        let mant = (significand & 0x7fff_ffff_ffff_ffff) >> 11;
+        if significand & 0x7fff_ffff_ffff_ffff == 0 {
+            return sign | (0x7ff_u64 << 52);
+        }
+        return sign | (0x7ff_u64 << 52) | (1_u64 << 51) | mant;
+    }
+    let exp64 = exp - 16383 + 1023;
+    if exp64 >= 0x7ff {
+        return sign | (0x7ff_u64 << 52);
+    }
+    if exp64 <= 0 {
+        let shift = (12 - exp64) as u32;
+        if shift >= 64 {
+            return sign;
+        }
+        return sign | (significand >> shift);
+    }
+    let mant = (significand >> 11) & ((1_u64 << 52) - 1);
+    sign | ((exp64 as u64) << 52) | mant
+}
+
+/// Convert IEEE-754 binary64 bits to x87 80-bit extended `(significand, sign_exp)`.
+fn f64_to_f80_parts(bits: u64) -> (u64, u16) {
+    let sign = ((bits >> 63) as u16) << 15;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1_u64 << 52) - 1);
+    if exp == 0 {
+        if frac == 0 {
+            return (0, sign);
+        }
+        let lead = frac.leading_zeros() as i32 - 11;
+        let norm_frac = frac << (lead as u32);
+        let exp80 = (16383 - 1022 - lead) as u16;
+        return ((1_u64 << 63) | (norm_frac << 11), sign | exp80);
+    }
+    if exp == 0x7ff {
+        let sig = if frac == 0 {
+            1_u64 << 63
+        } else {
+            (1_u64 << 63) | (1_u64 << 62) | (frac << 11)
+        };
+        return (sig, sign | 0x7fff);
+    }
+    let exp80 = (exp - 1023 + 16383) as u16;
+    ((1_u64 << 63) | (frac << 11), sign | exp80)
 }
 
 #[cfg(test)]

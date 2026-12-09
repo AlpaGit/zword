@@ -51,7 +51,11 @@ mod x86_simd;
 mod x86_simd_shuffle;
 #[path = "x86_simd_vector.rs"]
 mod x86_simd_vector;
-pub use x86_intrinsic::{X86FloatArith, X86ImmediateShuffle, X86IntrinsicOp, X86LaneOp, X86Shift};
+#[path = "x86_x87.rs"]
+mod x86_x87;
+pub use x86_intrinsic::{
+    X86FloatArith, X86ImmediateShuffle, X86IntrinsicOp, X86LaneOp, X86Shift, X87ArithOp,
+};
 
 pub(crate) const LEGACY_IR_SCHEMA_VERSION: u32 = 7;
 pub(crate) const PREVIOUS_IR_SCHEMA_VERSION: u32 = 8;
@@ -135,6 +139,10 @@ pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
 /// named Intel intrinsics (`x86_intrinsic`, `x86_simd_vector`), plus 256-bit
 /// YMM upper halves (`ymmh0` to `ymmh15`) and PTEST/VPTEST (`FlagRule::X86VectorTest`).
 pub(crate) const X86_SIMD_IR_SCHEMA_VERSION: u32 = 50;
+/// x86-64 AVX-512 EVEX integer families (masked/zero-masked `vmovdqu*`/`vmovdqa*`,
+/// `vpminsd/q`, `vpmaxsd/q`, `vpshufd`, `vpblendmb/w/d/q`, `vpmovsxdq/zxdq`, and
+/// broadcast/masked integer ops) plus basic x87 FPU lifting (`x86_x87`).
+pub(crate) const X86_AVX512_X87_IR_SCHEMA_VERSION: u32 = 51;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -185,6 +193,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_PACKED_CONVERT_IR_SCHEMA_VERSION
             | I386_ABI_IR_SCHEMA_VERSION
             | X86_SIMD_IR_SCHEMA_VERSION
+            | X86_AVX512_X87_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
     )
@@ -3946,6 +3955,56 @@ pub(crate) fn graph_has_x86_simd(graph: &FunctionGraph) -> bool {
                     return false;
                 }
                 x86_simd_vector::lift(&instruction).is_some()
+            })
+}
+
+/// Whether IR schema 51 lifts any EVEX AVX-512 integer instruction or basic
+/// x87 FPU instruction of this x86-64 graph that schema 50 leaves unmodeled.
+pub(crate) fn graph_has_x86_avx512_or_x87(graph: &FunctionGraph) -> bool {
+    graph.architecture == "x86_64"
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| {
+                if record.flow != "next"
+                    || record.size == 0
+                    || record.bytes.len() != record.size as usize * 2
+                {
+                    return false;
+                }
+                let raw_hex = record.bytes.as_bytes();
+                let is_evex = record.size >= 4
+                    && raw_hex.len() >= 2
+                    && raw_hex[..2].eq_ignore_ascii_case(b"62");
+                let is_x87 = x86_x87::candidate_hex(raw_hex);
+                if !is_evex && !is_x87 {
+                    return false;
+                }
+                let mut bytes = [0; 15];
+                let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
+                    return false;
+                };
+                if length != record.size as usize || length > bytes.len() {
+                    return false;
+                }
+                let instruction =
+                    Decoder::with_ip(64, &bytes[..length], record.address, DecoderOptions::NONE)
+                        .decode();
+                if instruction.is_invalid() || instruction.len() != length {
+                    return false;
+                }
+                if is_evex
+                    && x86_simd_vector::lift(&instruction).is_none()
+                    && x86_simd_vector::lift_for_schema(
+                        &instruction,
+                        X86_AVX512_X87_IR_SCHEMA_VERSION,
+                    )
+                    .is_some()
+                {
+                    return true;
+                }
+                is_x87 && x86_x87::lift(&instruction).is_some()
             })
 }
 

@@ -3000,6 +3000,8 @@ pub(crate) fn x86_float_valid(
         slice.low_bit == 0
             && Some(u16::from(slice.bits)) == integer_bits
             && !slice.root.starts_with("xmm")
+    } else if op.is_comparison() && slice.root == "st0" && slice.bits == 64 && slice.low_bit == 0 {
+        true
     } else {
         slice.low_bit == 0
             && slice.bits == 128
