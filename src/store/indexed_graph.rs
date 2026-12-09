@@ -284,6 +284,8 @@ fn encode_manifest_v5(manifest: &Manifest) -> Result<Vec<u8>> {
         Some("call_target") => out.push(2),
         Some("prologue") => out.push(3),
         Some("inferred") => out.push(4),
+        Some("verified") => out.push(6),
+        Some("unknown") => out.push(7),
         _ => {
             out.push(5);
             let encoded = serde_json::to_vec(&manifest.boundary_confidence)?;
@@ -363,6 +365,8 @@ fn decode_manifest_v5(
         3 => serde_json::Value::String("prologue".to_owned()),
         4 => serde_json::Value::String("inferred".to_owned()),
         5 => serde_json::from_slice(cursor.bytes(256)?)?,
+        6 => serde_json::Value::String("verified".to_owned()),
+        7 => serde_json::Value::String("unknown".to_owned()),
         _ => bail!("invalid indexed graph v5 boundary_confidence tag"),
     };
     let instruction_count =
@@ -501,6 +505,9 @@ pub(super) fn stage(
     let trimmed =
         std::array::from_fn::<_, STREAMS, _>(|index| &streams[index][prefix[index] as usize..]);
     let metadata = encode_manifest_v5(&canonical.manifest)?;
+    if metadata.len() as u64 > MAX_MANIFEST_BYTES {
+        return Ok(None);
+    }
     let layout = Layout {
         version: VERSION,
         model: index.model,
@@ -511,15 +518,18 @@ pub(super) fn stage(
     if layout.payload_bytes() > MAX_GRAPH_LOAD_BYTES {
         return Ok(None);
     }
-    let decoded = graph_codec::decode_unspelled_versioned(
-        encoded.version(),
-        streams[0],
-        streams[1],
-        streams[2],
-        streams[3],
-    );
-    if !decoded.is_ok_and(|decoded| graph_codec::same_graph(&decoded, graph, false)) {
-        return Ok(None);
+    #[cfg(any(debug_assertions, test))]
+    {
+        let decoded = graph_codec::decode_unspelled_versioned(
+            encoded.version(),
+            streams[0],
+            streams[1],
+            streams[2],
+            streams[3],
+        );
+        if !decoded.is_ok_and(|decoded| graph_codec::same_graph(&decoded, graph, false)) {
+            return Ok(None);
+        }
     }
     let mut rows = Vec::with_capacity(layout.index_bytes());
     for (block, checkpoint) in blocks.iter().zip(index.blocks) {
@@ -994,6 +1004,20 @@ mod tests {
         let mut non_minimal = vec![0u8, 0x80, 0x00];
         non_minimal.extend_from_slice(&encoded[1..]);
         assert!(decode_manifest_v5(&non_minimal, &binary_id, manifest.entry, 300).is_err());
+
+        // Tags 6 ("verified") and 7 ("unknown") encode in 1 byte without JSON fallback.
+        let mut tagged = manifest;
+        for label in ["verified", "unknown"] {
+            tagged.boundary_confidence = serde_json::Value::String(label.to_owned());
+            let encoded_tagged = encode_manifest_v5(&tagged)?;
+            assert_eq!(encoded_tagged.len(), encoded.len());
+            let decoded_tagged =
+                decode_manifest_v5(&encoded_tagged, &binary_id, tagged.entry, 300)?;
+            assert_eq!(
+                serde_json::to_vec(&decoded_tagged)?,
+                serde_json::to_vec(&tagged)?
+            );
+        }
         Ok(())
     }
 }

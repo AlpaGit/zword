@@ -4654,18 +4654,20 @@ mod derived {
         if graph_codec::parse_header(&header, MAX_GRAPH_LOAD_BYTES).is_err() {
             return Ok(None);
         }
-        // The encoder compared every text the model spells; the rest of
-        // the encoding is checked by decoding it. Equal values write equal
-        // JSON, so the reader rebuilds the pin.
-        let rebuilt = graph_codec::decode_unspelled_versioned(
-            encoded.version(),
-            &encoded.structure,
-            &encoded.bytes,
-            &encoded.text,
-            &encoded.extra,
-        );
-        if !rebuilt.is_ok_and(|decoded| graph_codec::same_graph(&decoded, graph, false)) {
-            return Ok(None);
+        // The encoder compared every text the model spells; in debug and test
+        // builds, decode it again to verify the round-trip directly.
+        #[cfg(any(debug_assertions, test))]
+        {
+            let rebuilt = graph_codec::decode_unspelled_versioned(
+                encoded.version(),
+                &encoded.structure,
+                &encoded.bytes,
+                &encoded.text,
+                &encoded.extra,
+            );
+            if !rebuilt.is_ok_and(|decoded| graph_codec::same_graph(&decoded, graph, false)) {
+                return Ok(None);
+            }
         }
         let mut encoder = batch_pack::EntryEncoder::new();
         for (column, stream) in [

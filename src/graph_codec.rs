@@ -778,6 +778,7 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
 /// JSON. Evidence records are compared by their JSON. With `spelled`
 /// false, an empty text of `left` (from [`decode_unspelled`]) stands for
 /// the model's spelling, which [`encode`] compared already.
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn same_graph(left: &FunctionGraph, right: &FunctionGraph, spelled: bool) -> bool {
     fn same_json<T: serde::Serialize>(left: Option<&T>, right: Option<&T>) -> bool {
         match (left, right) {
@@ -1044,6 +1045,7 @@ pub(crate) fn decode_versioned(
 
 /// [`decode`] with every text the model would spell left empty: what a
 /// writer checks after [`encode`] compared each predicted text itself.
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn decode_unspelled(
     structure: &[u8],
     bytes: &[u8],
@@ -1053,6 +1055,7 @@ pub(crate) fn decode_unspelled(
     decode_as(GRAPH_CODEC_VERSION, structure, bytes, text, extra, false)
 }
 
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn decode_unspelled_versioned(
     version: u8,
     structure: &[u8],
