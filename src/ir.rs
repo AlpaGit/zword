@@ -3998,8 +3998,12 @@ pub(crate) fn graph_has_x86_avx512_or_x87(graph: &FunctionGraph) -> bool {
                 let is_evex = record.size >= 4
                     && lead.len() >= 8
                     && lead[..2].eq_ignore_ascii_case(b"62");
+                let is_vex = record.size >= 4
+                    && lead.len() >= 8
+                    && (lead[..2].eq_ignore_ascii_case(b"c4")
+                        || lead[..2].eq_ignore_ascii_case(b"c5"));
                 let is_x87 = x86_x87::candidate_hex(raw_hex);
-                if !is_evex && !is_x87 {
+                if !is_evex && !is_vex && !is_x87 {
                     return false;
                 }
                 let mut bytes = [0; 15];
@@ -4015,7 +4019,7 @@ pub(crate) fn graph_has_x86_avx512_or_x87(graph: &FunctionGraph) -> bool {
                 if instruction.is_invalid() || instruction.len() != length {
                     return false;
                 }
-                if is_evex
+                if (is_evex || is_vex)
                     && x86_simd_vector::lift(&instruction).is_none()
                     && x86_simd_vector::lift_for_schema(
                         &instruction,

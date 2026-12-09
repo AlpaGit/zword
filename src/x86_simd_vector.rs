@@ -14,7 +14,7 @@
 use iced_x86::{Code, EncodingKind, Instruction, Mnemonic, OpKind, Register, RoundingControl};
 
 use super::x86_intrinsic::{
-    X86FloatArith, X86ImmediateShuffle, X86IntrinsicOp, X86LaneOp, X86Shift,
+    X86FloatArith, X86ImmediateShuffle, X86IntrinsicOp, X86LaneOp, X86ScalarConvertKind, X86Shift,
 };
 use super::{
     BinaryOp, Effect, EffectiveAddress, FlagRule, Location, RegisterSlice, Value, X86FloatOp,
@@ -386,7 +386,7 @@ pub(super) fn lift_for_schema(
         | Vcvtss2sd | Vcvtsd2ss
             if vex =>
         {
-            lift_vex_convert(instruction)
+            lift_vex_convert(instruction, schema_version)
         }
         // Floating-point comparisons producing masks (CMPPS/PD/SS/SD and VEX).
         Cmpps | Vcmpps => lift_float_compare(instruction, vex, 32, false),
@@ -1782,7 +1782,7 @@ fn lift_vex_comi(instruction: &Instruction) -> Option<Vec<Effect>> {
     }])
 }
 
-fn lift_vex_convert(instruction: &Instruction) -> Option<Vec<Effect>> {
+fn lift_vex_convert(instruction: &Instruction, schema_version: u32) -> Option<Vec<Effect>> {
     use Code::*;
     use X86FloatOp::*;
     let (op, bits, integer_bits) = match instruction.code() {
@@ -1838,13 +1838,48 @@ fn lift_vex_convert(instruction: &Instruction) -> Option<Vec<Effect>> {
         1
     } else {
         // 3-op scalar convert: Effect::X86Float preserves upper lanes of op0,
-        // so require op0 == op1 for exactness.
+        // so when op0 == op1 keep Effect::X86Float for archived bit-identity;
+        // when op0 != op1 under IR schema >= 51, lift via
+        // `X86IntrinsicOp::ScalarConvert` merging upper lanes from op1.
         if instruction.op_count() != 3 {
             return None;
         }
         let (s1, wide1) = vec_reg(instruction, 1)?;
-        if wide1 || s1 != dst {
+        if wide1 {
             return None;
+        }
+        if s1 != dst {
+            if schema_version < crate::ir::X86_AVX512_X87_IR_SCHEMA_VERSION {
+                return None;
+            }
+            let kind = match instruction.code() {
+                VEX_Vcvtsi2ss_xmm_xmm_rm32 => X86ScalarConvertKind::I32ToF32,
+                VEX_Vcvtsi2ss_xmm_xmm_rm64 => X86ScalarConvertKind::I64ToF32,
+                VEX_Vcvtsi2sd_xmm_xmm_rm32 => X86ScalarConvertKind::I32ToF64,
+                VEX_Vcvtsi2sd_xmm_xmm_rm64 => X86ScalarConvertKind::I64ToF64,
+                VEX_Vcvtss2sd_xmm_xmm_xmmm32 => X86ScalarConvertKind::F32ToF64,
+                VEX_Vcvtsd2ss_xmm_xmm_xmmm64 => X86ScalarConvertKind::F64ToF32,
+                _ => return None,
+            };
+            let source = read_narrow(instruction, 2, source_bits)?;
+            let op = X86IntrinsicOp::ScalarConvert {
+                kind,
+                status: false,
+            };
+            let status_op = op.status()?;
+            let lo_args = vec![read(mxcsr_loc()), read_xmm(s1), source];
+            let zero = Value::Constant {
+                value: 0,
+                bits: 128,
+            };
+            let mut effects = vec![
+                write_loc(xmm_loc(dst), intrinsic(op, lo_args.clone()), false),
+                zero_ymmh(dst),
+                write_loc(zmm2_loc(dst), zero.clone(), false),
+                write_loc(zmm3_loc(dst), zero, false),
+            ];
+            push_float_status(&mut effects, status_op, &lo_args, None);
+            return Some(effects);
         }
         2
     };

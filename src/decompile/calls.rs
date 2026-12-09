@@ -1158,7 +1158,7 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
             FloatLane::of_bits(function.value(*v).bits)
         }
         Op::LiveIn(_) | Op::CallResult { .. } | Op::Const(_) => Some(FloatLane::Register),
-        Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, a, b) if depth < 4 => {
+        Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, a, b) if depth < 8 => {
             let scalar = |lane: Option<FloatLane>| lane.filter(|lane| *lane != FloatLane::Register);
             match (
                 scalar(written_lane(function, *a, depth + 1)),
@@ -1168,6 +1168,46 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
                 (lane, None) | (None, lane) => lane,
             }
         }
+        Op::Select { t, f, .. } if depth < 8 => {
+            let left = written_lane(function, *t, depth + 1)?;
+            let right = written_lane(function, *f, depth + 1)?;
+            Some(match (left, right) {
+                (FloatLane::Register, lane) | (lane, FloatLane::Register) => lane,
+                (a, b) if a == b => a,
+                _ => FloatLane::Register,
+            })
+        }
+        Op::Intrinsic { name, .. } => match function.intrinsics.get(*name as usize)? {
+            super::hir::IntrinsicDef::Value {
+                op:
+                    super::hir::ValueOp::X86Intrinsic {
+                        op:
+                            crate::ir::x86_intrinsic::X86IntrinsicOp::Float {
+                                lane: lane @ (32 | 64),
+                                scalar: true,
+                                status: false,
+                                ..
+                            }
+                            | crate::ir::x86_intrinsic::X86IntrinsicOp::FusedMultiply {
+                                lane: lane @ (32 | 64),
+                                scalar: true,
+                                status: false,
+                                ..
+                            },
+                    },
+            } => FloatLane::of_bits(u16::from(*lane)),
+            super::hir::IntrinsicDef::Value {
+                op:
+                    super::hir::ValueOp::X86Intrinsic {
+                        op:
+                            crate::ir::x86_intrinsic::X86IntrinsicOp::ScalarConvert {
+                                kind,
+                                status: false,
+                            },
+                    },
+            } => FloatLane::of_bits(u16::from(kind.dst_lane_bits())),
+            _ => None,
+        },
         Op::Result { of, index } => {
             let Op::Intrinsic { name, args } = &function.value(*of).op else {
                 return None;
@@ -1205,13 +1245,13 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
                     .zip(args.iter())
                     .find(|&(&var, _)| function.var_name(var).starts_with("xmm"))
                     .map(|(_, &arg)| arg)?;
-                return (depth < 4 && written_lane(function, source, depth + 1) == Some(from))
+                return (depth < 8 && written_lane(function, source, depth + 1) == Some(from))
                     .then(|| FloatLane::of_bits(*bits))
                     .flatten();
             }
             FloatLane::of_bits(*bits)
         }
-        Op::Phi { inputs, .. } if depth < 4 && inputs.len() <= 16 => {
+        Op::Phi { inputs, .. } if depth < 8 && inputs.len() <= 16 => {
             let mut lane = None;
             for &(_, input) in inputs.iter() {
                 if input == value {
@@ -1502,11 +1542,27 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
 ///
 /// Each entry is the register's argument record, the value shown, its
 /// lane, and whether it is uncertain.
+fn win64_prototype_slot_bank(
+    prototype: Option<Prototype>,
+    index: usize,
+) -> Option<ProtoParamBank> {
+    let proto = prototype?;
+    let row = super::protos::by_row_id(super::protos::RowId(proto.row))?;
+    if row.is_unprototyped() || !prototype_return_avoids_sret(row) {
+        return None;
+    }
+    let (model, reg_bytes) = convention_data_model_and_reg_bytes(CallConvention::MicrosoftX64)?;
+    let param = row.params().nth(index)?;
+    classify_param_bank(param.ty, model, reg_bytes)
+}
+
 fn float_arguments<'a>(
     function: &Function,
     site: &'a CallSite,
     convention: CallConvention,
     state: &[Option<(&Arg, Held)>],
+    prototype: Option<Prototype>,
+    extended_abi_arity: bool,
 ) -> Vec<Option<(&'a Arg, ValueId, FloatLane, bool)>> {
     if convention != CallConvention::MicrosoftX64 {
         return Vec::new();
@@ -1515,15 +1571,42 @@ fn float_arguments<'a>(
         .iter()
         .enumerate()
         .map(|(index, root)| {
+            let proto_bank = if extended_abi_arity {
+                win64_prototype_slot_bank(prototype, index)
+            } else {
+                None
+            };
+            if proto_bank == Some(ProtoParamBank::Int) {
+                return None;
+            }
             let var = register(function, root)?;
             let arg = site
                 .args
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
-            if float_held(function, arg) != Held::Set {
+            let held_kind = float_held(function, arg);
+            if proto_bank == Some(ProtoParamBank::Float) {
+                if held_kind == Held::Unknown {
+                    return None;
+                }
+                let (value, lane) = float_lane(function, arg.value)?;
+                return Some((arg, value, lane, false));
+            }
+            if held_kind != Held::Set {
                 return None;
             }
             let (value, lane) = float_lane(function, arg.value)?;
+            // In Microsoft x64 variadic calls, a floating-point argument in a
+            // variadic slot is duplicated into both `xmmN` and the matching
+            // integer register. Preserve it as a float argument when both hold
+            // identical bit patterns.
+            if extended_abi_arity
+                && prototype.is_some_and(|p| p.variadic && index >= usize::from(p.parameters))
+                && let Some((integer, Held::Set)) = state.get(index).copied().flatten()
+                && same_variadic_float_bits(function, arg.value, integer.value, 0)
+            {
+                return Some((arg, value, lane, false));
+            }
             // A register that may be a temporary gives way to an integer
             // register the position has at all, also one that still holds
             // the function's entry value (`this` handed on to a method).
@@ -3424,7 +3507,14 @@ fn arguments(
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
-    let floats = float_arguments(function, site, convention, &state);
+    let floats = float_arguments(
+        function,
+        site,
+        convention,
+        &state,
+        prototype,
+        extended_abi_arity,
+    );
     let (count, source) = match prototype {
         Some(prototype) if !prototype.variadic => {
             let int_count = if convention == CallConvention::SysvAmd64 {
@@ -3476,16 +3566,42 @@ fn arguments(
             arity.exact
         };
         let mask_count = (32 - arity.reads.leading_zeros()) as usize;
-        if is_exact && floats.iter().all(Option::is_none) && mask_count <= state.len() {
-            let mut exact_args = Vec::with_capacity(mask_count);
-            let mut all_known = true;
-            for (index, entry) in state.iter().take(mask_count).enumerate() {
-                let Some((arg, _)) = *entry else {
-                    all_known = false;
-                    break;
-                };
+        let float_max = if extended_abi_arity && convention == CallConvention::MicrosoftX64 {
+            floats
+                .iter()
+                .rposition(|entry| entry.is_some_and(|(.., uncertain)| !uncertain))
+                .map_or(0, |last| last + 1)
+        } else {
+            0
+        };
+        let allow_with_floats =
+            floats.iter().all(Option::is_none) || (extended_abi_arity && convention == CallConvention::MicrosoftX64);
+        let unified_count = mask_count.max(float_max);
+        let build_unified_args = |limit: usize| -> Option<Vec<RecoveredArg>> {
+            let mut out = Vec::with_capacity(limit);
+            for (index, entry) in state.iter().take(limit).enumerate() {
+                if extended_abi_arity
+                    && convention == CallConvention::MicrosoftX64
+                    && arity.reads & (1 << index) == 0
+                    && let Some((float, value, lane, uncertain)) =
+                        floats.get(index).copied().flatten()
+                {
+                    let ArgLoc::Register(var) = float.loc;
+                    out.push(RecoveredArg {
+                        place: ArgPlace::Register(var),
+                        float: Some(lane),
+                        value,
+                        confidence: if uncertain {
+                            Confidence::Low
+                        } else {
+                            Confidence::Medium
+                        },
+                    });
+                    continue;
+                }
+                let (arg, _) = (*entry)?;
                 let ArgLoc::Register(var) = arg.loc;
-                exact_args.push(RecoveredArg {
+                out.push(RecoveredArg {
                     place: ArgPlace::Register(var),
                     float: None,
                     value: narrow_argument(function, arg.value, calls_at),
@@ -3496,7 +3612,10 @@ fn arguments(
                     },
                 });
             }
-            if all_known {
+            Some(out)
+        };
+        if is_exact && allow_with_floats && unified_count <= state.len() {
+            if let Some(mut exact_args) = build_unified_args(unified_count) {
                 append_sysv_float_arguments(
                     &mut exact_args,
                     function,
@@ -3508,30 +3627,8 @@ fn arguments(
                 );
                 return (exact_args, Source::Summary);
             }
-        } else if mask_count > count
-            && floats.iter().all(Option::is_none)
-            && mask_count <= state.len()
-        {
-            let mut bound_args = Vec::with_capacity(mask_count);
-            let mut all_known = true;
-            for (index, entry) in state.iter().take(mask_count).enumerate() {
-                let Some((arg, _)) = *entry else {
-                    all_known = false;
-                    break;
-                };
-                let ArgLoc::Register(var) = arg.loc;
-                bound_args.push(RecoveredArg {
-                    place: ArgPlace::Register(var),
-                    float: None,
-                    value: narrow_argument(function, arg.value, calls_at),
-                    confidence: if arity.reads & (1 << index) != 0 {
-                        Confidence::Medium
-                    } else {
-                        Confidence::Low
-                    },
-                });
-            }
-            if all_known {
+        } else if unified_count > count && allow_with_floats && unified_count <= state.len() {
+            if let Some(bound_args) = build_unified_args(unified_count) {
                 let bound_source = if count == 0 {
                     Source::Summary
                 } else {
@@ -5114,5 +5211,47 @@ mod objc_arc_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("__error()"), "{text}");
+    }
+
+    #[test]
+    fn pe_x64_vex_scalar_float_and_convert_render_call_arguments_and_returns() {
+        // PE x64 caller:
+        //   vcvtsi2sd xmm0, xmm1, ecx    (c5 f3 2a c1) -- op0 != op1!
+        //   vaddsd    xmm0, xmm0, xmm2   (c5 fb 58 c2) -- X86IntrinsicOp::Float scalar
+        //   call +0x10 (0x401018)        (e8 06 00 00 00)
+        //   ret                          (c3)
+        let bytes: &[u8] = &[
+            0xc5, 0xf3, 0x2a, 0xc1, // vcvtsi2sd xmm0, xmm1, ecx
+            0xc5, 0xfb, 0x58, 0xc2, // vaddsd xmm0, xmm0, xmm2
+            0xe8, 0x06, 0x00, 0x00, 0x00, // call 0x401013
+            0xc3, // ret
+        ];
+        let mut graph = crate::analysis::test_x64_graph(bytes, 0x401000, 0x401000);
+        graph.format = "pe".to_owned();
+        let selected = profile::for_graph(profile::x86_avx512_x87(), &graph);
+        assert_eq!(
+            selected.ir_schema,
+            crate::ir::X86_AVX512_X87_IR_SCHEMA_VERSION,
+            "vcvtsi2sd op0 != op1 must select schema 51"
+        );
+        let out = pipeline::run(&graph, &pipeline::Context::for_profile(selected));
+        assert_eq!(
+            out.decompilation.status,
+            crate::decompile::DecompilationStatus::Complete
+        );
+        let emitted = out.emitted.as_ref().expect("emitted");
+        let call = &emitted.calls.calls[0];
+        assert!(
+            call.args.iter().any(|arg| arg.float == Some(FloatLane::Double)),
+            "vaddsd(vcvtsi2sd(ecx)) passed in xmm0 must render as a double call arg: {call:?}"
+        );
+        assert!(
+            !out.decompilation
+                .unknowns
+                .iter()
+                .any(|u| u.reason.contains("floating-point call")),
+            "must not emit unrendered FP call diagnostic: {:?}",
+            out.decompilation.unknowns
+        );
     }
 }

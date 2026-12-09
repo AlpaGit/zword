@@ -135,6 +135,34 @@ impl X86FloatArith {
     }
 }
 
+/// 3-operand VEX scalar float/integer conversion (`op0 != op1`, IR schema 51).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86ScalarConvertKind {
+    I32ToF32,
+    I64ToF32,
+    I32ToF64,
+    I64ToF64,
+    F32ToF64,
+    F64ToF32,
+}
+
+impl X86ScalarConvertKind {
+    pub(crate) const fn dst_lane_bits(self) -> u8 {
+        match self {
+            Self::I32ToF32 | Self::I64ToF32 | Self::F64ToF32 => 32,
+            Self::I32ToF64 | Self::I64ToF64 | Self::F32ToF64 => 64,
+        }
+    }
+
+    pub(crate) const fn src_bits(self) -> u16 {
+        match self {
+            Self::I32ToF32 | Self::I32ToF64 | Self::F32ToF64 => 32,
+            Self::I64ToF32 | Self::I64ToF64 | Self::F64ToF32 => 64,
+        }
+    }
+}
+
 /// Scalar x87 arithmetic operation on 64-bit IEEE-754 double values.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -283,6 +311,13 @@ pub enum X86IntrinsicOp {
     X87ToInt { truncate: bool, bits: u8 },
     /// x87 scalar floating-point arithmetic (`[a (64), b (64)]` or `[a (64)]` for sqrt) -> 64 bits.
     X87Arith { arith: X87ArithOp },
+    /// 3-operand VEX scalar conversion (`VCVTSI2SS`, `VCVTSI2SD`, `VCVTSS2SD`,
+    /// `VCVTSD2SS`) when `op0 != op1`: `[mxcsr (64), upper (128), src (src_bits)]`
+    /// -> 128-bit XMM with lane 0 converted and upper bits copied from `upper`.
+    ScalarConvert {
+        kind: X86ScalarConvertKind,
+        status: bool,
+    },
 }
 
 const STATUS_BITS: u16 = 64;
@@ -327,7 +362,8 @@ impl X86IntrinsicOp {
             | Self::X87Arith { .. } => 64,
             Self::Float { status: true, .. }
             | Self::FloatCompare { status: true, .. }
-            | Self::FusedMultiply { status: true, .. } => STATUS_BITS,
+            | Self::FusedMultiply { status: true, .. }
+            | Self::ScalarConvert { status: true, .. } => STATUS_BITS,
             _ => 128,
         }
     }
@@ -397,6 +433,12 @@ impl X86IntrinsicOp {
                     &[MXCSR_BITS, 128, 128, 128]
                 }
             }
+            Self::ScalarConvert { kind, status } => match (kind.src_bits(), status) {
+                (32, false) => &[MXCSR_BITS, 128, 32],
+                (32, true) => &[STATUS_BITS, MXCSR_BITS, 128, 32],
+                (_, false) => &[MXCSR_BITS, 128, 64],
+                (_, true) => &[STATUS_BITS, MXCSR_BITS, 128, 64],
+            },
             Self::Crc32 { data_bits } => match data_bits {
                 8 => &[32, 8],
                 16 => &[32, 16],
@@ -483,6 +525,10 @@ impl X86IntrinsicOp {
                 scalar,
                 status: true,
             }),
+            Self::ScalarConvert {
+                kind,
+                status: false,
+            } => Some(Self::ScalarConvert { kind, status: true }),
             _ => None,
         }
     }
@@ -588,6 +634,7 @@ impl X86IntrinsicOp {
             | Self::X87ToF32
             | Self::X87FromInt
             | Self::X87Arith { .. }
+            | Self::ScalarConvert { .. }
             | Self::ShuffleBytes
             | Self::ShuffleImmediate { .. }
             | Self::AlignRight
@@ -937,7 +984,19 @@ impl X86IntrinsicOp {
             },
             Self::Float { status: true, .. }
             | Self::FloatCompare { status: true, .. }
-            | Self::FusedMultiply { status: true, .. } => "__mxcsr_status_after",
+            | Self::FusedMultiply { status: true, .. }
+            | Self::ScalarConvert { status: true, .. } => "__mxcsr_status_after",
+            Self::ScalarConvert {
+                kind,
+                status: false,
+            } => match kind {
+                X86ScalarConvertKind::I32ToF32 => "_mm_cvtsi32_ss",
+                X86ScalarConvertKind::I64ToF32 => "_mm_cvtsi64_ss",
+                X86ScalarConvertKind::I32ToF64 => "_mm_cvtsi32_sd",
+                X86ScalarConvertKind::I64ToF64 => "_mm_cvtsi64_sd",
+                X86ScalarConvertKind::F32ToF64 => "_mm_cvtss_sd",
+                X86ScalarConvertKind::F64ToF32 => "_mm_cvtsd_ss",
+            },
             Self::Float {
                 arith,
                 lane,
@@ -1618,6 +1677,34 @@ pub(crate) fn evaluate(op: X86IntrinsicOp, operands: &[u128]) -> Option<u128> {
             } else {
                 fused_lanes(negate, subtract, l, scalar, operands)
             };
+        }
+        X86IntrinsicOp::ScalarConvert { kind, status } => {
+            if status || !default_control(operands[0]) {
+                return None;
+            }
+            let upper = operands[1];
+            let src = operands[2];
+            let (low, lane_bits) = match kind {
+                X86ScalarConvertKind::I32ToF32 => (u128::from(((src as i32) as f32).to_bits()), 32),
+                X86ScalarConvertKind::I64ToF32 => (u128::from(((src as i64) as f32).to_bits()), 32),
+                X86ScalarConvertKind::I32ToF64 => (u128::from(((src as i32) as f64).to_bits()), 64),
+                X86ScalarConvertKind::I64ToF64 => (u128::from(((src as i64) as f64).to_bits()), 64),
+                X86ScalarConvertKind::F32ToF64 => {
+                    let f = f32::from_bits(src as u32);
+                    if f.is_subnormal() || f.is_nan() {
+                        return None;
+                    }
+                    (u128::from((f as f64).to_bits()), 64)
+                }
+                X86ScalarConvertKind::F64ToF32 => {
+                    let d = f64::from_bits(src as u64);
+                    if d.is_subnormal() || d.is_nan() {
+                        return None;
+                    }
+                    (u128::from((d as f32).to_bits()), 32)
+                }
+            };
+            (upper & !mask(lane_bits)) | low
         }
     })
 }

@@ -800,4 +800,43 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
         graph_has_x86_avx512_or_x87(&seg_graph),
         "segment-prefixed EVEX must select schema 51"
     );
+
+    // 7. VEX 3-operand scalar convert with op0 != op1 (`vcvtsi2sd xmm0, xmm1, eax`):
+    //    schema 50 leaves it None (archived bit-identity), schema 51 lifts via
+    //    `X86IntrinsicOp::ScalarConvert` preserving upper 64 bits of xmm1.
+    let vcvtsi2sd_diff: &[u8] = &[0xc5, 0xf3, 0x2a, 0xc0]; // vcvtsi2sd xmm0, xmm1, eax
+    let cvt_insn = Decoder::with_ip(64, vcvtsi2sd_diff, 0x401000, DecoderOptions::NONE).decode();
+    assert!(
+        lift_for_schema(&cvt_insn, X86_SIMD_IR_SCHEMA_VERSION).is_none(),
+        "schema 50 must keep op0 != op1 vcvtsi2sd unlifted for bit-identity"
+    );
+    let cvt_effects = lift_for_schema(&cvt_insn, X86_AVX512_X87_IR_SCHEMA_VERSION)
+        .expect("schema 51 must lift op0 != op1 vcvtsi2sd");
+    let has_scalar_convert = cvt_effects.iter().any(|e| {
+        matches!(
+            e,
+            Effect::Write {
+                value: Value::X86Intrinsic {
+                    op: crate::ir::x86_intrinsic::X86IntrinsicOp::ScalarConvert {
+                        kind: crate::ir::x86_intrinsic::X86ScalarConvertKind::I32ToF64,
+                        status: false,
+                    },
+                    ..
+                },
+                ..
+            }
+        )
+    });
+    assert!(has_scalar_convert, "expected ScalarConvert::I32ToF64: {cvt_effects:?}");
+    let upper = 0x1122_3344_5566_7788_u128 << 64;
+    let res = crate::ir::x86_intrinsic::evaluate(
+        crate::ir::x86_intrinsic::X86IntrinsicOp::ScalarConvert {
+            kind: crate::ir::x86_intrinsic::X86ScalarConvertKind::I32ToF64,
+            status: false,
+        },
+        &[0x1f80, upper, (-42i32) as u32 as u128],
+    )
+    .expect("evaluates I32ToF64");
+    assert_eq!(res >> 64, 0x1122_3344_5566_7788_u128);
+    assert_eq!(f64::from_bits(res as u64), -42.0_f64);
 }
