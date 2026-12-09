@@ -346,14 +346,21 @@ fn a_resolver_thunk_that_reloads_its_spilled_arguments_tail_calls_the_result() {
         "{text}"
     );
     assert!(check_traces("resolver_thunk", &ir, &output) > 0);
-    // Before the use-types layer the fork's later layers (callee arity,
-    // extended ABI arity) already make the jump a tail call, passing the
-    // four reloaded home-space slots. That text is exact too: the slots
-    // are the entry stack pointer's `rsp + 8` to `rsp + 0x20`, the stores
-    // of rcx, rdx, r8 and r9 to them are printed, and the callee is given
-    // no frame address, so the loads after the call read the values
-    // stored (the callee's own home space lies below the entry stack
-    // pointer). The layer only says it shorter.
+    // Both texts are exact; each is printed where it says the most. Under
+    // the use-types layer the reloads are proved to hold the entry values
+    // again (`resolver_arguments`): the target takes all the thunk was
+    // given (the integer and vector argument registers and the stack
+    // arguments), which `(?)` says without claiming an argument count, and
+    // the spills are saves. Before the layer the fork's callee-arity layers
+    // already make the jump a tail call passing the four reloaded
+    // home-space slots: the slots are the entry stack pointer's `rsp + 8`
+    // to `rsp + 0x20`, the stores of rcx, rdx, r8 and r9 to them are
+    // printed, and each argument is the load it is, whatever the call did
+    // to the slots. That text reads as a call with four integer arguments
+    // where the thunk forwards whatever it was given, so the layer prints
+    // it only where the reloads are not proved
+    // (`a_resolver_thunk_whose_slots_may_change_tail_calls_what_they_hold`);
+    // archived profiles below the layer keep it.
     let before = crate::decompile::emit::tests::run_profile(
         &ir,
         Some(side("pe", "x86_64")),
@@ -361,7 +368,12 @@ fn a_resolver_thunk_that_reloads_its_spilled_arguments_tail_calls_the_result() {
     );
     let before = crate::decompile::emit::tests::text(&before);
     assert!(!before.contains("__jump_indirect"), "{before}");
-    for (offset, register) in [("8", "rcx"), ("0x10", "rdx"), ("0x18", "r8"), ("0x20", "r9")] {
+    for (offset, register) in [
+        ("8", "rcx"),
+        ("0x10", "rdx"),
+        ("0x18", "r8"),
+        ("0x20", "r9"),
+    ] {
         assert!(
             before.contains(&format!("*(uint64_t*)(rsp + {offset}) = {register};")),
             "{before}"
@@ -376,7 +388,7 @@ fn a_resolver_thunk_that_reloads_its_spilled_arguments_tail_calls_the_result() {
 }
 
 #[test]
-fn a_resolver_thunk_whose_slots_may_change_stays_an_indirect_jump() {
+fn a_resolver_thunk_whose_slots_may_change_tail_calls_what_they_hold() {
     use crate::decompile::ssa_build::tests::{based, store};
     let current = crate::decompile::profile::current();
     // The resolver is given an address of the frame: it may write the slots.
@@ -386,11 +398,26 @@ fn a_resolver_thunk_whose_slots_may_change_stays_an_indirect_jump() {
         constant(0x5000),
         vec![store(based("rsp", 0x38), constant(7))],
     );
-    for ir in [given, written] {
+    for (name, ir, arguments) in [
+        // The home space is a frame object the resolver is given: the
+        // target takes its four fields as the resolver left them.
+        (
+            "given",
+            given,
+            "(*v1)(local_res8.field_0, local_res8.field_8, local_res8.field_10, local_res8.field_18)",
+        ),
+        // Only the second slot is written after the call.
+        ("written", written, "(*v1)(rcx, local_res10, r8, r9)"),
+    ] {
         let output =
             crate::decompile::emit::tests::run_profile(&ir, Some(side("pe", "x86_64")), current);
         let text = text(&output);
-        assert!(text.contains("__jump_indirect"), "{text}");
-        assert!(!text.contains("tail call"), "{text}");
+        // The reloads are not proved to hold the entry values, so they are
+        // not passed as the caller's own; the jump to what the call
+        // returned stays a tail call (the stack pointer is the caller's),
+        // with the registers it jumps with.
+        assert!(text.contains("/* tail call */"), "{name}: {text}");
+        assert!(!text.contains("__jump_indirect"), "{name}: {text}");
+        assert!(text.contains(arguments), "{name}: {text}");
     }
 }

@@ -487,8 +487,9 @@ fn resolver_arguments(
 /// Turn every indirect jump of one of the two shapes into a tail call
 /// under the image's convention. Returns how many were converted.
 /// `resolvers` is the use-types layer: a Microsoft x64 jump to what a call
-/// returned that forwards its entry arguments (`resolver_arguments`) is a
-/// tail call too.
+/// returned that forwards its entry arguments (`resolver_arguments`) passes
+/// them as the caller's own; one whose arguments are not proved stays the
+/// tail call `tail_target` makes of it, with the registers it jumps with.
 pub fn indirect_tail_calls(
     function: &mut Function,
     side: Option<&GraphSideInfo>,
@@ -584,14 +585,21 @@ pub fn indirect_tail_calls(
                 }
             }
         }
-        let args: Vec<Arg> = if resolver {
-            let Some(sp) = sp else {
-                continue;
-            };
-            match resolver_arguments(function, values, &inputs, &float, sp) {
-                Some(args) => args,
-                None => continue,
-            }
+        let proven = if resolver {
+            sp.and_then(|sp| resolver_arguments(function, values, &inputs, &float, sp))
+        } else {
+            None
+        };
+        // A resolver jump whose arguments are not proved to be the entry
+        // values is still a tail call where any jump to what a call
+        // returned is one (`tail_target`): the callee returns to this
+        // function's caller, and its arguments are the registers as they
+        // hold at the jump, a reload shown as the load it is.
+        if resolver && proven.is_none() && !tail_target(function, *target) {
+            continue;
+        }
+        let args: Vec<Arg> = if let Some(args) = proven {
+            args
         } else {
             inputs
                 .iter()
