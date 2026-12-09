@@ -261,7 +261,15 @@ struct Manifest {
     /// manifests keep their bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     library_types: Option<crate::decompile::library_types::LibraryTypes>,
+    /// True for compact_manifest v2 batch entries whose empty `b"[]"`
+    /// diagnostics blob was omitted from the `.zwb` payload (reconstructed
+    /// directly on read without changing the manifest JSON or artifact ID).
+    #[serde(skip)]
+    diagnostics_omitted_from_payload: bool,
 }
+
+const EMPTY_JSON_ARRAY_SHA256: &str =
+    "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
 
 /// What a manifest records about the document in its `ssa` slot.
 struct SsaHeader {
@@ -418,24 +426,30 @@ impl Manifest {
 
     fn index_pack(&mut self, payload_bytes: u64) -> Result<()> {
         let mut offset = 0u64;
-        for blob in [&mut self.ir, &mut self.ssa, &mut self.diagnostics]
+        let omit_diagnostics = self.diagnostics_omitted_from_payload;
+        for blob in [
+            Some(&mut self.ir),
+            Some(&mut self.ssa),
+            (!omit_diagnostics).then_some(&mut self.diagnostics),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.chunks.iter_mut().map(|chunk| &mut chunk.blob))
+        .chain(
+            [
+                &mut self.hir,
+                &mut self.origins,
+                &mut self.types,
+                &mut self.names,
+                &mut self.summary,
+                &mut self.go_recovery,
+                &mut self.macho_cleanup,
+            ]
             .into_iter()
-            .chain(self.chunks.iter_mut().map(|chunk| &mut chunk.blob))
-            .chain(
-                [
-                    &mut self.hir,
-                    &mut self.origins,
-                    &mut self.types,
-                    &mut self.names,
-                    &mut self.summary,
-                    &mut self.go_recovery,
-                    &mut self.macho_cleanup,
-                ]
-                .into_iter()
-                .flatten(),
-            )
-            .filter(|blob| !blob.derived)
-            .chain(&mut self.callees)
+            .flatten(),
+        )
+        .filter(|blob| !blob.derived)
+        .chain(&mut self.callees)
         {
             blob.pack_offset = offset;
             offset = offset
@@ -856,7 +870,7 @@ fn stage_parts<S: Serialize + ?Sized>(
     })?;
     let (temporary, file) = temporary_file(&directory)?;
     let mut pack = BufWriter::with_capacity(MAX_SEMANTIC_PAGE_BYTES, file);
-    let encoded = encode_decompilation(&mut pack, binary_id, graph_artifact_id, parts, true)?;
+    let encoded = encode_decompilation(&mut pack, binary_id, graph_artifact_id, parts, true, false)?;
     // This process rendered the artifact, so its ID authenticates the pack.
     crate::store::trust::attest(&encoded.artifact_id);
     semantic_pack::append_manifest(&mut pack, encoded.payload_bytes, &encoded.manifest_bytes)?;
@@ -921,8 +935,25 @@ fn stage_parts_batch<S: Serialize + ?Sized>(
     let directory = check_published
         .then(|| function_dir(root, binary_id, entry))
         .transpose()?;
+    let pre_encoded_lt = match &parts.decomp.library_types {
+        Some(lt) => {
+            let mut buf = Vec::new();
+            crate::decompile::library_types::binary_codec::encode_library_types(lt, &mut buf);
+            (buf.len() <= MAX_MANIFEST_BYTES).then_some(buf)
+        }
+        None => None,
+    };
+    let can_compact = compact_manifest::can_encode_parts(parts, pre_encoded_lt.as_deref());
+    let omit_empty_diagnostics = can_compact && parts.decomp.unknowns.is_empty();
     let mut encoder = batch_pack::EntryEncoder::new();
-    let encoded = encode_decompilation(&mut encoder, binary_id, graph_artifact_id, parts, false)?;
+    let encoded = encode_decompilation(
+        &mut encoder,
+        binary_id,
+        graph_artifact_id,
+        parts,
+        false,
+        omit_empty_diagnostics,
+    )?;
     crate::store::trust::attest(&encoded.artifact_id);
     let summary = encoded.manifest.summary(&encoded.artifact_id);
     // An artifact file with this ID is read before any container. Publish
@@ -934,7 +965,9 @@ fn stage_parts_batch<S: Serialize + ?Sized>(
         verify_blobs(&mut storage, &existing)?;
         return Ok((summary, None));
     }
-    let staged = if let Some(recipe) = compact_manifest::encode(&encoded.manifest) {
+    let staged = if let Some(recipe) =
+        compact_manifest::encode_with_library_types(&encoded.manifest, pre_encoded_lt.as_deref())
+    {
         encoder.finish_derived(
             entry,
             batch_pack::Kind::Semantic,
@@ -942,6 +975,10 @@ fn stage_parts_batch<S: Serialize + ?Sized>(
             &recipe,
         )
     } else {
+        ensure!(
+            !omit_empty_diagnostics,
+            "compact manifest failed after omitting empty diagnostics"
+        );
         let mut manifest_bytes = Vec::new();
         serde_json::to_writer(
             LimitedWriter::new(&mut manifest_bytes, MAX_MANIFEST_BYTES as u64),
@@ -1016,6 +1053,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
     graph_artifact_id: &str,
     parts: &SemanticParts<'_, S>,
     keep_manifest_bytes: bool,
+    omit_empty_diagnostics: bool,
 ) -> Result<EncodedDecompilation> {
     let SemanticParts {
         semantic_profile,
@@ -1050,7 +1088,21 @@ fn encode_decompilation<S: Serialize + ?Sized>(
             write_json_blob(&mut pack, ssa_document)?,
         )
     };
-    let diagnostics = encode_json_blob(&mut pack, &decomp.unknowns, MAX_CHUNK_BYTES as u64, false)?;
+    let diagnostics_omitted_from_payload = omit_empty_diagnostics && decomp.unknowns.is_empty();
+    let diagnostics = if decomp.unknowns.is_empty() {
+        if !diagnostics_omitted_from_payload {
+            pack.write_all(b"[]")?;
+        }
+        SemanticBlob {
+            sha256: EMPTY_JSON_ARRAY_SHA256.to_owned(),
+            bytes: 2,
+            page_hashes: Vec::new(),
+            derived: false,
+            pack_offset: 0,
+        }
+    } else {
+        encode_json_blob(&mut pack, &decomp.unknowns, MAX_CHUNK_BYTES as u64, false)?
+    };
     let mut chunks = Vec::new();
     if derive && compact_chunks_are_line_limited(&decomp.lines) {
         for (index, lines) in decomp
@@ -1188,6 +1240,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
         macho_cleanup: macho_cleanup_blob,
         callees: callees_blob,
         library_types: decomp.library_types.clone(),
+        diagnostics_omitted_from_payload,
     };
     let (manifest_bytes, manifest_digest) = if keep_manifest_bytes {
         let mut manifest_bytes = Vec::new();
@@ -1650,6 +1703,15 @@ fn publish_windows_pack_hint(directory: &Path, hint: &Path, digest: &[u8; 32]) -
 fn verify_blobs(storage: &mut BlobStorage, manifest: &Manifest) -> Result<()> {
     let mut scratch = [0u8; 64 * 1024];
     for blob in manifest.hashed_blobs() {
+        if manifest.diagnostics_omitted_from_payload && std::ptr::eq(blob, &manifest.diagnostics) {
+            ensure!(
+                blob.bytes == 2
+                    && blob.sha256 == EMPTY_JSON_ARRAY_SHA256
+                    && manifest.unknown_count == 0,
+                "omitted diagnostics blob is inconsistent"
+            );
+            continue;
+        }
         let mut source = storage.seek_blob(blob, 0)?;
         let mut hasher = Sha256::new();
         let mut remaining = blob.bytes;
@@ -2767,6 +2829,15 @@ pub fn read_diagnostic_page(
 }
 
 fn read_diagnostics(storage: &mut BlobStorage, manifest: &Manifest) -> Result<Vec<Unknown>> {
+    if manifest.diagnostics_omitted_from_payload {
+        ensure!(
+            manifest.unknown_count == 0
+                && manifest.diagnostics.bytes == 2
+                && manifest.diagnostics.sha256 == EMPTY_JSON_ARRAY_SHA256,
+            "unexpected decompilation diagnostic count"
+        );
+        return Ok(Vec::new());
+    }
     let unknowns: Vec<Unknown> = storage.read_blob_json(&manifest.diagnostics)?;
     ensure!(
         unknowns.len() == manifest.unknown_count,
@@ -2804,8 +2875,12 @@ pub fn export_decompilation_pack(
     let mut pack = Vec::new();
     for blob in manifest.blobs() {
         let start = pack.len();
-        pack.resize(start + blob.bytes as usize, 0);
-        storage.seek_blob(blob, 0)?.read_exact(&mut pack[start..])?;
+        if manifest.diagnostics_omitted_from_payload && std::ptr::eq(blob, &manifest.diagnostics) {
+            pack.extend_from_slice(b"[]");
+        } else {
+            pack.resize(start + blob.bytes as usize, 0);
+            storage.seek_blob(blob, 0)?.read_exact(&mut pack[start..])?;
+        }
         // The callee answers carry no digest of their own; deriving the
         // documents checks them against `documents_sha256` below.
         ensure!(
@@ -3067,25 +3142,27 @@ impl DerivedDocuments {
 ///
 /// Rebuilding the [`Manifest`] and verifying the SHA-256 of its canonical JSON
 /// against the entry's pinned `artifact_id` preserves byte-for-byte artifact
-/// identity while replacing ~3 KiB of JSON per function with ~150 bytes of
-/// binary data. `graph_artifact_id` stays in 64-byte lowercase hex so deflate
-/// backreferences the adjacent `Kind::Graph` derived entry in `COLUMN_MANIFEST`.
+/// identity while replacing ~3 KiB of JSON per function with ~120 bytes of
+/// binary data. Version 2 stores `graph_artifact_id` as 32 raw bytes (matching
+/// `ZWDBAT04` `COLUMN_MANIFEST` derived IDs), encodes `library_types` in binary,
+/// and allows omitting the 2-byte `b"[]"` diagnostics payload via
+/// `FLAG_DIAGNOSTICS_OMITTED`. Version 1 remains fully readable.
 mod compact_manifest {
     use anyhow::{Context, Result, bail, ensure};
 
     use super::{
-        LineChunk, MAX_DECOMPILATION_PAGE_LINES, MAX_LINES, MAX_MANIFEST_BYTES, Manifest,
-        SemanticBlob, UNFROZEN_PROFILES, encode_sha256_hex, hash_manifest, native_dependencies,
-        validate_manifest,
+        EMPTY_JSON_ARRAY_SHA256, LineChunk, MAX_DECOMPILATION_PAGE_LINES, MAX_LINES,
+        MAX_MANIFEST_BYTES, Manifest, SemanticBlob, SemanticParts, UNFROZEN_PROFILES,
+        encode_sha256_hex, hash_manifest, native_dependencies, validate_manifest,
     };
     use crate::analysis::{AnalysisStatus, BoundaryConfidence};
     use crate::decompile::confidence::Confidence;
+    use crate::decompile::library_types::binary_codec as library_types_codec;
     use crate::decompile::{ConfidenceSummary, Coverage, DecompilationStatus};
     use crate::ssa::SsaStatus;
 
-    const VERSION: u8 = 1;
-    const EMPTY_JSON_ARRAY_SHA256: &str =
-        "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+    const VERSION_V1: u8 = 1;
+    const VERSION: u8 = 2;
 
     const FLAG_HAS_HIR: u16 = 1 << 0;
     const FLAG_HAS_CONFIDENCE: u16 = 1 << 1;
@@ -3101,7 +3178,9 @@ mod compact_manifest {
     const FLAG_HIR_DERIVED: u16 = 1 << 11;
     const FLAG_CANONICAL_CHUNKS: u16 = 1 << 12;
     const FLAG_OUTPUT_LIMITED: u16 = 1 << 13;
-    const ALL_FLAGS: u16 = (1 << 14) - 1;
+    const FLAG_DIAGNOSTICS_OMITTED: u16 = 1 << 14;
+    const ALL_FLAGS_V1: u16 = (1 << 14) - 1;
+    const ALL_FLAGS_V2: u16 = (1 << 15) - 1;
 
     fn push_varint(out: &mut Vec<u8>, mut value: u64) {
         loop {
@@ -3173,27 +3252,45 @@ mod compact_manifest {
         true
     }
 
+    pub(super) fn can_encode_parts<S: serde::Serialize + ?Sized>(
+        parts: &SemanticParts<'_, S>,
+        pre_encoded_lt: Option<&[u8]>,
+    ) -> bool {
+        parts.derive
+            && !UNFROZEN_PROFILES.contains(&parts.semantic_profile)
+            && parts.go_recovery.is_none()
+            && parts.macho_cleanup.is_none()
+            && (parts.decomp.library_types.is_none() || pre_encoded_lt.is_some())
+    }
+
+    #[cfg(test)]
     pub(super) fn encode(manifest: &Manifest) -> Option<Vec<u8>> {
+        encode_with_library_types(manifest, None)
+    }
+
+    pub(super) fn encode_with_library_types(
+        manifest: &Manifest,
+        pre_encoded_lt: Option<&[u8]>,
+    ) -> Option<Vec<u8>> {
         if manifest.origins.is_some()
             || manifest.types.is_some()
             || manifest.names.is_some()
             || manifest.summary.is_some()
             || UNFROZEN_PROFILES.contains(&manifest.semantic_profile)
             || manifest.analyzer_version.len() > 128
-            || manifest.graph_artifact_id.len() != 64
-            || !manifest
-                .graph_artifact_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || manifest.dependencies != native_dependencies(manifest.semantic_profile)
         {
             return None;
         }
+        let graph_id_raw = parse_hex32(&manifest.graph_artifact_id)?;
         if manifest.diagnostics.derived || !manifest.diagnostics.page_hashes.is_empty() {
             return None;
         }
         let empty_diagnostics = manifest.diagnostics.bytes == 2
             && manifest.diagnostics.sha256 == EMPTY_JSON_ARRAY_SHA256;
+        if manifest.diagnostics_omitted_from_payload && !empty_diagnostics {
+            return None;
+        }
         let canonical = canonical_chunks(manifest.line_count, &manifest.chunks);
 
         let mut flags = 0_u16;
@@ -3223,6 +3320,9 @@ mod compact_manifest {
         }
         if empty_diagnostics {
             flags |= FLAG_EMPTY_DIAGNOSTICS;
+            if manifest.diagnostics_omitted_from_payload {
+                flags |= FLAG_DIAGNOSTICS_OMITTED;
+            }
         }
         if manifest.ir.derived {
             flags |= FLAG_IR_DERIVED;
@@ -3240,7 +3340,7 @@ mod compact_manifest {
             flags |= FLAG_OUTPUT_LIMITED;
         }
 
-        let mut out = Vec::with_capacity(192 + manifest.chunks.len() * 36);
+        let mut out = Vec::with_capacity(160 + manifest.chunks.len() * 36);
         out.push(VERSION);
         push_varint(&mut out, u64::from(flags));
         push_varint(&mut out, u64::from(manifest.store_version));
@@ -3270,9 +3370,8 @@ mod compact_manifest {
             BoundaryConfidence::Verified => 2 << 6,
         };
         out.push(status_byte);
-        // Keep graph_artifact_id as 64 ASCII hex bytes so deflate matches the
-        // adjacent Kind::Graph derived entry in COLUMN_MANIFEST.
-        out.extend_from_slice(manifest.graph_artifact_id.as_bytes());
+        // 32 raw bytes match the adjacent Kind::Graph derived entry in ZWDBAT04.
+        out.extend_from_slice(&graph_id_raw);
 
         let cov = &manifest.coverage;
         push_varint(&mut out, cov.blocks as u64);
@@ -3350,12 +3449,21 @@ mod compact_manifest {
             encode_blob(&mut out, callees, true)?;
         }
         if let Some(library_types) = &manifest.library_types {
-            let encoded = serde_json::to_vec(library_types).ok()?;
-            if encoded.len() > MAX_MANIFEST_BYTES {
-                return None;
+            if let Some(encoded) = pre_encoded_lt {
+                if encoded.len() > MAX_MANIFEST_BYTES {
+                    return None;
+                }
+                push_varint(&mut out, encoded.len() as u64);
+                out.extend_from_slice(encoded);
+            } else {
+                let mut encoded = Vec::new();
+                library_types_codec::encode_library_types(library_types, &mut encoded);
+                if encoded.len() > MAX_MANIFEST_BYTES {
+                    return None;
+                }
+                push_varint(&mut out, encoded.len() as u64);
+                out.extend_from_slice(&encoded);
             }
-            push_varint(&mut out, encoded.len() as u64);
-            out.extend_from_slice(&encoded);
         }
         Some(out)
     }
@@ -3435,19 +3543,25 @@ mod compact_manifest {
         artifact_id: &str,
     ) -> Result<Manifest> {
         let mut cursor = Cursor(recipe);
-        ensure!(
-            cursor.byte()? == VERSION,
-            "unsupported compact semantic manifest version"
-        );
+        let version = cursor.byte()?;
+        let allowed_flags = match version {
+            VERSION_V1 => ALL_FLAGS_V1,
+            VERSION => ALL_FLAGS_V2,
+            _ => bail!("unsupported compact semantic manifest version"),
+        };
         let flags_raw = cursor.varint()?;
         ensure!(
-            flags_raw <= u64::from(ALL_FLAGS),
+            flags_raw <= u64::from(allowed_flags),
             "compact semantic manifest has unknown flags"
         );
         let flags = flags_raw as u16;
         ensure!(
             flags & FLAG_HIR_DERIVED == 0 || flags & FLAG_HAS_HIR != 0,
             "compact semantic manifest marks absent HIR as derived"
+        );
+        ensure!(
+            flags & FLAG_DIAGNOSTICS_OMITTED == 0 || flags & FLAG_EMPTY_DIAGNOSTICS != 0,
+            "compact semantic manifest omits non-empty diagnostics"
         );
         let store_version = cursor.varint_u32()?;
         let version_len = usize::from(cursor.byte()?);
@@ -3488,10 +3602,15 @@ mod compact_manifest {
             _ => bail!("invalid compact semantic manifest boundary confidence"),
         };
 
-        let graph_artifact_id = std::str::from_utf8(cursor.take(64)?)
-            .context("compact semantic manifest graph ID is not UTF-8")?
-            .to_owned();
-        super::validate_digest(&graph_artifact_id)?;
+        let graph_artifact_id = if version == VERSION_V1 {
+            let id = std::str::from_utf8(cursor.take(64)?)
+                .context("compact semantic manifest graph ID is not UTF-8")?
+                .to_owned();
+            super::validate_digest(&id)?;
+            id
+        } else {
+            cursor.hash32()?
+        };
 
         let coverage = Coverage {
             blocks: cursor.varint_usize()?,
@@ -3617,10 +3736,13 @@ mod compact_manifest {
                 "compact semantic manifest library types exceed limit"
             );
             let raw = cursor.take(len)?;
-            Some(
+            Some(if version == VERSION_V1 {
                 serde_json::from_slice(raw)
-                    .context("decoding compact semantic manifest library types")?,
-            )
+                    .context("decoding compact semantic manifest library types")?
+            } else {
+                library_types_codec::decode_library_types(raw)
+                    .context("decoding compact semantic manifest binary library types")?
+            })
         } else {
             None
         };
@@ -3664,6 +3786,7 @@ mod compact_manifest {
             macho_cleanup,
             callees,
             library_types,
+            diagnostics_omitted_from_payload: flags & FLAG_DIAGNOSTICS_OMITTED != 0,
         };
         let actual = encode_sha256_hex(&hash_manifest(&manifest)?);
         ensure!(
@@ -3992,6 +4115,10 @@ mod callee_log {
     // report `other_version` / stale instead of failing on trailing bytes.
     const CALLEE_ARITY_VERSION: u8 = 6;
     const DARWIN_STACK_CHECK_ARITY_VERSION: u8 = 7;
+    // Logs that record `body_signatures` or `unread_results` in binary
+    // encoding (instead of JSON) use version 8 (or 9 with Darwin stack-check).
+    const BINARY_SIG_VERSION: u8 = 8;
+    const DARWIN_STACK_CHECK_BINARY_SIG_VERSION: u8 = 9;
     const MAX_CONVENTION_TAG: u8 = 35;
 
     /// Stable 6-bit wire tag (`1..=35`, with `0` reserved for legacy untagged
@@ -4050,6 +4177,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_VERSION
                     | CALLEE_ARITY_VERSION
                     | DARWIN_STACK_CHECK_ARITY_VERSION
+                    | BINARY_SIG_VERSION
+                    | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
             )
         })
     }
@@ -4102,13 +4231,11 @@ mod callee_log {
         /// even when empty, only when there is one.
         resource_notes: BTreeMap<u64, String>,
         /// `CalleeSource::body_signature` answers (the callee-types layer),
-        /// by callee entry, as JSON. Encoded after the resource notes, which
-        /// are then written even when empty, only when there is one.
-        body_signatures: BTreeMap<u64, String>,
+        /// by callee entry. Encoded in binary in v8/v9 (JSON in v4..=v7).
+        body_signatures: BTreeMap<u64, Arc<BodySignature>>,
         /// `CalleeSource::unread_result` answers (the return-types layer),
-        /// by function entry, as JSON. Encoded after the callee signatures,
-        /// which are then written even when empty, only when there is one.
-        unread_results: BTreeMap<u64, String>,
+        /// by function entry. Encoded in binary in v8/v9 (JSON in v4..=v7).
+        unread_results: BTreeMap<u64, Arc<UnreadResult>>,
         /// `CalleeSource::callee_arity` answers (`PassSet::CALLEE_ARITY` and
         /// `PassSet::EXTENDED_ABI_ARITY`), keyed by `(callee address, convention_tag)`.
         /// `convention_tag == 0` is reserved for legacy untagged logs. Encoded
@@ -4192,10 +4319,33 @@ mod callee_log {
                 push_names(out, &self.resource_notes, 0);
             }
             if !self.body_signatures.is_empty() || later {
-                push_names(out, &self.body_signatures, entry);
+                push_varint(out, self.body_signatures.len() as u64);
+                let mut previous = entry;
+                let mut scratch = Vec::new();
+                for (&address, signature) in &self.body_signatures {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    scratch.clear();
+                    crate::decompile::library_types::binary_codec::encode_body_signature(
+                        signature,
+                        &mut scratch,
+                    );
+                    push_varint(out, scratch.len() as u64);
+                    out.extend_from_slice(&scratch);
+                    previous = address;
+                }
             }
             if later {
-                push_names(out, &self.unread_results, entry);
+                push_varint(out, self.unread_results.len() as u64);
+                let mut previous = entry;
+                let mut scratch = Vec::new();
+                for (&address, unread) in &self.unread_results {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    scratch.clear();
+                    encode_unread_result_binary(unread, address, &mut scratch);
+                    push_varint(out, scratch.len() as u64);
+                    out.extend_from_slice(&scratch);
+                    previous = address;
+                }
             }
             if has_arities {
                 push_varint(out, self.callee_arities.len() as u64);
@@ -4221,7 +4371,7 @@ mod callee_log {
             }
         }
 
-        fn decode(input: &mut Reader<'_>, entry: u64) -> Result<Self> {
+        fn decode(input: &mut Reader<'_>, entry: u64, binary_sigs: bool) -> Result<Self> {
             let defined_names = read_keyed(input, entry, Reader::string)?;
             let name_evidence = read_keyed(input, entry, Reader::string)?;
             let data_slot_names = read_keyed(input, entry, Reader::string)?;
@@ -4289,10 +4439,21 @@ mod callee_log {
                 BTreeMap::new()
             } else {
                 let signatures = read_keyed(input, entry, |input| {
-                    let json = input.string()?;
-                    serde_json::from_str::<BodySignature>(&json)
-                        .context("callee answer has an invalid callee signature")?;
-                    Ok(json)
+                    let sig = if binary_sigs {
+                        let len = input.varint()?;
+                        ensure!(
+                            len <= MAX_STRING_BYTES,
+                            "callee answer body signature is too long"
+                        );
+                        let raw = input.take(len)?;
+                        crate::decompile::library_types::binary_codec::decode_body_signature(raw)
+                            .context("callee answer has an invalid binary callee signature")?
+                    } else {
+                        let json = input.string()?;
+                        serde_json::from_str::<BodySignature>(&json)
+                            .context("callee answer has an invalid callee signature")?
+                    };
+                    Ok(Arc::new(sig))
                 })?;
                 // Empty only when unread results follow: one encoding.
                 ensure!(
@@ -4304,12 +4465,32 @@ mod callee_log {
             let unread_results = if input.0.is_empty() {
                 BTreeMap::new()
             } else {
-                let answers = read_keyed(input, entry, |input| {
-                    let json = input.string()?;
-                    serde_json::from_str::<UnreadResult>(&json)
-                        .context("callee answer has an invalid unread result")?;
-                    Ok(json)
-                })?;
+                let count = input.count()?;
+                let mut answers = BTreeMap::new();
+                let mut previous = entry;
+                for index in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    ensure!(
+                        index == 0 || address > previous,
+                        "callee answers are not in address order"
+                    );
+                    let unread = if binary_sigs {
+                        let len = input.varint()?;
+                        ensure!(
+                            len <= MAX_STRING_BYTES,
+                            "callee answer unread result is too long"
+                        );
+                        let raw = input.take(len)?;
+                        decode_unread_result_binary(raw, address)
+                            .context("callee answer has an invalid binary unread result")?
+                    } else {
+                        let json = input.string()?;
+                        serde_json::from_str::<UnreadResult>(&json)
+                            .context("callee answer has an invalid unread result")?
+                    };
+                    answers.insert(address, Arc::new(unread));
+                    previous = address;
+                }
                 ensure!(
                     !answers.is_empty() || !input.0.is_empty(),
                     "callee answers have an empty unread result section"
@@ -4561,18 +4742,82 @@ mod callee_log {
         Ok(entries)
     }
 
+    fn encode_unread_result_binary(unread: &UnreadResult, base: u64, out: &mut Vec<u8>) {
+        let UnreadResult {
+            calls,
+            jumps,
+            float_handed_on,
+        } = unread;
+        out.push(u8::from(*float_handed_on));
+        push_varint(out, calls.len() as u64);
+        let mut previous = base;
+        for &address in calls {
+            push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+            previous = address;
+        }
+        push_varint(out, jumps.len() as u64);
+        let mut previous = base;
+        for &address in jumps {
+            push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+            previous = address;
+        }
+    }
+
+    fn decode_unread_result_binary(bytes: &[u8], base: u64) -> Result<UnreadResult> {
+        let mut input = Reader(bytes);
+        let float_handed_on = match input.byte()? {
+            0 => false,
+            1 => true,
+            _ => bail!("invalid binary unread result float flag"),
+        };
+        let call_count = input.count()?;
+        let mut calls = Vec::new();
+        calls
+            .try_reserve_exact(call_count)
+            .context("allocating binary unread result calls")?;
+        let mut previous = base;
+        for _ in 0..call_count {
+            let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+            calls.push(address);
+            previous = address;
+        }
+        let jump_count = input.count()?;
+        let mut jumps = Vec::new();
+        jumps
+            .try_reserve_exact(jump_count)
+            .context("allocating binary unread result jumps")?;
+        let mut previous = base;
+        for _ in 0..jump_count {
+            let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+            jumps.push(address);
+            previous = address;
+        }
+        ensure!(input.0.is_empty(), "binary unread result has trailing bytes");
+        Ok(UnreadResult {
+            calls,
+            jumps,
+            float_handed_on,
+        })
+    }
+
     impl CalleeLog {
         pub(crate) fn encode(&self, entry: u64) -> Result<Vec<u8>> {
+            let has_binary_sigs = !self.extension.body_signatures.is_empty()
+                || !self.extension.unread_results.is_empty();
             let has_arities = !self.extension.callee_arities.is_empty()
                 || !self.extension.slot_local_targets.is_empty();
             let mut out = if self.darwin_stack_checks.is_empty() {
-                vec![if has_arities {
+                vec![if has_binary_sigs {
+                    BINARY_SIG_VERSION
+                } else if has_arities {
                     CALLEE_ARITY_VERSION
                 } else {
                     VERSION
                 }]
             } else {
-                let mut answers = vec![if has_arities {
+                let mut answers = vec![if has_binary_sigs {
+                    DARWIN_STACK_CHECK_BINARY_SIG_VERSION
+                } else if has_arities {
                     DARWIN_STACK_CHECK_ARITY_VERSION
                 } else {
                     DARWIN_STACK_CHECK_VERSION
@@ -4634,9 +4879,15 @@ mod callee_log {
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
             let mut input = Reader(bytes);
             let version = input.byte()?;
+            let binary_sigs = matches!(
+                version,
+                BINARY_SIG_VERSION | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
+            );
             let darwin_stack_checks = match version {
-                VERSION | CALLEE_ARITY_VERSION => BTreeMap::new(),
-                DARWIN_STACK_CHECK_VERSION | DARWIN_STACK_CHECK_ARITY_VERSION => {
+                VERSION | CALLEE_ARITY_VERSION | BINARY_SIG_VERSION => BTreeMap::new(),
+                DARWIN_STACK_CHECK_VERSION
+                | DARWIN_STACK_CHECK_ARITY_VERSION
+                | DARWIN_STACK_CHECK_BINARY_SIG_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
                     slots
@@ -4685,7 +4936,7 @@ mod callee_log {
             let extension = if input.0.is_empty() {
                 Extension::default()
             } else {
-                Extension::decode(&mut input, entry)?
+                Extension::decode(&mut input, entry, binary_sigs)?
             };
             ensure!(input.0.is_empty(), "callee answers have trailing bytes");
             if matches!(
@@ -4693,8 +4944,16 @@ mod callee_log {
                 CALLEE_ARITY_VERSION | DARWIN_STACK_CHECK_ARITY_VERSION
             ) {
                 ensure!(
-                    !extension.callee_arities.is_empty() || !extension.slot_local_targets.is_empty(),
+                    !extension.callee_arities.is_empty()
+                        || !extension.slot_local_targets.is_empty(),
                     "callee answers declare arity version with empty arity tables"
+                );
+            }
+            if binary_sigs {
+                ensure!(
+                    !extension.body_signatures.is_empty()
+                        || !extension.unread_results.is_empty(),
+                    "callee answers declare binary signature version with empty signature tables"
                 );
             }
             Ok(Self {
@@ -4825,13 +5084,11 @@ mod callee_log {
             address: u64,
             _profile: &'static crate::decompile::profile::SemanticProfile,
         ) -> Option<Arc<BodySignature>> {
-            let json = self.extension.body_signatures.get(&address)?;
-            serde_json::from_str(json).ok().map(Arc::new)
+            self.extension.body_signatures.get(&address).map(Arc::clone)
         }
 
         fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
-            let json = self.extension.unread_results.get(&address)?;
-            serde_json::from_str(json).ok().map(Arc::new)
+            self.extension.unread_results.get(&address).map(Arc::clone)
         }
     }
 
@@ -5111,14 +5368,12 @@ mod callee_log {
             profile: &'static crate::decompile::profile::SemanticProfile,
         ) -> Option<Arc<BodySignature>> {
             let answer = self.inner.body_signature(address, profile);
-            if let Some(signature) = &answer
-                && let Ok(json) = serde_json::to_string(&**signature)
-            {
+            if let Some(signature) = &answer {
                 self.log
                     .borrow_mut()
                     .extension
                     .body_signatures
-                    .insert(address, json);
+                    .insert(address, Arc::clone(signature));
             }
             answer
         }
@@ -5126,14 +5381,12 @@ mod callee_log {
         /// The callers' evidence, as this run's caller index gave it.
         fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
             let answer = self.inner.unread_result(address);
-            if let Some(unread) = &answer
-                && let Ok(json) = serde_json::to_string(&**unread)
-            {
+            if let Some(unread) = &answer {
                 self.log
                     .borrow_mut()
                     .extension
                     .unread_results
-                    .insert(address, json);
+                    .insert(address, Arc::clone(unread));
             }
             answer
         }
@@ -5155,8 +5408,15 @@ pub(crate) fn artifact_contents(
     let (mut storage, manifest) = read_manifest(root, binary_id, address, artifact_id)?;
     let mut blobs = Vec::new();
     for blob in manifest.blobs() {
-        let mut bytes = vec![0u8; usize::try_from(blob.bytes)?];
-        storage.seek_blob(blob, 0)?.read_exact(&mut bytes)?;
+        let bytes = if manifest.diagnostics_omitted_from_payload
+            && std::ptr::eq(blob, &manifest.diagnostics)
+        {
+            b"[]".to_vec()
+        } else {
+            let mut bytes = vec![0u8; usize::try_from(blob.bytes)?];
+            storage.seek_blob(blob, 0)?.read_exact(&mut bytes)?;
+            bytes
+        };
         blobs.push(
             bytes
                 .iter()
@@ -8442,13 +8702,13 @@ mod tests {
         let mut encoder = batch_pack::EntryEncoder::new();
         let encoded = with_output_parts(&output, true, Some(&log), |parts| match parts {
             OutputParts::Legacy(parts) => {
-                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true)
+                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true, false)
             }
             OutputParts::Provenance(parts) => {
-                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true)
+                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true, false)
             }
             OutputParts::Pruned(parts) => {
-                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true)
+                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true, false)
             }
         })?;
         crate::store::trust::attest(&encoded.artifact_id);
@@ -8492,13 +8752,13 @@ mod tests {
         let mut sink = batch_pack::EntryEncoder::new();
         let encoded = with_output_parts(&output, true, Some(&log), |parts| match parts {
             OutputParts::Legacy(parts) => {
-                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false)
+                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false, false)
             }
             OutputParts::Provenance(parts) => {
-                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false)
+                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false, false)
             }
             OutputParts::Pruned(parts) => {
-                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false)
+                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false, false)
             }
         })?;
         let recipe = compact_manifest::encode(&encoded.manifest)
@@ -8679,6 +8939,181 @@ mod tests {
         assert_eq!(decoded.callee_arity(0x401000, fastcall), Some(fast_arity));
         assert_eq!(decoded.callee_arity(0x401000, thiscall), Some(this_arity));
         assert_eq!(decoded.callee_arity(0x401000, cdecl), Some(cdecl_arity));
+        Ok(())
+    }
+
+    #[test]
+    fn binary_library_types_and_omitted_empty_diagnostics_round_trip_and_reject_hostile()
+    -> Result<()> {
+        use crate::decompile::calls::CalleeSource;
+        use crate::decompile::library_types::{
+            BodyReturn, BodySignature, EntrySignature, LibraryTypes, NotRendered,
+            NotRenderedReason, TypeConflict, TypeCounts, TypedName, binary_codec,
+        };
+        use crate::decompile::pipeline;
+        use crate::decompile::return_uses::UnreadResult;
+
+        let sample = LibraryTypes {
+            basis: "inferred".to_owned(),
+            variables: vec![TypedName {
+                name: "v1".to_owned(),
+                kind: "local".to_owned(),
+                ty: "size_t".to_owned(),
+                c_type: "unsigned long".to_owned(),
+                source: "built_in_table".to_owned(),
+                via: vec!["memcpy".to_owned()],
+                role: "arg2".to_owned(),
+            }],
+            memory: vec![TypedName {
+                name: "rsp - 0x10".to_owned(),
+                kind: "stack_slot".to_owned(),
+                ty: "uint32_t".to_owned(),
+                c_type: "uint32_t".to_owned(),
+                source: "inferred_from_use".to_owned(),
+                via: vec![],
+                role: "slot".to_owned(),
+            }],
+            conflicts: vec![TypeConflict {
+                name: "v2".to_owned(),
+                types: vec!["int".to_owned(), "void *".to_owned()],
+                via: vec!["f1".to_owned(), "f2".to_owned()],
+            }],
+            not_rendered: vec![NotRendered {
+                reason: NotRenderedReason::PointerArithmetic,
+                groups: 2,
+            }],
+            entry: Some(EntrySignature {
+                signature: "int main(int argc, char **argv)".to_owned(),
+                entry: "main".to_owned(),
+                application: "cli".to_owned(),
+            }),
+            returns: Some(TypedName {
+                name: "ret".to_owned(),
+                kind: "return".to_owned(),
+                ty: "int".to_owned(),
+                c_type: "int".to_owned(),
+                source: "callee_body".to_owned(),
+                via: vec!["sub_1000".to_owned()],
+                role: "return".to_owned(),
+            }),
+            inferred: vec![],
+            counts: TypeCounts {
+                variables: 2,
+                typed_variables: 1,
+                parameters: 2,
+                typed_parameters: 1,
+                typed_memory: 1,
+                conflicts: 1,
+            },
+            rounds: 3,
+        };
+        let mut buf = Vec::new();
+        binary_codec::encode_library_types(&sample, &mut buf);
+        assert!(buf.len() < serde_json::to_vec(&sample)?.len());
+        assert_eq!(binary_codec::decode_library_types(&buf)?, sample);
+        // Hostile: trailing byte, truncation, bad reason.
+        let mut trailing = buf.clone();
+        trailing.push(0);
+        assert!(binary_codec::decode_library_types(&trailing).is_err());
+        assert!(binary_codec::decode_library_types(&buf[..buf.len() / 2]).is_err());
+
+        // CalleeLog v8 binary BodySignature + UnreadResult round-trip & hostile bounds.
+        let sig = BodySignature {
+            name: "helper".to_owned(),
+            params: vec![None],
+            returns: BodyReturn::Void,
+        };
+        let unread = UnreadResult {
+            calls: vec![0x401010, 0x401050],
+            jumps: vec![0x401090],
+            float_handed_on: true,
+        };
+        struct SigSource(BodySignature, UnreadResult);
+        impl crate::decompile::calls::CalleeSource for SigSource {
+            fn body_signature(
+                &self,
+                address: u64,
+                _profile: &'static crate::decompile::profile::SemanticProfile,
+            ) -> Option<Arc<BodySignature>> {
+                (address == 0x402000).then(|| Arc::new(self.0.clone()))
+            }
+
+            fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
+                (address == 0x401000).then(|| Arc::new(self.1.clone()))
+            }
+        }
+        let source = SigSource(sig.clone(), unread.clone());
+        let recording = callee_log::Recording::new(&source);
+        let current = profile::current();
+        assert_eq!(
+            recording.body_signature(0x402000, current).as_deref(),
+            Some(&sig)
+        );
+        assert_eq!(
+            recording.unread_result(0x401000).as_deref(),
+            Some(&unread)
+        );
+        let encoded = recording.into_log().encode(0x401000)?;
+        assert_eq!(encoded[0], 8);
+        let decoded = callee_log::CalleeLog::decode(&encoded, 0x401000)?;
+        assert_eq!(
+            decoded.body_signature(0x402000, current).as_deref(),
+            Some(&sig)
+        );
+        assert_eq!(
+            decoded.unread_result(0x401000).as_deref(),
+            Some(&unread)
+        );
+        // Hostile: binary SharedType exceeding nesting depth limit is rejected.
+        let mut deep = vec![0u8, 1, 1]; // empty name, 1 param, Some
+        for _ in 0..40 {
+            deep.extend_from_slice(&[4 | (1 << 4) | (1 << 5), 8, 1, b'*']);
+        }
+        deep.extend_from_slice(&[3 | (1 << 4) | (1 << 5), 8, 1, b'p', 0]);
+        assert!(binary_codec::decode_body_signature(&deep).is_err());
+
+        // Omitted empty diagnostics in compact_manifest v2 still exports bit-identical pack.
+        let root = TestStore::new()?;
+        let graph = compact_manifest_test_graph();
+        let saved_graph = crate::store::stage_function(
+            &root.0,
+            BINARY_ID,
+            &graph,
+            crate::analysis::AnalysisProfile::Current,
+        )?
+        .publish()?;
+        let output = pipeline::run(&graph, &pipeline::Context::for_profile(profile::current()));
+        let (saved, staged) = stage_output_batch(
+            &root.0,
+            BINARY_ID,
+            &saved_graph.artifact_id,
+            &output,
+            Some(&CalleeLog::default()),
+        )?;
+        let staged = staged.context("expected staged batch entry")?;
+        let mut writer = batch_pack::BatchWriter::new(&root.0, BINARY_ID)?;
+        writer.append(staged)?;
+        writer.commit()?;
+        let exported =
+            export_decompilation_pack(&root.0, BINARY_ID, graph.entry, &saved.artifact_id, 1 << 20)?;
+        let standalone = TestStore::new()?;
+        let saved_standalone = save_output_for_sweep(
+            &standalone.0,
+            BINARY_ID,
+            &saved_graph.artifact_id,
+            &output,
+            Some(&CalleeLog::default()),
+        )?;
+        assert_eq!(saved.artifact_id, saved_standalone.artifact_id);
+        let standalone_bytes = fs::read(pack_path(
+            &function_dir(&standalone.0, BINARY_ID, graph.entry)?,
+            &saved_standalone.artifact_id,
+        ))?;
+        assert_eq!(exported, standalone_bytes);
+        assert!(
+            read_decompilation_diagnostics(&root.0, BINARY_ID, graph.entry, &saved.artifact_id)?
+                .is_empty()
+        );
         Ok(())
     }
 }

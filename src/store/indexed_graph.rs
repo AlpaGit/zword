@@ -309,7 +309,8 @@ fn encode_manifest_v5(manifest: &Manifest) -> Result<Vec<u8>> {
         push_bytes(&mut out, manifest.block_file.as_bytes());
     }
     if let Some(cleanup) = &manifest.exception_cleanup {
-        let encoded = serde_json::to_vec(cleanup)?;
+        let mut encoded = Vec::new();
+        graph_codec::encode_exception_cleanup(cleanup, &mut encoded);
         push_bytes(&mut out, &encoded);
     }
     Ok(out)
@@ -407,7 +408,10 @@ fn decode_manifest_v5(
     };
     let exception_cleanup = if flags & V5_FLAG_HAS_CLEANUP != 0 {
         let raw = cursor.bytes(MAX_MANIFEST_BYTES as usize)?;
-        Some(serde_json::from_slice(raw).context("decoding indexed graph v5 exception_cleanup")?)
+        Some(
+            graph_codec::decode_exception_cleanup(raw)
+                .context("decoding indexed graph v5 exception_cleanup")?,
+        )
     } else {
         None
     };
