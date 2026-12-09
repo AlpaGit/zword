@@ -772,13 +772,23 @@ fn imm8_val(imm: u8) -> Value {
 
 /// Finish a vector write to destination `dst`: writes `xmm` and either `ymmh`
 /// (256-bit) or zeroes `ymmh` (VEX.128), or leaves `ymmh` untouched (legacy).
+/// On AVX-512 CPUs every VEX write to xmm/ymm0..15 also zeroes bits 256..511
+/// (`zmm2_` and `zmm3_`).
 fn finish_vec(dst: usize, vex: bool, lo: Value, hi: Option<Value>) -> Vec<Effect> {
-    let mut effects = Vec::with_capacity(2);
+    let mut effects = Vec::with_capacity(if vex { 4 } else { 2 });
     effects.push(write_xmm(dst, lo));
     if let Some(hi) = hi {
         effects.push(write_ymmh(dst, hi));
     } else if vex {
         effects.push(zero_ymmh(dst));
+    }
+    if vex {
+        let zero = Value::Constant {
+            value: 0,
+            bits: 128,
+        };
+        effects.push(write_loc(zmm2_loc(dst), zero.clone(), false));
+        effects.push(write_loc(zmm3_loc(dst), zero, false));
     }
     effects
 }
@@ -786,20 +796,30 @@ fn finish_vec(dst: usize, vex: bool, lo: Value, hi: Option<Value>) -> Vec<Effect
 // --- Instruction-family lifters ---
 
 fn lift_vzeroupper() -> Vec<Effect> {
-    (0..16).map(zero_ymmh).collect()
+    let mut effects = Vec::with_capacity(48);
+    let zero = Value::Constant {
+        value: 0,
+        bits: 128,
+    };
+    for i in 0..16 {
+        effects.push(zero_ymmh(i));
+        effects.push(write_loc(zmm2_loc(i), zero.clone(), false));
+        effects.push(write_loc(zmm3_loc(i), zero.clone(), false));
+    }
+    effects
 }
 
 fn lift_vzeroall() -> Vec<Effect> {
-    let mut effects = Vec::with_capacity(32);
+    let mut effects = Vec::with_capacity(64);
+    let zero = Value::Constant {
+        value: 0,
+        bits: 128,
+    };
     for i in 0..16 {
-        effects.push(write_xmm(
-            i,
-            Value::Constant {
-                value: 0,
-                bits: 128,
-            },
-        ));
+        effects.push(write_xmm(i, zero.clone()));
         effects.push(zero_ymmh(i));
+        effects.push(write_loc(zmm2_loc(i), zero.clone(), false));
+        effects.push(write_loc(zmm3_loc(i), zero.clone(), false));
     }
     effects
 }

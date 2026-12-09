@@ -148,9 +148,9 @@ fn lifts_sse_avx_avx2_fma_and_ptest_to_exact_effects() {
 
 #[test]
 fn vex_256_float_writes_mxcsr_status_once_and_vex_128_zeroes_ymmh() {
-    // vaddps ymm0, ymm1, ymm2: writes xmm0, ymmh0, and one mxcsr_status.
+    // vaddps ymm0, ymm1, ymm2: writes xmm0, ymmh0, zeroes zmm2_0/zmm3_0, and one mxcsr_status.
     let effects = lift(&decode(&[0xc5, 0xf4, 0x58, 0xc2])).unwrap();
-    assert_eq!(effects.len(), 3);
+    assert_eq!(effects.len(), 5);
     let roots: Vec<&str> = effects
         .iter()
         .map(|e| match e {
@@ -161,19 +161,44 @@ fn vex_256_float_writes_mxcsr_status_once_and_vex_128_zeroes_ymmh() {
             other => panic!("unexpected effect: {other:?}"),
         })
         .collect();
-    assert_eq!(roots, vec!["xmm0", "ymmh0", "mxcsr_status"]);
+    assert_eq!(
+        roots,
+        vec!["xmm0", "ymmh0", "zmm2_0", "zmm3_0", "mxcsr_status"]
+    );
 
-    // vpcmpeqb xmm0, xmm1, xmm2: writes xmm0 and zeroes ymmh0.
+    // vpcmpeqb xmm0, xmm1, xmm2: writes xmm0 and zeroes ymmh0, zmm2_0, zmm3_0.
     let effects128 = lift(&decode(&[0xc5, 0xf1, 0x74, 0xc2])).unwrap();
-    assert_eq!(effects128.len(), 2);
-    assert!(matches!(
-        &effects128[1],
+    assert_eq!(effects128.len(), 4);
+    for (idx, expected_root) in [(1, "ymmh0"), (2, "zmm2_0"), (3, "zmm3_0")] {
+        assert!(matches!(
+            &effects128[idx],
+            Effect::Write {
+                destination: Location::Register { slice },
+                value: Value::Constant { value: 0, bits: 128 },
+                ..
+            } if slice.root == expected_root
+        ));
+    }
+
+    // vzeroupper zeroes ymmh0..15, zmm2_0..15, and zmm3_0..15.
+    let zu = lift(&decode(&[0xc5, 0xf8, 0x77])).unwrap();
+    assert_eq!(zu.len(), 48);
+    assert!(zu.iter().any(|e| matches!(
+        e,
         Effect::Write {
             destination: Location::Register { slice },
             value: Value::Constant { value: 0, bits: 128 },
             ..
-        } if slice.root == "ymmh0"
-    ));
+        } if slice.root == "zmm2_15"
+    )));
+    assert!(zu.iter().any(|e| matches!(
+        e,
+        Effect::Write {
+            destination: Location::Register { slice },
+            value: Value::Constant { value: 0, bits: 128 },
+            ..
+        } if slice.root == "zmm3_0"
+    )));
 }
 
 #[test]

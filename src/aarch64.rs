@@ -96,10 +96,19 @@ pub(crate) fn frame_sequence(bytes: &[u8]) -> Option<usize> {
     let setup = word(&bytes[frame + INSTRUCTION_BYTES..])?;
     // STP x29, x30, [sp, #-offset]!; MOV x29, sp
     let pre_index_frame = save & 0xffe0_7fff == 0xa9a0_7bfd && setup == 0x9100_03fd;
-    // SUB sp, sp, #imm; STP x29, x30, [sp, #offset] (with non-negative offset)
+    // SUB sp, sp, #imm; STP x29, x30, [sp, #offset] (16-byte aligned SP and
+    // non-negative STP offset inside the allocated frame).
+    let sub_imm = {
+        let imm12 = (save >> 10) & 0xfff;
+        let shift = if (save >> 22) & 1 != 0 { 12 } else { 0 };
+        imm12 << shift
+    };
+    let stp_offset = ((setup >> 15) & 0x3f) * 8;
     let sub_then_stp_frame = save & 0xff80_03ff == 0xd100_03ff
-        && ((save >> 10) & 0xfff) != 0
-        && setup & 0xffe0_7fff == 0xa900_7bfd;
+        && sub_imm != 0
+        && sub_imm % 16 == 0
+        && setup & 0xffe0_7fff == 0xa900_7bfd
+        && stp_offset + 16 <= sub_imm;
     (pre_index_frame || sub_then_stp_frame).then_some(frame)
 }
 
@@ -150,5 +159,9 @@ mod tests {
         );
         // SUB sp, sp, #0 (no-op immediate) must not match.
         assert_eq!(frame_sequence(&words(&[0xd100_03ff, 0xa901_7bfd])), None);
+        // Unaligned SUB sp, sp, #8 (not 16-byte aligned) must not match.
+        assert_eq!(frame_sequence(&words(&[0xd100_23ff, 0xa900_7bfd])), None);
+        // STP offset past allocated frame (SUB sp, sp, #0x10; STP [sp, #0x10]) must not match.
+        assert_eq!(frame_sequence(&words(&[0xd100_43ff, 0xa902_7bfd])), None);
     }
 }

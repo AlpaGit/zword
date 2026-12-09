@@ -335,6 +335,31 @@ pub(super) fn summarize_with_go_floats(
                     && (relative / word) < MAX_STACK_PARAMETERS as i64)
                     .then_some((relative / word) as usize)
             };
+            // Mark every argument slot whose byte interval overlaps a stack
+            // store `[relative, relative + bytes)` (including unaligned or wide
+            // stores that straddle a slot boundary).
+            let mark_store_overlap =
+                |address: ValueId, value_id: ValueId, target: &mut [bool; MAX_STACK_PARAMETERS]|
+                 -> bool {
+                    let Some(offset) = entry_stack_offset(function, address, sp) else {
+                        return false;
+                    };
+                    let Some(relative) = offset.checked_sub(base) else {
+                        return true;
+                    };
+                    let bytes = i64::from(function.value(value_id).bits.max(8).div_ceil(8));
+                    let Some(end) = relative.checked_add(bytes) else {
+                        return true;
+                    };
+                    for (index, slot_flag) in target.iter_mut().enumerate() {
+                        let slot_start = word * index as i64;
+                        let slot_end = slot_start + word;
+                        if relative < slot_end && end > slot_start {
+                            *slot_flag = true;
+                        }
+                    }
+                    true
+                };
             if let Some(entry_block) = function.blocks.first() {
                 let mut stored_in_entry = [false; MAX_STACK_PARAMETERS];
                 for &id in &entry_block.body {
@@ -346,10 +371,8 @@ pub(super) fn summarize_with_go_floats(
                                 loaded_before_store[index] = true;
                             }
                         }
-                        Op::Store { addr, .. } => {
-                            if let Some(index) = slot(*addr) {
-                                stored_in_entry[index] = true;
-                            } else if entry_stack_offset(function, *addr, sp).is_none() {
+                        Op::Store { addr, v, .. } => {
+                            if !mark_store_overlap(*addr, *v, &mut stored_in_entry) {
                                 break;
                             }
                         }
@@ -365,10 +388,8 @@ pub(super) fn summarize_with_go_floats(
                             loaded[index] = true;
                         }
                     }
-                    Op::Store { addr, .. } => {
-                        if let Some(index) = slot(*addr) {
-                            stored[index] = true;
-                        }
+                    Op::Store { addr, v, .. } => {
+                        mark_store_overlap(*addr, *v, &mut stored);
                     }
                     _ => {}
                 }
@@ -519,4 +540,40 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decompile::calls::CallTable;
+    use crate::decompile::ssa_build::tests::{based, block, constant, function, load, store, write};
+    use crate::decompile::ssa_build::{BuildOptions, build};
+    use crate::ir::CallConvention;
+
+    #[test]
+    fn unaligned_stack_store_overlapping_arg_slot_suppresses_false_stack_param() {
+        // SysV x86-64: incoming stack arg 0 is at [rsp + 8..16).
+        // Writing an 8-byte store at [rsp + 4..12) overlaps arg slot 0 before
+        // loading [rsp + 8]; it must NOT be treated as an incoming stack param.
+        let ir = function(vec![block(
+            0,
+            &[],
+            vec![
+                store(based("rsp", 4), constant(0x1122_3344_5566_7788)),
+                write("rax", load(based("rsp", 8))),
+                crate::ir::Effect::Return { stack_pop_bytes: 0 },
+            ],
+        )]);
+        let built = build(&ir, &BuildOptions::default()).expect("ssa");
+        let calls = CallTable::default();
+        let summary = summarize(&built.function, &calls, Some(CallConvention::SysvAmd64), false);
+        assert!(
+            !summary
+                .params
+                .iter()
+                .any(|p| matches!(p.place, ParamPlace::Stack { .. })),
+            "overlapping unaligned store must not produce a stack param: {:?}",
+            summary.params
+        );
+    }
 }

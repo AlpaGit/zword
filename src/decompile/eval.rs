@@ -1391,6 +1391,28 @@ impl Machine {
                 let next = base.map(|base| base.wrapping_add(step) & wrap);
                 self.stage_store(staged, index, next, *element_bits, second)?;
             }
+            Effect::StoreMemoryLanes {
+                address,
+                register_bits,
+                lane_bits,
+                values,
+            } => {
+                if !(1..=4).contains(&values.len())
+                    || !matches!(register_bits, 64 | 128)
+                    || !matches!(lane_bits, 8 | 16 | 32 | 64)
+                    || *lane_bits > *register_bits
+                {
+                    return unmodeled("store memory lanes width");
+                }
+                let mut at = self.address(address)?;
+                let wrap = mask(u16::from(address.address_bits));
+                let step = u128::from(*register_bits / 8);
+                for value in values {
+                    let val = self.value(value)?;
+                    self.stage_store(staged, index, at, *register_bits, val)?;
+                    at = at.map(|addr| addr.wrapping_add(step) & wrap);
+                }
+            }
             Effect::SpuLocalStoreQuadword {
                 address,
                 lanes,

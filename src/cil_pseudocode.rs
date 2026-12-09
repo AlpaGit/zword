@@ -439,6 +439,7 @@ pub(crate) fn render(
                             bytes,
                             before,
                             after,
+                            resolve_names,
                             resolve_names.then_some(input).flatten(),
                         ),
                         Some(before),
@@ -912,6 +913,7 @@ fn render_effect(
     bytes: &[u8],
     before: usize,
     after: usize,
+    resolve_names: bool,
     names: Option<&PseudocodeInput<'_>>,
 ) -> String {
     let instruction = &node.instruction;
@@ -946,7 +948,7 @@ fn render_effect(
             pushes,
         } => {
             let first = before - pops;
-            if instruction.opcode == 0xfe0f && names.is_some() {
+            if instruction.opcode == 0xfe0f && resolve_names {
                 return format!("s{first} = stackalloc(s{first})");
             }
             if let (Some(token), Some(input)) = (token, names)
@@ -979,6 +981,13 @@ fn render_effect(
                 let _ = write!(text, "s{slot}");
             }
             text.push(')');
+            if let Some(ty_token) = node.constrained_type {
+                let ty = names
+                    .and_then(|input| input.resolve_type_name(ty_token))
+                    .unwrap_or_else(|| format!("{ty_token:#010x}"));
+                let safe_ty = sanitize_comment_fragment(&ty);
+                let _ = write!(text, " /* constrained. {safe_ty} */");
+            }
             text
         }
         Effect::Pop => format!("discard s{after}"),
@@ -1083,9 +1092,10 @@ fn render_named_intrinsic(
             let _ = write!(text, "{callee}(");
             push_slot_args(&mut text, first, before);
             text.push(')');
-            if let Some(ty_token) = constrained_type
-                && let Some(ty) = input.resolve_type_name(ty_token)
-            {
+            if let Some(ty_token) = constrained_type {
+                let ty = input
+                    .resolve_type_name(ty_token)
+                    .unwrap_or_else(|| format!("{ty_token:#010x}"));
                 let safe_ty = sanitize_comment_fragment(&ty);
                 let _ = write!(text, " /* constrained. {safe_ty} */");
             }
@@ -1400,7 +1410,7 @@ mod tests {
                 successors: Vec::new(),
                 constrained_type: None,
             };
-            assert_eq!(render_effect(&node, &bytes, before, after, None), expected);
+            assert_eq!(render_effect(&node, &bytes, before, after, false, None), expected);
         }
     }
 
@@ -1739,6 +1749,19 @@ mod tests {
         assert!(
             handler_line.contains("/* ... */"),
             "expected truncation marker in bounded EH annotations: {handler_line}"
+        );
+
+        // M8: localloc with resolve_names=true renders `stackalloc(...)` even without metadata input.
+        let localloc_code = [0x17, 0xfe, 0x0f, 0x2a]; // ldc.i4.1; localloc; ret
+        let localloc_body = make_body(localloc_code.len(), "absent", None, vec![]);
+        let res_localloc = render(&localloc_code, &localloc_body, sig, None, true, true);
+        assert!(
+            res_localloc
+                .lines
+                .iter()
+                .any(|l| l.text.contains("stackalloc(s0)")),
+            "{:?}",
+            res_localloc.lines
         );
     }
 }

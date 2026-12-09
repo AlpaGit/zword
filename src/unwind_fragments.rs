@@ -235,7 +235,15 @@ fn parse_fde_range(bytes: &[u8], address: u64, encoding: u8, ptr_bytes: usize) -
         (0x0a, 2) => i64::from(i16::from_le_bytes(raw.try_into().ok()?)),
         (0x03, 4) => i64::from(u32::from_le_bytes(raw.try_into().ok()?)),
         (0x0b, 4) => i64::from(i32::from_le_bytes(raw.try_into().ok()?)),
-        (0x00, 4) => i64::from(u32::from_le_bytes(raw.try_into().ok()?)),
+        (0x00, 4) => {
+            if encoding & 0x70 == 0x10 {
+                // DW_EH_PE_pcrel | DW_EH_PE_absptr on 32-bit targets is a signed
+                // 32-bit PC-relative offset.
+                i64::from(i32::from_le_bytes(raw.try_into().ok()?))
+            } else {
+                i64::from(u32::from_le_bytes(raw.try_into().ok()?))
+            }
+        }
         (0x00 | 0x04 | 0x0c, 8) => i64::from_le_bytes(raw.try_into().ok()?),
         _ => return None,
     };
@@ -723,5 +731,17 @@ mod tests {
         short_fde.extend_from_slice(&0x2ef8i32.to_le_bytes()); // begin (pcrel)
         short_fde.extend_from_slice(&0x40u32.to_le_bytes()); // trailing bytes past 4+8
         assert_eq!(parse_fde_range(&short_fde, 0x1100, 0x1b, 8), None);
+
+        // 32-bit ELF `DW_EH_PE_pcrel | DW_EH_PE_absptr` (0x10) with negative
+        // signed 32-bit offset: field at 0x1108 + (-0x108) = 0x1000.
+        let mut pcrel32_fde = Vec::new();
+        pcrel32_fde.extend_from_slice(&12u32.to_le_bytes());
+        pcrel32_fde.extend_from_slice(&0x104u32.to_le_bytes());
+        pcrel32_fde.extend_from_slice(&(-0x108i32).to_le_bytes());
+        pcrel32_fde.extend_from_slice(&0x50u32.to_le_bytes());
+        assert_eq!(
+            parse_fde_range(&pcrel32_fde, 0x1100, 0x10, 4),
+            Some((0x1000, 0x50))
+        );
     }
 }
