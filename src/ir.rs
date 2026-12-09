@@ -2145,6 +2145,15 @@ pub enum Aarch64VectorFloatOp {
     Negate,
     NarrowConvert { upper: bool },
     ConvertToSignedNearestEven,
+    ConvertFromSigned,
+    ConvertFromUnsigned,
+    ConvertToSignedTowardZero,
+    ConvertToUnsignedTowardZero,
+    ConvertFixed {
+        signed: bool,
+        to_int: bool,
+        fractional_bits: u8,
+    },
 }
 
 impl Aarch64VectorFloatOp {
@@ -2157,7 +2166,42 @@ impl Aarch64VectorFloatOp {
             Self::NarrowConvert { upper: false } => "fcvtn",
             Self::NarrowConvert { upper: true } => "fcvtn2",
             Self::ConvertToSignedNearestEven => "fcvtns",
+            Self::ConvertFromSigned
+            | Self::ConvertFixed {
+                signed: true,
+                to_int: false,
+                ..
+            } => "scvtf",
+            Self::ConvertFromUnsigned
+            | Self::ConvertFixed {
+                signed: false,
+                to_int: false,
+                ..
+            } => "ucvtf",
+            Self::ConvertToSignedTowardZero
+            | Self::ConvertFixed {
+                signed: true,
+                to_int: true,
+                ..
+            } => "fcvtzs",
+            Self::ConvertToUnsignedTowardZero
+            | Self::ConvertFixed {
+                signed: false,
+                to_int: true,
+                ..
+            } => "fcvtzu",
         }
+    }
+
+    pub(crate) fn allows_scalar_lane(self) -> bool {
+        matches!(
+            self,
+            Self::ConvertFromSigned
+                | Self::ConvertFromUnsigned
+                | Self::ConvertToSignedTowardZero
+                | Self::ConvertToUnsignedTowardZero
+                | Self::ConvertFixed { .. }
+        )
     }
 
     pub(crate) fn operand_count(self) -> usize {

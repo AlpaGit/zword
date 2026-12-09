@@ -1044,6 +1044,11 @@ fn effect_access(
                     let result_bits = if *upper { 128 } else { 64 };
                     (128, *upper, *bits == result_bits && *lane_bits == 32)
                 }
+                _ if op.allows_scalar_lane() => (
+                    *bits,
+                    false,
+                    matches!((bits, lane_bits), (32, 32) | (64, 32 | 64) | (128, 32 | 64)),
+                ),
                 _ => (
                     *bits,
                     false,

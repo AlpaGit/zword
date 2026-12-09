@@ -2853,9 +2853,9 @@ fn scalar_fp_read_bits(effect: &Effect, variable: &Variable) -> Option<u16> {
             op, floating_bits, ..
         } if op.to_integer_rounding().is_some() && *floating_bits < 128 => Some(*floating_bits),
         Effect::Aarch64VectorFloat { op, bits, .. }
-            if *bits == 64 && !matches!(op, Aarch64VectorFloatOp::NarrowConvert { .. }) =>
+            if *bits < 128 && !matches!(op, Aarch64VectorFloatOp::NarrowConvert { .. }) =>
         {
-            Some(64)
+            Some(*bits)
         }
         _ => None,
     }
@@ -3115,6 +3115,11 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                     let result_bits = if *upper { 128 } else { 64 };
                     (128, *upper, *bits == result_bits && *lane_bits == 32)
                 }
+                _ if op.allows_scalar_lane() => (
+                    *bits,
+                    false,
+                    matches!((bits, lane_bits), (32, 32) | (64, 32 | 64) | (128, 32 | 64)),
+                ),
                 _ => (
                     *bits,
                     false,

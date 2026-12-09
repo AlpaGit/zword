@@ -166,6 +166,14 @@ pub enum Aarch64IntrinsicOp {
         bits: u8,
         lane: u8,
     },
+    /// UMAXP, SMAXP, UMINP, SMINP: two `bits` operands concatenated and
+    /// reduced pairwise into `bits / lane` lanes of width `lane` (8, 16 or 32).
+    PairwiseExtreme {
+        maximum: bool,
+        signed: bool,
+        bits: u8,
+        lane: u8,
+    },
     /// ZIP1/2, UZP1/2, TRN1/2: two `bits` operands.
     Permute {
         permute: Aarch64Permute,
@@ -266,7 +274,8 @@ impl Aarch64IntrinsicOp {
             Self::VectorCompare { bits, .. }
             | Self::Extract { bits, .. }
             | Self::Permute { bits, .. }
-            | Self::ShiftByRegister { bits, .. } => vec![b(bits), b(bits)],
+            | Self::ShiftByRegister { bits, .. }
+            | Self::PairwiseExtreme { bits, .. } => vec![b(bits), b(bits)],
             Self::TableLookup {
                 registers,
                 extend,
@@ -378,7 +387,8 @@ impl Aarch64IntrinsicOp {
                 lane,
                 container,
             } => vector_shape(bits, lane) && matches!(container, 16 | 32 | 64) && lane < container,
-            Self::PairwiseAddLong { bits, lane, .. } => {
+            Self::PairwiseAddLong { bits, lane, .. }
+            | Self::PairwiseExtreme { bits, lane, .. } => {
                 vector_shape(bits, lane) && lane <= 32 && lane < bits
             }
             Self::PolynomialMultiplyLong { lane, .. } => matches!(lane, 8 | 64),
@@ -525,6 +535,17 @@ impl Aarch64IntrinsicOp {
                 "{}{}_{}",
                 if signed { 's' } else { 'u' },
                 if accumulate { "adalp" } else { "addlp" },
+                arrangement(bits, lane)
+            ),
+            Self::PairwiseExtreme {
+                maximum,
+                signed,
+                bits,
+                lane,
+            } => format!(
+                "{}{}_{}",
+                if signed { 's' } else { 'u' },
+                if maximum { "maxp" } else { "minp" },
                 arrangement(bits, lane)
             ),
             Self::Permute {
@@ -986,6 +1007,31 @@ pub(crate) fn evaluate(op: Aarch64IntrinsicOp, operands: &[u128]) -> Option<u128
                     lane_value
                 };
                 result |= put(out, index, lane);
+            }
+            result
+        }
+        Aarch64IntrinsicOp::PairwiseExtreme {
+            maximum,
+            signed,
+            bits,
+            lane,
+        } => {
+            let (bits, lane) = (u32::from(bits), u32::from(lane));
+            let (a, b) = (operand(0), operand(1));
+            let count = bits / lane;
+            let half = count / 2;
+            let mut result = 0;
+            for i in 0..count {
+                let (src, idx) = if i < half { (a, i * 2) } else { (b, (i - half) * 2) };
+                let x = get(src, idx, lane);
+                let y = get(src, idx + 1, lane);
+                let x_gt = if signed {
+                    sign_extend(x, lane) > sign_extend(y, lane)
+                } else {
+                    x > y
+                };
+                let chosen = if maximum == x_gt { x } else { y };
+                result |= put(chosen, i, lane);
             }
             result
         }

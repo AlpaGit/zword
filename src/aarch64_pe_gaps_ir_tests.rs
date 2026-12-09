@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use super::*;
 
 fn writes(effects: &[Effect]) -> Vec<String> {
@@ -121,6 +122,159 @@ fn row_80_is_selected_only_for_graphs_with_a_schema_60_lift() {
         assert_ne!(
             base_profile_id(for_graph(row, &graph).id),
             AARCH64_PE_GAPS_PROFILE
+        );
+    }
+}
+
+#[test]
+fn lifts_pairwise_extrema_advsimd_fp_converts_and_extra_fmov() {
+    use crate::ir::aarch64_intrinsic;
+
+    // UMAXP / SMAXP / UMINP / SMINP: 0x6e22_a420 = umaxp v0.16b, v1.16b, v2.16b
+    for (word, max, signed, bits, lane) in [
+        (0x6e22_a420_u32, true, false, 128u8, 8u8),
+        (0x2e22_a420, true, false, 64, 8),
+        (0x4ea2_a420, true, true, 128, 32),
+        (0x6e62_ac20, false, false, 128, 16),
+        (0x0ea2_ac20, false, true, 64, 32),
+    ] {
+        assert!(candidate(word), "{word:08x}");
+        let (status, effects) = lift(word).expect("pairwise extreme");
+        assert_eq!(status, LiftStatus::Exact);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Write {
+                value: Value::Aarch64Intrinsic {
+                    op: Aarch64IntrinsicOp::PairwiseExtreme {
+                        maximum: m,
+                        signed: s,
+                        bits: b,
+                        lane: l,
+                    },
+                    operands,
+                },
+                ..
+            }] if (*m, *s, *b, *l, operands.len()) == (max, signed, bits, lane, 2)
+        ));
+    }
+    // Reserved size=11 for UMAXP must stay opaque.
+    assert!(lift(0x6ee2_a420).is_none());
+
+    // Exact evaluation of UMAXP v.4s and SMINP v.2s.
+    let a = (10u128) | (40u128 << 32) | (30u128 << 64) | (20u128 << 96);
+    let b = (5u128) | (15u128 << 32) | (99u128 << 64) | (1u128 << 96);
+    let got = aarch64_intrinsic::evaluate(
+        Aarch64IntrinsicOp::PairwiseExtreme {
+            maximum: true,
+            signed: false,
+            bits: 128,
+            lane: 32,
+        },
+        &[a, b],
+    )
+    .expect("eval umaxp");
+    assert_eq!(got, 40 | (30 << 32) | (15 << 64) | (99 << 96));
+
+    // AdvSIMD scalar and vector SCVTF / UCVTF / FCVTZS / FCVTZU.
+    for (word, expected_op, expected_bits, expected_lane) in [
+        (0x5e61_d820_u32, Aarch64VectorFloatOp::ConvertFromSigned, 64u16, 64u16), // scvtf d0, d1
+        (0x7e21_d820, Aarch64VectorFloatOp::ConvertFromUnsigned, 32, 32),         // ucvtf s0, s1
+        (0x4e61_d820, Aarch64VectorFloatOp::ConvertFromSigned, 128, 64),          // scvtf v0.2d, v1.2d
+        (0x0e21_d820, Aarch64VectorFloatOp::ConvertFromSigned, 64, 32),           // scvtf v0.2s, v1.2s
+        (0x5ee1_b820, Aarch64VectorFloatOp::ConvertToSignedTowardZero, 64, 64),   // fcvtzs d0, d1
+        (0x7ea1_b820, Aarch64VectorFloatOp::ConvertToUnsignedTowardZero, 32, 32), // fcvtzu s0, s1
+        (0x4ee1_b820, Aarch64VectorFloatOp::ConvertToSignedTowardZero, 128, 64),  // fcvtzs v0.2d, v1.2d
+        (0x2ea1_b820, Aarch64VectorFloatOp::ConvertToUnsignedTowardZero, 64, 32), // fcvtzu v0.2s, v1.2s
+    ] {
+        assert!(candidate(word), "{word:08x}");
+        let (status, effects) = lift(word).expect("advsimd fp convert");
+        assert_eq!(status, LiftStatus::Exact);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Aarch64VectorFloat {
+                op,
+                bits,
+                lane_bits,
+                ..
+            }] if (*op, *bits, *lane_bits) == (expected_op, expected_bits, expected_lane)
+        ));
+    }
+    // Undefined sz=1, Q=0 vector forms stay opaque.
+    assert!(lift(0x0e61_d820).is_none());
+    assert!(lift(0x0ee1_b820).is_none());
+
+    // Extra FMOV: X0 <- V1.D[1], V0.D[1] <- X1, vector imm V0.4S / V0.2D / V0.2S.
+    let (status, effects) = lift(0x9eae_0020).expect("fmov x0, v1.d[1]");
+    assert_eq!(status, LiftStatus::Exact);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Write {
+            destination: Location::Register { slice },
+            value: Value::Read { location },
+            ..
+        }] if slice.root == "x0" && slice.bits == 64
+            && matches!(location.as_ref(), Location::Register { slice: s } if s.root == "v1" && s.low_bit == 64 && s.bits == 64)
+    ));
+    let (status, effects) = lift(0x9eaf_0020).expect("fmov v0.d[1], x1");
+    assert_eq!(status, LiftStatus::Exact);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Write {
+            destination: Location::Register { slice },
+            ..
+        }] if slice.root == "v0" && slice.low_bit == 64 && slice.bits == 64
+    ));
+    // fmov v0.4s, #1.0 (Q=1, op=0, imm8=0x70 -> abc=011, defgh=10000 -> 0x4f03_f600)
+    let (status, effects) = lift(0x4f03_f600).expect("fmov v0.4s, #1.0");
+    assert_eq!(status, LiftStatus::Exact);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Write {
+            value: Value::RepeatLane {
+                value,
+                bits: 128,
+                lane_bits: 32,
+            },
+            ..
+        }] if matches!(value.as_ref(), Value::Constant { value: 0x3f80_0000, bits: 32 })
+    ));
+    // fmov v0.2d, #1.0 (Q=1, op=1, imm8=0x70 -> 0x6f03_f600)
+    let (status, effects) = lift(0x6f03_f600).expect("fmov v0.2d, #1.0");
+    assert_eq!(status, LiftStatus::Exact);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Write {
+            value: Value::RepeatLane {
+                value,
+                bits: 128,
+                lane_bits: 64,
+            },
+            ..
+        }] if matches!(value.as_ref(), Value::Constant { value: 0x3ff0_0000_0000_0000, bits: 64 })
+    ));
+
+    // Legacy schema < 60 keeps these instructions opaque (bit-identical backward compatibility).
+    let mut graph = crate::decompile::macho_cleanup::tests::fixture();
+    graph.architecture = "aarch64".to_owned();
+    graph.format = "elf".to_owned();
+    graph.blocks.truncate(1);
+    graph.blocks[0].instructions.truncate(1);
+    graph.blocks[0].instructions[0].size = 4;
+    graph.blocks[0].instructions[0].flow = "next".to_owned();
+    for bytes in ["20a4226e", "20d8615e", "20b8e15e", "2000ae9e"] {
+        graph.blocks[0].instructions[0].bytes = bytes.to_owned();
+        let rec = &graph.blocks[0].instructions[0];
+        assert_eq!(
+            crate::ir::lift_aarch64_record(&graph, rec, crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION)
+                .status,
+            LiftStatus::Opaque,
+            "schema 47 must keep {bytes} opaque"
+        );
+        assert_eq!(
+            crate::ir::lift_aarch64_record(&graph, rec, crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION)
+                .status,
+            LiftStatus::Exact,
+            "schema 60 must lift {bytes}"
         );
     }
 }
