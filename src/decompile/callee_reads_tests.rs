@@ -1382,3 +1382,361 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
         })
     );
 }
+
+#[test]
+fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
+    use crate::ir::{BinaryOp, ControlTarget, Effect, Location, RegisterSlice, Value};
+
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    let slot_value = |addr: u64| load(crate::decompile::ssa_build::tests::absolute(addr));
+
+    // 1. `Timespec::now`-shaped body: overwrites `rsi` with a local address,
+    //    forwards `rdi` unchanged into `call *0x5000` (2-arg import `clock_gettime`,
+    //    mask `0b11`), then returns. Must report `reads = 0b01` (`rdi` NOT dropped!)
+    //    and `exact_extended = true`, while archived `exact` stays `false`.
+    let timespec_now_ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            write("rsi", constant(0x100)),
+            Effect::AbiCall {
+                target: ControlTarget::Indirect {
+                    value: slot_value(0x5000),
+                },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )]);
+    let timespec_now = ssa_build::build(&timespec_now_ir, &options).expect("builds");
+    let ts_arity = body_arity_with_slots(
+        &timespec_now.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        false,
+        &|_| None,
+        &|slot| (slot == 0x5000).then_some(0b11),
+    );
+    assert_eq!(ts_arity.reads.direct, 0b01);
+    assert!(!ts_arity.exact);
+    assert!(ts_arity.exact_extended);
+
+    // Negative counterexample: without a known prototype for slot `0x5000`,
+    // the indirect call is unresolved and `exact_extended` must be `false`.
+    let ts_unknown = body_arity_with_slots(
+        &timespec_now.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        false,
+        &|_| None,
+        &|_| None,
+    );
+    assert!(!ts_unknown.exact_extended);
+
+    // 2. Indirect tail jump through an import slot (`yield_now` -> `sched_yield` 0-arg,
+    //    `___rdl_dealloc` -> `free` 1-arg, and unresolved slot negative test).
+    let import_tail_jmp_ir = function(vec![block(
+        0,
+        &[],
+        vec![Effect::Branch {
+            target: ControlTarget::Indirect {
+                value: slot_value(0x6000),
+            },
+            condition: None,
+        }],
+    )]);
+    let import_tail_jmp = ssa_build::build(&import_tail_jmp_ir, &options).expect("builds");
+    let yield_arity = body_arity_with_slots(
+        &import_tail_jmp.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        false,
+        &|_| None,
+        &|slot| (slot == 0x6000).then_some(0),
+    );
+    assert_eq!(yield_arity.reads.direct, 0);
+    assert!(yield_arity.exact_extended);
+
+    let free_arity = body_arity_with_slots(
+        &import_tail_jmp.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        false,
+        &|_| None,
+        &|slot| (slot == 0x6000).then_some(0b01),
+    );
+    assert_eq!(free_arity.reads.direct, 0b01);
+    assert!(free_arity.exact_extended);
+
+    let unresolved_tail_jmp = body_arity_with_slots(
+        &import_tail_jmp.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        false,
+        &|_| None,
+        &|_| None,
+    );
+    assert!(!unresolved_tail_jmp.exact_extended);
+
+    // 3. `xor edi, edi` zeroing idiom kills `arg0` (`sqlite3Initialize` / `invalid_raw_value`),
+    //    while reading `rdi` before `xor edi, edi` must NOT mark `arg0_killed` and must keep `rdi`.
+    let xor_zero_reg = |root: &str| Effect::Write {
+        destination: Location::Register {
+            slice: RegisterSlice {
+                root: root.into(),
+                low_bit: 0,
+                bits: 32,
+            },
+        },
+        value: Value::Binary {
+            op: BinaryOp::Xor,
+            left: Box::new(Value::Read {
+                location: Box::new(Location::Register {
+                    slice: RegisterSlice {
+                        root: root.into(),
+                        low_bit: 0,
+                        bits: 32,
+                    },
+                }),
+            }),
+            right: Box::new(Value::Read {
+                location: Box::new(Location::Register {
+                    slice: RegisterSlice {
+                        root: root.into(),
+                        low_bit: 0,
+                        bits: 32,
+                    },
+                }),
+            }),
+            bits: 32,
+        },
+        zero_extend_upper: true,
+    };
+    let init_xor_rdi_ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            xor_zero_reg("rdi"),
+            Effect::AbiCall {
+                target: ControlTarget::Indirect {
+                    value: slot_value(0x7000),
+                },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )]);
+    let init_xor_rdi = ssa_build::build(&init_xor_rdi_ir, &options).expect("builds");
+    let init_xor_arity = body_arity_with_slots(
+        &init_xor_rdi.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        false,
+        &|_| None,
+        &|_| None,
+    );
+    assert_eq!(init_xor_arity.reads.direct, 0);
+    assert!(init_xor_arity.arg0_killed);
+    assert!(init_xor_arity.exact_extended);
+
+    let read_then_xor_rdi_ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            write("rax", read("rdi")),
+            xor_zero_reg("rdi"),
+            Effect::AbiCall {
+                target: ControlTarget::Indirect {
+                    value: slot_value(0x7000),
+                },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )]);
+    let read_then_xor_rdi = ssa_build::build(&read_then_xor_rdi_ir, &options).expect("builds");
+    let read_then_xor_arity = body_arity_with_slots(
+        &read_then_xor_rdi.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        false,
+        &|_| None,
+        &|_| None,
+    );
+    assert_eq!(read_then_xor_arity.reads.direct, 0b01);
+    assert!(!read_then_xor_arity.arg0_killed);
+    assert!(!read_then_xor_arity.exact_extended);
+
+    // 4. `sdsempty` (`xor edx, edx; xor esi, esi; lea rdi, ...; jmp _sdsnewlen`):
+    //    - Positive: `_sdsnewlen` reads 0b111 and is `exact_extended` -> `sdsempty` is 0-arg exact.
+    //    - Negative 4a: `_sdsnewlen` reads `rcx` (0b1111) -> `sdsempty` MUST keep `rcx` (0b1000).
+    //    - Negative 4b: `_sdsnewlen` is unclosed (`exact_extended = false`) -> `sdsempty` stays unclosed.
+    let sdsempty_ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            xor_zero_reg("rdx"),
+            xor_zero_reg("rsi"),
+            write("rdi", constant(0x9000)),
+            Effect::Branch {
+                target: ControlTarget::Direct { address: 0x2000 },
+                condition: None,
+            },
+        ],
+    )]);
+    let sdsempty_built = ssa_build::build(&sdsempty_ir, &options).expect("builds");
+    let sdsempty_body = body_arity_with_slots(
+        &sdsempty_built.function,
+        CallConvention::SysvAmd64,
+        &[3],
+        true,
+        true,
+        false,
+        &|_| None,
+        &|_| None,
+    );
+    assert_eq!(sdsempty_body.killed_args & 0b111, 0b111);
+    assert!(sdsempty_body.arg0_killed);
+    assert!(sdsempty_body.exact_extended);
+
+    // Negative: a jump leaving recovered blocks that is NOT in `tail_jumps`
+    // (truncated CFG edge) must still keep `exact_extended == false`.
+    let truncated_edge = body_arity_with_slots(
+        &sdsempty_built.function,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        false,
+        &|_| None,
+        &|_| None,
+    );
+    assert!(!truncated_edge.exact_extended);
+
+    let sdsnewlen_exact = BodyArity {
+        reads: BodyReads {
+            direct: 0b0111,
+            forwarded: Vec::new(),
+        },
+        exact: false,
+        exact_extended: true,
+        arg0_killed: false,
+        killed_args: 0,
+        noreturn_or_trap: false,
+        has_return: true,
+        positional_no_tail_jump: true,
+    };
+    let resolved_empty = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(sdsempty_body.clone()),
+        0x2000 => Some(sdsnewlen_exact.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        resolved_empty,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: true,
+        })
+    );
+
+    let sdsnewlen_reads_rcx = BodyArity {
+        reads: BodyReads {
+            direct: 0b1111,
+            forwarded: Vec::new(),
+        },
+        ..sdsnewlen_exact.clone()
+    };
+    let resolved_rcx = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(sdsempty_body.clone()),
+        0x2000 => Some(sdsnewlen_reads_rcx.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        resolved_rcx,
+        Some(CalleeArity {
+            reads: 0b1000,
+            exact: false,
+            exact_extended: true,
+        })
+    );
+
+    let sdsnewlen_unclosed = BodyArity {
+        exact_extended: false,
+        ..sdsnewlen_exact
+    };
+    let resolved_unclosed = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(sdsempty_body.clone()),
+        0x2000 => Some(sdsnewlen_unclosed.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        resolved_unclosed,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: false,
+        })
+    );
+
+    // 5. End-to-end `analyze_arity_with` on a real x86-64 ELF machine-code function
+    //    that emits `unresolved indirect call at ...` (`mov edi, 2; call *[rip+0x100]; ret`,
+    //    matching `sqlite3Initialize`): `exact_extended` must resolve to 0-arg exact.
+    let code: [u8; 12] = [
+        0xbf, 0x02, 0x00, 0x00, 0x00, // mov edi, 2
+        0xff, 0x15, 0x00, 0x01, 0x00, 0x00, // call qword ptr [rip + 0x100]
+        0xc3, // ret
+    ];
+    let mut elf = vec![0_u8; 0x200];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16..18].copy_from_slice(&2_u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&62_u16.to_le_bytes());
+    elf[24..32].copy_from_slice(&0x1000_u64.to_le_bytes());
+    elf[32..40].copy_from_slice(&64_u64.to_le_bytes());
+    elf[54..56].copy_from_slice(&56_u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&1_u16.to_le_bytes());
+    elf[64..68].copy_from_slice(&1_u32.to_le_bytes());
+    elf[68..72].copy_from_slice(&5_u32.to_le_bytes());
+    elf[72..80].copy_from_slice(&0x100_u64.to_le_bytes());
+    elf[80..88].copy_from_slice(&0x1000_u64.to_le_bytes());
+    elf[96..104].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    elf[104..112].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    elf[112..120].copy_from_slice(&0x1000_u64.to_le_bytes());
+    elf[0x100..0x100 + code.len()].copy_from_slice(&code);
+    let temp = std::env::temp_dir().join(format!(
+        "zword-callee-reads-indirect-{}.elf",
+        std::process::id()
+    ));
+    std::fs::write(&temp, &elf).expect("writes temp elf");
+    let image = crate::image::Image::open(&temp).expect("opens temp elf");
+    let _ = std::fs::remove_file(&temp);
+    let init_elf =
+        analyze_arity_with(&image, 0x1000, CallConvention::SysvAmd64, &|_| None).expect("analyzes");
+    assert_eq!(init_elf.reads.direct, 0);
+    assert!(init_elf.arg0_killed);
+    assert!(!init_elf.exact);
+    assert!(init_elf.exact_extended);
+}
