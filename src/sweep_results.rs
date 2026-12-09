@@ -742,6 +742,7 @@ fn run_max_compressed_bytes(count: usize) -> usize {
     body + body / 1024 + 64
 }
 
+#[cfg(test)]
 pub(crate) fn scan(results: &Path, candidate_count: usize) -> Result<ResultIndex> {
     scan_from(None, results, candidate_count, 0, ScanMode::Legacy)
 }
@@ -754,6 +755,7 @@ pub(crate) fn scan_for_store(
     scan_from(Some(root), results, candidate_count, 0, ScanMode::Legacy)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_batches(results: &Path, count: usize, first_body: usize) -> Result<ResultIndex> {
     scan_from(None, results, count, first_body, ScanMode::Batches)
 }
@@ -767,6 +769,7 @@ pub(crate) fn scan_batches_for_store(
     scan_from(Some(root), results, count, first_body, ScanMode::Batches)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_dex_bundles(results: &Path, count: usize) -> Result<ResultIndex> {
     scan_from(None, results, count, 0, ScanMode::DexBundles)
 }

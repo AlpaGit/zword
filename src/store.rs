@@ -1943,7 +1943,7 @@ pub(crate) fn private_file_options() -> OpenOptions {
 fn create_private_store_file(path: &Path) -> Result<File> {
     #[cfg(windows)]
     {
-        crate::windows_path_trust::windows_profile::create_private_generated_file(path)
+        crate::windows_path_trust::windows_profile::create_private_store_file(path)
     }
     #[cfg(not(windows))]
     {

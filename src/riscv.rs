@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! RISC-V instruction decoding: RV32I and RV64I with the M, A, F, D and C
 //! extensions, Zicsr and Zifencei, as the RISC-V Unprivileged ISA
 //! (version 20191213) and Privileged Architecture (version 20211203)
@@ -24,8 +25,6 @@ pub(crate) const RV64_ARCHITECTURE: &str = "riscv64";
 pub(crate) const RV32_ARCHITECTURE: &str = "riscv32";
 /// ELF `e_machine` value of RISC-V.
 pub(crate) const EM_RISCV: u16 = 243;
-/// `EF_RISCV_RVC`: the image may contain compressed instructions.
-pub(crate) const EF_RISCV_RVC: u32 = 0x1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Xlen {
@@ -42,12 +41,6 @@ impl Xlen {
         }
     }
 
-    pub(crate) const fn bits(self) -> u16 {
-        match self {
-            Self::Rv32 => 32,
-            Self::Rv64 => 64,
-        }
-    }
 
     pub(crate) const fn architecture(self) -> &'static str {
         match self {
@@ -196,6 +189,7 @@ impl Instruction {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn operands(&self) -> impl Iterator<Item = &Operand> {
         self.operands
             .iter()
@@ -208,6 +202,7 @@ impl Instruction {
 
     /// Text as `llvm-objdump -M no-aliases` prints it, without the symbol
     /// suffix of a branch target.
+    #[cfg(test)]
     pub(crate) fn canonical_text(&self) -> String {
         let mut text = String::with_capacity(32);
         text.push_str(self.compressed.unwrap_or(self.mnemonic));

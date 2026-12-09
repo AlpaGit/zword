@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! A persistent, versioned per-binary search index of the linear decode, so
 //! instruction and constant searches of a large image read candidates
 //! instead of decoding every instruction.
@@ -1158,7 +1159,7 @@ fn create_private(path: &Path) -> Result<File> {
     let _ = fs::remove_file(path);
     #[cfg(windows)]
     {
-        crate::windows_path_trust::windows_profile::create_private_generated_file(path)
+        crate::windows_path_trust::windows_profile::create_private_store_file(path)
     }
     #[cfg(not(windows))]
     {

@@ -58,7 +58,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::calls::{ArgPlace, CallTable};
 use super::hir::{Function, Issue, IssueKind, MAX_ISSUES, Terminator};
-use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr};
+use crate::ir::{
+    CallConvention, ControlTarget, Effect, FunctionIr, InstructionIr, Location, Value,
+};
 use crate::ssa::{Read, Variable, effect_variables, simple_effect_variables};
 
 /// Microsoft x64: XMM0 to XMM3 are floating-point arguments; XMM0 to XMM5 are
@@ -229,7 +231,14 @@ fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites, bank
                 );
                 match fast {
                     Some(true) => {}
-                    Some(false) => return Step::Unknown,
+                    Some(false) => match aarch64_intrinsic_write(effect, bank) {
+                        Some((read, written, shows)) => {
+                            reads |= read;
+                            writes |= written;
+                            shown |= shows;
+                        }
+                        None => return Step::Unknown,
+                    },
                     None => {
                         let Some((read, written)) = effect_variables(effect, schema_version) else {
                             return Step::Unknown;
@@ -254,6 +263,31 @@ fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites, bank
         writes,
         shown,
     }
+}
+
+/// An AArch64 write of a lane operation the SSA reads no operand of
+/// (`Value::Aarch64Intrinsic`, IR schema 47): the V registers it writes, or
+/// whether it writes shown state, and as reads every V register, since its
+/// operands are not followed. A value left in V0 before it therefore stays
+/// followed to the return unless the operation's result is shown, in which
+/// case V0 may be read into it and is not listed (no return shows a value
+/// the text may already show). `None` for any other effect and bank.
+fn aarch64_intrinsic_write(effect: &Effect, bank: Bank) -> Option<(u32, u32, bool)> {
+    let Effect::Write {
+        destination: Location::Register { slice },
+        value: Value::Aarch64Intrinsic { .. },
+        ..
+    } = effect
+    else {
+        return None;
+    };
+    if bank != Bank::V {
+        return None;
+    }
+    Some(match bank.root(&slice.root) {
+        Some(bit) => (u32::MAX, bit, false),
+        None => (u32::MAX, 0, !bank.control_root(&slice.root)),
+    })
 }
 
 /// Whether an effect returns to the caller: `ret` on x86-64 and AArch64.
@@ -1001,6 +1035,10 @@ mod tests {
         assert_eq!(returns(&[0x1e62_0000, BL, RET64]), [0_u64; 0]);
         // scvtf d1, w0; ret: V1 returns nothing.
         assert_eq!(returns(&[0x1e62_0001, RET64]), [0_u64; 0]);
+        // scvtf d0, w0; cnt v2.8b, v3.8b; ret: a lane operation the SSA
+        // reads no operand of (`Aarch64Intrinsic`), on other registers, does
+        // not lose the value in D0 (audit I7).
+        assert_eq!(returns(&[0x1e62_0000, 0x0e20_5862, RET64]), [0x1008]);
         // The x86-64 conventions read no V register, nor AAPCS64 an XMM one.
         assert!(
             sites_for(

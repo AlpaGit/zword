@@ -1108,6 +1108,7 @@ fn call_shapes(
 
 /// The native pipeline with explicit build options. Tests use it to reach
 /// the resource fallback.
+#[cfg(test)]
 pub(crate) fn native(
     ir: FunctionIr,
     side: Option<GraphSideInfo>,
@@ -1178,7 +1179,7 @@ fn native_with_scratch(
     let renders_aapcs64_results = profile.has_aapcs64_float_results()
         && side
             .as_ref()
-            .is_some_and(|side| side.architecture == "aarch64");
+            .is_some_and(|side| crate::aarch64::is_aarch64(&side.architecture));
     let float_sites = |ir: &FunctionIr, side: Option<&GraphSideInfo>| {
         if renders_xmm_values {
             super::xmm_results::sites(ir)

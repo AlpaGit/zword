@@ -4281,40 +4281,6 @@ fn build_stored(
     (names, opened)
 }
 
-/// Make `for_binary` answer for `binary_id` in `root` with the names of a
-/// Mach-O AArch64 image whose only call target is an import stub of the
-/// libobjc ARC entry `symbol` at `address`, as a verified stub records it.
-#[cfg(test)]
-pub(crate) fn prime_macho_arc_stub_for_tests(
-    root: &Path,
-    binary_id: &str,
-    address: u64,
-    symbol: &str,
-) {
-    let contract = ObjcArcRegister::from_symbol(symbol).expect("an ARC entry symbol");
-    let mut names = CalleeNames {
-        format: "macho".to_owned(),
-        architecture: "aarch64".to_owned(),
-        ..CalleeNames::default()
-    };
-    names.functions.insert(
-        address,
-        Entry {
-            name: display_name(symbol, "macho").into_boxed_str(),
-            raw: symbol.into(),
-            library: Some("/usr/lib/libobjc.A.dylib".into()),
-            source: NameSource::ImportStub,
-        },
-    );
-    names.objc_arc_registers.insert(address, contract);
-    let slot: Slot = Arc::default();
-    let _ = slot.set(Arc::new(names));
-    let key = format!("{}\0{binary_id}", root.display());
-    let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
-    cache.retain(|(id, _)| *id != key);
-    cache.push((key, slot));
-}
-
 #[cfg(test)]
 #[path = "callees_tests.rs"]
 mod tests;

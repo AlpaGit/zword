@@ -759,6 +759,27 @@ fn aarch64_v2_consumes_bounded_opaque_handles_partial_trap_and_propagates_tail_j
     drop(image1);
     let _ = std::fs::remove_file(&path1);
 
+    // 1b. The same shape with `svc #0` where the trap was: a system call
+    //     returns to the next instruction, which writes x9 before `ret`, so
+    //     the graph that stops at the `svc` is no proof and is rejected.
+    // 0x100c: svc #0      (0xd400_0001)
+    // 0x1010: mov x9, #1  (0xd280_0029)
+    // 0x1014: ret         (0xd65f_03c0)
+    let system_call: [u32; 6] = [
+        0xb400_0060,
+        0x5e62_9020,
+        0xd65f_03c0,
+        0xd400_0001,
+        0xd280_0029,
+        0xd65f_03c0,
+    ];
+    let (path_svc, image_svc) = aarch64_elf_image(&system_call);
+    let key_svc = image_key(&image_svc);
+    let svc = summarize_with_mode(&image_svc, key_svc, 0x1000, SummaryMode::Current);
+    assert!(!svc.kept.contains(&"x9"), "a svc path may write x9: {svc:?}");
+    drop(image_svc);
+    let _ = std::fs::remove_file(&path_svc);
+
     // 2. Callee ending in a direct local tail jump `b helper` (thunk whose
     //    first instruction jumps below its entry is split by `select_tail_jumps`
     //    into `Terminator::TailCall`):

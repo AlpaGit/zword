@@ -1621,6 +1621,21 @@ pub mod windows_profile {
     }
 
     pub fn create_private_generated_file(path: &Path) -> Result<File> {
+        create_private_file(path, false)
+    }
+
+    /// [`create_private_generated_file`] for a file inside a store folder
+    /// zword made private with a protected access list (a verified store
+    /// directory): there the file inherits a private list at creation time,
+    /// and no change above that folder can reach it, so it needs no
+    /// `SetSecurityInfo` metadata rewrite of its own. Anywhere else (an
+    /// output folder the user chose) an inherited list follows later
+    /// changes of the folders above, and the file's list is protected.
+    pub fn create_private_store_file(path: &Path) -> Result<File> {
+        create_private_file(path, true)
+    }
+
+    fn create_private_file(path: &Path, in_store: bool) -> Result<File> {
         let mut options = OpenOptions::new();
         options
             .write(true)
@@ -1630,14 +1645,9 @@ pub mod windows_profile {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let created = options.open(path)?;
         let original = identity(&created)?;
-        let trusted = trusted_sids()?;
-        // When the parent directory already carries an inheritable owner-only
-        // protected DACL (true for every verified store directory), the new
-        // file already inherits a private ACL at creation time and needs no
-        // `SetSecurityInfo` metadata rewrite.
-        if trusted_acl(&created, Rule::PrivateFile, &trusted).is_err()
-            && let Err(error) = protect_empty_file(&created)
-        {
+        let inherited_private =
+            in_store && trusted_acl(&created, Rule::PrivateFile, &trusted_sids()?).is_ok();
+        if !inherited_private && let Err(error) = protect_empty_file(&created) {
             drop(created);
             let _ = std::fs::remove_file(path);
             return Err(error);
@@ -2422,6 +2432,22 @@ pub mod windows_profile {
             file.write_all(b"MZ")?;
             drop(file);
             Pin::new(&private)?.verify()
+        }
+
+        /// A generated file outside a store keeps its own protected list:
+        /// an entry granted later, with inheritance, on a folder above it
+        /// does not reach it (audit I3).
+        #[test]
+        fn a_generated_file_outside_a_store_ignores_later_grants_above_it() -> Result<()> {
+            let root = OwnerOnly::new("generated")?;
+            let output = root.0.join("output");
+            fs::create_dir(&output)?;
+            let path = output.join("patched.bin");
+            let mut file = create_private_generated_file(&path)?;
+            file.write_all(b"MZ")?;
+            drop(file);
+            root.icacls(&["/grant", "*S-1-1-0:(OI)(CI)R"])?;
+            verify_private_file(&File::open(&path)?)
         }
     }
 }

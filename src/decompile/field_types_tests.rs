@@ -642,3 +642,30 @@ fn an_escaped_region_no_frame_object_claims_keeps_its_stack_struct() {
     assert_eq!(after.matches("struct s_140001000_1 local_").count(), 1, "{after}");
     assert!(!after.contains("*(uint8_t*)(rsp"), "{after}");
 }
+
+#[test]
+fn an_escaped_region_whose_inside_is_compared_is_no_stack_struct() {
+    // The case above, with `lea rdx, [rsp+0x38]; cmp rdx, rdi; sete al;
+    // movzx eax, al; add al, [rsp+0x38]`: the function compares the address
+    // of the byte it reads. A structure there would print that address as
+    // the frame address and its byte as a field (audit I5), so under the
+    // use-types layer, which sees the comparison, the region stays bytes of
+    // the frame as a frame object does.
+    let code: &[u8] = &[
+        0x48, 0x83, 0xec, 0x48, // sub rsp, 0x48
+        0x48, 0x8d, 0x4c, 0x24, 0x28, // lea rcx, [rsp+0x28]
+        0x48, 0x89, 0x4c, 0x24, 0x20, // mov [rsp+0x20], rcx
+        0xe8, 0xed, 0x0f, 0x00, 0x00, // call 0x140002000
+        0x48, 0x8d, 0x54, 0x24, 0x38, // lea rdx, [rsp+0x38]
+        0x48, 0x39, 0xfa, // cmp rdx, rdi
+        0x0f, 0x94, 0xc0, // sete al
+        0x0f, 0xb6, 0xc0, // movzx eax, al
+        0x02, 0x44, 0x24, 0x38, // add al, [rsp+0x38]
+        0x48, 0x03, 0x44, 0x24, 0x40, // add rax, [rsp+0x40]
+        0x48, 0x83, 0xc4, 0x48, // add rsp, 0x48
+        0xc3, // ret
+    ];
+    let graph = graph_with("pe", &[(ENTRY, code, &[])], &[0x1_4000_2000]);
+    let after = text(&graph, profile::current());
+    assert!(!after.contains("struct s_140001000_1 local_"), "{after}");
+}

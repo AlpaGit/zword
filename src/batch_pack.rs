@@ -942,7 +942,7 @@ impl BatchWriter {
             ));
             #[cfg(windows)]
             let file = io_stats::timed(Op::Create, || {
-                crate::windows_path_trust::windows_profile::create_private_generated_file(&path)
+                crate::windows_path_trust::windows_profile::create_private_store_file(&path)
             })
             .with_context(|| format!("creating {}", path.display()))?;
             #[cfg(not(windows))]
