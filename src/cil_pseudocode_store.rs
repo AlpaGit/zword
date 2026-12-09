@@ -90,6 +90,8 @@ const MAX_SHARED_PACKS: usize = 65_536;
 const MAX_PACK_INDEX_BYTES: u64 = 128 * 1024;
 const PACK_BLOCK_METHODS: usize = 32;
 const MAX_BLOCK_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BLOCK_COMPRESSED_BYTES: u64 =
+    MAX_BLOCK_UNCOMPRESSED_BYTES + MAX_BLOCK_UNCOMPRESSED_BYTES / 1024 + 64;
 pub const MAX_PAGE: usize = 64;
 /// Maximum encoded size of the page's line array.
 pub const MAX_PAGE_BYTES: usize = 32 * 1024;
@@ -426,19 +428,7 @@ fn build_method(
 ) -> Result<CilPseudocodeArtifact> {
     let stem = profile.stem(token);
     let lookup = directory.join(format!("{stem}.id"));
-    let lock_path = directory.join(format!("{stem}.lock"));
-    let lock = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-    {
-        Ok(lock) => lock,
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            checked_file(&lock_path, OpenOptions::new().write(true))?
-        }
-        Err(error) => return Err(error).context("opening CIL pseudocode writer lock"),
-    };
-    lock.lock()?;
+    let _lock = acquire_stem_lock(directory, &stem)?;
     match fs::symlink_metadata(&lookup) {
         Ok(_) => {
             let mut bytes = Vec::new();
@@ -733,7 +723,13 @@ fn publish(
     id_file.write_all(artifact_id.as_bytes())?;
     id_file.sync_all()?;
     drop(id_file);
-    fs::hard_link(&staged_id, lookup).context("publishing CIL pseudocode lookup")?;
+    match fs::hard_link(&staged_id, lookup) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            verify_existing_lookup(root, directory, &metadata.binary_id, metadata.token, profile, lookup)?;
+        }
+        Err(error) => return Err(error).context("publishing CIL pseudocode lookup"),
+    }
     if let Ok(directory) = File::open(directory) {
         let _ = directory.sync_all();
     }
@@ -1105,6 +1101,7 @@ fn read_pack_index(root: &Path, pack: &SharedPackRef) -> Result<(File, SharedPac
                 .offset
                 .checked_add(block.compressed_len)
                 .is_some_and(|end| end <= data_bytes)
+                && block.compressed_len <= MAX_BLOCK_COMPRESSED_BYTES
                 && block.uncompressed_len <= MAX_BLOCK_UNCOMPRESSED_BYTES,
             "invalid CIL shared-pack block bounds"
         );
@@ -1135,14 +1132,24 @@ fn inflate_pack_block(
         .blocks
         .get(block_index)
         .context("invalid CIL shared-pack block index")?;
+    ensure!(
+        block.compressed_len <= MAX_BLOCK_COMPRESSED_BYTES,
+        "CIL shared-pack compressed block exceeds size bound"
+    );
+    let compressed_len = usize::try_from(block.compressed_len)
+        .context("CIL shared-pack compressed block size overflow")?;
     file.seek(SeekFrom::Start(block.offset))?;
-    let mut compressed = vec![0u8; block.compressed_len as usize];
+    let mut compressed = Vec::new();
+    compressed
+        .try_reserve_exact(compressed_len)
+        .context("allocating CIL shared-pack block buffer")?;
+    compressed.resize(compressed_len, 0);
     file.read_exact(&mut compressed)?;
     ensure!(
         digest(&compressed) == block.compressed_sha256,
         "CIL shared-pack block digest mismatch"
     );
-    let initial_cap = (block.compressed_len as usize).min(64 * 1024);
+    let initial_cap = compressed_len.min(64 * 1024);
     let mut uncompressed = Vec::with_capacity(initial_cap);
     let mut decoder = DeflateDecoder::new(compressed.as_slice());
     let limit = block
@@ -1392,6 +1399,8 @@ fn publish_standalone_record(
     artifact_id: &str,
     record: &[u8],
 ) -> Result<()> {
+    let stem = profile.stem(token);
+    let _lock = acquire_stem_lock(directory, &stem)?;
     let staging = Materialization::new(root)?;
     let temporary = staging.directory().join("artifact");
     let mut output = OpenOptions::new()
@@ -1410,7 +1419,7 @@ fn publish_standalone_record(
         }
         Err(error) => return Err(error).context("publishing CIL pseudocode standalone artifact"),
     }
-    let lookup = directory.join(format!("{}.id", profile.stem(token)));
+    let lookup = directory.join(format!("{stem}.id"));
     let staged_id = staging.directory().join("id");
     let mut id_file = OpenOptions::new()
         .write(true)
@@ -1421,12 +1430,50 @@ fn publish_standalone_record(
     drop(id_file);
     match fs::hard_link(&staged_id, &lookup) {
         Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            verify_existing_lookup(root, directory, binary_id, token, profile, &lookup)?;
+        }
         Err(error) => return Err(error).context("publishing CIL pseudocode lookup"),
     }
     if let Ok(dir_handle) = File::open(directory) {
         let _ = dir_handle.sync_all();
     }
+    Ok(())
+}
+
+fn acquire_stem_lock(directory: &Path, stem: &str) -> Result<File> {
+    let lock_path = directory.join(format!("{stem}.lock"));
+    let lock = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            checked_file(&lock_path, OpenOptions::new().write(true))?
+        }
+        Err(error) => return Err(error).context("opening CIL pseudocode writer lock"),
+    };
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn verify_existing_lookup(
+    root: &Path,
+    directory: &Path,
+    binary_id: &str,
+    token: u32,
+    profile: Profile,
+    lookup: &Path,
+) -> Result<()> {
+    let mut bytes = Vec::new();
+    let lookup_file = checked_file(lookup, OpenOptions::new().read(true))?;
+    trust::admit_local_cached_file(root, lookup, &lookup_file)?;
+    lookup_file.take(65).read_to_end(&mut bytes)?;
+    let existing_id =
+        String::from_utf8(bytes).context("reading existing CIL pseudocode lookup id")?;
+    open_artifact(root, directory, binary_id, token, &existing_id, profile)
+        .context("checking existing CIL pseudocode lookup target")?;
     Ok(())
 }
 
@@ -1951,6 +1998,127 @@ mod tests {
             err.to_string().contains("inflated size mismatch"),
             "{err:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_pack_rejects_oversized_compressed_len_before_allocation() -> Result<()> {
+        let scratch =
+            Materialization::new(&crate::store::trust::tests::scratch("cil-pack-oversized-comp"))?;
+        let root = scratch.directory();
+        let source = root.join("source.dll");
+        fs::write(&source, b"synthetic")?;
+        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+        let directory = object_directory(root, binary_id, false)?;
+        let packs_dir = shared_packs_dir(&directory, Profile::V4, true)?.expect("packs dir");
+
+        let oversized_len = MAX_BLOCK_COMPRESSED_BYTES + 1;
+        let index = SharedPackIndex {
+            blocks: vec![SharedPackBlock {
+                offset: 0,
+                compressed_len: oversized_len,
+                uncompressed_len: 8,
+                compressed_sha256: digest(b"unused"),
+            }],
+            entries: vec![SharedPackEntry {
+                token: 0x0600_0001,
+                artifact_id: digest(b"fake"),
+                block: 0,
+                offset: 0,
+                length: 8,
+            }],
+        };
+        let encoded_index = serde_json::to_vec(&index)?;
+        let index_id = digest(&encoded_index);
+        let pack_path = packs_dir.join(format!(
+            "cil-sweep-pack-v4-06000001-06000001-{index_id}.cilpack"
+        ));
+        let mut file = File::create(&pack_path)?;
+        // Sparse seek past MAX_BLOCK_COMPRESSED_BYTES so data_bytes >= oversized_len
+        // without consuming disk blocks.
+        file.seek(SeekFrom::Start(oversized_len))?;
+        let mut trailer = Vec::new();
+        semantic_pack::append_manifest(&mut trailer, oversized_len, &encoded_index)?;
+        file.write_all(&trailer)?;
+        file.sync_all()?;
+        drop(file);
+
+        let pack_ref = SharedPackRef {
+            first_token: 0x0600_0001,
+            last_token: 0x0600_0001,
+            index_id,
+            path: pack_path,
+        };
+        let err = read_pack_index(root, &pack_ref)
+            .err()
+            .context("expected oversized compressed_len rejection")?;
+        assert!(
+            format!("{err:#}").contains("invalid CIL shared-pack block bounds"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn publish_standalone_record_rejects_corrupt_existing_lookup_id() -> Result<()> {
+        let scratch =
+            Materialization::new(&crate::store::trust::tests::scratch("cil-standalone-lookup"))?;
+        let root = scratch.directory();
+        let source = root.join("source.dll");
+        fs::write(&source, b"synthetic")?;
+        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+        let directory = object_directory(root, binary_id, false)?;
+        let token = 0x0600_0001u32;
+        let stem = Profile::V4.stem(token);
+
+        let metadata = CilPseudocodeMetadata {
+            schema_version: Profile::V4.schema_version(),
+            semantic_format: SEMANTIC_FORMAT.into(),
+            binary_id: binary_id.clone(),
+            token,
+            input_size: 9,
+            status: "complete".into(),
+            coverage: Profile::V4.coverage().into(),
+            diagnostics: Vec::new(),
+            source: Some(CilPseudocodeSource {
+                method_name: Some("M0".into()),
+                method_rva: 1,
+                method_file_offset: Some(0),
+                body_status: "complete".into(),
+                code_file_offset: Some(0),
+                code_size: Some(1),
+                max_stack: Some(0),
+                initializes_locals: Some(false),
+                stack_shape: None,
+            }),
+            decoded_bytes: 1,
+            line_count: 0,
+        };
+        let (artifact, record_bytes) = encode_method_record(metadata, &[])?;
+        let artifact_id = artifact.artifact_id;
+
+        // Pre-plant a corrupted `.id` lookup pointing at a nonexistent artifact.
+        let lookup = directory.join(format!("{stem}.id"));
+        fs::write(&lookup, digest(b"corrupt-target"))?;
+
+        let err = publish_standalone_record(
+            root,
+            &directory,
+            binary_id,
+            Profile::V4,
+            token,
+            &artifact_id,
+            &record_bytes,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("checking existing CIL pseudocode lookup target"),
+            "{err:#}"
+        );
+        // Lock file must have been created/acquired by publish_standalone_record.
+        assert!(directory.join(format!("{stem}.lock")).exists());
         Ok(())
     }
 }

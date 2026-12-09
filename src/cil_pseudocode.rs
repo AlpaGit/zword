@@ -284,12 +284,18 @@ pub(crate) fn render(
             let try_start = region.try_il_offset as usize;
             let Some(try_end) = try_start.checked_add(region.try_length as usize) else {
                 eh_valid = false;
+                result.diagnose("failed", || {
+                    format!("exception region at IL_{try_start:04x} overflows code length")
+                });
                 break;
             };
             let handler_start = region.handler_il_offset as usize;
             let Some(handler_end) = handler_start.checked_add(region.handler_length as usize)
             else {
                 eh_valid = false;
+                result.diagnose("failed", || {
+                    format!("exception handler at IL_{handler_start:04x} overflows code length")
+                });
                 break;
             };
             let (Some(_), Some(_), Some(handler_idx), Some(_)) = (
@@ -333,6 +339,11 @@ pub(crate) fn render(
                 "filter" => {
                     let Some(filter_start) = region.filter_il_offset.map(|o| o as usize) else {
                         eh_valid = false;
+                        result.diagnose("failed", || {
+                            format!(
+                                "exception filter at IL_{handler_start:04x} is missing filter offset"
+                            )
+                        });
                         break;
                     };
                     let Some(filter_idx) =
@@ -346,6 +357,17 @@ pub(crate) fn render(
                         });
                         break;
                     };
+                    if filter_idx > 0
+                        && nodes[filter_idx - 1].instruction.mnemonic.ends_with('.')
+                    {
+                        eh_valid = false;
+                        result.diagnose("failed", || {
+                            format!(
+                                "exception filter at IL_{filter_start:04x} enters a prefix sequence"
+                            )
+                        });
+                        break;
+                    }
                     if max_stack == 0 {
                         eh_valid = false;
                         result.diagnose("failed", || {
@@ -363,6 +385,12 @@ pub(crate) fn render(
                 }
                 _ => {
                     eh_valid = false;
+                    result.diagnose("failed", || {
+                        format!(
+                            "exception region at IL_{handler_start:04x} has unsupported kind {}",
+                            region.kind
+                        )
+                    });
                     break;
                 }
             }
@@ -377,8 +405,10 @@ pub(crate) fn render(
     }
 
     // Precompute inline structured EH boundary annotations by IL offset (V4 only).
+    // Gate on `run_cfg` so partial/failed EH tables or truncated CFGs never emit
+    // unvalidated annotations.
     let eh_annotations: std::collections::BTreeMap<usize, String> =
-        if resolve_names && eh_valid && !body.exception_regions.is_empty() {
+        if resolve_names && run_cfg && !body.exception_regions.is_empty() {
             build_eh_annotations(&body.exception_regions, input)
         } else {
             std::collections::BTreeMap::new()
@@ -461,9 +491,25 @@ fn build_eh_annotations(
     regions: &[crate::clr::ClrExceptionRegion],
     input: Option<&PseudocodeInput<'_>>,
 ) -> std::collections::BTreeMap<usize, String> {
+    const MAX_EH_ANNOTATION_BYTES: usize = 512;
+    const TRUNCATED_NOTE: &str = "/* ... */";
+
     let mut map: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
     let mut push_note = |offset: usize, note: &str| {
         let entry = map.entry(offset).or_default();
+        if entry.ends_with(TRUNCATED_NOTE) {
+            return;
+        }
+        let sep = usize::from(!entry.is_empty());
+        // Reserve room for ` /* ... */` in case later clauses are omitted.
+        let budget = MAX_EH_ANNOTATION_BYTES.saturating_sub(TRUNCATED_NOTE.len() + 1);
+        if entry.len() + sep + note.len() > budget {
+            if !entry.is_empty() {
+                entry.push(' ');
+            }
+            entry.push_str(TRUNCATED_NOTE);
+            return;
+        }
         if !entry.is_empty() {
             entry.push(' ');
         }
@@ -1578,5 +1624,121 @@ mod tests {
         };
         let res_failed = render(&code, &failed_eh, sig, None, true, true);
         assert_eq!(res_failed.status, "partial");
+
+        let make_body = |code_size: usize,
+                         status: &'static str,
+                         err: Option<String>,
+                         regions: Vec<crate::clr::ClrExceptionRegion>| {
+            ClrBody {
+                format: "fat",
+                header_size: 12,
+                code_file_offset: 0x100,
+                code_size,
+                max_stack: 2,
+                local_signature_token: 0,
+                initializes_locals: false,
+                has_extra_sections: true,
+                exception_regions_status: status,
+                exception_regions_error: err,
+                exception_regions: regions,
+            }
+        };
+
+        // Partial EH table with non-empty clauses must NOT emit EH annotations.
+        let partial_eh = make_body(
+            code.len(),
+            "partial",
+            Some("truncated".into()),
+            vec![crate::clr::ClrExceptionRegion {
+                section_file_offset: 0x120,
+                file_offset: 0x124,
+                size: 12,
+                kind: "finally",
+                flags: 2,
+                try_il_offset: 0,
+                try_length: 1,
+                handler_il_offset: 3,
+                handler_length: 1,
+                catch_type_token: None,
+                filter_il_offset: None,
+            }],
+        );
+        let res_partial = render(&code, &partial_eh, sig, None, true, true);
+        assert_eq!(res_partial.status, "partial");
+        assert!(
+            res_partial
+                .lines
+                .iter()
+                .all(|l| !l.text.contains("/* try { */") && !l.text.contains("/* finally { */")),
+            "{:?}",
+            res_partial.lines
+        );
+
+        // Filter targeting inside a prefix sequence (`volatile.` at offset 0, `nop` at offset 2)
+        // must fail cleanly with a diagnostic.
+        let prefix_code = [0xfe, 0x13, 0x00, 0x2a];
+        let filter_prefix = make_body(
+            prefix_code.len(),
+            "complete",
+            None,
+            vec![crate::clr::ClrExceptionRegion {
+                section_file_offset: 0x120,
+                file_offset: 0x124,
+                size: 12,
+                kind: "filter",
+                flags: 1,
+                try_il_offset: 0,
+                try_length: 2,
+                handler_il_offset: 3,
+                handler_length: 1,
+                catch_type_token: None,
+                filter_il_offset: Some(2),
+            }],
+        );
+        let res_filter = render(&prefix_code, &filter_prefix, sig, None, true, true);
+        assert_eq!(res_filter.status, "failed");
+        assert!(
+            res_filter
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("enters a prefix sequence")),
+            "{:?}",
+            res_filter.diagnostics
+        );
+
+        // 40 overlapping catch clauses at the same offset must cap annotations <= 512 bytes
+        // (well below MAX_ROW_BYTES = 8192).
+        let overlap_code = [0x00, 0x26, 0x2a];
+        let many_catches = make_body(
+            overlap_code.len(),
+            "complete",
+            None,
+            (0..40u32)
+                .map(|i| crate::clr::ClrExceptionRegion {
+                    section_file_offset: 0x120,
+                    file_offset: 0x124 + (i as usize) * 12,
+                    size: 12,
+                    kind: "catch",
+                    flags: 0,
+                    try_il_offset: 0,
+                    try_length: 1,
+                    handler_il_offset: 1,
+                    handler_length: 2,
+                    catch_type_token: Some(0x0100_0001 + i),
+                    filter_il_offset: None,
+                })
+                .collect(),
+        );
+        let res_many = render(&overlap_code, &many_catches, sig, None, true, true);
+        let handler_line = &res_many.lines[1].text;
+        assert!(
+            handler_line.len() < 700,
+            "overlapping EH annotations grew unbounded: {} bytes: {handler_line}",
+            handler_line.len()
+        );
+        assert!(
+            handler_line.contains("/* ... */"),
+            "expected truncation marker in bounded EH annotations: {handler_line}"
+        );
     }
 }

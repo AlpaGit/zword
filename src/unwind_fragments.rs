@@ -77,6 +77,10 @@ pub(crate) fn facts(
     found
 }
 
+/// Maximum number of distinct CIE entries cached during `.eh_frame` FDE range
+/// scanning, bounding memory on hostile inputs with thousands of fake CIEs.
+const MAX_CIE_CACHE: usize = 65_536;
+
 /// Architecture-neutral extraction of `(start, address_range)` pairs from
 /// `.eh_frame` FDEs for `rows` (`(function_start, fde_address)`). Every row's
 /// start address is preserved even when its CIE or FDE cannot be decoded,
@@ -96,10 +100,16 @@ pub(crate) fn fde_ranges(
         if let Some(fde_len) = read_into(fde, &mut fde_buf) {
             let fde_slice = &fde_buf[..fde_len];
             if let Some(cie_address) = cie_of(fde_slice, fde) {
-                let encoding = *cies.entry(cie_address).or_insert_with(|| {
-                    read_into(cie_address, &mut cie_buf)
-                        .and_then(|n| parse_cie_range_encoding(&cie_buf[..n], ptr_bytes))
-                });
+                let encoding = if let Some(&cached) = cies.get(&cie_address) {
+                    cached
+                } else {
+                    let parsed = read_into(cie_address, &mut cie_buf)
+                        .and_then(|n| parse_cie_range_encoding(&cie_buf[..n], ptr_bytes));
+                    if cies.len() < MAX_CIE_CACHE {
+                        cies.insert(cie_address, parsed);
+                    }
+                    parsed
+                };
                 if let Some(encoding) = encoding
                     && let Some((begin, range)) =
                         parse_fde_range(fde_slice, fde, encoding, ptr_bytes)
@@ -121,7 +131,12 @@ pub(crate) fn fde_ranges(
 fn parse_cie_range_encoding(bytes: &[u8], ptr_bytes: usize) -> Option<u8> {
     let mut cursor = Cursor { bytes, at: 0 };
     let length = cursor.u32()?;
-    if length == 0 || length == u32::MAX || cursor.u32()? != 0 {
+    if length == 0 || length == u32::MAX {
+        return None;
+    }
+    let end = 4usize.checked_add(length as usize)?.min(bytes.len());
+    cursor.bytes = &bytes[..end];
+    if cursor.u32()? != 0 {
         return None;
     }
     let version = cursor.u8()?;
@@ -159,16 +174,20 @@ fn parse_cie_range_encoding(bytes: &[u8], ptr_bytes: usize) -> Option<u8> {
     }
     let mut pointer_encoding = 0u8;
     if aug.first() == Some(&b'z') {
-        let _data_end = cursor.uleb_span()?;
+        let data_end = cursor.uleb_span()?;
+        let mut aug_cursor = Cursor {
+            bytes: &cursor.bytes[..data_end],
+            at: cursor.at,
+        };
         for &letter in &aug[1..] {
             match letter {
-                b'R' => pointer_encoding = cursor.u8()?,
+                b'R' => pointer_encoding = aug_cursor.u8()?,
                 b'L' => {
-                    let _ = cursor.u8()?;
+                    let _ = aug_cursor.u8()?;
                 }
                 b'P' => {
-                    let enc = cursor.u8()?;
-                    cursor.skip(pointer_size_for(enc, ptr_bytes)?)?;
+                    let enc = aug_cursor.u8()?;
+                    aug_cursor.skip(pointer_size_for(enc, ptr_bytes)?)?;
                 }
                 b'S' | b'B' | b'G' => {}
                 _ => return None,
@@ -200,12 +219,17 @@ fn parse_fde_range(bytes: &[u8], address: u64, encoding: u8, ptr_bytes: usize) -
     }
     let mut cursor = Cursor { bytes, at: 0 };
     let length = cursor.u32()?;
-    if length == 0 || length == u32::MAX || cursor.u32()? == 0 {
+    if length == 0 || length == u32::MAX {
+        return None;
+    }
+    let end = 4usize.checked_add(length as usize)?.min(bytes.len());
+    cursor.bytes = &bytes[..end];
+    if cursor.u32()? == 0 {
         return None;
     }
     let field = address.checked_add(cursor.at as u64)?;
     let size = pointer_size_for(encoding, ptr_bytes)?;
-    let raw = bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
+    let raw = cursor.bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
     let value: i64 = match (encoding & 0x0f, size) {
         (0x02, 2) => i64::from(u16::from_le_bytes(raw.try_into().ok()?)),
         (0x0a, 2) => i64::from(i16::from_le_bytes(raw.try_into().ok()?)),
@@ -221,7 +245,7 @@ fn parse_fde_range(bytes: &[u8], address: u64, encoding: u8, ptr_bytes: usize) -
         0x10 => field.checked_add_signed(value)?,
         _ => return None,
     };
-    let raw = bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
+    let raw = cursor.bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
     let range = match size {
         2 => u64::from(u16::from_le_bytes(raw.try_into().ok()?)),
         4 => u64::from(u32::from_le_bytes(raw.try_into().ok()?)),
@@ -657,5 +681,47 @@ mod tests {
                 (0x5000, None),
             ]
         );
+    }
+
+    #[test]
+    fn cie_and_fde_parsers_honor_declared_entry_and_augmentation_lengths() {
+        // CIE declaring aug_len = 0 for "zR" with trailing garbage bytes: must
+        // NOT read past `data_end` into trailing bytes.
+        let mut bad_aug_cie = Vec::new();
+        bad_aug_cie.extend_from_slice(&0u32.to_le_bytes()); // CIE id
+        bad_aug_cie.push(1); // version
+        bad_aug_cie.extend_from_slice(b"zR\0");
+        bad_aug_cie.push(1); // code align
+        bad_aug_cie.push(0x78); // data align
+        bad_aug_cie.push(16); // return col
+        bad_aug_cie.push(0); // aug_len = 0 (too short for 'R')
+        bad_aug_cie.push(0x1b); // trailing byte outside augmentation data
+        let mut framed_bad_aug = (bad_aug_cie.len() as u32).to_le_bytes().to_vec();
+        framed_bad_aug.extend(&bad_aug_cie);
+        assert_eq!(parse_cie_range_encoding(&framed_bad_aug, 8), None);
+
+        // CIE whose declared `length` ends before augmentation 'R', followed by
+        // extra bytes in the caller's read buffer: must NOT read past `4 + length`.
+        let mut short_cie = Vec::new();
+        short_cie.extend_from_slice(&0u32.to_le_bytes());
+        short_cie.push(1);
+        short_cie.extend_from_slice(b"zR\0");
+        short_cie.push(1);
+        short_cie.push(0x78);
+        short_cie.push(16);
+        let declared_len = short_cie.len() as u32; // stops before aug_len + 'R'
+        let mut framed_short_cie = declared_len.to_le_bytes().to_vec();
+        framed_short_cie.extend(&short_cie);
+        framed_short_cie.extend_from_slice(&[1, 0x1b]); // adjacent entry bytes
+        assert_eq!(parse_cie_range_encoding(&framed_short_cie, 8), None);
+
+        // FDE whose declared `length` is only 8 bytes (CIE pointer + begin, no range),
+        // followed by trailing bytes in the buffer: must NOT read `range` from trailing bytes.
+        let mut short_fde = Vec::new();
+        short_fde.extend_from_slice(&8u32.to_le_bytes()); // declared length = 8
+        short_fde.extend_from_slice(&0x104u32.to_le_bytes()); // cie_pointer
+        short_fde.extend_from_slice(&0x2ef8i32.to_le_bytes()); // begin (pcrel)
+        short_fde.extend_from_slice(&0x40u32.to_le_bytes()); // trailing bytes past 4+8
+        assert_eq!(parse_fde_range(&short_fde, 0x1100, 0x1b, 8), None);
     }
 }

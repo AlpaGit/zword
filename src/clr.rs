@@ -1389,8 +1389,8 @@ impl<'a> PseudocodeInput<'a> {
     pub(crate) fn valid_method(&self, token: u32) -> bool {
         match token >> 24 {
             6 => metadata_row(self.0.methods, self.0.row_width, token, 6).is_some(),
-            10 => self.0.member_ref(token).is_some(),
-            43 => self.0.resolve_method_name(token).is_some(),
+            10 => self.0.call_signature(token, None).is_some(),
+            43 => self.0.instantiated_call_signature(token).is_some(),
             _ => false,
         }
     }
@@ -3488,5 +3488,9 @@ mod tests {
             ldfld_line.contains("s0.val /* mod* /pwn/ *end */"),
             "{ldfld_line}"
         );
+        // MemberRef #5 is a field signature (0x06): valid_field accepts it,
+        // while valid_method must reject it.
+        assert!(input.valid_field(0x7b, 0x0a00_0005));
+        assert!(!input.valid_method(0x0a00_0005));
     }
 }

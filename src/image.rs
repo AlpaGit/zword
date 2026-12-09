@@ -3592,23 +3592,36 @@ impl Image {
         } else {
             4
         };
-        let mut window_start = 0u64;
-        let mut window: Vec<u8> = Vec::new();
+        // Two-slot LRU sliding window so distant CIE lookups never evict the
+        // sequential FDE window during large `.eh_frame` scans.
+        let mut windows: [(u64, Vec<u8>); 2] = [(0, Vec::new()), (0, Vec::new())];
+        let mut mru = 0usize;
         let mut ranges = crate::unwind_fragments::fde_ranges(&rows, ptr_bytes, |address, dst| {
             let need = dst.len();
-            let in_window = !window.is_empty()
-                && address >= window_start
-                && address - window_start < window.len() as u64
-                && ((address - window_start) as usize + need <= window.len()
-                    || window.len() < MAX_MAPPED_BYTE_READ);
-            if !in_window {
-                let mapped = self
-                    .read_mapped_prefix(address, MAX_MAPPED_BYTE_READ)
-                    .ok()?;
-                window_start = address;
-                window = mapped.bytes;
-            }
-            let offset = (address - window_start) as usize;
+            let hit = windows.iter().position(|(start, buf)| {
+                !buf.is_empty()
+                    && address >= *start
+                    && address - *start < buf.len() as u64
+                    && ((address - *start) as usize + need <= buf.len()
+                        || buf.len() < MAX_MAPPED_BYTE_READ)
+            });
+            let slot = match hit {
+                Some(idx) => {
+                    mru = idx;
+                    idx
+                }
+                None => {
+                    let mapped = self
+                        .read_mapped_prefix(address, MAX_MAPPED_BYTE_READ)
+                        .ok()?;
+                    let victim = 1 - mru;
+                    windows[victim] = (address, mapped.bytes);
+                    mru = victim;
+                    victim
+                }
+            };
+            let (window_start, window) = &windows[slot];
+            let offset = (address - *window_start) as usize;
             let slice = window.get(offset..)?;
             if slice.is_empty() {
                 return None;
@@ -3617,7 +3630,16 @@ impl Image {
             dst[..n].copy_from_slice(&slice[..n]);
             Some(n)
         });
-        ranges.dedup_by_key(|(address, _)| *address);
+        ranges.dedup_by(|later, kept| {
+            if later.0 == kept.0 {
+                if kept.1.is_none() && later.1.is_some() {
+                    kept.1 = later.1;
+                }
+                true
+            } else {
+                false
+            }
+        });
         Ok(ranges)
     }
 

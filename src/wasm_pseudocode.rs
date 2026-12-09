@@ -12,6 +12,8 @@ const MAX_WIDE_TABLE_TARGETS: u32 = 512;
 const MAX_FOLDED_EXPR_BYTES: usize = 72;
 const MAX_FOLDED_EXPR_DEPTH: u8 = 5;
 const MAX_PENDING_FOLDED_EXPRS: usize = 32;
+const MAX_INLINE_LIST_ITEMS: usize = 32;
+const MAX_INLINE_LIST_BYTES: usize = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Profile {
@@ -473,12 +475,18 @@ impl Control {
                 // cannot corrupt values already pushed on the outer stack.
                 self.materialize_var_reads_in_range(0, base_depth, &mut prefix);
                 let mut param_vars = Vec::with_capacity(params);
-                for expr in param_exprs {
+                for _ in 0..params {
                     let tmp = self.alloc_temp();
-                    let _ = write!(prefix, "{tmp} = {expr}; ");
                     self.exprs.push(FoldedExpr::temp(tmp.clone()));
                     param_vars.push(tmp);
                 }
+                append_bounded_assignments(
+                    &mut prefix,
+                    &param_vars,
+                    &param_exprs,
+                    MAX_INLINE_LIST_ITEMS,
+                    MAX_INLINE_LIST_BYTES,
+                );
                 let mut result_vars = Vec::with_capacity(results);
                 for _ in 0..results {
                     result_vars.push(self.alloc_temp());
@@ -516,9 +524,13 @@ impl Control {
                     let results = frame.results;
                     let result_vars = frame.result_vars.clone();
                     let vals = self.pop_args(results);
-                    for (var, val) in result_vars.iter().zip(vals) {
-                        let _ = write!(prefix, "{var} = {val}; ");
-                    }
+                    append_bounded_assignments(
+                        &mut prefix,
+                        &result_vars,
+                        &vals,
+                        MAX_INLINE_LIST_ITEMS,
+                        MAX_INLINE_LIST_BYTES,
+                    );
                 }
                 if let Some(frame) = self.frames.last_mut() {
                     let base = frame.base_depth;
@@ -545,9 +557,13 @@ impl Control {
                     let mut prefix = String::new();
                     if !popped.unreachable && popped.results > 0 {
                         let vals = self.pop_args_from_base(popped.base_depth, popped.results);
-                        for (var, val) in popped.result_vars.iter().zip(vals) {
-                            let _ = write!(prefix, "{var} = {val}; ");
-                        }
+                        append_bounded_assignments(
+                            &mut prefix,
+                            &popped.result_vars,
+                            &vals,
+                            MAX_INLINE_LIST_ITEMS,
+                            MAX_INLINE_LIST_BYTES,
+                        );
                     }
                     self.exprs.truncate(popped.base_depth);
                     for var in &popped.result_vars {
@@ -555,9 +571,13 @@ impl Control {
                     }
                     if popped.kind == Kind::If && !popped.has_else && popped.results > 0 {
                         let mut fallback = String::new();
-                        for (res, param) in popped.result_vars.iter().zip(&popped.param_vars) {
-                            let _ = write!(fallback, "{res} = {param}; ");
-                        }
+                        append_bounded_assignments(
+                            &mut fallback,
+                            &popped.result_vars,
+                            &popped.param_vars,
+                            MAX_INLINE_LIST_ITEMS,
+                            MAX_INLINE_LIST_BYTES,
+                        );
                         Some(format!("{prefix}}} else {{ {fallback}}}"))
                     } else {
                         Some(format!("{prefix}}}"))
@@ -576,43 +596,76 @@ impl Control {
             }
             BrTable { targets } if targets.len() <= MAX_TABLE_TARGETS => {
                 let selector = self.pop_expr().text;
-                let labels = targets
-                    .targets()
-                    .map(|depth| Ok(self.target(depth?)?.label()))
-                    .collect::<Result<Vec<_>>>()?;
-                let default_target = self.target(targets.default())?;
+                let mut target_depths = Vec::with_capacity(targets.len() as usize);
+                let mut labels = Vec::with_capacity(targets.len() as usize);
+                for depth in targets.targets() {
+                    let depth = depth?;
+                    target_depths.push(depth);
+                    labels.push(self.target(depth)?.label());
+                }
+                let default_depth = targets.default();
+                let default_target = self.target(default_depth)?;
                 let default = default_target.label();
                 let arity = match default_target.kind {
                     Kind::Function => self.results,
                     Kind::Loop => default_target.params,
                     Kind::Block | Kind::If => default_target.results,
                 };
-                let vals = if arity > 0 {
-                    Some(self.pop_args(arity))
+                let (prefix, vals) = if arity > 0 {
+                    let vals = self.pop_args(arity);
+                    let prefix = self.emit_br_table_bindings(&target_depths, default_depth, &vals)?;
+                    (prefix, Some(vals))
                 } else {
-                    None
+                    (String::new(), None)
                 };
                 self.mark_current_unreachable();
                 Some(match vals {
-                    Some(vals) => format!(
-                        "branch_table({selector}, [{}], [{}], {default});",
-                        vals.join(", "),
+                    Some(vals) => {
+                        let vals_text = format_bounded_list(
+                            &vals,
+                            MAX_INLINE_LIST_ITEMS,
+                            MAX_INLINE_LIST_BYTES,
+                        );
+                        format!(
+                            "{prefix}branch_table({selector}, [{vals_text}], [{}], {default});",
+                            labels.join(", ")
+                        )
+                    }
+                    None => format!(
+                        "{prefix}branch_table({selector}, [{}], {default});",
                         labels.join(", ")
                     ),
-                    None => format!("branch_table({selector}, [{}], {default});", labels.join(", ")),
                 })
             }
             BrTable { targets } if targets.len() <= MAX_WIDE_TABLE_TARGETS => {
                 let selector = self.pop_expr().text;
-                let mut text = String::with_capacity(targets.len() as usize * 6 + 48);
+                let default_depth = targets.default();
+                let default_target = self.target(default_depth)?;
+                let arity = match default_target.kind {
+                    Kind::Function => self.results,
+                    Kind::Loop => default_target.params,
+                    Kind::Block | Kind::If => default_target.results,
+                };
+                let mut target_depths = Vec::with_capacity(targets.len() as usize);
+                for depth in targets.targets() {
+                    target_depths.push(depth?);
+                }
+                let prefix = if arity > 0 {
+                    let vals = self.pop_args(arity);
+                    self.emit_br_table_bindings(&target_depths, default_depth, &vals)?
+                } else {
+                    String::new()
+                };
+                let mut text = String::with_capacity(prefix.len() + target_depths.len() * 6 + 48);
+                text.push_str(&prefix);
                 write!(text, "branch_table_depths({selector}, [")?;
-                for (i, depth) in targets.targets().enumerate() {
+                for (i, &depth) in target_depths.iter().enumerate() {
                     if i != 0 {
                         text.push_str(", ");
                     }
-                    write!(text, "{}", depth?)?;
+                    write!(text, "{depth}")?;
                 }
-                write!(text, "], {});", targets.default())?;
+                write!(text, "], {default_depth});")?;
                 self.mark_current_unreachable();
                 Some(text)
             }
@@ -628,7 +681,8 @@ impl Control {
             Call { function_index } | ReturnCall { function_index } => {
                 let ty = function_type(resources, *function_index)?;
                 let args = self.pop_args(ty.params().len());
-                let call = format!("f_{function_index}({})", args.join(", "));
+                let arg_list = format_bounded_list(&args, MAX_INLINE_LIST_ITEMS, MAX_INLINE_LIST_BYTES);
+                let call = format!("f_{function_index}({arg_list})");
                 if matches!(op, ReturnCall { .. }) {
                     self.mark_current_unreachable();
                     Some(format!("return {call};"))
@@ -653,10 +707,9 @@ impl Control {
                 let call = if args.is_empty() {
                     format!("call_indirect(table[{table_index}], {callee})")
                 } else {
-                    format!(
-                        "call_indirect(table[{table_index}], {callee}, {})",
-                        args.join(", ")
-                    )
+                    let arg_list =
+                        format_bounded_list(&args, MAX_INLINE_LIST_ITEMS, MAX_INLINE_LIST_BYTES);
+                    format!("call_indirect(table[{table_index}], {callee}, {arg_list})")
                 };
                 if matches!(op, ReturnCallIndirect { .. }) {
                     self.mark_current_unreachable();
@@ -811,7 +864,9 @@ impl Control {
                     self.exprs.push(FoldedExpr::temp(tmp.clone()));
                     names.push(tmp);
                 }
-                format!("({}) = {call};", names.join(", "))
+                let list =
+                    format_bounded_list(&names, MAX_INLINE_LIST_ITEMS, MAX_INLINE_LIST_BYTES);
+                format!("({list}) = {call};")
             }
         }
     }
@@ -828,6 +883,72 @@ impl Control {
         args
     }
 
+    fn emit_br_table_bindings(
+        &mut self,
+        target_depths: &[u32],
+        default_depth: u32,
+        vals: &[String],
+    ) -> Result<String> {
+        // Collect unique branch_vars lists across all non-Function targets.
+        let mut seen_depths = Vec::new();
+        let mut unique_vars: Vec<(Kind, Vec<String>)> = Vec::new();
+        for &depth in target_depths.iter().chain(std::iter::once(&default_depth)) {
+            if seen_depths.contains(&depth) {
+                continue;
+            }
+            seen_depths.push(depth);
+            let target = self.target(depth)?;
+            let vars = target.branch_vars();
+            if !vars.is_empty() {
+                unique_vars.push((target.kind, vars.to_vec()));
+            }
+        }
+        if unique_vars.is_empty() {
+            return Ok(String::new());
+        }
+        let mut prefix = String::new();
+        // When multiple targets receive the same values, or a multi-param loop
+        // updates its own parameters, evaluate each value into a fresh temp
+        // once so parallel updates never clobber an earlier parameter.
+        let need_temps = unique_vars.len() > 1
+            || unique_vars
+                .iter()
+                .any(|(kind, vars)| *kind == Kind::Loop && vars.len() > 1);
+        let bound_vals: Vec<String> = if need_temps {
+            let mut temps = Vec::with_capacity(vals.len());
+            for _ in 0..vals.len() {
+                temps.push(self.alloc_temp());
+            }
+            append_bounded_assignments(
+                &mut prefix,
+                &temps,
+                vals,
+                MAX_INLINE_LIST_ITEMS,
+                MAX_INLINE_LIST_BYTES / 2,
+            );
+            temps
+        } else {
+            vals.to_vec()
+        };
+        for (_, vars) in &unique_vars {
+            if prefix.len() >= MAX_INLINE_LIST_BYTES {
+                if !prefix.ends_with("/* ... */ ") {
+                    prefix.push_str("/* ... */ ");
+                }
+                break;
+            }
+            let remaining = MAX_INLINE_LIST_BYTES.saturating_sub(prefix.len());
+            append_bounded_assignments(
+                &mut prefix,
+                vars,
+                &bound_vals,
+                MAX_INLINE_LIST_ITEMS,
+                remaining,
+            );
+        }
+        Ok(prefix)
+    }
+
     fn folded_branch(&mut self, depth: u32) -> Result<String> {
         let target = self.target(depth)?;
         let kind = target.kind;
@@ -838,8 +959,33 @@ impl Control {
             Kind::Loop | Kind::Block | Kind::If => {
                 let vals = self.pop_args(vars.len());
                 let mut stmt = String::new();
-                for (var, val) in vars.iter().zip(vals) {
-                    let _ = write!(stmt, "{var} = {val}; ");
+                if kind == Kind::Loop && vars.len() > 1 {
+                    let mut temps = Vec::with_capacity(vars.len());
+                    for _ in 0..vars.len() {
+                        temps.push(self.alloc_temp());
+                    }
+                    append_bounded_assignments(
+                        &mut stmt,
+                        &temps,
+                        &vals,
+                        MAX_INLINE_LIST_ITEMS,
+                        MAX_INLINE_LIST_BYTES / 2,
+                    );
+                    append_bounded_assignments(
+                        &mut stmt,
+                        &vars,
+                        &temps,
+                        MAX_INLINE_LIST_ITEMS,
+                        MAX_INLINE_LIST_BYTES / 2,
+                    );
+                } else {
+                    append_bounded_assignments(
+                        &mut stmt,
+                        &vars,
+                        &vals,
+                        MAX_INLINE_LIST_ITEMS,
+                        MAX_INLINE_LIST_BYTES,
+                    );
                 }
                 if kind == Kind::Loop {
                     let _ = write!(stmt, "continue_at({label});");
@@ -851,11 +997,11 @@ impl Control {
         })
     }
 
-    fn folded_branch_if(&self, depth: u32, cond: &str) -> Result<String> {
+    fn folded_branch_if(&mut self, depth: u32, cond: &str) -> Result<String> {
         let target = self.target(depth)?;
         let kind = target.kind;
         let label = target.label();
-        let vars = target.branch_vars();
+        let vars = target.branch_vars().to_vec();
         Ok(match kind {
             Kind::Function => format!("if ({cond}) {}", self.folded_return_peek()),
             Kind::Loop | Kind::Block | Kind::If => {
@@ -869,8 +1015,33 @@ impl Control {
                 } else {
                     let vals = self.peek_top_exprs(vars.len());
                     let mut body = String::new();
-                    for (var, val) in vars.iter().zip(vals) {
-                        let _ = write!(body, "{var} = {val}; ");
+                    if kind == Kind::Loop && vars.len() > 1 {
+                        let mut temps = Vec::with_capacity(vars.len());
+                        for _ in 0..vars.len() {
+                            temps.push(self.alloc_temp());
+                        }
+                        append_bounded_assignments(
+                            &mut body,
+                            &temps,
+                            &vals,
+                            MAX_INLINE_LIST_ITEMS,
+                            MAX_INLINE_LIST_BYTES / 2,
+                        );
+                        append_bounded_assignments(
+                            &mut body,
+                            &vars,
+                            &temps,
+                            MAX_INLINE_LIST_ITEMS,
+                            MAX_INLINE_LIST_BYTES / 2,
+                        );
+                    } else {
+                        append_bounded_assignments(
+                            &mut body,
+                            &vars,
+                            &vals,
+                            MAX_INLINE_LIST_ITEMS,
+                            MAX_INLINE_LIST_BYTES,
+                        );
                     }
                     format!("if ({cond}) {{ {body}{transfer} }}")
                 }
@@ -883,14 +1054,17 @@ impl Control {
             0 => "return;".to_owned(),
             1 => {
                 let val = self
-                    .exprs
-                    .last()
-                    .map_or("top(0)", |expr| expr.text.as_str());
+                    .peek_top_exprs(1)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "top(0)".to_owned());
                 format!("return {val};")
             }
             n => {
                 let vals = self.peek_top_exprs(n);
-                format!("return ({});", vals.join(", "))
+                let list =
+                    format_bounded_list(&vals, MAX_INLINE_LIST_ITEMS, MAX_INLINE_LIST_BYTES);
+                format!("return ({list});")
             }
         }
     }
@@ -904,7 +1078,9 @@ impl Control {
             }
             n => {
                 let vals = self.pop_args(n);
-                format!("return ({});", vals.join(", "))
+                let list =
+                    format_bounded_list(&vals, MAX_INLINE_LIST_ITEMS, MAX_INLINE_LIST_BYTES);
+                format!("return ({list});")
             }
         }
     }
@@ -1182,6 +1358,52 @@ fn format_i64_const(value: i64) -> String {
         format!("{value}LL")
     } else {
         format!("0x{:x}ULL", value as u64)
+    }
+}
+
+fn format_bounded_list(items: &[String], max_items: usize, max_bytes: usize) -> String {
+    let mut out = String::new();
+    let mut shown = 0usize;
+    for item in items {
+        let sep = if shown == 0 { 0 } else { 2 };
+        if shown >= max_items || (shown > 0 && out.len() + sep + item.len() > max_bytes) {
+            let omitted = items.len() - shown;
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "/* ... {omitted} more */");
+            return out;
+        }
+        if shown > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(item);
+        shown += 1;
+    }
+    out
+}
+
+fn append_bounded_assignments(
+    out: &mut String,
+    vars: &[String],
+    vals: &[String],
+    max_items: usize,
+    max_bytes: usize,
+) {
+    let total = vars.len().min(vals.len());
+    let start_len = out.len();
+    let mut shown = 0usize;
+    for (var, val) in vars.iter().zip(vals.iter()) {
+        let entry_len = var.len() + 3 + val.len() + 2;
+        if shown >= max_items
+            || (shown > 0 && out.len() - start_len + entry_len > max_bytes)
+        {
+            let omitted = total - shown;
+            let _ = write!(out, "/* ... {omitted} more */ ");
+            return;
+        }
+        let _ = write!(out, "{var} = {val}; ");
+        shown += 1;
     }
 }
 
@@ -1564,5 +1786,131 @@ mod tests {
                 .unwrap();
         assert_eq!(artifact.metadata.status, crate::wasm::WasmStatus::Complete);
         assert_eq!(artifact.metadata.operator_count, depth * 2 + 3);
+    }
+
+    #[test]
+    fn v4_loop_multi_param_uses_parallel_temps_and_br_table_binds_target_vars() {
+        // Type 0: (i32, i32) -> i32 (function)
+        // Type 1: (i32, i32) -> (i32) (loop taking 2 params)
+        // Multi-param loop branch must assign via fresh temporaries before
+        // updating loop param vars (v0, v1) so parallel updates cannot clobber.
+        let swap_body = [
+            0,       // 0 locals
+            0x20, 0, // local.get 0
+            0x20, 1, // local.get 1
+            0x03, 1, // loop (type 1: (i32, i32) -> (i32))
+            0x41, 1, // i32.const 1
+            0x6a,    // i32.add -> [v0, (v1 + 1)]
+            0x0c, 0, // br 0 -> parallel temp update of (v0, v1)
+            0x0b,    // end loop
+            0x0b,    // end fn
+        ];
+        let module = build_single_func_module(
+            &[(&[0x7f, 0x7f], &[0x7f]), (&[0x7f, 0x7f], &[0x7f])],
+            &[],
+            &[0],
+            &[&swap_body],
+        );
+        let texts: Vec<String> = collect_v4_lines(&module, 0)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        let br_line = texts
+            .iter()
+            .find(|t| t.contains("continue_at(L"))
+            .unwrap_or_else(|| panic!("expected continue_at in {texts:?}"));
+        assert!(
+            br_line.contains("v3 = ") && br_line.contains("v4 = ") && br_line.contains("v0 = v3; v1 = v4;"),
+            "expected parallel temporary assignment on multi-param loop branch, got: {br_line}"
+        );
+
+        // BrTable exiting a block (result i32) must bind the block's result var.
+        let br_table_body = [
+            0,          // 0 locals
+            0x02, 0x7f, // block (result i32) -> result_vars = [v0]
+            0x41, 42,   // i32.const 42 (block result)
+            0x20, 0,    // local.get 0 (selector)
+            0x0e, 1, 0, 0, // br_table [0], default 0
+            0x0b,       // end block
+            0x0b,       // end fn
+        ];
+        let br_table_mod =
+            build_single_func_module(&[(&[0x7f], &[0x7f])], &[], &[0], &[&br_table_body]);
+        let br_table_texts: Vec<String> = collect_v4_lines(&br_table_mod, 0)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert!(
+            br_table_texts
+                .iter()
+                .any(|t| t.contains("v0 = 42;") && t.contains("branch_table(")),
+            "expected BrTable to bind block result var v0, got: {br_table_texts:?}"
+        );
+
+        // folded_return_peek inside an unreachable inner block must NOT steal
+        // outer-frame expressions (must emit `top(0)` instead).
+        let peek_body = [
+            0,          // 0 locals
+            0x41, 55,   // i32.const 55 (pushed on outer function stack)
+            0x02, 0x40, // block (empty, base_depth = 1)
+            0x00,       // unreachable (polymorphic stack, inner depth = 0)
+            0x0d, 1,    // br_if 1 (targets Function with 1 result -> folded_return_peek)
+            0x1a,       // drop the i32 left on stack by br_if 1
+            0x0b,       // end block
+            0x0b,       // end fn (returns 55)
+        ];
+        let peek_mod = build_single_func_module(&[(&[], &[0x7f])], &[], &[0], &[&peek_body]);
+        let peek_texts: Vec<String> = collect_v4_lines(&peek_mod, 0)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert!(
+            peek_texts.iter().any(|t| t.contains("return top(0);")),
+            "folded_return_peek must respect current_base() and emit top(0), got: {peek_texts:?}"
+        );
+        let br_if_line = peek_texts
+            .iter()
+            .find(|t| t.starts_with("if ("))
+            .unwrap_or_else(|| panic!("expected br_if line in {peek_texts:?}"));
+        assert!(
+            !br_if_line.contains("55"),
+            "folded_return_peek leaked outer-frame value 55 into inner block: {br_if_line}"
+        );
+
+        // High-arity call (64 params -> 64 results) must cap inline arg/result
+        // lists so every line stays well below MAX_CHUNK_BYTES.
+        let many_i32 = vec![0x7f; 64];
+        let mut call_body = Vec::new();
+        call_body.push(0); // 0 locals
+        for _ in 0..64 {
+            call_body.extend_from_slice(&[0x41, 7]);
+        }
+        call_body.extend_from_slice(&[0x10, 0]); // call f_0 (64 -> 64)
+        for _ in 0..64 {
+            call_body.push(0x1a); // drop
+        }
+        call_body.push(0x0b); // end
+        let mut callee_body = Vec::new();
+        callee_body.push(0);
+        for i in 0..64u8 {
+            callee_body.extend_from_slice(&[0x20, i]);
+        }
+        callee_body.push(0x0b);
+        let call_mod = build_single_func_module(
+            &[(&many_i32, &many_i32), (&[], &[])],
+            &[],
+            &[0, 1],
+            &[&callee_body, &call_body],
+        );
+        let call_lines = collect_v4_lines(&call_mod, 1);
+        let max_len = call_lines.iter().map(|l| l.text.len()).max().unwrap_or(0);
+        assert!(
+            max_len < 4096,
+            "high-arity call exceeded line cap: {max_len} bytes"
+        );
+        assert!(
+            call_lines.iter().any(|l| l.text.contains("/* ... 32 more */")),
+            "expected truncation comment on 64-arg call"
+        );
     }
 }

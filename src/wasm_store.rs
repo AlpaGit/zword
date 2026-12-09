@@ -37,6 +37,8 @@ const MAX_PACK_FUNCTIONS: usize = 256;
 const MAX_PACK_INDEX_BYTES: u64 = 128 * 1024;
 const PACK_BLOCK_FUNCTIONS: usize = 32;
 const MAX_BLOCK_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_BLOCK_COMPRESSED_BYTES: u64 =
+    MAX_BLOCK_UNCOMPRESSED_BYTES + MAX_BLOCK_UNCOMPRESSED_BYTES / 1024 + 64;
 const TRAILER_MAGIC: &[u8; 8] = b"ZWORDW01";
 const TRAILER_BYTES: u64 = 16;
 const MAX_CACHED_MANIFESTS: usize = 8;
@@ -854,6 +856,7 @@ fn read_pack_index(root: &Path, pack: &SharedPackRef) -> Result<(File, SharedPac
                 .offset
                 .checked_add(block.compressed_len)
                 .is_some_and(|end| end <= data_bytes)
+                && block.compressed_len <= MAX_BLOCK_COMPRESSED_BYTES
                 && block.uncompressed_len <= MAX_BLOCK_UNCOMPRESSED_BYTES,
             "invalid WebAssembly shared-pack bounds"
         );
@@ -884,14 +887,24 @@ fn inflate_pack_block(
         .blocks
         .get(block_index)
         .context("invalid WebAssembly shared-pack block index")?;
+    ensure!(
+        block.compressed_len <= MAX_BLOCK_COMPRESSED_BYTES,
+        "WebAssembly shared-pack compressed block exceeds size bound"
+    );
+    let compressed_len = usize::try_from(block.compressed_len)
+        .context("WebAssembly shared-pack compressed block size overflow")?;
     file.seek(SeekFrom::Start(block.offset))?;
-    let mut compressed = vec![0u8; block.compressed_len as usize];
+    let mut compressed = Vec::new();
+    compressed
+        .try_reserve_exact(compressed_len)
+        .context("allocating WebAssembly shared-pack block buffer")?;
+    compressed.resize(compressed_len, 0);
     file.read_exact(&mut compressed)?;
     ensure!(
         digest(&compressed) == block.compressed_sha256,
         "WebAssembly shared-pack block digest mismatch"
     );
-    let initial_cap = (block.compressed_len as usize).min(64 * 1024);
+    let initial_cap = compressed_len.min(64 * 1024);
     let mut inflated = Vec::with_capacity(initial_cap);
     let mut decoder = DeflateDecoder::new(compressed.as_slice());
     let limit = block
@@ -1539,6 +1552,61 @@ mod tests {
         let err = inflate_pack_block(&mut file, &parsed_index, 0).unwrap_err();
         assert!(
             err.to_string().contains("inflated size mismatch"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_pack_rejects_oversized_compressed_len_before_allocation() -> Result<()> {
+        let root = crate::store::trust::tests::scratch("wasm-pack-oversized-comp");
+        let staging = Materialization::new(&root)?;
+        let root = staging.directory();
+        let path = root.join("module.wasm");
+        fs::write(&path, module())?;
+        let snapshot = snapshot_input(&path, root, crate::store::default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+        let directory = object_directory(root, binary_id, false)?;
+        let packs_dir = shared_packs_dir(&directory, true)?.expect("packs dir");
+
+        let oversized_len = MAX_BLOCK_COMPRESSED_BYTES + 1;
+        let pack_index = SharedPackIndex {
+            blocks: vec![SharedPackBlock {
+                offset: 0,
+                compressed_len: oversized_len,
+                uncompressed_len: 8,
+                compressed_sha256: digest(b"unused"),
+            }],
+            entries: vec![SharedPackEntry {
+                index: 0,
+                artifact_id: digest(b"fake"),
+                block: 0,
+                offset: 0,
+                length: 8,
+            }],
+        };
+        let encoded_index = serde_json::to_vec(&pack_index)?;
+        let index_id = digest(&encoded_index);
+        let pack_path = packs_dir.join(format!("wasm-sweep-pack-0-0-{index_id}.wasmpack"));
+        let mut file = File::create(&pack_path)?;
+        file.seek(SeekFrom::Start(oversized_len))?;
+        let mut trailer = Vec::new();
+        semantic_pack::append_manifest(&mut trailer, oversized_len, &encoded_index)?;
+        file.write_all(&trailer)?;
+        file.sync_all()?;
+        drop(file);
+
+        let pack_ref = SharedPackRef {
+            first_index: 0,
+            last_index: 0,
+            index_id,
+            path: pack_path,
+        };
+        let err = read_pack_index(root, &pack_ref)
+            .err()
+            .context("expected oversized compressed_len rejection")?;
+        assert!(
+            format!("{err:#}").contains("invalid WebAssembly shared-pack bounds"),
             "{err:#}"
         );
         Ok(())
