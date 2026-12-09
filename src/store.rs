@@ -6677,7 +6677,11 @@ mod tests {
                 AnalysisProfile::PreGoPanicRecovery,
                 EXTENDED_DISPATCH_ANALYZER,
             ),
-            (AnalysisProfile::Current, GO_PANIC_RECOVERY_ANALYZER),
+            (
+                AnalysisProfile::PreAarch64CalleeEffects,
+                GO_PANIC_RECOVERY_ANALYZER,
+            ),
+            (AnalysisProfile::Current, ELF_AARCH64_CALLEE_EFFECTS_ANALYZER),
         ] {
             let (pin, staged) = stage_function_batch(&scratch.0, &id, &graph, profile)?;
             let mut writer = batch_pack::BatchWriter::new(&scratch.0, &id)?;

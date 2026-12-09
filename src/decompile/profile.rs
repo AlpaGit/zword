@@ -290,6 +290,7 @@ impl SemanticProfile {
                 | X86_GUARD_DISPATCH_PROFILE
                 | PE_RESOURCE_CALLS_PROFILE
                 | X86_SIMD_PROFILE
+                | AARCH64_BOUNDED_OPAQUE_PROFILE
         )
     }
 
@@ -305,6 +306,7 @@ impl SemanticProfile {
                 | X86_GUARD_DISPATCH_PROFILE
                 | PE_RESOURCE_CALLS_PROFILE
                 | X86_SIMD_PROFILE
+                | AARCH64_BOUNDED_OPAQUE_PROFILE
         )
     }
 
@@ -321,6 +323,7 @@ impl SemanticProfile {
                 | X86_GUARD_DISPATCH_PROFILE
                 | PE_RESOURCE_CALLS_PROFILE
                 | X86_SIMD_PROFILE
+                | AARCH64_BOUNDED_OPAQUE_PROFILE
         )
     }
 
@@ -335,6 +338,7 @@ impl SemanticProfile {
                 | X86_GUARD_DISPATCH_PROFILE
                 | PE_RESOURCE_CALLS_PROFILE
                 | X86_SIMD_PROFILE
+                | AARCH64_BOUNDED_OPAQUE_PROFILE
         )
     }
 
@@ -348,7 +352,10 @@ impl SemanticProfile {
     pub const fn dispatches_guard_targets(&self) -> bool {
         matches!(
             base_profile_id(self.id),
-            X86_GUARD_DISPATCH_PROFILE | PE_RESOURCE_CALLS_PROFILE | X86_SIMD_PROFILE
+            X86_GUARD_DISPATCH_PROFILE
+                | PE_RESOURCE_CALLS_PROFILE
+                | X86_SIMD_PROFILE
+                | AARCH64_BOUNDED_OPAQUE_PROFILE
         )
     }
 
@@ -358,7 +365,7 @@ impl SemanticProfile {
     pub const fn annotates_pe_resource_calls(&self) -> bool {
         matches!(
             base_profile_id(self.id),
-            PE_RESOURCE_CALLS_PROFILE | X86_SIMD_PROFILE
+            PE_RESOURCE_CALLS_PROFILE | X86_SIMD_PROFILE | AARCH64_BOUNDED_OPAQUE_PROFILE
         )
     }
 

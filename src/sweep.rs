@@ -6553,7 +6553,9 @@ mod tests {
             Some(&snapshot),
             || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
         )?;
-        let current = fixture.prepare();
+        // The default ELF AArch64 profile now advances the analyzer revision
+        // (v130); prepare v89 by name to test frozen graph sharing against v78.
+        let current = fixture.prepare_profile(AARCH64_AES_SWEEP_PROFILE);
         assert_ne!(old.sweep_id, current.sweep_id);
         let candidate = |sweep: &str| -> Result<SweepResult> {
             assert_eq!(run_sweep_slice(root, binary, sweep, 8)?.pending, 0);
