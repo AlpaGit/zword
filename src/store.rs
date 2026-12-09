@@ -5094,9 +5094,11 @@ mod derived {
                 | PE_FH4_RETHROW_ANALYZER
                 | PE_UNWIND_IN_CODE_ANALYZER
                 | ELF_AARCH64_CALLEE_EFFECTS_ANALYZER
+                | ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
                 | PE_DISPATCH_REENTRY_ANALYZER => &[
+                    AnalysisProfile::PreAarch64CalleeEffectsV2,
                     AnalysisProfile::PreAarch64CalleeEffects,
                     AnalysisProfile::PrePeUnwindInCode,
                     AnalysisProfile::I386Abi,
@@ -6703,7 +6705,14 @@ mod tests {
                 AnalysisProfile::PreAarch64CalleeEffects,
                 GO_PANIC_RECOVERY_ANALYZER,
             ),
-            (AnalysisProfile::Current, ELF_AARCH64_CALLEE_EFFECTS_ANALYZER),
+            (
+                AnalysisProfile::PreAarch64CalleeEffectsV2,
+                ELF_AARCH64_CALLEE_EFFECTS_ANALYZER,
+            ),
+            (
+                AnalysisProfile::Current,
+                ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER,
+            ),
         ] {
             let (pin, staged) = stage_function_batch(&scratch.0, &id, &graph, profile)?;
             let mut writer = batch_pack::BatchWriter::new(&scratch.0, &id)?;

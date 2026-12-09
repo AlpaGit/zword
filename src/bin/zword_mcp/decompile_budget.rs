@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::io::{self, Write};
 
 use anyhow::{Context, Result, ensure};
