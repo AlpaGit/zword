@@ -9512,7 +9512,14 @@ impl Zword {
                     if page.tokens {
                         describe_line_tokens(&mut value);
                     }
-                    fit_decompilation_reply_page(value, page.offset, budget)
+                    let extra_overhead =
+                        reply_extra_label_bytes(state.store_provenance.as_ref());
+                    fit_decompilation_reply_page_with_overhead(
+                        value,
+                        page.offset,
+                        budget,
+                        extra_overhead,
+                    )
                 },
             )
             .await;
@@ -13716,48 +13723,107 @@ fn reply_budget_retry(page: &Value, offset: usize, budget: usize, required: usiz
     reply
 }
 
-fn fit_decompilation_reply_page(
+/// Conservative byte margin for `"resolved_input":...` attached after tool
+/// dispatch when a request used `path` or `image` aliases.
+const RESOLVED_INPUT_LABEL_MARGIN: usize = 512;
+
+fn json_byte_len(value: &Value) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        #[inline]
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        #[inline]
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            self.0 += buf.len();
+            Ok(())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+fn reply_extra_label_bytes(store_provenance: Option<&Value>) -> usize {
+    let provenance = store_provenance.map_or(0, |value| {
+        json_byte_len(value).saturating_add("\"store_provenance\":,".len())
+    });
+    provenance.saturating_add(RESOLVED_INPUT_LABEL_MARGIN)
+}
+
+#[cfg(test)]
+fn fit_decompilation_reply_page(value: Value, offset: usize, budget: usize) -> Result<Value> {
+    fit_decompilation_reply_page_with_overhead(value, offset, budget, 0)
+}
+
+fn fit_decompilation_reply_page_with_overhead(
     mut value: Value,
     offset: usize,
     budget: usize,
+    extra_overhead: usize,
 ) -> Result<Value> {
-    let label = untrusted_label_bytes();
-    let effective_max = page_budget::MAX_REPLY_BYTES.saturating_sub(label);
-    let maybe_exceeds_max = value
-        .get("lines")
-        .and_then(Value::as_array)
-        .and_then(|lines| lines.first())
-        .is_some_and(|first| {
-            first
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.len() > effective_max / 6)
-                || first
-                    .get("tokens")
-                    .and_then(Value::as_array)
-                    .is_some_and(|tokens| tokens.len() > 4096)
-        });
-    if maybe_exceeds_max && first_line_exceeds_max_reply(&value, offset, effective_max)? {
-        truncate_oversized_decompilation_line(&mut value, offset, budget.saturating_sub(label))?;
+    let reserved = untrusted_label_bytes().saturating_add(extra_overhead);
+    let effective_max = page_budget::MAX_REPLY_BYTES.saturating_sub(reserved);
+    let effective_budget = budget.saturating_sub(reserved);
+    if json_byte_len(&value) > effective_budget
+        && first_line_exceeds_max_reply(&mut value, offset, effective_max)
+    {
+        truncate_oversized_decompilation_line(&mut value, offset, effective_budget)?;
     }
-    fit_reply_page(value, "lines", offset, budget)
+    fit_reply_page_with_overhead(value, "lines", offset, budget, extra_overhead)
 }
 
-fn first_line_exceeds_max_reply(value: &Value, offset: usize, effective_max: usize) -> Result<bool> {
-    let mut probe = value.clone();
-    if let Some(lines) = probe.get_mut("lines").and_then(Value::as_array_mut)
-        && lines.len() > 1
-    {
-        lines.truncate(1);
-        probe["next_offset"] = Value::from(offset + 1);
+/// Measure whether keeping only the first line of `value` still exceeds
+/// `effective_max` bytes, without cloning the full JSON payload.
+fn first_line_exceeds_max_reply(value: &mut Value, offset: usize, effective_max: usize) -> bool {
+    let has_lines = value
+        .get("lines")
+        .and_then(Value::as_array)
+        .is_some_and(|lines| !lines.is_empty());
+    if !has_lines {
+        return false;
     }
-    match page_budget::fit_offset_page(probe, "lines", offset, effective_max) {
-        Ok(_) => Ok(false),
-        Err(error) if error.downcast_ref::<page_budget::ReplyBudgetExceeded>().is_some() => {
-            Ok(true)
+    let tail = value
+        .get_mut("lines")
+        .and_then(Value::as_array_mut)
+        .map(|lines| {
+            if lines.len() > 1 {
+                lines.split_off(1)
+            } else {
+                Vec::new()
+            }
+        })
+        .unwrap_or_default();
+    let had_tail = !tail.is_empty();
+    let prev_next = if had_tail {
+        value
+            .as_object_mut()
+            .and_then(|obj| obj.insert("next_offset".to_owned(), Value::from(offset + 1)))
+    } else {
+        None
+    };
+    let single_line_bytes = json_byte_len(value);
+    if had_tail {
+        if let Some(obj) = value.as_object_mut() {
+            match prev_next {
+                Some(prev) => {
+                    obj.insert("next_offset".to_owned(), prev);
+                }
+                None => {
+                    obj.remove("next_offset");
+                }
+            }
         }
-        Err(error) => Err(error),
+        if let Some(lines) = value.get_mut("lines").and_then(Value::as_array_mut) {
+            lines.extend(tail);
+        }
     }
+    single_line_bytes > effective_max
 }
 
 fn truncate_oversized_decompilation_line(
@@ -13779,6 +13845,42 @@ fn truncate_oversized_decompilation_line(
     if had_more_lines {
         value["next_offset"] = Value::from(offset + 1);
     }
+    // Drop heavy per-line metadata progressively before cutting text, so an
+    // intact text line whose tokens/call_sites/stack_accesses caused the
+    // overflow is returned whole without `truncated: true`.
+    if let Some(line) = value["lines"][0].as_object_mut()
+        && line
+            .get("tokens")
+            .and_then(Value::as_array)
+            .is_some_and(|t| !t.is_empty())
+    {
+        line.insert("tokens".to_owned(), Value::Array(Vec::new()));
+        line.insert("tokens_omitted".to_owned(), Value::from(true));
+    }
+    if json_byte_len(value) <= effective_budget {
+        return Ok(());
+    }
+    if let Some(line) = value["lines"][0].as_object_mut() {
+        if line
+            .get("call_sites")
+            .and_then(Value::as_array)
+            .is_some_and(|c| !c.is_empty())
+        {
+            line.insert("call_sites".to_owned(), Value::Array(Vec::new()));
+            line.insert("call_sites_omitted".to_owned(), Value::from(true));
+        }
+        if line
+            .get("stack_accesses")
+            .and_then(Value::as_array)
+            .is_some_and(|s| !s.is_empty())
+        {
+            line.insert("stack_accesses".to_owned(), Value::Array(Vec::new()));
+            line.insert("stack_accesses_omitted".to_owned(), Value::from(true));
+        }
+    }
+    if json_byte_len(value) <= effective_budget {
+        return Ok(());
+    }
     let original_text = value["lines"][0]
         .get("text")
         .and_then(Value::as_str)
@@ -13786,14 +13888,6 @@ fn truncate_oversized_decompilation_line(
         .to_owned();
     let original_bytes = original_text.len();
     if let Some(line) = value["lines"][0].as_object_mut() {
-        if line
-            .get("tokens")
-            .and_then(Value::as_array)
-            .is_some_and(|t| !t.is_empty())
-        {
-            line.insert("tokens".to_owned(), Value::Array(Vec::new()));
-            line.insert("tokens_omitted".to_owned(), Value::from(true));
-        }
         line.insert("truncated".to_owned(), Value::from(true));
         line.insert("original_text_bytes".to_owned(), Value::from(original_bytes));
     }
@@ -13806,7 +13900,7 @@ fn truncate_oversized_decompilation_line(
         let mid = lo + (hi - lo).div_ceil(2);
         let cut = original_text.floor_char_boundary(mid);
         value["lines"][0]["text"] = Value::from(format!("{}{suffix}", &original_text[..cut]));
-        if serde_json::to_vec(value)?.len() <= effective_budget {
+        if json_byte_len(value) <= effective_budget {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -13818,11 +13912,21 @@ fn truncate_oversized_decompilation_line(
 }
 
 fn fit_reply_page(page: Value, rows: &str, offset: usize, budget: usize) -> Result<Value> {
+    fit_reply_page_with_overhead(page, rows, offset, budget, 0)
+}
+
+fn fit_reply_page_with_overhead(
+    page: Value,
+    rows: &str,
+    offset: usize,
+    budget: usize,
+    extra_overhead: usize,
+) -> Result<Value> {
     let identity = reply_budget_identity(&page);
-    // `label_untrusted_text` adds one field after the page is sized, so the
-    // page leaves room for it and the whole reply stays within the budget
-    // the client asked for. The retry still reports that budget.
-    let label = untrusted_label_bytes();
+    // `label_untrusted_text`, `label_store_provenance`, and `label_resolved_input`
+    // add fields after the page is sized, so leave room for them and keep the
+    // whole reply within the budget the client asked for.
+    let label = untrusted_label_bytes().saturating_add(extra_overhead);
     let result = page_budget::fit_offset_page(page, rows, offset, budget.saturating_sub(label));
     if let Err(error) = &result
         && let Some(reason) = error.downcast_ref::<page_budget::ReplyBudgetExceeded>()
@@ -18575,7 +18679,7 @@ mod tests {
         // 4. Lines within MAX_REPLY_BYTES (e.g. 32 KiB) requested under a smaller
         //    budget still return the standard reply-budget retry guidance.
         let medium = decomp_store::DecompilationPage {
-            artifact,
+            artifact: artifact.clone(),
             offset: 0,
             lines: vec![make_line("x".repeat(32 * 1024))],
             next_offset: None,
@@ -18589,6 +18693,65 @@ mod tests {
         assert_eq!(retry["error"], "reply_budget_too_small");
         assert_eq!(retry["retry_offset"], 0);
         assert!(retry["required_bytes"].as_u64().unwrap() > page_budget::DEFAULT_REPLY_BYTES as u64);
+
+        // 5. With store_provenance + resolved_input attached (capsules, received
+        //    stores, path aliases), a 2 MiB line still fits strictly within MAX_REPLY_BYTES
+        //    after post-framing labels are added (B3).
+        let provenance = json!({
+            "origin": "received_capsule",
+            "verified": false,
+            "note": "integrity-checked only; not verified by this installation",
+            "capsule_sha256": "a".repeat(64)
+        });
+        let resolved = json!({
+            "binary_id": "b".repeat(64),
+            "path": "/tmp/example/binary.exe",
+            "source": "import_root"
+        });
+        let extra = reply_extra_label_bytes(Some(&provenance));
+        let mut with_labels = fit_decompilation_reply_page_with_overhead(
+            serde_json::to_value(&chunk_page(3))?,
+            3,
+            page_budget::MAX_REPLY_BYTES,
+            extra,
+        )?;
+        with_labels["untrusted_text"] = json!(security::UNTRUSTED_TEXT);
+        with_labels["store_provenance"] = provenance;
+        with_labels["resolved_input"] = resolved;
+        assert!(
+            serde_json::to_vec(&with_labels)?.len() <= page_budget::MAX_REPLY_BYTES,
+            "2 MiB line with store_provenance + resolved_input exceeded MAX_REPLY_BYTES"
+        );
+        assert_eq!(with_labels["lines"][0]["truncated"], true);
+
+        // 6. A short text line whose call_sites exceed MAX_REPLY_BYTES omits
+        //    call_sites without falsely marking the intact text truncated (I5 + M2).
+        let mut heavy_calls = serde_json::to_value(&chunk_page(0))?;
+        heavy_calls["lines"].as_array_mut().unwrap().truncate(1);
+        heavy_calls["lines"][0]["text"] = json!("  helper();");
+        heavy_calls["lines"][0]["call_sites"] = Value::Array(
+            (0..25_000)
+                .map(|i| {
+                    json!({
+                        "callee": format!("sub_{i:08x}"),
+                        "source": { "address": format!("0x{:x}", 0x1000 + i * 4), "size": 5, "bytes": "e800000000" }
+                    })
+                })
+                .collect(),
+        );
+        let calls_reply = fit_decompilation_reply_page_with_overhead(
+            heavy_calls,
+            0,
+            page_budget::MAX_REPLY_BYTES,
+            extra,
+        )?;
+        assert!(serde_json::to_vec(&calls_reply)?.len() <= page_budget::MAX_REPLY_BYTES);
+        assert_eq!(calls_reply["lines"][0]["text"], "  helper();");
+        assert_eq!(calls_reply["lines"][0]["call_sites_omitted"], true);
+        assert!(
+            calls_reply["lines"][0].get("truncated").is_none(),
+            "intact text should not be marked truncated when only call_sites were omitted"
+        );
         Ok(())
     }
 
