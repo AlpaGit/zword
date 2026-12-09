@@ -386,6 +386,14 @@ const PE_X64_AVX512_X87_SWEEP_PROFILE: &str =
 /// theirs.
 const ELF_X64_AVX512_X87_SWEEP_PROFILE: &str =
     concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v132");
+/// From v133: new sweeps of little-endian AArch64 ELF inputs (v130 before),
+/// with `AnalysisProfile::Current` (v2 ELF AArch64 callee summaries: consumes
+/// `Effect::BoundedOpaque` register sets, summarizes `Partial` graphs with
+/// off-path trap blocks, follows local direct tail jumps `b target`, and raises
+/// nesting/callee caps) and the readable twin of semantic row 84 (IR schema 61).
+/// v130 sweeps arrive as `PreAarch64CalleeEffectsV2` and keep theirs.
+const ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v133");
 /// Little-endian RISC-V ELF images (RV64 and RV32), whose sweeps under
 /// v70 were sealed `unsupported`. A separate profile keeps those plans and
 /// their sweep ids as they were.
@@ -437,6 +445,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
             | PE_X64_AVX512_X87_SWEEP_PROFILE
             | ELF_X64_AVX512_X87_SWEEP_PROFILE
+            | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
             | READABLE_SWEEP_PROFILE
             | MACHO_READABLE_SWEEP_PROFILE
             | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -716,6 +725,7 @@ impl Manifest {
                     | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
                     | PE_X64_AVX512_X87_SWEEP_PROFILE
                     | ELF_X64_AVX512_X87_SWEEP_PROFILE
+                    | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
                     | READABLE_SWEEP_PROFILE
                     | MACHO_READABLE_SWEEP_PROFILE
                     | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -954,6 +964,7 @@ fn with_aarch64_signed_add(mut key: ProfileKey) -> ProfileKey {
             | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
             | ELF_AARCH64_NEON_SWEEP_PROFILE
             | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
+            | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
             | PE_AARCH64_SWEEP_PROFILE
     ) {
         let semantic = semantic_profile_of(Some(&key));
@@ -1559,7 +1570,9 @@ fn profile(name: &str) -> ProfileKey {
         PE_AARCH64_SWEEP_PROFILE | ELF_AARCH64_NEON_SWEEP_PROFILE => {
             crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
         }
-        ELF_AARCH64_BOUNDED_SWEEP_PROFILE => crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION,
+        ELF_AARCH64_BOUNDED_SWEEP_PROFILE | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE => {
+            crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
+        }
         PE_I386_ABI_SWEEP_PROFILE => crate::ir::I386_ABI_IR_SCHEMA_VERSION,
         MACHO_READABLE_SWEEP_PROFILE => crate::ir::AARCH64_AES_IR_SCHEMA_VERSION,
         PPU_SWEEP_PROFILE => crate::ir::PPU_CONDITION_IR_SCHEMA_VERSION,
@@ -1673,7 +1686,7 @@ fn profile(name: &str) -> ProfileKey {
         PE_AARCH64_SWEEP_PROFILE | ELF_AARCH64_NEON_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::aarch64_pe_gaps())
         }
-        ELF_AARCH64_BOUNDED_SWEEP_PROFILE => {
+        ELF_AARCH64_BOUNDED_SWEEP_PROFILE | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::aarch64_bounded_opaque())
         }
         PE_I386_ABI_SWEEP_PROFILE => {
@@ -1797,6 +1810,7 @@ fn profile(name: &str) -> ProfileKey {
                 | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
                 | PE_X64_AVX512_X87_SWEEP_PROFILE
                 | ELF_X64_AVX512_X87_SWEEP_PROFILE
+                | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
                 | READABLE_SWEEP_PROFILE
                 | MACHO_READABLE_SWEEP_PROFILE
                 | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -2226,6 +2240,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(ELF_X64_SIMD_SWEEP_PROFILE),
         profile(ELF_AARCH64_NEON_SWEEP_PROFILE),
         profile(ELF_X64_JUMP_TABLE_SWEEP_PROFILE),
+        profile(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE),
         profile(ELF_AARCH64_BOUNDED_SWEEP_PROFILE),
         profile(PE_X64_AVX512_X87_SWEEP_PROFILE),
         profile(ELF_X64_AVX512_X87_SWEEP_PROFILE),
@@ -2547,7 +2562,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (XTENSA_SWEEP_PROFILE, false);
         }
         match (header[4], header[5], header[6], &header[18..20]) {
-            (2, 1, 1, [183, 0]) => return (ELF_AARCH64_BOUNDED_SWEEP_PROFILE, false),
+            (2, 1, 1, [183, 0]) => return (ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE, false),
             (2, 2, 1, [0, 183]) => return (AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE, false),
             _ => {}
         }
@@ -3662,6 +3677,8 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_NEON_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_JUMP_TABLE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_BOUNDED_SWEEP_PROFILE))
+            || manifest.profile.as_ref()
+                == Some(&profile(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_AVX512_X87_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_AVX512_X87_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE))
@@ -3840,6 +3857,7 @@ impl SweepRunner {
                 | MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE
                 | ELF_AARCH64_NEON_SWEEP_PROFILE,
             ) => AnalysisProfile::PreAarch64CalleeEffects,
+            Some(ELF_AARCH64_BOUNDED_SWEEP_PROFILE) => AnalysisProfile::PreAarch64CalleeEffectsV2,
             Some(
                 XBE_SWEEP_PROFILE
                 | R5900_SWEEP_PROFILE
@@ -3860,9 +3878,9 @@ impl SweepRunner {
                 | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
                 | PE_X64_SIMD_SWEEP_PROFILE
                 | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
-                | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
                 | PE_X64_AVX512_X87_SWEEP_PROFILE
-                | ELF_X64_AVX512_X87_SWEEP_PROFILE,
+                | ELF_X64_AVX512_X87_SWEEP_PROFILE
+                | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE,
             ) => AnalysisProfile::Current,
             // `Current` before PE x64 unwind records were read from
             // read-only code (v124). v121 is here for the x64 ranges of an
@@ -7503,9 +7521,10 @@ mod tests {
             default.sweep_id,
             profile_id_for(
                 limits,
-                &latest_semantic_key(profile(ELF_AARCH64_BOUNDED_SWEEP_PROFILE))
+                &latest_semantic_key(profile(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE))
             )?
         );
+        assert!(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE.ends_with("+image-sweep-v133"));
         assert!(ELF_AARCH64_BOUNDED_SWEEP_PROFILE.ends_with("+image-sweep-v130"));
         assert!(ELF_AARCH64_NEON_SWEEP_PROFILE.ends_with("+image-sweep-v128"));
         assert!(ELF_AARCH64_SYSTEM_SWEEP_PROFILE.ends_with("+image-sweep-v106"));

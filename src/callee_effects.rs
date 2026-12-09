@@ -67,17 +67,30 @@ pub(crate) const SUMMARY_LIMITS: Limits = Limits {
     max_blocks: 64,
 };
 
+/// Expanded callee analysis bound for ELF AArch64 under `SummaryMode::Current`
+/// (`v133`), covering medium helpers with jump tables or stack-canary checks.
+pub(crate) const SUMMARY_LIMITS_V2: Limits = Limits {
+    max_instructions: 1024,
+    max_blocks: 128,
+};
+
 /// Distinct callees summarized per function, in address order.
 pub(crate) const MAX_SUMMARIZED_CALLEES: usize = 64;
 
-/// Selects between the historical pre-v130 callee-summary rules (`Legacy`) and
-/// the current AArch64-aware rules (`Current`: includes `x18`, lifts at
-/// AArch64 schema 61 with non-recursive `noreturn`/jump-table analysis,
-/// filters `NoReturn`-only paths via backward reachability from `Return`, and
-/// raises `MAX_NESTING_INSTRUCTIONS` to 128).
+/// Expanded per-function callee budget for ELF AArch64 under
+/// `SummaryMode::Current` (`v133`).
+pub(crate) const MAX_SUMMARIZED_CALLEES_V2: usize = 256;
+
+/// Selects between the historical pre-v130 callee-summary rules (`Legacy`),
+/// the archived v130 ELF AArch64 rules (`BoundedV1`), and the current v133
+/// ELF AArch64 rules (`Current`: consumes `Effect::BoundedOpaque` register sets,
+/// summarizes `Partial` graphs whose `Return`-reaching paths are complete with
+/// trap-only off-path blocks, follows local direct tail jumps `b target`, and
+/// raises nesting/callee caps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SummaryMode {
     Legacy,
+    BoundedV1,
     Current,
 }
 
@@ -93,7 +106,7 @@ fn candidates_for(architecture: &str, format: &str, mode: SummaryMode) -> &'stat
     match (format, architecture, mode) {
         ("pe", "x86_64", _) => &["rcx", "rdx", "r8", "r9", "r10", "r11"],
         ("elf" | "macho", "x86_64", _) => &["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
-        ("elf", "aarch64", SummaryMode::Current) => &[
+        ("elf", "aarch64", SummaryMode::BoundedV1 | SummaryMode::Current) => &[
             "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
             "x14", "x15", "x18",
         ],
@@ -261,16 +274,23 @@ fn still_holds(image: &crate::image::Image, fingerprint: &Fingerprint) -> bool {
 /// hand registers back (an MSVC constructor calling member constructors)
 /// hands them back too.
 pub(crate) const NESTED_DEPTH: u32 = 2;
+/// Nesting depth for ELF AArch64 under `SummaryMode::Current` (`v133`).
+const NESTED_DEPTH_V2: u32 = 3;
 /// Distinct direct callees of one summarized callee summarized in turn.
 const MAX_NESTED_CALLEES: usize = 4;
+/// Distinct direct callees/tail-callees summarized in turn under `v133`.
+const MAX_NESTED_CALLEES_V2: usize = 12;
 /// Instructions of a callee whose own callees are summarized in turn: the
 /// callees that hand registers back through further calls are short
 /// wrappers and constructors, and summarizing the callees of every callee
 /// would cost more than all the rest of a sweep's callee summaries.
 const MAX_NESTING_INSTRUCTIONS: usize = 32;
-/// Expanded nesting bound under `SummaryMode::Current` for local AArch64
-/// helpers (keeps `NESTED_DEPTH = 2` and `MAX_NESTED_CALLEES = 4` finite).
+/// Expanded nesting bound under `SummaryMode::BoundedV1` (`v130`) for local
+/// AArch64 helpers.
 const MAX_NESTING_INSTRUCTIONS_CURRENT: usize = 128;
+/// Expanded nesting bound under `SummaryMode::Current` (`v133`) for local
+/// AArch64 helpers.
+const MAX_NESTING_INSTRUCTIONS_V2: usize = 512;
 
 /// The [`Summary`] of `target` under the historical rules (`SummaryMode::Legacy`).
 #[cfg(test)]
@@ -288,7 +308,15 @@ pub(crate) fn summarize_with_mode(
     target: u64,
     mode: SummaryMode,
 ) -> Summary {
-    summarize_at(image, key, target, NESTED_DEPTH, mode).0
+    let depth = if mode == SummaryMode::Current
+        && image.info.format == "elf"
+        && crate::aarch64::is_aarch64(&image.info.architecture)
+    {
+        NESTED_DEPTH_V2
+    } else {
+        NESTED_DEPTH
+    };
+    summarize_at(image, key, target, depth, mode).0
 }
 
 /// [`summarize_with_mode`] looking `depth` levels into nested direct callees,
@@ -378,15 +406,22 @@ fn summarize_uncached_at(
     if candidates.is_empty() {
         return (Summary::default(), Some(Vec::new()));
     }
-    let aarch64_current =
+    let aarch64_extended = matches!(mode, SummaryMode::BoundedV1 | SummaryMode::Current)
+        && crate::aarch64::is_aarch64(&image.info.architecture);
+    let aarch64_v2 =
         mode == SummaryMode::Current && crate::aarch64::is_aarch64(&image.info.architecture);
-    let Ok(graph) = (if aarch64_current {
-        crate::analysis::analyze_for_callee_summary(image, target, SUMMARY_LIMITS)
+    let limits = if aarch64_v2 {
+        SUMMARY_LIMITS_V2
+    } else {
+        SUMMARY_LIMITS
+    };
+    let Ok(graph) = (if aarch64_extended {
+        crate::analysis::analyze_for_callee_summary(image, target, limits)
     } else {
         crate::analysis::analyze_function_with_profile(
             image,
             target,
-            SUMMARY_LIMITS,
+            limits,
             crate::analysis::AnalysisProfile::PreFunctionBounds,
             None,
         )
@@ -395,7 +430,7 @@ fn summarize_uncached_at(
     };
     let keep_fp = image.verified_capture_id().is_none();
     let mut fingerprint = if keep_fp
-        && aarch64_current
+        && aarch64_extended
         && graph
             .warnings
             .iter()
@@ -407,39 +442,95 @@ fn summarize_uncached_at(
         fingerprint(&graph, keep_fp)
     };
     let check_preserved = image.info.format == "macho" && image.info.architecture == "aarch64";
+    // Under `SummaryMode::Current` (`v133`), a `Partial` AArch64 graph whose
+    // only non-returning gaps are trap blocks (`brk`/`udf`) off the return
+    // paths can still be summarized soundly. Truncated graphs or unresolved
+    // indirect branches are still rejected because they could reach a return.
+    let mut trap_blocks = crate::fast_hash::FastHashSet::default();
     if graph.status != AnalysisStatus::Complete {
-        let summary = Summary {
-            preserved_writes: if check_preserved {
-                return_suffix_writes(&graph)
-            } else {
-                Vec::new()
-            },
-            ..Summary::default()
-        };
-        return (summary, fingerprint);
+        let partial_safe_candidate = aarch64_v2
+            && !graph.warnings.iter().any(|warning| {
+                warning.contains("limit")
+                    || warning.starts_with("unresolved indirect branch")
+                    || warning.contains("outside executable")
+                    || warning.contains("overlaps")
+                    || warning.contains("decode")
+                    || warning.contains("unreadable")
+            });
+        if !partial_safe_candidate {
+            let summary = Summary {
+                preserved_writes: if check_preserved {
+                    return_suffix_writes(&graph)
+                } else {
+                    Vec::new()
+                },
+                ..Summary::default()
+            };
+            return (summary, fingerprint);
+        }
+        for block in &graph.blocks {
+            if block.successors.is_empty()
+                && block
+                    .instructions
+                    .last()
+                    .is_some_and(|i| matches!(i.flow.as_str(), "exception" | "interrupt"))
+            {
+                trap_blocks.insert(block.start);
+            }
+        }
     }
-    let ir_schema = if aarch64_current {
+    let ir_schema = if aarch64_extended {
         crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
     } else {
         crate::decompile::profile::native().ir_schema
     };
     let mut ir = crate::ir::lift_function_for_schema(&graph, ir_schema);
-    let max_nesting = if aarch64_current {
+    let max_nesting = if aarch64_v2 {
+        MAX_NESTING_INSTRUCTIONS_V2
+    } else if aarch64_extended {
         MAX_NESTING_INSTRUCTIONS_CURRENT
     } else {
         MAX_NESTING_INSTRUCTIONS
     };
+    let max_nested_callees = if aarch64_v2 {
+        MAX_NESTED_CALLEES_V2
+    } else {
+        MAX_NESTED_CALLEES
+    };
+    let mut tail_summaries: BTreeMap<u64, Summary> = BTreeMap::new();
     if depth > 0 && graph.instruction_count <= max_nesting {
         let mut nested: Vec<(u64, Vec<String>)> = Vec::new();
         let mut callees = std::collections::BTreeSet::new();
+        let mut tail_callees = std::collections::BTreeSet::new();
+        let block_starts: crate::fast_hash::FastHashSet<u64> = if aarch64_v2 {
+            ir.blocks.iter().map(|block| block.start).collect()
+        } else {
+            crate::fast_hash::FastHashSet::default()
+        };
         for block in &ir.blocks {
-            // Under Current, skip noreturn-only call blocks (empty successors)
-            // so `bl __stack_chk_fail` / `bl abort` do not consume nested slots.
-            let is_noreturn_tail = aarch64_current && block.successors.is_empty();
+            // Under BoundedV1/Current, skip noreturn-only call blocks (empty
+            // successors) so `bl __stack_chk_fail` / `bl abort` do not consume
+            // nested slots. Under Current, collect local direct tail jumps
+            // (`b target` leaving `ir.blocks`) to propagate their summaries.
+            let is_noreturn_tail = aarch64_extended && block.successors.is_empty();
+            let last_addr = block.instructions.last().map_or(0, |last| last.address);
             for instruction in &block.instructions {
-                if is_noreturn_tail
-                    && instruction.address == block.instructions.last().map_or(0, |last| last.address)
+                if aarch64_v2
+                    && instruction.address == last_addr
+                    && let [
+                        Effect::Branch {
+                            target: ControlTarget::Direct { address },
+                            condition: None,
+                        },
+                    ] = instruction.effects.as_slice()
+                    && !block_starts.contains(address)
+                    && *address != target
+                    && image.is_executable_address(*address)
                 {
+                    tail_callees.insert(*address);
+                    continue;
+                }
+                if is_noreturn_tail && instruction.address == last_addr {
                     continue;
                 }
                 if let [
@@ -455,7 +546,7 @@ fn summarize_uncached_at(
                 }
             }
         }
-        if callees.len() <= MAX_NESTED_CALLEES {
+        if callees.len().saturating_add(tail_callees.len()) <= max_nested_callees {
             for callee in callees {
                 let (summary, bytes) = summarize_at(image, key, callee, depth - 1, mode);
                 match (&mut fingerprint, bytes) {
@@ -470,10 +561,27 @@ fn summarize_uncached_at(
                 }
             }
             keep_across_calls(&mut ir, &nested);
+            for tail_target in tail_callees {
+                let (summary, bytes) = summarize_at(image, key, tail_target, depth - 1, mode);
+                match (&mut fingerprint, bytes) {
+                    (Some(own), Some(bytes)) => own.extend(bytes.iter().cloned()),
+                    _ => fingerprint = None,
+                }
+                if !summary.kept.is_empty() {
+                    tail_summaries.insert(tail_target, summary);
+                }
+            }
         }
     }
     (
-        summarize_ir_with_mode(&ir, candidates, check_preserved, mode),
+        summarize_ir_with_context(
+            &ir,
+            candidates,
+            check_preserved,
+            mode,
+            &tail_summaries,
+            &trap_blocks,
+        ),
         fingerprint,
     )
 }
@@ -614,11 +722,33 @@ pub(crate) fn summarize_ir_with_mode(
     check_preserved: bool,
     mode: SummaryMode,
 ) -> Summary {
+    summarize_ir_with_context(
+        ir,
+        candidates,
+        check_preserved,
+        mode,
+        &BTreeMap::new(),
+        &crate::fast_hash::FastHashSet::default(),
+    )
+}
+
+fn summarize_ir_with_context(
+    ir: &FunctionIr,
+    candidates: &[&'static str],
+    check_preserved: bool,
+    mode: SummaryMode,
+    tail_summaries: &BTreeMap<u64, Summary>,
+    trap_blocks: &crate::fast_hash::FastHashSet<u64>,
+) -> Summary {
     let options = BuildOptions {
         observe_all_exits: true,
         ..BuildOptions::default()
     };
-    let (function, conventions) = if mode == SummaryMode::Current {
+    let extended = matches!(mode, SummaryMode::BoundedV1 | SummaryMode::Current);
+    let v2 = mode == SummaryMode::Current;
+    let mut bounded_clobbered: crate::fast_hash::FastHashSet<&str> =
+        crate::fast_hash::FastHashSet::default();
+    let (function, conventions) = if extended {
         let Ok(build) = ssa_build::build(ir, &options) else {
             return Summary::default();
         };
@@ -632,10 +762,31 @@ pub(crate) fn summarize_ir_with_mode(
                     reaches_return[index] = true;
                     worklist.push(index);
                 }
+                Terminator::TailCall { site, .. }
+                    if v2
+                        && matches!(
+                            site.target,
+                            crate::decompile::hir::Target::Direct { address }
+                                if tail_summaries.contains_key(&address)
+                        ) =>
+                {
+                    reaches_return[index] = true;
+                    worklist.push(index);
+                }
+                Terminator::Unrecovered {
+                    target: Some(address),
+                    targets,
+                    ..
+                } if v2 && targets.is_empty() && tail_summaries.contains_key(address) => {
+                    reaches_return[index] = true;
+                    worklist.push(index);
+                }
                 Terminator::Jump(_)
                 | Terminator::Branch { .. }
                 | Terminator::Switch { .. }
                 | Terminator::NoReturn => {}
+                Terminator::Unrecovered { .. }
+                    if v2 && trap_blocks.contains(&block.start) => {}
                 Terminator::TailCall { .. }
                 | Terminator::IndirectJump { .. }
                 | Terminator::Unrecovered { .. } => return Summary::default(),
@@ -669,9 +820,16 @@ pub(crate) fn summarize_ir_with_mode(
             if !return_insns.contains(&instruction.address) {
                 continue;
             }
+            let mut has_bounded = false;
             for effect in &instruction.effects {
                 match effect {
                     Effect::AbiCall { convention, .. } => conventions.push(*convention),
+                    Effect::BoundedOpaque { registers, .. } if v2 => {
+                        has_bounded = true;
+                        for root in registers {
+                            bounded_clobbered.insert(root.as_str());
+                        }
+                    }
                     Effect::Opaque { .. } | Effect::Call { .. } | Effect::BoundedOpaque { .. } => {
                         return Summary::default();
                     }
@@ -682,7 +840,7 @@ pub(crate) fn summarize_ir_with_mode(
                 .effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::AbiCall { .. }));
-            if instruction.status != LiftStatus::Exact && !call {
+            if instruction.status != LiftStatus::Exact && !call && !has_bounded {
                 return Summary::default();
             }
         }
@@ -713,6 +871,8 @@ pub(crate) fn summarize_ir_with_mode(
         (build.function, conventions)
     };
     let mut returns = 0usize;
+    let mut has_tail_call = false;
+    let mut tail_kept_allowed: Option<Vec<&'static str>> = None;
     // By variable: whether every return seen so far holds its entry value,
     // and whether every one holds a value the callee defined.
     let mut kept: BTreeMap<VarId, bool> = BTreeMap::new();
@@ -752,10 +912,72 @@ pub(crate) fn summarize_ir_with_mode(
                     }
                 }
             }
+            Terminator::TailCall { site, values } if v2 => {
+                let crate::decompile::hir::Target::Direct { address } = site.target else {
+                    return Summary::default();
+                };
+                let Some(tail_summary) = tail_summaries.get(&address) else {
+                    return Summary::default();
+                };
+                returns += 1;
+                has_tail_call = true;
+                match &mut tail_kept_allowed {
+                    None => tail_kept_allowed = Some(tail_summary.kept.clone()),
+                    Some(allowed) => allowed.retain(|root| tail_summary.kept.contains(root)),
+                }
+                let mut seen = Vec::new();
+                for &(loc, value) in values {
+                    let var = loc.var();
+                    seen.push(var);
+                    let op = &function.value(value).op;
+                    let entry = matches!(op, Op::LiveIn(of) if *of == var);
+                    *kept.entry(var).or_insert(true) &= entry;
+                    defined.insert(var, false);
+                }
+                for (index, _) in function.vars.iter().enumerate() {
+                    let var = index as VarId;
+                    if !seen.contains(&var) {
+                        kept.insert(var, false);
+                        defined.insert(var, false);
+                    }
+                }
+            }
+            Terminator::Unrecovered {
+                target: Some(address),
+                targets,
+                values,
+            } if v2 && targets.is_empty() && tail_summaries.contains_key(address) => {
+                let Some(tail_summary) = tail_summaries.get(address) else {
+                    return Summary::default();
+                };
+                returns += 1;
+                has_tail_call = true;
+                match &mut tail_kept_allowed {
+                    None => tail_kept_allowed = Some(tail_summary.kept.clone()),
+                    Some(allowed) => allowed.retain(|root| tail_summary.kept.contains(root)),
+                }
+                let mut seen = Vec::new();
+                for &(loc, value) in values {
+                    let var = loc.var();
+                    seen.push(var);
+                    let op = &function.value(value).op;
+                    let entry = matches!(op, Op::LiveIn(of) if *of == var);
+                    *kept.entry(var).or_insert(true) &= entry;
+                    defined.insert(var, false);
+                }
+                for (index, _) in function.vars.iter().enumerate() {
+                    let var = index as VarId;
+                    if !seen.contains(&var) {
+                        kept.insert(var, false);
+                        defined.insert(var, false);
+                    }
+                }
+            }
             Terminator::Jump(_)
             | Terminator::Branch { .. }
             | Terminator::Switch { .. }
             | Terminator::NoReturn => {}
+            Terminator::Unrecovered { .. } if v2 && trap_blocks.contains(&block.start) => {}
             Terminator::TailCall { .. }
             | Terminator::IndirectJump { .. }
             | Terminator::Unrecovered { .. } => return Summary::default(),
@@ -768,6 +990,14 @@ pub(crate) fn summarize_ir_with_mode(
         .iter()
         .copied()
         .filter(|root| {
+            if bounded_clobbered.contains(root) {
+                return false;
+            }
+            if let Some(allowed) = &tail_kept_allowed
+                && !allowed.contains(root)
+            {
+                return false;
+            }
             let tracked = function.vars.iter().position(
                 |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
             );
@@ -781,7 +1011,7 @@ pub(crate) fn summarize_ir_with_mode(
             }
         })
         .collect();
-    let written = if conventions.is_empty() {
+    let written = if conventions.is_empty() && !has_tail_call && bounded_clobbered.is_empty() {
         function
             .vars
             .iter()

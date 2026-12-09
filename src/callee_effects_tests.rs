@@ -724,7 +724,52 @@ fn aarch64_current_summarizes_nested_callees_above_32_instructions() {
 #[test]
 fn aarch64_x18_candidate_is_restricted_to_elf_current() {
     assert!(candidates_for("aarch64", "elf", SummaryMode::Current).contains(&"x18"));
+    assert!(candidates_for("aarch64", "elf", SummaryMode::BoundedV1).contains(&"x18"));
     assert!(!candidates_for("aarch64", "elf", SummaryMode::Legacy).contains(&"x18"));
     assert!(!candidates_for("aarch64", "macho", SummaryMode::Current).contains(&"x18"));
     assert!(!candidates_for("aarch64", "pe", SummaryMode::Current).contains(&"x18"));
+}
+
+#[test]
+fn aarch64_v2_consumes_bounded_opaque_handles_partial_trap_and_propagates_tail_jumps() {
+    // 1. Callee with a `BoundedOpaque` instruction touching only `v0` (not x9/x18)
+    //    AND an off-return-path `brk #1` trap (making the graph Partial).
+    // 0x1000: cbz x0, +12 (0x100c) (0xb400_0060)
+    // 0x1004: sqdmlal s0, h1, h2   (0x5e62_9020) -- unmodeled FP/SIMD -> BoundedOpaque { registers: ["v0"] }
+    // 0x1008: ret                  (0xd65f_03c0)
+    // 0x100c: brk #1               (0xd420_0020) -- off-path trap
+    let bounded_and_trap: [u32; 4] = [0xb400_0060, 0x5e62_9020, 0xd65f_03c0, 0xd420_0020];
+    let (path1, image1) = aarch64_elf_image(&bounded_and_trap);
+    let key1 = image_key(&image1);
+    let v1 = summarize_with_mode(&image1, key1, 0x1000, SummaryMode::BoundedV1);
+    assert!(
+        v1.kept.is_empty(),
+        "BoundedV1 (v130) must reject BoundedOpaque / Partial trap graph: {v1:?}"
+    );
+    let v2 = summarize_with_mode(&image1, key1, 0x1000, SummaryMode::Current);
+    assert!(v2.kept.contains(&"x9"), "v2 must keep x9 across v0 BoundedOpaque + brk trap: {v2:?}");
+    assert!(v2.kept.contains(&"x18"), "v2 must keep x18 across v0 BoundedOpaque + brk trap: {v2:?}");
+    drop(image1);
+    let _ = std::fs::remove_file(&path1);
+
+    // 2. Callee ending in a direct local tail jump `b helper` (thunk whose
+    //    first instruction jumps below its entry is split by `select_tail_jumps`
+    //    into `Terminator::TailCall`):
+    // 0x1000: mov x2, #1 (0xd280_0022)
+    // 0x1004: ret        (0xd65f_03c0)  -- helper at 0x1000 clobbers x2, keeps x9/x18
+    // 0x1008: b 0x1000   (0x17ff_fffe)  -- offset -2 words -> 0x1000
+    let tail_words: [u32; 4] = [0xd280_0022, 0xd65f_03c0, 0x17ff_fffe, 0xd503_201f];
+    let (path2, image2) = aarch64_elf_image(&tail_words);
+    let key2 = image_key(&image2);
+    let v1_tail = summarize_with_mode(&image2, key2, 0x1008, SummaryMode::BoundedV1);
+    assert!(
+        v1_tail.kept.is_empty(),
+        "BoundedV1 (v130) must not propagate across tail jump: {v1_tail:?}"
+    );
+    let v2_tail = summarize_with_mode(&image2, key2, 0x1008, SummaryMode::Current);
+    assert!(v2_tail.kept.contains(&"x9"), "v2 tail jump keeps x9: {v2_tail:?}");
+    assert!(v2_tail.kept.contains(&"x18"), "v2 tail jump keeps x18: {v2_tail:?}");
+    assert!(!v2_tail.kept.contains(&"x2"), "tail callee writes x2: {v2_tail:?}");
+    drop(image2);
+    let _ = std::fs::remove_file(&path2);
 }

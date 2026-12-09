@@ -168,6 +168,17 @@ const ELF_AARCH64_CALLEE_EFFECTS_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-aarch64-callee-effects-v1"
 );
 
+/// From sweep v133 for little-endian ELF AArch64: callee summaries consume
+/// `Effect::BoundedOpaque` register sets, allow `Partial` graphs with
+/// off-path trap blocks, propagate across local direct tail jumps `b target`,
+/// and raise nesting/callee caps. v130 sweeps arrive as
+/// `AnalysisProfile::PreAarch64CalleeEffectsV2` and keep
+/// `ELF_AARCH64_CALLEE_EFFECTS_ANALYZER`.
+const ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-elf-aarch64-callee-effects-v2"
+);
+
 fn analyzer_version(
     profile: AnalysisProfile,
     format: &str,
@@ -179,14 +190,20 @@ fn analyzer_version(
     }
     let pe_x64 = format == "pe" && architecture == "x86_64";
     let elf_aarch64 = format == "elf" && crate::aarch64::is_aarch64(architecture);
-    if matches!(profile, AnalysisProfile::Current) && elf_aarch64 {
-        return ELF_AARCH64_CALLEE_EFFECTS_ANALYZER;
+    if elf_aarch64 {
+        match profile {
+            AnalysisProfile::Current => return ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER,
+            AnalysisProfile::PreAarch64CalleeEffectsV2 => {
+                return ELF_AARCH64_CALLEE_EFFECTS_ANALYZER;
+            }
+            _ => {}
+        }
     }
     let profile = match profile {
         AnalysisProfile::PrePeUnwindInCode if pe_x64 => return PE_FH4_RETHROW_ANALYZER,
-        AnalysisProfile::PrePeUnwindInCode | AnalysisProfile::PreAarch64CalleeEffects => {
-            AnalysisProfile::Current
-        }
+        AnalysisProfile::PrePeUnwindInCode
+        | AnalysisProfile::PreAarch64CalleeEffects
+        | AnalysisProfile::PreAarch64CalleeEffectsV2 => AnalysisProfile::Current,
         profile => profile,
     };
     if matches!(profile, AnalysisProfile::MachoEarlyStackFailure)
@@ -3279,6 +3296,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreXbeKernelImports
             | AnalysisProfile::PrePeUnwindInCode
             | AnalysisProfile::PreAarch64CalleeEffects
+            | AnalysisProfile::PreAarch64CalleeEffectsV2
             | AnalysisProfile::Current,
         ) => MACHO_CLEANUP_ANALYZER,
         None => concat!(

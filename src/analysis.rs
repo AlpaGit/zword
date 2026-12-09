@@ -1381,7 +1381,12 @@ pub(crate) enum AnalysisProfile {
     /// lifting, `noreturn`/jump-table callee analysis, and `NoReturn` path
     /// filtering (sweeps up to v129). Identical to `Current` on non-AArch64.
     PreAarch64CalleeEffects,
-    /// From sweep v124 for PE32+ x64, v130 for ELF AArch64, and one-function
+    /// `Current` as sweep v130 saved it for ELF AArch64 (schema 61 callee
+    /// summaries before `BoundedOpaque` consumption, partial-with-trap graphs,
+    /// direct tail-jump propagation, and v2 nesting/callee caps). Identical to
+    /// `Current` on non-ELF-AArch64.
+    PreAarch64CalleeEffectsV2,
+    /// From sweep v124 for PE32+ x64, v133 for ELF AArch64, and one-function
     /// commands.
     Current,
     /// Sweep v120 for PE i386 inputs: the graphs of v70
@@ -1411,6 +1416,7 @@ impl AnalysisProfile {
                 | Self::PrePeFh4Rethrows
                 | Self::PrePeUnwindInCode
                 | Self::PreAarch64CalleeEffects
+                | Self::PreAarch64CalleeEffectsV2
                 | Self::Current
         )
     }
@@ -1433,6 +1439,7 @@ impl AnalysisProfile {
             | Self::PrePeFh4Rethrows
             | Self::PrePeUnwindInCode
             | Self::PreAarch64CalleeEffects
+            | Self::PreAarch64CalleeEffectsV2
             | Self::PrePeDispatchReentry => Self::Current,
             other => other,
         }
@@ -1724,31 +1731,43 @@ pub(crate) fn analyze_function_with_profile_scratch(
 ) -> Result<FunctionGraph> {
     let elf_aarch64 =
         image.info.format == "elf" && crate::aarch64::is_aarch64(&image.info.architecture);
-    // Only `Current` on ELF AArch64 enables the extended AArch64 callee-effects
-    // summary (`x18`, schema 61 lifting, non-recursive `noreturn`/jump-table
-    // callee analysis, and `NoReturn`-only path exclusion), matching
-    // `store::analyzer_version` (`ELF_AARCH64_CALLEE_EFFECTS_ANALYZER`).
-    // Archived sweeps arrive as `PreAarch64CalleeEffects`, `PrePeUnwindInCode`,
-    // or earlier, and Mach-O/PE AArch64 keep their existing analyzer version.
-    let extended_aarch64_callees = matches!(profile, AnalysisProfile::Current) && elf_aarch64;
+    // Select the ELF AArch64 callee-effects summary mode matching
+    // `store::analyzer_version`: `Current` uses v2 (`v133`), `PreAarch64CalleeEffectsV2`
+    // keeps v1 (`v130`), and earlier profiles plus Mach-O/PE AArch64 keep `Legacy`.
+    let aarch64_callee_mode = if !elf_aarch64 {
+        crate::callee_effects::SummaryMode::Legacy
+    } else {
+        match profile {
+            AnalysisProfile::Current => crate::callee_effects::SummaryMode::Current,
+            AnalysisProfile::PreAarch64CalleeEffectsV2 => {
+                crate::callee_effects::SummaryMode::BoundedV1
+            }
+            _ => crate::callee_effects::SummaryMode::Legacy,
+        }
+    };
     // Stack-verified AArch64 tail-jump splitting was introduced for ELF AArch64
-    // in sweep v128 (`PreAarch64CalleeEffects`) and kept in `Current`. Earlier
-    // sweeps (`PrePeUnwindInCode` and older) and Mach-O/PE AArch64 did not
-    // enable it and share their archived `analyzer_version`.
+    // in sweep v128 (`PreAarch64CalleeEffects`) and kept in v130 (`PreAarch64CalleeEffectsV2`)
+    // and `Current`. Earlier sweeps (`PrePeUnwindInCode` and older) and Mach-O/PE AArch64
+    // did not enable it and share their archived `analyzer_version`.
     let aarch64_tail_jumps = matches!(
         profile,
-        AnalysisProfile::Current | AnalysisProfile::PreAarch64CalleeEffects
+        AnalysisProfile::Current
+            | AnalysisProfile::PreAarch64CalleeEffectsV2
+            | AnalysisProfile::PreAarch64CalleeEffects
     ) && elf_aarch64;
-    // Only `Current` and `PreAarch64CalleeEffects` read PE x64 unwind records
-    // in read-only code. Sweeps v112 to v123 arrive as `PrePeUnwindInCode`.
+    // Only `Current`, `PreAarch64CalleeEffectsV2`, and `PreAarch64CalleeEffects`
+    // read PE x64 unwind records in read-only code. Sweeps v112 to v123 arrive
+    // as `PrePeUnwindInCode`.
     let unwind_in_code = matches!(
         profile,
-        AnalysisProfile::Current | AnalysisProfile::PreAarch64CalleeEffects
+        AnalysisProfile::Current
+            | AnalysisProfile::PreAarch64CalleeEffectsV2
+            | AnalysisProfile::PreAarch64CalleeEffects
     );
     let profile = match profile {
-        AnalysisProfile::PrePeUnwindInCode | AnalysisProfile::PreAarch64CalleeEffects => {
-            AnalysisProfile::Current
-        }
+        AnalysisProfile::PrePeUnwindInCode
+        | AnalysisProfile::PreAarch64CalleeEffects
+        | AnalysisProfile::PreAarch64CalleeEffectsV2 => AnalysisProfile::Current,
         profile => profile,
     };
     // Earlier PE x64 sweeps reach this function as `PreXbeKernelImports` or
@@ -1767,7 +1786,7 @@ pub(crate) fn analyze_function_with_profile_scratch(
         pe_handler_kinds,
         matches!(profile, AnalysisProfile::Current),
         unwind_in_code,
-        extended_aarch64_callees,
+        aarch64_callee_mode,
         aarch64_tail_jumps,
         scratch,
     )
@@ -1852,7 +1871,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         true,
         false,
         false,
-        false,
+        crate::callee_effects::SummaryMode::Legacy,
         false,
         &mut scratch,
     )
@@ -1868,7 +1887,7 @@ fn analyze_function_as(
     pe_handler_kinds: bool,
     prove_fh4_rethrows: bool,
     unwind_in_code: bool,
-    extended_aarch64_callees: bool,
+    aarch64_callee_mode: crate::callee_effects::SummaryMode,
     aarch64_tail_jumps: bool,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
@@ -1882,7 +1901,7 @@ fn analyze_function_as(
             pe_handler_kinds,
             prove_fh4_rethrows,
             unwind_in_code,
-            false,
+            crate::callee_effects::SummaryMode::Legacy,
             false,
             scratch,
         )?;
@@ -2234,7 +2253,7 @@ fn analyze_function_as(
             &mut graph,
             isa,
             record_preserved_writes,
-            extended_aarch64_callees,
+            aarch64_callee_mode,
         );
     }
     if matches!(
@@ -2353,7 +2372,7 @@ fn annotate_callee_preserves(
     graph: &mut FunctionGraph,
     isa: InstructionSet,
     record_preserved_writes: bool,
-    extended_aarch64_callees: bool,
+    mode: crate::callee_effects::SummaryMode,
 ) {
     if !matches!(isa, InstructionSet::X86 | InstructionSet::Aarch64) {
         return;
@@ -2439,16 +2458,13 @@ fn annotate_callee_preserves(
     let mut kept = BTreeMap::new();
     let mut written = BTreeMap::new();
     let mut overwrites = BTreeMap::new();
-    let mode = if extended_aarch64_callees {
-        crate::callee_effects::SummaryMode::Current
+    let max_callees = if mode == crate::callee_effects::SummaryMode::Current {
+        crate::callee_effects::MAX_SUMMARIZED_CALLEES_V2
     } else {
-        crate::callee_effects::SummaryMode::Legacy
+        crate::callee_effects::MAX_SUMMARIZED_CALLEES
     };
     let key = crate::callee_effects::image_key(image);
-    for target in targets
-        .into_iter()
-        .take(crate::callee_effects::MAX_SUMMARIZED_CALLEES)
-    {
+    for target in targets.into_iter().take(max_callees) {
         let summary = crate::callee_effects::summarize_with_mode(image, key, target, mode);
         kept.insert(
             target,
