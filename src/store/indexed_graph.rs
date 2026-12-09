@@ -474,7 +474,11 @@ pub(super) fn stage(
     graph: &FunctionGraph,
     canonical: &EncodedGraph,
 ) -> Result<Option<batch_pack::Staged>> {
-    let (encoded, index) = graph_codec::encode_indexed(graph)?;
+    let (encoded, index) = match graph_codec::encode_indexed(graph) {
+        Ok(pair) => pair,
+        Err(err) if err.is::<graph_codec::CodecLimitExceeded>() => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let streams = [
         encoded.structure.as_slice(),
         encoded.bytes.as_slice(),
@@ -696,8 +700,14 @@ fn read_index(
         rows.len() == layout.index_bytes(),
         "indexed graph block index has the wrong size"
     );
-    let mut blocks = Vec::with_capacity(count);
-    let mut checkpoints: Vec<BlockCheckpoint> = Vec::with_capacity(count);
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(count)
+        .context("allocating indexed graph block table")?;
+    let mut checkpoints: Vec<BlockCheckpoint> = Vec::new();
+    checkpoints
+        .try_reserve_exact(count)
+        .context("allocating indexed graph checkpoints")?;
     let mut offset = 0_u64;
     for row in rows.chunks_exact(ROW_BYTES) {
         let start = address(&row[..8]);

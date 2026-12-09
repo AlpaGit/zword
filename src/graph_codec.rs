@@ -482,6 +482,20 @@ struct Writer<'a> {
     out: &'a mut Encoded,
 }
 
+/// Returned by [`encode`] / [`encode_indexed`] when a graph string, record,
+/// or list exceeds the decoder's anti-DoS bounds (`MAX_STRING_BYTES`,
+/// `MAX_LIST`, `MAX_BLOCKS`) so callers fall back cleanly to raw storage.
+#[derive(Debug)]
+pub(crate) struct CodecLimitExceeded;
+
+impl std::fmt::Display for CodecLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("graph encoding exceeds compact codec string or list limit")
+    }
+}
+
+impl std::error::Error for CodecLimitExceeded {}
+
 impl Writer<'_> {
     fn varint(&mut self, value: u64) {
         push_varint(&mut self.out.structure, value);
@@ -491,30 +505,43 @@ impl Writer<'_> {
         self.out.structure.push(value);
     }
 
-    fn extra(&mut self, value: &[u8]) {
+    fn extra(&mut self, value: &[u8]) -> Result<()> {
+        if value.len() > MAX_STRING_BYTES {
+            return Err(anyhow::Error::new(CodecLimitExceeded));
+        }
         self.varint(value.len() as u64);
         self.out.extra.extend_from_slice(value);
+        Ok(())
     }
 
-    fn extra_binary(&mut self, encode: impl FnOnce(&mut Vec<u8>)) {
+    fn extra_binary(&mut self, encode: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
         let start = self.out.extra.len();
         encode(&mut self.out.extra);
         let len = self.out.extra.len() - start;
+        if len > MAX_STRING_BYTES {
+            self.out.extra.truncate(start);
+            return Err(anyhow::Error::new(CodecLimitExceeded));
+        }
         self.varint(len as u64);
+        Ok(())
     }
 
     /// A list of addresses as zigzag deltas, each from the one before,
     /// the first from `base`.
-    fn addresses(&mut self, values: &[u64], base: u64) {
+    fn addresses(&mut self, values: &[u64], base: u64) -> Result<()> {
+        if values.len() > MAX_LIST {
+            return Err(anyhow::Error::new(CodecLimitExceeded));
+        }
         self.varint(values.len() as u64);
         let mut previous = base;
         for &value in values {
             self.varint(delta(value, previous));
             previous = value;
         }
+        Ok(())
     }
 
-    fn successors(&mut self, successors: &[u64], address: u64, next: u64) {
+    fn successors(&mut self, successors: &[u64], address: u64, next: u64) -> Result<()> {
         match successors {
             [] => self.byte(SUCCESSORS_NONE),
             [only] if *only == next => self.byte(SUCCESSORS_NEXT),
@@ -528,9 +555,10 @@ impl Writer<'_> {
             }
             _ => {
                 self.byte(SUCCESSORS_LISTED);
-                self.addresses(successors, address);
+                self.addresses(successors, address)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -591,7 +619,7 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
     out.varint(graph.limits.max_blocks as u64);
     out.varint(graph.instruction_count as u64);
     for text in [&graph.stage, &graph.format, &graph.architecture] {
-        out.extra(text.as_bytes());
+        out.extra(text.as_bytes())?;
     }
     let model_id = Model::for_graph(&graph.format, &graph.architecture);
     if let Some(index) = &mut index {
@@ -599,10 +627,13 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
         index.blocks.reserve_exact(graph.block_count());
     }
     out.byte(model_id);
-    out.addresses(&graph.call_targets, graph.entry);
+    out.addresses(&graph.call_targets, graph.entry)?;
+    if graph.warnings.len() > MAX_LIST || graph.block_count() > MAX_BLOCKS {
+        return Err(anyhow::Error::new(CodecLimitExceeded));
+    }
     out.varint(graph.warnings.len() as u64);
     for warning in &graph.warnings {
-        out.extra(warning.as_bytes());
+        out.extra(warning.as_bytes())?;
     }
     out.varint(graph.block_count() as u64);
     if let Some(cleanup) = &graph.exception_cleanup {
@@ -610,7 +641,7 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
             cleanup.evidence.ordinary_block_count == graph.blocks.len(),
             "exception cleanup has an inconsistent block partition"
         );
-        out.extra_binary(|buf| evidence_codec::encode_exception_cleanup(&cleanup.evidence, buf));
+        out.extra_binary(|buf| evidence_codec::encode_exception_cleanup(&cleanup.evidence, buf))?;
     }
     let mut scratch = ENCODE_SCRATCH
         .with(|slot| slot.borrow_mut().take())
@@ -638,6 +669,9 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
                 });
             }
             out.varint(delta(block.start, expected_block));
+            if block.instructions.len() > MAX_LIST {
+                return Err(anyhow::Error::new(CodecLimitExceeded));
+            }
             out.varint(block.instructions.len() as u64);
             let mut expected = block.start;
             for record in &block.instructions {
@@ -719,10 +753,13 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
                     }
                     None => {
                         out.varint(u64::from(record.size));
-                        out.extra(record.bytes.as_bytes());
+                        out.extra(record.bytes.as_bytes())?;
                     }
                 }
                 if flags & TEXT_LITERAL != 0 {
+                    if record.text.len() > MAX_STRING_BYTES {
+                        return Err(anyhow::Error::new(CodecLimitExceeded));
+                    }
                     out.varint(record.text.len() as u64);
                     out.out.text.extend_from_slice(record.text.as_bytes());
                 }
@@ -733,30 +770,30 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
                         .map_or(0, |code| code as u8 + 1);
                     out.byte(flow);
                     if flow == 0 {
-                        out.extra(record.flow.as_bytes());
+                        out.extra(record.flow.as_bytes())?;
                     }
                 }
                 if flags & SUCCESSORS_LITERAL != 0 {
-                    out.successors(&record.successors, record.address, next);
+                    out.successors(&record.successors, record.address, next)?;
                 }
                 if evidence != 0 {
                     out.byte(evidence | EVIDENCE_BINARY);
                     if let Some(slot) = &record.thumb_it {
-                        out.extra_binary(|buf| evidence_codec::encode_thumb_it(slot, buf));
+                        out.extra_binary(|buf| evidence_codec::encode_thumb_it(slot, buf))?;
                     }
                     if let Some(table) = &record.jump_table {
-                        out.extra_binary(|buf| evidence_codec::encode_jump_table(table, buf));
+                        out.extra_binary(|buf| evidence_codec::encode_jump_table(table, buf))?;
                     }
                     if let Some(call) = &record.go_call {
-                        out.extra_binary(|buf| evidence_codec::encode_go_call(call, buf));
+                        out.extra_binary(|buf| evidence_codec::encode_go_call(call, buf))?;
                     }
                     if let Some(import) = &record.pe_import {
-                        out.extra_binary(|buf| evidence_codec::encode_pe_import(import, buf));
+                        out.extra_binary(|buf| evidence_codec::encode_pe_import(import, buf))?;
                     }
                     if let Some(import) = &record.xbe_kernel_import {
                         out.extra_binary(|buf| {
                             evidence_codec::encode_xbe_kernel_import(import, buf)
-                        });
+                        })?;
                     }
                 }
                 expected = next;
@@ -769,7 +806,7 @@ fn encode_as(graph: &FunctionGraph, mut index: Option<&mut BlockIndex>) -> Resul
                 out.byte(BLOCK_SUCCESSORS_LAST);
             } else {
                 out.byte(BLOCK_SUCCESSORS_LISTED);
-                out.addresses(&block.successors, block.start);
+                out.addresses(&block.successors, block.start)?;
             }
             expected_block = expected;
         }
@@ -927,12 +964,13 @@ impl<'a> Reader<'a> {
         bail!("graph encoding varint is too long")
     }
 
-    /// A count of items that each take at least one more byte of this
+    /// A count of items that each take at least `min_item_bytes` of this
     /// stream, bounded by `max`.
-    fn count(&mut self, max: usize) -> Result<usize> {
+    fn count(&mut self, max: usize, min_item_bytes: usize) -> Result<usize> {
         let count = self.varint()?;
+        let bound = self.bytes.len() / min_item_bytes.max(1);
         ensure!(
-            count <= max as u64 && count <= self.bytes.len() as u64,
+            count <= max as u64 && count <= bound as u64,
             "graph encoding declares too many items"
         );
         Ok(count as usize)
@@ -1009,8 +1047,11 @@ impl<'a> Decoding<'a> {
     }
 
     fn addresses(&mut self, base: u64) -> Result<Vec<u64>> {
-        let count = self.structure.count(MAX_LIST)?;
-        let mut values = Vec::with_capacity(count);
+        let count = self.structure.count(MAX_LIST, 1)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(count)
+            .context("allocating decoded graph addresses")?;
         let mut previous = base;
         for _ in 0..count {
             previous = undelta(self.structure.varint()?, previous);
@@ -1135,12 +1176,15 @@ fn decode_as(
     let model_id = input.structure.byte()?;
     let mut model = Model::new(model_id, spell)?;
     let call_targets = input.addresses(entry)?;
-    let warning_count = input.structure.count(MAX_LIST)?;
-    let mut warnings = Vec::with_capacity(warning_count);
+    let warning_count = input.structure.count(MAX_LIST, 1)?;
+    let mut warnings = Vec::new();
+    warnings
+        .try_reserve_exact(warning_count)
+        .context("allocating decoded graph warnings")?;
     for _ in 0..warning_count {
         warnings.push(input.extra_string()?);
     }
-    let block_count = input.structure.count(MAX_BLOCKS)?;
+    let block_count = input.structure.count(MAX_BLOCKS, 3)?;
     let cleanup_evidence = if version == EXCEPTION_GRAPH_CODEC_VERSION {
         ensure!(
             block_count <= limits.max_blocks && instruction_count <= limits.max_instructions,
@@ -1161,7 +1205,10 @@ fn decode_as(
     } else {
         MAX_INSTRUCTIONS
     };
-    let mut blocks = Vec::with_capacity(block_count);
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(block_count)
+        .context("allocating decoded graph blocks")?;
     let mut decoded_instructions = 0_usize;
     let mut expected_block = entry;
     for _ in 0..block_count {
@@ -1271,8 +1318,11 @@ fn decode_block_from(
     max_instructions: usize,
 ) -> Result<(Block, u64)> {
     let start = undelta(input.structure.varint()?, expected_block);
-    let count = input.structure.count(max_instructions)?;
-    let mut instructions = Vec::with_capacity(count);
+    let count = input.structure.count(max_instructions, 1)?;
+    let mut instructions = Vec::new();
+    instructions
+        .try_reserve_exact(count)
+        .context("allocating decoded block instructions")?;
     let mut expected = start;
     for _ in 0..count {
         let flags = input.structure.byte()?;
@@ -2127,7 +2177,7 @@ mod evidence_codec {
     }
 
     fn read_u64_list(r: &mut Reader<'_>, base: u64) -> Result<Vec<u64>> {
-        let count = r.count(MAX_LIST)?;
+        let count = r.count(MAX_LIST, 1)?;
         let mut out = Vec::new();
         out.try_reserve_exact(count)
             .context("allocating binary graph evidence address list")?;
@@ -2359,7 +2409,7 @@ mod evidence_codec {
         let guard_address = r.varint()?;
         let alternate_guard_address = read_opt_u64(&mut r, guard_address)?;
         let extra_guard_addresses = read_u64_list(&mut r, guard_address)?;
-        let rg_count = r.count(MAX_LIST)?;
+        let rg_count = r.count(MAX_LIST, 4)?;
         let mut reentry_guards = Vec::new();
         reentry_guards
             .try_reserve_exact(rg_count)
@@ -2424,7 +2474,7 @@ mod evidence_codec {
             }
             _ => bail!("invalid binary jump_table selector_proof tag"),
         };
-        let entry_count = r.count(MAX_LIST)?;
+        let entry_count = r.count(MAX_LIST, 6)?;
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(entry_count)
@@ -2448,7 +2498,7 @@ mod evidence_codec {
             prev_off = file_offset;
             prev_target = target_address;
         }
-        let assumption_count = r.count(MAX_LIST)?;
+        let assumption_count = r.count(MAX_LIST, 1)?;
         let mut assumptions = Vec::new();
         assumptions
             .try_reserve_exact(assumption_count)
@@ -2538,7 +2588,7 @@ mod evidence_codec {
             let language_data_file_offset = r.varint()?;
             let language_handler_address = r.varint()?;
             let handler_slot_address = read_opt_u64(&mut r, language_handler_address)?;
-            let term_count = r.count(MAX_LIST)?;
+            let term_count = r.count(MAX_LIST, 6)?;
             let mut termination_callbacks = Vec::new();
             termination_callbacks
                 .try_reserve_exact(term_count)
@@ -2557,7 +2607,7 @@ mod evidence_codec {
                     bytes,
                 });
             }
-            let witness_count = r.count(MAX_LIST)?;
+            let witness_count = r.count(MAX_LIST, 3)?;
             let mut witnesses = Vec::new();
             witnesses
                 .try_reserve_exact(witness_count)
@@ -2569,7 +2619,7 @@ mod evidence_codec {
                 0 => None,
                 1 => {
                     let function_info_address = r.varint()?;
-                    let action_count = r.count(MAX_LIST)?;
+                    let action_count = r.count(MAX_LIST, 5)?;
                     let mut unwind_actions = Vec::new();
                     unwind_actions
                         .try_reserve_exact(action_count)
@@ -2584,7 +2634,7 @@ mod evidence_codec {
                             body_end,
                         });
                     }
-                    let catch_count = r.count(MAX_LIST)?;
+                    let catch_count = r.count(MAX_LIST, 6)?;
                     let mut catch_continuations = Vec::new();
                     catch_continuations
                         .try_reserve_exact(catch_count)
@@ -2592,7 +2642,7 @@ mod evidence_codec {
                     for _ in 0..catch_count {
                         let catch_function_address = r.varint()?;
                         let continuation_address = undelta(r.varint()?, catch_function_address);
-                        let range_count = r.count(MAX_LIST)?;
+                        let range_count = r.count(MAX_LIST, 2)?;
                         let mut protected_ranges = Vec::new();
                         protected_ranges
                             .try_reserve_exact(range_count)
@@ -2610,7 +2660,7 @@ mod evidence_codec {
                             record,
                         });
                     }
-                    let unsup_count = r.count(MAX_LIST)?;
+                    let unsup_count = r.count(MAX_LIST, 1)?;
                     let mut unsupported = Vec::new();
                     unsupported
                         .try_reserve_exact(unsup_count)
@@ -2654,7 +2704,7 @@ mod evidence_codec {
         } else {
             None
         };
-        let site_count = r.count(MAX_LIST)?;
+        let site_count = r.count(MAX_LIST, 3)?;
         let mut call_sites = Vec::new();
         call_sites
             .try_reserve_exact(site_count)
@@ -3509,5 +3559,16 @@ mod tests {
         assert!(buf.len() < json.len());
         assert_eq!(decode_exception_cleanup(&buf).unwrap(), *cleanup);
         assert_eq!(decode_exception_cleanup(&json).unwrap(), *cleanup);
+    }
+
+    #[test]
+    fn writer_rejects_oversized_string_with_limit_error_for_raw_fallback() {
+        let mut graph = exception_fixture();
+        graph.warnings.push("w".repeat(MAX_STRING_BYTES + 16));
+        let err = encode(&graph).expect_err("oversized warning must not seal unreadable graph");
+        assert!(
+            err.is::<CodecLimitExceeded>(),
+            "expected CodecLimitExceeded, got {err:?}"
+        );
     }
 }

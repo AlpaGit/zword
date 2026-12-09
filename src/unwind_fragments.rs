@@ -52,10 +52,15 @@ pub(crate) fn facts(
         let Some(cie_address) = cie_of(&bytes, fde) else {
             continue;
         };
-        let cie = cies
-            .entry(cie_address)
-            .or_insert_with(|| read(cie_address, ENTRY_BYTES).and_then(|bytes| parse_cie(&bytes)))
-            .clone();
+        let cie = if let Some(cached) = cies.get(&cie_address) {
+            cached.clone()
+        } else {
+            let parsed = read(cie_address, ENTRY_BYTES).and_then(|bytes| parse_cie(&bytes));
+            if cies.len() < MAX_CIE_CACHE {
+                cies.insert(cie_address, parsed.clone());
+            }
+            parsed
+        };
         let Some(cie) = cie else {
             continue;
         };
@@ -362,7 +367,9 @@ fn parse_cie(bytes: &[u8]) -> Option<Cie> {
     if length == 0 || length == u32::MAX || cursor.u32()? != 0 {
         return None;
     }
-    let end = 4 + length as usize;
+    let end = 4_usize.checked_add(length as usize)?;
+    let bounded_end = end.min(bytes.len());
+    cursor.bytes = &bytes[..bounded_end];
     let version = cursor.u8()?;
     if !matches!(version, 1 | 3) {
         return None;
@@ -389,13 +396,20 @@ fn parse_cie(bytes: &[u8]) -> Option<Cie> {
     let has_length = augmentation.first() == Some(&b'z');
     if has_length {
         let data_end = cursor.uleb_span()?;
+        if data_end > bounded_end {
+            return None;
+        }
+        let mut aug = Cursor {
+            bytes: &bytes[..data_end],
+            at: cursor.at,
+        };
         for &letter in &augmentation[1..] {
             match letter {
-                b'R' => pointer_encoding = cursor.u8()?,
-                b'L' => lsda_encoding = Some(cursor.u8()?),
+                b'R' => pointer_encoding = aug.u8()?,
+                b'L' => lsda_encoding = Some(aug.u8()?),
                 b'P' => {
-                    let encoding = cursor.u8()?;
-                    cursor.skip(pointer_size(encoding)?)?;
+                    let encoding = aug.u8()?;
+                    aug.skip(pointer_size(encoding)?)?;
                 }
                 b'S' => {}
                 _ => return None,
@@ -407,7 +421,7 @@ fn parse_cie(bytes: &[u8]) -> Option<Cie> {
     }
     // The CIE's own initial instructions: the common entry state is
     // `DW_CFA_def_cfa: rsp+8` and `DW_CFA_offset: r16 at cfa-8`.
-    let instructions = bytes.get(cursor.at..end.min(bytes.len()))?;
+    let instructions = bytes.get(cursor.at..bounded_end)?;
     let standard_entry =
         instructions.starts_with(&[0x0c, RSP as u8, 8, 0x80 | RETURN_ADDRESS as u8, 1]);
     Some(Cie {
@@ -432,13 +446,21 @@ fn pointer_size(encoding: u8) -> Option<usize> {
 /// The FDE at `address`, read under its CIE.
 fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
     let mut cursor = Cursor { bytes, at: 0 };
-    let length = cursor.u32()? as usize;
+    let length = cursor.u32()?;
+    if length == 0 || length == u32::MAX {
+        return None;
+    }
     cursor.u32()?;
-    let end = 4 + length;
+    let end = 4_usize.checked_add(length as usize)?;
+    let bounded_end = end.min(bytes.len());
+    cursor.bytes = &bytes[..bounded_end];
     let encoding = cie.pointer_encoding;
+    if encoding & 0x80 != 0 {
+        return None;
+    }
     let field = address.checked_add(cursor.at as u64)?;
     let size = pointer_size(encoding)?;
-    let raw = bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
+    let raw = cursor.bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
     let value: i64 = match encoding & 0x0f {
         0x03 => i64::from(u32::from_le_bytes(raw.try_into().ok()?)),
         0x0b => i64::from(i32::from_le_bytes(raw.try_into().ok()?)),
@@ -451,7 +473,7 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
         0x10 => field.wrapping_add_signed(value),
         _ => return None,
     };
-    let raw = bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
+    let raw = cursor.bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
     let range = match encoding & 0x0f {
         0x03 | 0x0b => u64::from(u32::from_le_bytes(raw.try_into().ok()?)),
         _ => u64::from_le_bytes(raw.try_into().ok()?),
@@ -460,11 +482,16 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
     let mut lsda = false;
     if cie.has_length {
         let data_end = cursor.uleb_span()?;
+        if data_end > bounded_end {
+            return None;
+        }
         if let Some(lsda_encoding) = cie.lsda_encoding
             && lsda_encoding != 0xff
         {
             let width = pointer_size(lsda_encoding)?;
-            let raw = bytes.get(cursor.at..cursor.at.checked_add(width)?)?;
+            let raw = bytes
+                .get(..data_end)?
+                .get(cursor.at..cursor.at.checked_add(width)?)?;
             lsda = raw.iter().any(|&byte| byte != 0);
         }
         cursor.at = data_end;
@@ -473,7 +500,7 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
     }
     // The first instruction that is not a no-op.
     let mut mid_frame = false;
-    while cursor.at < end.min(bytes.len()) {
+    while cursor.at < bounded_end {
         let opcode = cursor.u8()?;
         mid_frame = match opcode {
             0x00 => continue, // DW_CFA_nop
@@ -789,5 +816,39 @@ mod tests {
             parse_fde_range(&pcrel_udata8, 0x2000, 0x14, 8),
             Some((0x1000, 0x60))
         );
+
+        // I12: parse_cie / parse_fde reject truncated augmentation, zero length,
+        // and DW_EH_PE_indirect pointers.
+        let bad_cie_z = [
+            14u8, 0, 0, 0, // length = 14
+            0, 0, 0, 0, // CIE id = 0
+            1, // version 1
+            b'z', b'R', 0, // augmentation "zR"
+            1, 0x78, 16, // code_align=1, data_align=-8, ra=16
+            0,  // augmentation data length = 0, but 'R' needs 1 byte!
+            0x1b, 0x0c,
+        ];
+        assert!(parse_cie(&bad_cie_z).is_none());
+
+        let cie_indirect = Cie {
+            pointer_encoding: 0x9b, // DW_EH_PE_indirect | pcrel | sdata4
+            lsda_encoding: None,
+            has_length: false,
+            standard_entry: true,
+        };
+        let mut fde_buf = Vec::new();
+        fde_buf.extend_from_slice(&12u32.to_le_bytes());
+        fde_buf.extend_from_slice(&0x10u32.to_le_bytes());
+        fde_buf.extend_from_slice(&0x100i32.to_le_bytes());
+        fde_buf.extend_from_slice(&0x20u32.to_le_bytes());
+        assert!(parse_fde(&fde_buf, 0x2000, &cie_indirect).is_none());
+        let zero_len_fde = [0u8; 16];
+        let cie_ok = Cie {
+            pointer_encoding: 0x1b,
+            lsda_encoding: None,
+            has_length: false,
+            standard_entry: true,
+        };
+        assert!(parse_fde(&zero_len_fde, 0x2000, &cie_ok).is_none());
     }
 }

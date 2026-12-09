@@ -902,7 +902,10 @@ fn decode_checked(
         }
     }
     ensure!(
-        lengths.iter().sum::<usize>() == header.0.len(),
+        lengths
+            .iter()
+            .try_fold(0_usize, |acc, &n| acc.checked_add(n))
+            == Some(header.0.len()),
         "line chunk streams do not match their lengths"
     );
     let mut rest = header.0;
@@ -1041,7 +1044,9 @@ fn decode_checked(
                 count > 0 && count <= streams[STRUCTURE].0.len() as u64 / 3,
                 "token count exceeds its stream"
             );
-            tokens.reserve(count as usize);
+            tokens
+                .try_reserve_exact(count as usize)
+                .context("allocating decoded line tokens")?;
             let mut previous_token_end = 0_u64;
             for _ in 0..count {
                 let structure = &mut streams[STRUCTURE];

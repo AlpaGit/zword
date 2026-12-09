@@ -2664,9 +2664,71 @@ static DERIVED_DOCUMENTS: Mutex<VecDeque<DerivedDocument>> = Mutex::new(VecDeque
 const MAX_DERIVED_DOCUMENTS: usize = 6;
 const MAX_CACHED_DERIVED_BYTES: usize = 32 * 1024 * 1024;
 
-type DerivedLinesEntry = (PathBuf, String, Arc<Vec<SourceLine>>);
+type DerivedLinesEntry = (PathBuf, String, usize, Arc<Vec<SourceLine>>);
 static DERIVED_LINES: Mutex<VecDeque<DerivedLinesEntry>> = Mutex::new(VecDeque::new());
 const MAX_DERIVED_LINES: usize = 8;
+const MAX_CACHED_DERIVED_LINES_BYTES: usize = 32 * 1024 * 1024;
+
+/// Conservative heap-byte estimate for a cached `Vec<SourceLine>` so
+/// `DERIVED_LINES` stays bounded under `MAX_CACHED_DERIVED_LINES_BYTES`.
+fn estimate_source_lines_bytes(lines: &[SourceLine]) -> usize {
+    let mut total = lines.len().saturating_mul(std::mem::size_of::<SourceLine>());
+    for line in lines {
+        total = total.saturating_add(line.text.capacity());
+        if let Some(src) = &line.source {
+            total = total.saturating_add(src.bytes.capacity());
+        }
+        total = total.saturating_add(
+            line.tokens
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::decompile::Token>()),
+        );
+        total = total.saturating_add(
+            line.stack_accesses
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::decompile::StackAccess>()),
+        );
+        total = total.saturating_add(
+            line.call_sites
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::decompile::CallSiteEvidence>()),
+        );
+        for site in &line.call_sites {
+            total = total.saturating_add(site.source.bytes.capacity());
+        }
+    }
+    total
+}
+
+fn cache_derived_lines_entry(
+    cache: &mut VecDeque<DerivedLinesEntry>,
+    root: &Path,
+    artifact_id: &str,
+    lines: &Arc<Vec<SourceLine>>,
+    entry_bytes: usize,
+) {
+    if entry_bytes > MAX_CACHED_DERIVED_LINES_BYTES {
+        return;
+    }
+    cache.retain(|(cached_root, cached_id, _, _)| cached_root != root || cached_id != artifact_id);
+    let mut total_bytes: usize = cache
+        .iter()
+        .fold(0_usize, |acc, (_, _, bytes, _)| acc.saturating_add(*bytes));
+    while cache.len() >= MAX_DERIVED_LINES
+        || total_bytes.saturating_add(entry_bytes) > MAX_CACHED_DERIVED_LINES_BYTES
+    {
+        let Some((_, _, evicted, _)) = cache.pop_front() else {
+            break;
+        };
+        total_bytes = total_bytes.saturating_sub(evicted);
+    }
+    cache.push_back((
+        root.to_owned(),
+        artifact_id.to_owned(),
+        entry_bytes,
+        Arc::clone(lines),
+    ));
+}
 
 /// Drop the derived documents and derived token lines kept in memory.
 pub(crate) fn clear_derived_documents() {
@@ -2780,20 +2842,22 @@ fn derive_decompilation_lines(
     manifest: &Manifest,
     artifact_id: &str,
 ) -> Result<Arc<Vec<SourceLine>>> {
-    if let Ok(cache) = DERIVED_LINES.lock()
-        && let Some((_, _, lines)) = cache
+    if let Ok(mut cache) = DERIVED_LINES.lock()
+        && let Some(pos) = cache
             .iter()
-            .find(|(cached_root, cached_id, _)| cached_root == root && cached_id == artifact_id)
+            .position(|(cached_root, cached_id, _, _)| cached_root == root && cached_id == artifact_id)
     {
-        return Ok(Arc::clone(lines));
+        if let Some(entry) = cache.remove(pos) {
+            let lines = Arc::clone(&entry.3);
+            cache.push_back(entry);
+            return Ok(lines);
+        }
     }
     let output = replay_v2_verified(root, storage, manifest)?;
+    let entry_bytes = estimate_source_lines_bytes(&output.decompilation.lines);
     let lines = Arc::new(output.decompilation.lines);
     if let Ok(mut cache) = DERIVED_LINES.lock() {
-        while cache.len() >= MAX_DERIVED_LINES {
-            cache.pop_front();
-        }
-        cache.push_back((root.to_owned(), artifact_id.to_owned(), Arc::clone(&lines)));
+        cache_derived_lines_entry(&mut cache, root, artifact_id, &lines, entry_bytes);
     }
     Ok(lines)
 }
@@ -10351,5 +10415,32 @@ mod tests {
             assert!(CalleeLog::decode(&encoded_v2[..cut], 0x401000).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn derived_lines_cache_enforces_byte_bound_and_lru_eviction() {
+        let mut cache: VecDeque<DerivedLinesEntry> = VecDeque::new();
+        let root = Path::new("/tmp/store");
+        let empty = Arc::new(Vec::new());
+        // Single entry above 32 MiB is not cached.
+        cache_derived_lines_entry(
+            &mut cache,
+            root,
+            "oversized",
+            &empty,
+            MAX_CACHED_DERIVED_LINES_BYTES + 1,
+        );
+        assert!(cache.is_empty());
+
+        // Three 12 MiB entries: inserting the third must evict the oldest so
+        // total retained bytes stay <= 32 MiB.
+        let chunk = 12 * 1024 * 1024;
+        cache_derived_lines_entry(&mut cache, root, "a", &empty, chunk);
+        cache_derived_lines_entry(&mut cache, root, "b", &empty, chunk);
+        assert_eq!(cache.len(), 2);
+        cache_derived_lines_entry(&mut cache, root, "c", &empty, chunk);
+        assert_eq!(cache.len(), 2);
+        let ids: Vec<&str> = cache.iter().map(|(_, id, _, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c"]);
     }
 }

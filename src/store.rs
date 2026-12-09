@@ -4956,7 +4956,11 @@ mod derived {
         if !within_limits(graph) {
             return Ok(None);
         }
-        let encoded = graph_codec::encode(graph)?;
+        let encoded = match graph_codec::encode(graph) {
+            Ok(encoded) => encoded,
+            Err(err) if err.is::<graph_codec::CodecLimitExceeded>() => return Ok(None),
+            Err(err) => return Err(err),
+        };
         let header = encoded.header();
         if graph_codec::parse_header(&header, MAX_GRAPH_LOAD_BYTES).is_err() {
             return Ok(None);
