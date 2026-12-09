@@ -43,14 +43,21 @@ use crate::decompile::{
 };
 
 pub(crate) const LINE_ENCODING: u32 = 1;
+/// Line encoding 2 stores `text`, `source`, `stack_accesses` and `call_sites`
+/// in layout 5, omitting per-line tokens (derived on demand from the pinned
+/// graph and recorded callee log when `include_tokens == true`).
+pub(crate) const LINE_ENCODING_DERIVED_TOKENS: u32 = 2;
 /// Layout 1 kept the byte count in the bytes stream. Layout 2 keeps it
 /// in the source stream and remains the encoding of chunks without stack
 /// accesses or call sites. Layout 3 added JSON call sites to the extra stream.
 /// Layout 4 encodes stack accesses and call sites in compact binary (sharing
 /// raw call-site instruction bytes in the bytes stream).
+/// Layout 5 omits token streams (`ORIGINS` and `VALUES` empty) and packs
+/// contiguous/same-length source spans with flag bits.
 const VERSION: u8 = 2;
 const CALL_SITE_VERSION: u8 = 3;
 const BINARY_EXTRA_VERSION: u8 = 4;
+const DERIVED_TOKENS_VERSION: u8 = 5;
 const FIRST_VERSION: u8 = 1;
 const CALL_INDIRECT: u8 = 1 << 0;
 const CALL_TAIL: u8 = 1 << 1;
@@ -72,6 +79,12 @@ const TEXT_BYTES: u8 = 2;
 const HAS_STACK: u8 = 4;
 const HAS_TOKENS: u8 = 8;
 const HAS_CALL_SITES: u8 = 16;
+/// Layout 5 only: `source.bytes.len() / 2 != source.size` (byte count delta
+/// follows in `SOURCE`; omitted when clear).
+const SOURCE_LEN_DIFFERS: u8 = 32;
+/// Layout 5 only: `source.address == previous_end` (address delta omitted
+/// from `SOURCE`).
+const SOURCE_CONTIGUOUS: u8 = 64;
 
 /// The token flag word bits of `decompile::tokens`.
 const TOKEN_ENTITY: u64 = 2;
@@ -645,6 +658,101 @@ pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
     ])
 }
 
+/// Encode lines in layout 5 (`LINE_ENCODING_DERIVED_TOKENS`), omitting all
+/// token streams (`ORIGINS` and `VALUES` remain empty so batch containers
+/// write zero parts for them) and using `SOURCE_CONTIGUOUS` /
+/// `SOURCE_LEN_DIFFERS` flag bits to compact source spans.
+pub(crate) fn encode_without_tokens(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
+    let mut streams: [Vec<u8>; STREAMS] = Default::default();
+    let (mut text_bytes, mut span_count) = (0usize, 0usize);
+    for line in lines {
+        text_bytes += line.text.len();
+        span_count += usize::from(line.source.is_some());
+    }
+    streams[TEXT].reserve(text_bytes);
+    streams[STRUCTURE].reserve(lines.len() * 2);
+    streams[SOURCE].reserve(span_count * 2);
+    streams[BYTES].reserve(span_count * 5);
+
+    let (mut previous_end, mut previous_call_end) = (0_u64, 0_u64);
+    for line in lines {
+        streams[TEXT].extend_from_slice(line.text.as_bytes());
+        push_varint(&mut streams[STRUCTURE], line.text.len() as u64);
+        let mut flags = 0_u8;
+        if let Some(source) = &line.source {
+            flags |= HAS_SOURCE;
+            if source.address == previous_end {
+                flags |= SOURCE_CONTIGUOUS;
+            }
+            if !is_hex(&source.bytes) {
+                flags |= TEXT_BYTES;
+            } else if source.bytes.len() / 2 != source.size as usize {
+                flags |= SOURCE_LEN_DIFFERS;
+            }
+        }
+        if !line.stack_accesses.is_empty() {
+            flags |= HAS_STACK;
+        }
+        if !line.call_sites.is_empty() {
+            flags |= HAS_CALL_SITES;
+        }
+        streams[STRUCTURE].push(flags);
+        if let Some(source) = &line.source {
+            if flags & SOURCE_CONTIGUOUS == 0 {
+                push_varint(
+                    &mut streams[SOURCE],
+                    zigzag(source.address.wrapping_sub(previous_end)),
+                );
+            }
+            push_varint(&mut streams[SOURCE], u64::from(source.size));
+            previous_end = source.address.wrapping_add(u64::from(source.size));
+            if flags & TEXT_BYTES == 0 {
+                if flags & SOURCE_LEN_DIFFERS != 0 {
+                    let hex = source.bytes.as_bytes();
+                    push_varint(
+                        &mut streams[SOURCE],
+                        zigzag(((hex.len() / 2) as u64).wrapping_sub(u64::from(source.size))),
+                    );
+                }
+                push_hex_bytes(&mut streams[BYTES], &source.bytes);
+            } else {
+                push_varint(&mut streams[EXTRA], source.bytes.len() as u64);
+                streams[EXTRA].extend_from_slice(source.bytes.as_bytes());
+            }
+        }
+        if flags & HAS_STACK != 0 {
+            encode_stack_accesses_v4(&mut streams[EXTRA], &line.stack_accesses);
+        }
+        if flags & HAS_CALL_SITES != 0 {
+            let (head, tail) = streams.split_at_mut(EXTRA);
+            encode_call_sites_v4(
+                &mut tail[0],
+                &mut head[BYTES],
+                line.source.as_ref(),
+                &line.call_sites,
+                &mut previous_call_end,
+            );
+        }
+    }
+
+    let mut header = Vec::with_capacity(20);
+    header.push(DERIVED_TOKENS_VERSION);
+    push_varint(&mut header, lines.len() as u64);
+    for stream in [
+        &streams[STRUCTURE],
+        &streams[TEXT],
+        &streams[SOURCE],
+        &streams[BYTES],
+        &streams[EXTRA],
+    ] {
+        push_varint(&mut header, stream.len() as u64);
+    }
+    let [structure, text, origins, values, source, bytes, extra] = streams;
+    Ok([
+        header, structure, text, origins, values, source, bytes, extra,
+    ])
+}
+
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -708,39 +816,90 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decode a chunk that [`encode`] wrote, whose bytes the caller has verified.
+/// Decode a chunk under the encoding version declared in its manifest.
+pub(crate) fn decode_with_encoding(
+    bytes: &[u8],
+    encoding: u32,
+    max_lines: usize,
+) -> Result<Vec<SourceLine>> {
+    match encoding {
+        LINE_ENCODING => decode_checked(bytes, false, max_lines),
+        LINE_ENCODING_DERIVED_TOKENS => decode_checked(bytes, true, max_lines),
+        _ => bail!("unsupported pseudocode line encoding"),
+    }
+}
+
+/// Decode a chunk that [`encode`] or [`encode_without_tokens`] wrote, whose
+/// bytes the caller has verified.
+#[cfg(test)]
 pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> {
+    let derived_tokens = bytes.first() == Some(&DERIVED_TOKENS_VERSION);
+    decode_checked(bytes, derived_tokens, max_lines)
+}
+
+fn decode_checked(
+    bytes: &[u8],
+    expect_derived_tokens: bool,
+    max_lines: usize,
+) -> Result<Vec<SourceLine>> {
     let mut header = Reader(bytes);
     let version = header.byte()?;
-    ensure!(
-        matches!(
-            version,
-            FIRST_VERSION | VERSION | CALL_SITE_VERSION | BINARY_EXTRA_VERSION
-        ),
-        "unsupported pseudocode line encoding"
-    );
+    if expect_derived_tokens {
+        ensure!(
+            version == DERIVED_TOKENS_VERSION,
+            "unsupported pseudocode line encoding"
+        );
+    } else {
+        ensure!(
+            matches!(
+                version,
+                FIRST_VERSION | VERSION | CALL_SITE_VERSION | BINARY_EXTRA_VERSION
+            ),
+            "unsupported pseudocode line encoding"
+        );
+    }
+    let is_v5 = version == DERIVED_TOKENS_VERSION;
     let counts = if version == FIRST_VERSION {
         BYTES
     } else {
         SOURCE
     };
-    let allowed_flags = HAS_SOURCE
-        | TEXT_BYTES
-        | HAS_STACK
-        | HAS_TOKENS
-        | if matches!(version, CALL_SITE_VERSION | BINARY_EXTRA_VERSION) {
-            HAS_CALL_SITES
-        } else {
-            0
-        };
-    let line_count = header.varint()?;
+    let allowed_flags = if is_v5 {
+        HAS_SOURCE
+            | TEXT_BYTES
+            | HAS_STACK
+            | HAS_CALL_SITES
+            | SOURCE_LEN_DIFFERS
+            | SOURCE_CONTIGUOUS
+    } else {
+        HAS_SOURCE
+            | TEXT_BYTES
+            | HAS_STACK
+            | HAS_TOKENS
+            | if matches!(version, CALL_SITE_VERSION | BINARY_EXTRA_VERSION) {
+                HAS_CALL_SITES
+            } else {
+                0
+            }
+    };
+    let line_count = if is_v5 {
+        header.varint_minimal()?
+    } else {
+        header.varint()?
+    };
     ensure!(
         line_count <= max_lines as u64,
         "line chunk holds too many lines"
     );
     let mut lengths = [0_usize; STREAMS];
-    for length in &mut lengths {
-        *length = header.length()?;
+    if is_v5 {
+        for slot in [STRUCTURE, TEXT, SOURCE, BYTES, EXTRA] {
+            lengths[slot] = header.length_minimal()?;
+        }
+    } else {
+        for length in &mut lengths {
+            *length = header.length()?;
+        }
     }
     ensure!(
         lengths.iter().sum::<usize>() == header.0.len(),
@@ -753,14 +912,21 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
         *stream = Reader(head);
         rest = tail;
     }
-    let mut lines = Vec::with_capacity(line_count as usize);
+    let mut lines = Vec::new();
+    lines
+        .try_reserve_exact(line_count as usize)
+        .context("allocating decoded pseudocode lines")?;
     let mut origins = Origins::default();
     let (mut previous_entity, mut previous_end, mut previous_call_end) = (0_u64, 0_u64, 0_u64);
     let mut numbers = Vec::new();
     let mut has_call_sites = false;
     let mut has_binary_extra = false;
     for _ in 0..line_count {
-        let text_len = streams[STRUCTURE].varint()?;
+        let text_len = if is_v5 {
+            streams[STRUCTURE].varint_minimal()?
+        } else {
+            streams[STRUCTURE].varint()?
+        };
         ensure!(
             text_len <= streams[TEXT].0.len() as u64,
             "line text exceeds its stream"
@@ -770,15 +936,42 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
             .to_owned();
         let flags = streams[STRUCTURE].byte()?;
         ensure!(
-            flags & !allowed_flags == 0 && (flags & TEXT_BYTES == 0 || flags & HAS_SOURCE != 0),
+            flags & !allowed_flags == 0
+                && (flags & TEXT_BYTES == 0 || flags & HAS_SOURCE != 0)
+                && (flags & SOURCE_CONTIGUOUS == 0 || flags & HAS_SOURCE != 0)
+                && (flags & SOURCE_LEN_DIFFERS == 0
+                    || (flags & HAS_SOURCE != 0 && flags & TEXT_BYTES == 0)),
             "invalid line flags"
         );
         let source = if flags & HAS_SOURCE != 0 {
-            let address = previous_end.wrapping_add(unzigzag(streams[SOURCE].varint()?));
-            let size = u32::try_from(streams[SOURCE].varint()?).context("span size")?;
+            let address = if flags & SOURCE_CONTIGUOUS != 0 {
+                previous_end
+            } else {
+                let delta = if is_v5 {
+                    streams[SOURCE].varint_minimal()?
+                } else {
+                    streams[SOURCE].varint()?
+                };
+                previous_end.wrapping_add(unzigzag(delta))
+            };
+            let size_raw = if is_v5 {
+                streams[SOURCE].varint_minimal()?
+            } else {
+                streams[SOURCE].varint()?
+            };
+            let size = u32::try_from(size_raw).context("span size")?;
             previous_end = address.wrapping_add(u64::from(size));
             let bytes = if flags & TEXT_BYTES == 0 {
-                let count = u64::from(size).wrapping_add(unzigzag(streams[counts].varint()?));
+                let count = if is_v5 && flags & SOURCE_LEN_DIFFERS == 0 {
+                    u64::from(size)
+                } else {
+                    let count_delta = if is_v5 {
+                        streams[counts].varint_minimal()?
+                    } else {
+                        streams[counts].varint()?
+                    };
+                    u64::from(size).wrapping_add(unzigzag(count_delta))
+                };
                 ensure!(
                     count <= streams[BYTES].0.len() as u64,
                     "span bytes exceed their stream"
@@ -786,7 +979,11 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
                 let raw = streams[BYTES].take(count as usize)?;
                 bytes_to_hex(raw)
             } else {
-                let length = streams[EXTRA].length()?;
+                let length = if is_v5 {
+                    streams[EXTRA].length_minimal()?
+                } else {
+                    streams[EXTRA].length()?
+                };
                 std::str::from_utf8(streams[EXTRA].take(length)?)
                     .context("span bytes are not UTF-8")?
                     .to_owned()
@@ -801,7 +998,7 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
         };
         let stack_accesses: Vec<StackAccess> = if flags & HAS_STACK != 0 {
             has_binary_extra = true;
-            if version == BINARY_EXTRA_VERSION {
+            if matches!(version, BINARY_EXTRA_VERSION | DERIVED_TOKENS_VERSION) {
                 decode_stack_accesses_v4(&mut streams[EXTRA])?
             } else {
                 let length = streams[EXTRA].length()?;
@@ -814,7 +1011,7 @@ pub(crate) fn decode(bytes: &[u8], max_lines: usize) -> Result<Vec<SourceLine>> 
         let call_sites = if flags & HAS_CALL_SITES != 0 {
             has_call_sites = true;
             has_binary_extra = true;
-            if version == BINARY_EXTRA_VERSION {
+            if matches!(version, BINARY_EXTRA_VERSION | DERIVED_TOKENS_VERSION) {
                 let (head, tail) = streams.split_at_mut(EXTRA);
                 decode_call_sites_v4(
                     &mut tail[0],
@@ -1303,5 +1500,71 @@ mod tests {
             decode(&amp_chunk, 128).is_err(),
             "duplicate CALL_SAME_AS_SOURCE must be rejected"
         );
+    }
+
+    #[test]
+    fn layout_v5_omits_tokens_compacts_contiguous_spans_and_rejects_hostile() {
+        let mut lines = lines();
+        lines.push(SourceLine {
+            text: "    next_insn();".to_owned(),
+            source: Some(SourceSpan {
+                address: 5368719702,
+                size: 2,
+                bytes: "90c3".to_owned(),
+            }),
+            call_sites: vec![CallSiteEvidence {
+                source: SourceSpan {
+                    address: 5368719702,
+                    size: 2,
+                    bytes: "90c3".to_owned(),
+                },
+                indirect: false,
+                tail: true,
+            }],
+            stack_accesses: vec![StackAccess {
+                kind: StackAccessKind::Write,
+                entry_register: StackRegister::Rsp,
+                displacement: -16,
+                width_bits: 64,
+                base_definition: 0,
+            }],
+            tokens: Vec::new(),
+        });
+        let parts_v4 = encode(&lines).unwrap();
+        let parts_v5 = encode_without_tokens(&lines).unwrap();
+        // Layout 5 leaves ORIGINS and VALUES completely empty.
+        assert!(parts_v5[3].is_empty());
+        assert!(parts_v5[4].is_empty());
+        let raw_v4 = joined(&parts_v4);
+        let raw_v5 = joined(&parts_v5);
+        assert!(raw_v5.len() < raw_v4.len());
+
+        // Encoding 2 accepts v5, encoding 1 rejects v5; encoding 2 rejects v4.
+        assert!(decode_with_encoding(&raw_v5, LINE_ENCODING, 128).is_err());
+        assert!(decode_with_encoding(&raw_v4, LINE_ENCODING_DERIVED_TOKENS, 128).is_err());
+
+        let decoded = decode_with_encoding(&raw_v5, LINE_ENCODING_DERIVED_TOKENS, 128).unwrap();
+        assert_eq!(decoded.len(), lines.len());
+        for (actual, expected) in decoded.iter().zip(&lines) {
+            assert_eq!(actual.text, expected.text);
+            assert_eq!(actual.source, expected.source);
+            assert_eq!(actual.call_sites, expected.call_sites);
+            assert_eq!(actual.stack_accesses, expected.stack_accesses);
+            assert!(actual.tokens.is_empty());
+        }
+
+        // Hostile v5: HAS_TOKENS flag rejected, SOURCE_CONTIGUOUS without HAS_SOURCE rejected,
+        // non-minimal varint rejected, trailing byte rejected.
+        let mut bad_flags = vec![DERIVED_TOKENS_VERSION, 1, 2, 1, 0, 0, 0, 1, HAS_TOKENS, b'x'];
+        assert!(decode_with_encoding(&bad_flags, LINE_ENCODING_DERIVED_TOKENS, 128).is_err());
+        bad_flags[8] = SOURCE_CONTIGUOUS;
+        assert!(decode_with_encoding(&bad_flags, LINE_ENCODING_DERIVED_TOKENS, 128).is_err());
+        bad_flags[8] = SOURCE_LEN_DIFFERS | HAS_SOURCE | TEXT_BYTES;
+        assert!(decode_with_encoding(&bad_flags, LINE_ENCODING_DERIVED_TOKENS, 128).is_err());
+        let non_minimal = vec![DERIVED_TOKENS_VERSION, 0x80, 0x00, 0, 0, 0, 0, 0];
+        assert!(decode_with_encoding(&non_minimal, LINE_ENCODING_DERIVED_TOKENS, 128).is_err());
+        let mut trailing = raw_v5;
+        trailing.push(0);
+        assert!(decode_with_encoding(&trailing, LINE_ENCODING_DERIVED_TOKENS, 128).is_err());
     }
 }

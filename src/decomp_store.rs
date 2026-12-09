@@ -49,6 +49,11 @@ use crate::semantic_pack;
 use crate::ssa::{FunctionSsa, SSA_SCHEMA_VERSION, SsaStatus};
 
 const STORE_VERSION: u32 = 1;
+/// Compact sweep storage version: derived IR/SSA/HIR documents record no
+/// discarded JSON byte sizes or `documents_sha256`, `callees` carries its own
+/// SHA-256 (omitted when empty), and pseudocode chunks use layout 5
+/// (`LINE_ENCODING_DERIVED_TOKENS`) with tokens derived on demand.
+const STORE_VERSION_V2: u32 = 2;
 // Bump when semantic generation changes without a schema or package version change.
 pub const SEMANTIC_PROFILE: ProfileId = 35;
 
@@ -1046,6 +1051,22 @@ fn derives_documents(semantic_profile: ProfileId) -> bool {
     profile::profile(semantic_profile).is_some_and(|profile| !profile.is_legacy())
 }
 
+/// True when a derived sweep entry uses Semantic Store v2: no discarded JSON
+/// hashing of IR/SSA/HIR, `callees` hashed directly (omitted when empty), and
+/// `line_codec` v5 (`LINE_ENCODING_DERIVED_TOKENS`) with on-demand tokens.
+fn uses_compact_store_v2(
+    semantic_profile: ProfileId,
+    derive: bool,
+    has_go_recovery: bool,
+    has_macho_cleanup: bool,
+) -> bool {
+    derive
+        && !has_go_recovery
+        && !has_macho_cleanup
+        && profile::profile(semantic_profile)
+            .is_some_and(|profile| !profile.is_legacy() && profile.has_extended_abi_arity())
+}
+
 /// Write the semantic blobs to `pack` and build the manifest that indexes them.
 fn encode_decompilation<S: Serialize + ?Sized>(
     mut pack: &mut impl PackSink,
@@ -1069,18 +1090,49 @@ fn encode_decompilation<S: Serialize + ?Sized>(
     } = parts;
     let semantic_profile = *semantic_profile;
     let derive = *derive;
-    // One digest covers the callee answers the run received and the
-    // derived documents, in slot order.
-    let mut documents = derive.then(DerivedDocuments::new);
-    let callee_bytes = match (callees, &mut documents) {
-        (Some(callees), Some(documents)) => {
+    let v2 = uses_compact_store_v2(
+        semantic_profile,
+        derive,
+        go_recovery.is_some(),
+        macho_cleanup.is_some(),
+    );
+    // In v1, one digest covers the callee answers and the derived JSON documents
+    // in slot order. In v2, derived documents skip discarded JSON serialization
+    // completely and integrity binds through `callees.sha256` and chunk digests.
+    let mut documents = (derive && !v2).then(DerivedDocuments::new);
+    let callee_bytes = match (callees, v2, &mut documents) {
+        (Some(callees), true, _) => {
+            if callees.is_empty() {
+                None
+            } else {
+                Some(callees.encode(decomp.entry)?)
+            }
+        }
+        (Some(callees), false, Some(documents)) => {
             let bytes = callees.encode(decomp.entry)?;
             documents.add_callees(&bytes);
             Some(bytes)
         }
         _ => None,
     };
-    let (ir_blob, ssa_blob) = if let Some(documents) = &mut documents {
+    let (ir_blob, ssa_blob) = if v2 {
+        (
+            SemanticBlob {
+                sha256: String::new(),
+                bytes: 0,
+                page_hashes: Vec::new(),
+                derived: true,
+                pack_offset: 0,
+            },
+            SemanticBlob {
+                sha256: String::new(),
+                bytes: 0,
+                page_hashes: Vec::new(),
+                derived: true,
+                pack_offset: 0,
+            },
+        )
+    } else if let Some(documents) = &mut documents {
         (documents.write(ir)?, documents.write(ssa_document)?)
     } else {
         (
@@ -1115,6 +1167,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
                 lines,
                 &mut chunks,
                 index * MAX_DECOMPILATION_PAGE_LINES,
+                v2,
             )?;
         }
     } else {
@@ -1134,6 +1187,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
                     &decomp.lines[offset..offset + line_count],
                     &mut chunks,
                     offset,
+                    v2,
                 )
             } else {
                 save_chunk(pack, encoded, &mut chunks, offset, line_count)
@@ -1175,10 +1229,17 @@ fn encode_decompilation<S: Serialize + ?Sized>(
             save(&mut pack, &mut encoded, offset, line_count)?;
         }
     }
-    let hir_blob = match (hir, &mut documents) {
-        (Some(hir), Some(documents)) => Some(documents.write(hir)?),
-        (Some(hir), None) => Some(write_json_blob(&mut pack, hir)?),
-        (None, _) => None,
+    let hir_blob = match (hir, v2, &mut documents) {
+        (Some(_), true, _) => Some(SemanticBlob {
+            sha256: String::new(),
+            bytes: 0,
+            page_hashes: Vec::new(),
+            derived: true,
+            pack_offset: 0,
+        }),
+        (Some(hir), false, Some(documents)) => Some(documents.write(hir)?),
+        (Some(hir), false, None) => Some(write_json_blob(&mut pack, hir)?),
+        (None, _, _) => None,
     };
     let go_recovery_blob = go_recovery
         .map(|document| encode_json_blob(&mut pack, document, MAX_GO_RECOVERY_DOCUMENT_BYTES, true))
@@ -1193,9 +1254,10 @@ fn encode_decompilation<S: Serialize + ?Sized>(
     let callees_blob = match callee_bytes {
         Some(bytes) => {
             let length = bytes.len() as u64;
+            let sha256 = if v2 { sha256_hex(&bytes) } else { String::new() };
             pack.write_owned_column(batch_pack::COLUMN_EXTRA, bytes)?;
             Some(SemanticBlob {
-                sha256: String::new(),
+                sha256,
                 bytes: length,
                 page_hashes: Vec::new(),
                 derived: false,
@@ -1206,7 +1268,7 @@ fn encode_decompilation<S: Serialize + ?Sized>(
     };
     let documents_sha256 = documents.map(DerivedDocuments::finish);
     let manifest = Manifest {
-        store_version: STORE_VERSION,
+        store_version: if v2 { STORE_VERSION_V2 } else { STORE_VERSION },
         analyzer_version: ANALYZER_VERSION.to_owned(),
         semantic_profile,
         binary_id: binary_id.to_owned(),
@@ -1235,7 +1297,11 @@ fn encode_decompilation<S: Serialize + ?Sized>(
         dependencies: native_dependencies(semantic_profile),
         confidence: decomp.confidence.clone(),
         documents_sha256,
-        line_encoding: derive.then_some(line_codec::LINE_ENCODING),
+        line_encoding: if v2 {
+            Some(line_codec::LINE_ENCODING_DERIVED_TOKENS)
+        } else {
+            derive.then_some(line_codec::LINE_ENCODING)
+        },
         go_recovery: go_recovery_blob,
         macho_cleanup: macho_cleanup_blob,
         callees: callees_blob,
@@ -1825,6 +1891,19 @@ fn read_decompilation_page_bounded(
         "line offset is beyond the end of the artifact"
     );
 
+    let derived_tokens = if include_tokens
+        && manifest.line_encoding == Some(line_codec::LINE_ENCODING_DERIVED_TOKENS)
+    {
+        Some(derive_decompilation_lines(
+            root,
+            &mut storage,
+            &manifest,
+            artifact_id,
+        )?)
+    } else {
+        None
+    };
+
     let mut lines = Vec::with_capacity(limit.min(manifest.line_count - offset));
     let mut encoded_bytes: usize = 2;
     let chunk_index = manifest
@@ -1849,27 +1928,50 @@ fn read_decompilation_page_bounded(
             decoded.len() == chunk.line_count,
             "pseudocode chunk has an unexpected line count"
         );
-        for line in decoded.iter().skip(offset.saturating_sub(chunk.offset)) {
+        let skip = offset.saturating_sub(chunk.offset);
+        for (idx_in_chunk, line) in decoded.iter().enumerate().skip(skip) {
             if lines.len() == limit {
                 break 'chunks;
             }
-            let line_bytes = line.encoded_bytes()? + usize::from(!lines.is_empty());
-            if !lines.is_empty() && encoded_bytes + line_bytes > MAX_CHUNK_BYTES {
-                break 'chunks;
-            }
-            encoded_bytes += line_bytes;
             let source = &line.source;
-            lines.push(if include_tokens {
-                source.clone()
-            } else {
-                SourceLine {
-                    text: source.text.clone(),
-                    source: source.source.clone(),
-                    call_sites: source.call_sites.clone(),
-                    stack_accesses: source.stack_accesses.clone(),
-                    tokens: Vec::new(),
+            if let Some(derived_all) = &derived_tokens {
+                let global_index = chunk.offset + idx_in_chunk;
+                let derived = derived_all
+                    .get(global_index)
+                    .context("derived pseudocode line count does not match stored chunk")?;
+                ensure!(
+                    derived.text == source.text
+                        && derived.source == source.source
+                        && derived.call_sites == source.call_sites
+                        && derived.stack_accesses == source.stack_accesses,
+                    "derived pseudocode line does not match stored chunk"
+                );
+                let mut counter = LimitedWriter::new(io::sink(), u64::MAX);
+                serde_json::to_writer(&mut counter, derived)?;
+                let line_bytes = counter.bytes as usize + usize::from(!lines.is_empty());
+                if !lines.is_empty() && encoded_bytes + line_bytes > MAX_CHUNK_BYTES {
+                    break 'chunks;
                 }
-            });
+                encoded_bytes += line_bytes;
+                lines.push(derived.clone());
+            } else {
+                let line_bytes = line.encoded_bytes()? + usize::from(!lines.is_empty());
+                if !lines.is_empty() && encoded_bytes + line_bytes > MAX_CHUNK_BYTES {
+                    break 'chunks;
+                }
+                encoded_bytes += line_bytes;
+                lines.push(if include_tokens {
+                    source.clone()
+                } else {
+                    SourceLine {
+                        text: source.text.clone(),
+                        source: source.source.clone(),
+                        call_sites: source.call_sites.clone(),
+                        stack_accesses: source.stack_accesses.clone(),
+                        tokens: Vec::new(),
+                    }
+                });
+            }
         }
         if lines.len() == limit {
             break;
@@ -2030,13 +2132,13 @@ fn decode_line_chunk(
     LINE_CHUNKS.get_or_decode(&key, blob.bytes, bytes, |bytes| {
         let lines: Vec<SourceLine> = match encoding {
             None => decode_hashed_json(bytes, &blob.sha256)?,
-            Some(_) => {
+            Some(encoding) => {
                 ensure!(
                     sha256_hex(bytes) == blob.sha256,
                     "SHA-256 verification failed for pseudocode chunk {}",
                     blob.sha256
                 );
-                line_codec::decode(bytes, MAX_DECOMPILATION_PAGE_LINES)?
+                line_codec::decode_with_encoding(bytes, encoding, MAX_DECOMPILATION_PAGE_LINES)?
             }
         };
         Ok(lines
@@ -2180,7 +2282,7 @@ fn read_function_dir_manifest(
 
 fn validate_manifest_identity(manifest: &Manifest, binary_id: &str, address: u64) -> Result<()> {
     ensure!(
-        manifest.store_version == STORE_VERSION
+        matches!(manifest.store_version, STORE_VERSION | STORE_VERSION_V2)
             && manifest.binary_id == binary_id
             && manifest.address == address,
         "decompilation manifest does not match the requested binary, address, or storage version"
@@ -2202,15 +2304,23 @@ fn decode_manifest(
 fn validate_manifest(manifest: &Manifest, binary_id: &str, address: u64) -> Result<()> {
     validate_manifest_identity(manifest, binary_id, address)?;
     validate_digest(&manifest.graph_artifact_id)?;
-    // Derived documents carry no digest of their own; one digest of the
-    // manifest covers them, and only then.
+    let v2 = manifest.store_version == STORE_VERSION_V2;
     let derived = manifest.derived_documents().count();
-    ensure!(
-        (derived > 0) == manifest.documents_sha256.is_some(),
-        "derived documents and their digest must appear together"
-    );
-    if let Some(digest) = &manifest.documents_sha256 {
-        validate_digest(digest)?;
+    if v2 {
+        ensure!(
+            derived > 0 && manifest.documents_sha256.is_none(),
+            "compact v2 semantic manifest must carry derived documents without documents_sha256"
+        );
+    } else {
+        // Derived documents carry no digest of their own; one digest of the
+        // manifest covers them, and only then.
+        ensure!(
+            (derived > 0) == manifest.documents_sha256.is_some(),
+            "derived documents and their digest must appear together"
+        );
+        if let Some(digest) = &manifest.documents_sha256 {
+            validate_digest(digest)?;
+        }
     }
     for blob in [&manifest.ir, &manifest.ssa, &manifest.diagnostics]
         .into_iter()
@@ -2218,13 +2328,24 @@ fn validate_manifest(manifest: &Manifest, binary_id: &str, address: u64) -> Resu
     {
         if blob.derived {
             ensure!(blob.sha256.is_empty(), "a derived document has a digest");
+            if v2 {
+                ensure!(
+                    blob.bytes == 0,
+                    "a v2 derived document must record zero stored bytes"
+                );
+            } else {
+                ensure!(
+                    blob.bytes > 0 && blob.bytes <= MAX_BLOB_BYTES,
+                    "invalid semantic blob size"
+                );
+            }
         } else {
             validate_digest(&blob.sha256)?;
+            ensure!(
+                blob.bytes > 0 && blob.bytes <= MAX_BLOB_BYTES,
+                "invalid semantic blob size"
+            );
         }
-        ensure!(
-            blob.bytes > 0 && blob.bytes <= MAX_BLOB_BYTES,
-            "invalid semantic blob size"
-        );
         if !blob.page_hashes.is_empty() {
             ensure!(
                 blob.page_hashes.len() as u64
@@ -2249,12 +2370,19 @@ fn validate_manifest(manifest: &Manifest, binary_id: &str, address: u64) -> Resu
             .all(|blob| !blob.derived),
         "a stored semantic blob is marked derived"
     );
-    ensure!(
-        manifest
-            .line_encoding
-            .is_none_or(|encoding| encoding == line_codec::LINE_ENCODING),
-        "unsupported pseudocode line encoding"
-    );
+    if v2 {
+        ensure!(
+            manifest.line_encoding == Some(line_codec::LINE_ENCODING_DERIVED_TOKENS),
+            "compact v2 semantic manifest requires derived-token line encoding"
+        );
+    } else {
+        ensure!(
+            manifest
+                .line_encoding
+                .is_none_or(|encoding| encoding == line_codec::LINE_ENCODING),
+            "unsupported pseudocode line encoding"
+        );
+    }
     if let Some(blob) = &manifest.go_recovery {
         ensure!(
             profile::has_go_recovery_profile(manifest.semantic_profile)
@@ -2279,16 +2407,27 @@ fn validate_manifest(manifest: &Manifest, binary_id: &str, address: u64) -> Resu
             validate_digest(digest)?;
         }
     }
-    // Callee answers belong to derived documents, whose digest covers them.
+    // Callee answers belong to derived documents. In v1 `documents_sha256`
+    // covers them; in v2 `callees.sha256` covers them directly.
     if let Some(callees) = &manifest.callees {
-        ensure!(
-            manifest.documents_sha256.is_some()
-                && callees.sha256.is_empty()
-                && callees.page_hashes.is_empty()
-                && !callees.derived
-                && (1..=MAX_CALLEE_LOG_BYTES).contains(&callees.bytes),
-            "invalid callee answer blob"
-        );
+        if v2 {
+            validate_digest(&callees.sha256)?;
+            ensure!(
+                callees.page_hashes.is_empty()
+                    && !callees.derived
+                    && (1..=MAX_CALLEE_LOG_BYTES).contains(&callees.bytes),
+                "invalid callee answer blob"
+            );
+        } else {
+            ensure!(
+                manifest.documents_sha256.is_some()
+                    && callees.sha256.is_empty()
+                    && callees.page_hashes.is_empty()
+                    && !callees.derived
+                    && (1..=MAX_CALLEE_LOG_BYTES).contains(&callees.bytes),
+                "invalid callee answer blob"
+            );
+        }
     }
     ensure!(
         manifest.diagnostics.bytes <= MAX_CHUNK_BYTES as u64,
@@ -2368,20 +2507,33 @@ pub fn read_semantic_document_page(
             ),
         ),
     };
-    ensure!(
-        offset <= blob.bytes,
-        "semantic document offset is beyond the artifact"
-    );
-    let end = offset.saturating_add(limit as u64).min(blob.bytes);
-    let (buffer, document_sha256) = if blob.derived {
-        let (whole, digest) = derive_document(root, &mut storage, &manifest, document, false)?;
-        (whole[offset as usize..end as usize].to_vec(), digest)
+    let (buffer, document_sha256, document_bytes) = if blob.derived {
+        let (whole, digest) =
+            derive_document(root, &mut storage, &manifest, artifact_id, document, false)?;
+        let total = whole.len() as u64;
+        ensure!(
+            offset <= total,
+            "semantic document offset is beyond the artifact"
+        );
+        let end = offset.saturating_add(limit as u64).min(total);
+        (
+            whole[offset as usize..end as usize].to_vec(),
+            digest,
+            total,
+        )
     } else {
+        ensure!(
+            offset <= blob.bytes,
+            "semantic document offset is beyond the artifact"
+        );
+        let end = offset.saturating_add(limit as u64).min(blob.bytes);
         (
             read_blob_range(&mut storage, blob, offset, end)?,
             blob.sha256.clone(),
+            blob.bytes,
         )
     };
+    let end = offset.saturating_add(buffer.len() as u64);
     Ok(SemanticDocumentPage {
         binary_id: manifest.binary_id.clone(),
         address,
@@ -2389,11 +2541,11 @@ pub fn read_semantic_document_page(
         document,
         schema_version,
         document_sha256,
-        document_bytes: blob.bytes,
+        document_bytes,
         offset,
         page_bytes: buffer.len(),
         data_base64: STANDARD.encode(&buffer),
-        next_offset: (end < blob.bytes).then_some(end),
+        next_offset: (end < document_bytes).then_some(end),
     })
 }
 
@@ -2413,14 +2565,24 @@ pub(crate) fn read_provenance_for_evidence(
     };
     if !profile.passes.contains(profile::PassSet::EMIT)
         || manifest.ssa_schema_version != profile.ssa_schema
-        || manifest.ssa.bytes > max_bytes
+        || (manifest.ssa.bytes > 0 && manifest.ssa.bytes > max_bytes)
     {
         return Ok(None);
     }
     let bytes = if manifest.ssa.derived {
-        derive_document(root, &mut storage, &manifest, SemanticDocument::Ssa, false)?
-            .0
-            .to_vec()
+        let derived = derive_document(
+            root,
+            &mut storage,
+            &manifest,
+            artifact_id,
+            SemanticDocument::Ssa,
+            false,
+        )?
+        .0;
+        if derived.len() as u64 > max_bytes {
+            return Ok(None);
+        }
+        derived.to_vec()
     } else {
         let bytes = storage.read_blob(&manifest.ssa)?;
         ensure!(
@@ -2502,45 +2664,28 @@ static DERIVED_DOCUMENTS: Mutex<VecDeque<DerivedDocument>> = Mutex::new(VecDeque
 const MAX_DERIVED_DOCUMENTS: usize = 6;
 const MAX_CACHED_DERIVED_BYTES: usize = 32 * 1024 * 1024;
 
-/// Drop the derived documents kept in memory.
+type DerivedLinesEntry = (PathBuf, String, Arc<Vec<SourceLine>>);
+static DERIVED_LINES: Mutex<VecDeque<DerivedLinesEntry>> = Mutex::new(VecDeque::new());
+const MAX_DERIVED_LINES: usize = 8;
+
+/// Drop the derived documents and derived token lines kept in memory.
 pub(crate) fn clear_derived_documents() {
     if let Ok(mut cache) = DERIVED_DOCUMENTS.lock() {
         cache.clear();
     }
+    if let Ok(mut cache) = DERIVED_LINES.lock() {
+        cache.clear();
+    }
 }
 
-/// Run the pipeline of the manifest's profile on its pinned graph again and
-/// return one derived document with its SHA-256. The callee names and
-/// prototypes are the answers the pack recorded, so nothing outside the
-/// pinned graph and this pack is read; a pack without them (written before
-/// they were recorded) asks the binary's tables. Every derived document of
-/// the run is checked against its recorded size, and the recorded answers
-/// and the documents together against `documents_sha256`. A mismatch means
-/// the store or the pipeline changed since the artifact was written; it is
-/// reported, never served.
-fn derive_document(
+/// Replay a Semantic Store v2 artifact from its pinned graph and verified
+/// recorded `CalleeLog`, checking that the replayed output reproduces the
+/// exact stored diagnostics digest and every stored v5 pseudocode chunk.
+fn replay_v2_verified(
     root: &Path,
     storage: &mut BlobStorage,
     manifest: &Manifest,
-    document: SemanticDocument,
-    fresh: bool,
-) -> Result<(Arc<Vec<u8>>, String)> {
-    let digest = manifest
-        .documents_sha256
-        .as_deref()
-        .context("the artifact records no derived documents")?;
-    let same = |entry: &DerivedDocument| {
-        entry.0 == root && entry.1 == digest && entry.2 as u8 == document as u8
-    };
-    let cached = DERIVED_DOCUMENTS.lock().ok().and_then(|cache| {
-        cache
-            .iter()
-            .find(|entry| same(entry))
-            .map(|(_, _, _, sha, bytes)| (Arc::clone(bytes), sha.clone()))
-    });
-    if let Some(hit) = cached.filter(|_| !fresh) {
-        return Ok(hit);
-    }
+) -> Result<Output> {
     let profile = profile::profile(manifest.semantic_profile)
         .filter(|profile| !profile.is_legacy())
         .context("a derived document needs the native profile that recorded it")?;
@@ -2553,45 +2698,15 @@ fn derive_document(
         1 << 16,
     )
     .context("loading the pinned graph to derive a semantic document")?;
-    let mut hasher = Sha256::new();
-    // The stored detached documents are independent of the ordinary IR,
-    // SSA and HIR. Rebuild only those documents with the recorded answers.
-    let ordinary = if profile::base_profile_id(profile.id) == profile::GO_PANIC_RECOVERY_PROFILE {
-        profile::native()
-    } else {
-        profile::ordinary_for_macho_cleanup(profile.id).unwrap_or(profile)
-    };
-    let ordinary = if profile.has_call_site_evidence() {
-        profile::with_call_site_evidence(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.is_readable() {
-        profile::with_readable(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.has_explicit_call_arguments() {
-        profile::with_explicit_call_arguments(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.has_aarch64_signed_add() {
-        profile::with_aarch64_signed_add(ordinary)
-    } else {
-        ordinary
-    };
-    let ordinary = if profile.has_precise_noreturn() {
-        profile::with_precise_noreturn(ordinary)
-    } else {
-        ordinary
-    };
-    let context = crate::decompile::pipeline::Context::for_profile(ordinary);
-    let output = match &manifest.callees {
+    let context = crate::decompile::pipeline::Context::for_profile(profile);
+    let log = match &manifest.callees {
         Some(blob) => {
             let bytes = storage.read_blob(blob)?;
-            hasher.update(&bytes);
-            let log = match CalleeLog::decode(&bytes, manifest.address) {
+            ensure!(
+                sha256_hex(&bytes) == blob.sha256,
+                "SHA-256 verification failed for recorded callee answers"
+            );
+            match CalleeLog::decode(&bytes, manifest.address) {
                 Ok(log) => log,
                 Err(error) if callee_log::other_version(&bytes) => {
                     return Err(stale_unless_frozen(
@@ -2600,14 +2715,125 @@ fn derive_document(
                     ));
                 }
                 Err(error) => return Err(error.context("decoding the recorded callee answers")),
-            };
-            crate::decompile::pipeline::run_owned_with(graph, &context, &log)
+            }
         }
-        None => {
-            let callees = crate::decompile::callees::for_binary(root, &manifest.binary_id, None);
-            crate::decompile::pipeline::run_owned_with(graph, &context, callees.as_ref())
-        }
+        None => CalleeLog::default(),
     };
+    let output = crate::decompile::pipeline::run_owned_with(graph, &context, &log);
+    if output.decompilation.lines.len() != manifest.line_count
+        || output.decompilation.unknowns.len() != manifest.unknown_count
+    {
+        return Err(stale_unless_frozen(
+            manifest.semantic_profile,
+            anyhow::anyhow!(
+                "replayed output from graph {} disagrees with recorded line or diagnostic counts",
+                manifest.graph_artifact_id
+            ),
+        ));
+    }
+    let diag_sha = if output.decompilation.unknowns.is_empty() {
+        EMPTY_JSON_ARRAY_SHA256.to_owned()
+    } else {
+        sha256_hex(&serde_json::to_vec(&output.decompilation.unknowns)?)
+    };
+    if diag_sha != manifest.diagnostics.sha256 {
+        return Err(stale_unless_frozen(
+            manifest.semantic_profile,
+            anyhow::anyhow!(
+                "replayed diagnostics from graph {} do not match their recorded SHA-256",
+                manifest.graph_artifact_id
+            ),
+        ));
+    }
+    for chunk in &manifest.chunks {
+        let slice = output
+            .decompilation
+            .lines
+            .get(chunk.offset..chunk.offset + chunk.line_count)
+            .context("recorded chunk range exceeds replayed lines")?;
+        let parts = line_codec::encode_without_tokens(slice)?;
+        let mut hasher = Sha256::new();
+        let mut bytes = 0_u64;
+        for part in &parts {
+            hasher.update(part);
+            bytes += part.len() as u64;
+        }
+        if bytes != chunk.blob.bytes || encode_sha256_hex(&hasher.finalize()) != chunk.blob.sha256 {
+            return Err(stale_unless_frozen(
+                manifest.semantic_profile,
+                anyhow::anyhow!(
+                    "replayed pseudocode chunk at offset {} from graph {} does not match recorded SHA-256",
+                    chunk.offset,
+                    manifest.graph_artifact_id
+                ),
+            ));
+        }
+    }
+    Ok(output)
+}
+
+/// Derive full [`SourceLine`]s (including tokens) on demand for a
+/// `LINE_ENCODING_DERIVED_TOKENS` artifact.
+fn derive_decompilation_lines(
+    root: &Path,
+    storage: &mut BlobStorage,
+    manifest: &Manifest,
+    artifact_id: &str,
+) -> Result<Arc<Vec<SourceLine>>> {
+    if let Ok(cache) = DERIVED_LINES.lock()
+        && let Some((_, _, lines)) = cache
+            .iter()
+            .find(|(cached_root, cached_id, _)| cached_root == root && cached_id == artifact_id)
+    {
+        return Ok(Arc::clone(lines));
+    }
+    let output = replay_v2_verified(root, storage, manifest)?;
+    let lines = Arc::new(output.decompilation.lines);
+    if let Ok(mut cache) = DERIVED_LINES.lock() {
+        while cache.len() >= MAX_DERIVED_LINES {
+            cache.pop_front();
+        }
+        cache.push_back((root.to_owned(), artifact_id.to_owned(), Arc::clone(&lines)));
+    }
+    Ok(lines)
+}
+
+/// Run the pipeline of the manifest's profile on its pinned graph again and
+/// return one derived document with its SHA-256. The callee names and
+/// prototypes are the answers the pack recorded, so nothing outside the
+/// pinned graph and this pack is read; a pack without them (written before
+/// they were recorded) asks the binary's tables. Every derived document of
+/// the run is checked against its recorded size, and the recorded answers
+/// and the documents together against `documents_sha256` (or, for v2,
+/// against `callees.sha256` and the stored pseudocode chunks and diagnostics).
+fn derive_document(
+    root: &Path,
+    storage: &mut BlobStorage,
+    manifest: &Manifest,
+    artifact_id: &str,
+    document: SemanticDocument,
+    fresh: bool,
+) -> Result<(Arc<Vec<u8>>, String)> {
+    let cache_key = if manifest.store_version == STORE_VERSION_V2 {
+        artifact_id
+    } else {
+        manifest
+            .documents_sha256
+            .as_deref()
+            .context("the artifact records no derived documents")?
+    };
+    let same = |entry: &DerivedDocument| {
+        entry.0 == root && entry.1 == cache_key && entry.2 as u8 == document as u8
+    };
+    let cached = DERIVED_DOCUMENTS.lock().ok().and_then(|cache| {
+        cache
+            .iter()
+            .find(|entry| same(entry))
+            .map(|(_, _, _, sha, bytes)| (Arc::clone(bytes), sha.clone()))
+    });
+    if let Some(hit) = cached.filter(|_| !fresh) {
+        return Ok(hit);
+    }
     fn bytes_of<S: Serialize + ?Sized>(
         parts: &SemanticParts<'_, S>,
         document: SemanticDocument,
@@ -2624,38 +2850,125 @@ fn derive_document(
             SemanticDocument::MachoCleanup => anyhow::bail!("Mach-O cleanup is a stored document"),
         })
     }
-    let mut documents = Vec::new();
-    for (kind, blob) in manifest.derived_documents() {
-        let bytes = with_output_parts(&output, true, None, |parts| match parts {
-            OutputParts::Legacy(parts) => bytes_of(parts, kind),
-            OutputParts::Provenance(parts) => bytes_of(parts, kind),
-            OutputParts::Pruned(parts) => bytes_of(parts, kind),
-        })?;
-        if bytes.len() as u64 != blob.bytes {
+    let documents = if manifest.store_version == STORE_VERSION_V2 {
+        let output = replay_v2_verified(root, storage, manifest)?;
+        let mut docs = Vec::new();
+        for (kind, _) in manifest.derived_documents() {
+            let bytes = with_output_parts(&output, true, None, |parts| match parts {
+                OutputParts::Legacy(parts) => bytes_of(parts, kind),
+                OutputParts::Provenance(parts) => bytes_of(parts, kind),
+                OutputParts::Pruned(parts) => bytes_of(parts, kind),
+            })?;
+            docs.push((kind, bytes));
+        }
+        docs
+    } else {
+        let digest = cache_key;
+        let profile = profile::profile(manifest.semantic_profile)
+            .filter(|profile| !profile.is_legacy())
+            .context("a derived document needs the native profile that recorded it")?;
+        let (graph, _) = crate::store::load_function_graph(
+            root,
+            &manifest.binary_id,
+            manifest.address,
+            Some(&manifest.graph_artifact_id),
+            1 << 20,
+            1 << 16,
+        )
+        .context("loading the pinned graph to derive a semantic document")?;
+        let mut hasher = Sha256::new();
+        // The stored detached documents are independent of the ordinary IR,
+        // SSA and HIR. Rebuild only those documents with the recorded answers.
+        let ordinary =
+            if profile::base_profile_id(profile.id) == profile::GO_PANIC_RECOVERY_PROFILE {
+                profile::native()
+            } else {
+                profile::ordinary_for_macho_cleanup(profile.id).unwrap_or(profile)
+            };
+        let ordinary = if profile.has_call_site_evidence() {
+            profile::with_call_site_evidence(ordinary)
+        } else {
+            ordinary
+        };
+        let ordinary = if profile.is_readable() {
+            profile::with_readable(ordinary)
+        } else {
+            ordinary
+        };
+        let ordinary = if profile.has_explicit_call_arguments() {
+            profile::with_explicit_call_arguments(ordinary)
+        } else {
+            ordinary
+        };
+        let ordinary = if profile.has_aarch64_signed_add() {
+            profile::with_aarch64_signed_add(ordinary)
+        } else {
+            ordinary
+        };
+        let ordinary = if profile.has_precise_noreturn() {
+            profile::with_precise_noreturn(ordinary)
+        } else {
+            ordinary
+        };
+        let context = crate::decompile::pipeline::Context::for_profile(ordinary);
+        let output = match &manifest.callees {
+            Some(blob) => {
+                let bytes = storage.read_blob(blob)?;
+                hasher.update(&bytes);
+                let log = match CalleeLog::decode(&bytes, manifest.address) {
+                    Ok(log) => log,
+                    Err(error) if callee_log::other_version(&bytes) => {
+                        return Err(stale_unless_frozen(
+                            manifest.semantic_profile,
+                            error.context("decoding the recorded callee answers"),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(error.context("decoding the recorded callee answers"));
+                    }
+                };
+                crate::decompile::pipeline::run_owned_with(graph, &context, &log)
+            }
+            None => {
+                let callees =
+                    crate::decompile::callees::for_binary(root, &manifest.binary_id, None);
+                crate::decompile::pipeline::run_owned_with(graph, &context, callees.as_ref())
+            }
+        };
+        let mut docs = Vec::new();
+        for (kind, blob) in manifest.derived_documents() {
+            let bytes = with_output_parts(&output, true, None, |parts| match parts {
+                OutputParts::Legacy(parts) => bytes_of(parts, kind),
+                OutputParts::Provenance(parts) => bytes_of(parts, kind),
+                OutputParts::Pruned(parts) => bytes_of(parts, kind),
+            })?;
+            if bytes.len() as u64 != blob.bytes {
+                return Err(stale_unless_frozen(
+                    manifest.semantic_profile,
+                    anyhow::anyhow!(
+                        "the derived {} document has {} bytes where {} are recorded: the store \
+                         or the decompiler changed since the artifact was written",
+                        document_name(kind),
+                        bytes.len(),
+                        blob.bytes
+                    ),
+                ));
+            }
+            hasher.update(&bytes);
+            docs.push((kind, bytes));
+        }
+        if encode_sha256_hex(&hasher.finalize()) != digest {
             return Err(stale_unless_frozen(
                 manifest.semantic_profile,
                 anyhow::anyhow!(
-                    "the derived {} document has {} bytes where {} are recorded: the store \
-                     or the decompiler changed since the artifact was written",
-                    document_name(kind),
-                    bytes.len(),
-                    blob.bytes
+                    "the documents derived from graph {} do not match their recorded SHA-256 \
+                     {digest}: the store or the decompiler changed since the artifact was written",
+                    manifest.graph_artifact_id
                 ),
             ));
         }
-        hasher.update(&bytes);
-        documents.push((kind, bytes));
-    }
-    if encode_sha256_hex(&hasher.finalize()) != digest {
-        return Err(stale_unless_frozen(
-            manifest.semantic_profile,
-            anyhow::anyhow!(
-                "the documents derived from graph {} do not match their recorded SHA-256 \
-                 {digest}: the store or the decompiler changed since the artifact was written",
-                manifest.graph_artifact_id
-            ),
-        ));
-    }
+        docs
+    };
     let mut found = None;
     if let Ok(mut cache) = DERIVED_DOCUMENTS.lock() {
         for (kind, bytes) in documents {
@@ -2674,7 +2987,7 @@ fn derive_document(
             {
                 cache.pop_front();
             }
-            cache.push_back((root.to_owned(), digest.to_owned(), kind, sha, bytes));
+            cache.push_back((root.to_owned(), cache_key.to_owned(), kind, sha, bytes));
         }
     }
     found.context("the requested document is not derived")
@@ -2895,7 +3208,7 @@ pub fn export_decompilation_pack(
             .next()
             .context("recorded callee answers without a derived document")?;
         // Derived afresh: the stored answers this export returns are checked.
-        derive_document(root, &mut storage, &manifest, document, true)?;
+        derive_document(root, &mut storage, &manifest, artifact_id, document, true)?;
     }
     semantic_pack::append_manifest(&mut pack, payload_bytes, &encoded)?;
     Ok(pack)
@@ -3152,8 +3465,9 @@ mod compact_manifest {
 
     use super::{
         EMPTY_JSON_ARRAY_SHA256, LineChunk, MAX_DECOMPILATION_PAGE_LINES, MAX_LINES,
-        MAX_MANIFEST_BYTES, Manifest, SemanticBlob, SemanticParts, UNFROZEN_PROFILES,
-        encode_sha256_hex, hash_manifest, native_dependencies, validate_manifest,
+        MAX_MANIFEST_BYTES, Manifest, STORE_VERSION_V2, SemanticBlob, SemanticParts,
+        UNFROZEN_PROFILES, encode_sha256_hex, hash_manifest, native_dependencies,
+        validate_manifest,
     };
     use crate::analysis::{AnalysisStatus, BoundaryConfidence};
     use crate::decompile::confidence::Confidence;
@@ -3211,7 +3525,12 @@ mod compact_manifest {
         Some(out)
     }
 
-    fn encode_blob(out: &mut Vec<u8>, blob: &SemanticBlob, allow_empty_hash: bool) -> Option<()> {
+    fn encode_blob(
+        out: &mut Vec<u8>,
+        blob: &SemanticBlob,
+        allow_empty_hash: bool,
+        omit_derived_len: bool,
+    ) -> Option<()> {
         if !blob.page_hashes.is_empty() {
             return None;
         }
@@ -3219,7 +3538,13 @@ mod compact_manifest {
             if !blob.sha256.is_empty() {
                 return None;
             }
-            push_varint(out, blob.bytes);
+            if omit_derived_len {
+                if blob.bytes != 0 {
+                    return None;
+                }
+            } else {
+                push_varint(out, blob.bytes);
+            }
             return Some(());
         }
         if blob.sha256.is_empty() {
@@ -3388,10 +3713,11 @@ mod compact_manifest {
         push_varint(&mut out, manifest.unknown_count as u64);
         push_varint(&mut out, manifest.omitted_unknowns as u64);
 
-        encode_blob(&mut out, &manifest.ir, false)?;
-        encode_blob(&mut out, &manifest.ssa, false)?;
+        let omit_derived_len = manifest.store_version == STORE_VERSION_V2;
+        encode_blob(&mut out, &manifest.ir, false, omit_derived_len)?;
+        encode_blob(&mut out, &manifest.ssa, false, omit_derived_len)?;
         if !empty_diagnostics {
-            encode_blob(&mut out, &manifest.diagnostics, false)?;
+            encode_blob(&mut out, &manifest.diagnostics, false, false)?;
         }
 
         push_varint(&mut out, manifest.chunks.len() as u64);
@@ -3403,11 +3729,11 @@ mod compact_manifest {
                 push_varint(&mut out, chunk.offset as u64);
                 push_varint(&mut out, chunk.line_count as u64);
             }
-            encode_blob(&mut out, &chunk.blob, false)?;
+            encode_blob(&mut out, &chunk.blob, false, false)?;
         }
 
         if let Some(hir) = &manifest.hir {
-            encode_blob(&mut out, hir, false)?;
+            encode_blob(&mut out, hir, false, omit_derived_len)?;
         }
         if let Some(conf) = &manifest.confidence {
             push_varint(&mut out, u64::from(conf.abi_assumed_calls));
@@ -3434,19 +3760,29 @@ mod compact_manifest {
             if go_recovery.derived {
                 return None;
             }
-            encode_blob(&mut out, go_recovery, false)?;
+            encode_blob(&mut out, go_recovery, false, false)?;
         }
         if let Some(macho_cleanup) = &manifest.macho_cleanup {
             if macho_cleanup.derived {
                 return None;
             }
-            encode_blob(&mut out, macho_cleanup, false)?;
+            encode_blob(&mut out, macho_cleanup, false, false)?;
         }
         if let Some(callees) = &manifest.callees {
-            if callees.derived || !callees.sha256.is_empty() {
+            if callees.derived {
                 return None;
             }
-            encode_blob(&mut out, callees, true)?;
+            if omit_derived_len {
+                if callees.sha256.is_empty() {
+                    return None;
+                }
+                encode_blob(&mut out, callees, false, false)?;
+            } else {
+                if !callees.sha256.is_empty() {
+                    return None;
+                }
+                encode_blob(&mut out, callees, true, false)?;
+            }
         }
         if let Some(library_types) = &manifest.library_types {
             if let Some(encoded) = pre_encoded_lt {
@@ -3519,13 +3855,17 @@ mod compact_manifest {
             Ok(encode_sha256_hex(&raw))
         }
 
-        fn blob(&mut self, derived: bool) -> Result<SemanticBlob> {
+        fn blob(&mut self, derived: bool, omit_derived_len: bool) -> Result<SemanticBlob> {
             let sha256 = if derived {
                 String::new()
             } else {
                 self.hash32()?
             };
-            let bytes = self.varint()?;
+            let bytes = if derived && omit_derived_len {
+                0
+            } else {
+                self.varint()?
+            };
             Ok(SemanticBlob {
                 sha256,
                 bytes,
@@ -3629,8 +3969,9 @@ mod compact_manifest {
         let unknown_count = cursor.varint_usize()?;
         let omitted_unknowns = cursor.varint_usize()?;
 
-        let ir = cursor.blob(flags & FLAG_IR_DERIVED != 0)?;
-        let ssa = cursor.blob(flags & FLAG_SSA_DERIVED != 0)?;
+        let omit_derived_len = store_version == STORE_VERSION_V2;
+        let ir = cursor.blob(flags & FLAG_IR_DERIVED != 0, omit_derived_len)?;
+        let ssa = cursor.blob(flags & FLAG_SSA_DERIVED != 0, omit_derived_len)?;
         let diagnostics = if flags & FLAG_EMPTY_DIAGNOSTICS != 0 {
             SemanticBlob {
                 sha256: EMPTY_JSON_ARRAY_SHA256.to_owned(),
@@ -3640,7 +3981,7 @@ mod compact_manifest {
                 pack_offset: 0,
             }
         } else {
-            cursor.blob(false)?
+            cursor.blob(false, false)?
         };
 
         let chunk_count = cursor.varint_usize()?;
@@ -3665,7 +4006,7 @@ mod compact_manifest {
             } else {
                 (cursor.varint_usize()?, cursor.varint_usize()?)
             };
-            let blob = cursor.blob(false)?;
+            let blob = cursor.blob(false, false)?;
             chunks.push(LineChunk {
                 offset,
                 line_count: count,
@@ -3674,7 +4015,7 @@ mod compact_manifest {
         }
 
         let hir = if flags & FLAG_HAS_HIR != 0 {
-            Some(cursor.blob(flags & FLAG_HIR_DERIVED != 0)?)
+            Some(cursor.blob(flags & FLAG_HIR_DERIVED != 0, omit_derived_len)?)
         } else {
             None
         };
@@ -3709,23 +4050,27 @@ mod compact_manifest {
             None
         };
         let go_recovery = if flags & FLAG_HAS_GO_RECOVERY != 0 {
-            Some(cursor.blob(false)?)
+            Some(cursor.blob(false, false)?)
         } else {
             None
         };
         let macho_cleanup = if flags & FLAG_HAS_MACHO_CLEANUP != 0 {
-            Some(cursor.blob(false)?)
+            Some(cursor.blob(false, false)?)
         } else {
             None
         };
         let callees = if flags & FLAG_HAS_CALLEES != 0 {
-            Some(SemanticBlob {
-                sha256: String::new(),
-                bytes: cursor.varint()?,
-                page_hashes: Vec::new(),
-                derived: false,
-                pack_offset: 0,
-            })
+            if omit_derived_len {
+                Some(cursor.blob(false, false)?)
+            } else {
+                Some(SemanticBlob {
+                    sha256: String::new(),
+                    bytes: cursor.varint()?,
+                    page_hashes: Vec::new(),
+                    derived: false,
+                    pack_offset: 0,
+                })
+            }
         } else {
             None
         };
@@ -3850,8 +4195,13 @@ fn save_compact_chunk(
     lines: &[SourceLine],
     chunks: &mut Vec<LineChunk>,
     offset: usize,
+    omit_tokens: bool,
 ) -> Result<()> {
-    let parts = line_codec::encode(lines)?;
+    let parts = if omit_tokens {
+        line_codec::encode_without_tokens(lines)?
+    } else {
+        line_codec::encode(lines)?
+    };
     let mut hasher = Sha256::new();
     let mut bytes = 0_u64;
     for (part, column) in parts.into_iter().zip(line_codec::COLUMNS) {
@@ -4801,6 +5151,35 @@ mod callee_log {
     }
 
     impl CalleeLog {
+        pub(crate) fn is_empty(&self) -> bool {
+            let Self {
+                darwin_stack_checks,
+                names,
+                slot_names,
+                starts,
+                objc_selectors,
+                objc_classes,
+                address_prototypes,
+                slot_prototypes,
+                import_prototypes,
+                argument_reads,
+                inferred_names,
+                extension,
+            } = self;
+            darwin_stack_checks.is_empty()
+                && names.is_empty()
+                && slot_names.is_empty()
+                && starts.is_empty()
+                && objc_selectors.is_empty()
+                && objc_classes.is_empty()
+                && address_prototypes.is_empty()
+                && slot_prototypes.is_empty()
+                && import_prototypes.is_empty()
+                && argument_reads.is_empty()
+                && inferred_names.is_empty()
+                && extension.is_empty()
+        }
+
         pub(crate) fn encode(&self, entry: u64) -> Result<Vec<u8>> {
             let has_binary_sigs = !self.extension.body_signatures.is_empty()
                 || !self.extension.unread_results.is_empty();
@@ -8623,12 +9002,37 @@ mod tests {
         let log = CalleeLog::default();
 
         let standalone = TestStore::new()?;
-        let saved_file =
-            save_output_for_sweep(&standalone.0, BINARY_ID, GRAPH_ID, &output, Some(&log))?;
+        let standalone_graph = crate::store::stage_function(
+            &standalone.0,
+            BINARY_ID,
+            &graph,
+            crate::analysis::AnalysisProfile::Current,
+        )?
+        .publish()?;
+        let saved_file = save_output_for_sweep(
+            &standalone.0,
+            BINARY_ID,
+            &standalone_graph.artifact_id,
+            &output,
+            Some(&log),
+        )?;
 
         let containers = TestStore::new()?;
-        let (saved_batch, staged) =
-            stage_output_batch(&containers.0, BINARY_ID, GRAPH_ID, &output, Some(&log))?;
+        let containers_graph = crate::store::stage_function(
+            &containers.0,
+            BINARY_ID,
+            &graph,
+            crate::analysis::AnalysisProfile::Current,
+        )?
+        .publish()?;
+        assert_eq!(standalone_graph.artifact_id, containers_graph.artifact_id);
+        let (saved_batch, staged) = stage_output_batch(
+            &containers.0,
+            BINARY_ID,
+            &containers_graph.artifact_id,
+            &output,
+            Some(&log),
+        )?;
         assert_eq!(saved_batch.artifact_id, saved_file.artifact_id);
         let mut writer = batch_pack::BatchWriter::new(&containers.0, BINARY_ID)?;
         writer.append(staged.context("expected staged compact semantic pack")?)?;
@@ -8681,7 +9085,7 @@ mod tests {
             &containers.0,
             BINARY_ID,
             graph.entry,
-            GRAPH_ID,
+            &containers_graph.artifact_id,
             output.profile,
         )?
         .context("expected batch container lookup hit")?;
@@ -8699,17 +9103,39 @@ mod tests {
 
         // Manually construct a non-derived JSON semantic batch entry as older builds wrote.
         let containers = TestStore::new()?;
+        let saved_graph = crate::store::stage_function(
+            &containers.0,
+            BINARY_ID,
+            &graph,
+            crate::analysis::AnalysisProfile::Current,
+        )?
+        .publish()?;
         let mut encoder = batch_pack::EntryEncoder::new();
         let encoded = with_output_parts(&output, true, Some(&log), |parts| match parts {
-            OutputParts::Legacy(parts) => {
-                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true, false)
-            }
-            OutputParts::Provenance(parts) => {
-                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true, false)
-            }
-            OutputParts::Pruned(parts) => {
-                encode_decompilation(&mut encoder, BINARY_ID, GRAPH_ID, parts, true, false)
-            }
+            OutputParts::Legacy(parts) => encode_decompilation(
+                &mut encoder,
+                BINARY_ID,
+                &saved_graph.artifact_id,
+                parts,
+                true,
+                false,
+            ),
+            OutputParts::Provenance(parts) => encode_decompilation(
+                &mut encoder,
+                BINARY_ID,
+                &saved_graph.artifact_id,
+                parts,
+                true,
+                false,
+            ),
+            OutputParts::Pruned(parts) => encode_decompilation(
+                &mut encoder,
+                BINARY_ID,
+                &saved_graph.artifact_id,
+                parts,
+                true,
+                false,
+            ),
         })?;
         crate::store::trust::attest(&encoded.artifact_id);
         let legacy_staged = encoder.finish(
@@ -8853,10 +9279,14 @@ mod tests {
             chunk.blob.bytes = MAX_CHUNK_BYTES as u64 + 1;
             assert!(encode_forged(&bad_chunk_size).is_err());
         }
-        // 4. Derived document without documents_sha256.
-        let mut missing_doc_hash = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
-        missing_doc_hash.documents_sha256 = None;
-        assert!(encode_forged(&missing_doc_hash).is_err());
+        // 4. Derived document invariants for v1 and v2.
+        let mut bad_v1 = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        bad_v1.store_version = STORE_VERSION;
+        bad_v1.documents_sha256 = None;
+        assert!(encode_forged(&bad_v1).is_err());
+        let mut bad_v2 = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        bad_v2.documents_sha256 = Some("a".repeat(64));
+        assert!(encode_forged(&bad_v2).is_err());
         // 5. Unsupported line_encoding.
         let mut bad_encoding = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
         bad_encoding.line_encoding = Some(99);
@@ -9114,6 +9544,123 @@ mod tests {
             read_decompilation_diagnostics(&root.0, BINARY_ID, graph.entry, &saved.artifact_id)?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_store_v2_derives_tokens_and_documents_on_demand_and_catches_tampering() -> Result<()>
+    {
+        use crate::decompile::pipeline;
+
+        let graph = compact_manifest_test_graph();
+        let output = pipeline::run(&graph, &pipeline::Context::for_profile(profile::current()));
+
+        // Store only the semantic v2 batch artifact WITHOUT the graph: include_tokens = false
+        // reads cleanly from the container alone with zero derivation.
+        let no_graph = TestStore::new()?;
+        let (saved_no_graph, staged) =
+            stage_output_batch(&no_graph.0, BINARY_ID, GRAPH_ID, &output, Some(&CalleeLog::default()))?;
+        let mut writer = batch_pack::BatchWriter::new(&no_graph.0, BINARY_ID)?;
+        writer.append(staged.context("expected staged v2 entry")?)?;
+        writer.commit()?;
+        assert_eq!(saved_no_graph.store_version, STORE_VERSION_V2);
+        let fast_page = read_decompilation_page_with_tokens(
+            &no_graph.0,
+            BINARY_ID,
+            graph.entry,
+            &saved_no_graph.artifact_id,
+            0,
+            100,
+            false,
+        )?;
+        assert_eq!(fast_page.lines.len(), output.decompilation.lines.len());
+        assert!(fast_page.lines.iter().all(|line| line.tokens.is_empty()));
+        // Requesting tokens without a pinned graph fails cleanly.
+        assert!(
+            read_decompilation_page_with_tokens(
+                &no_graph.0,
+                BINARY_ID,
+                graph.entry,
+                &saved_no_graph.artifact_id,
+                0,
+                100,
+                true,
+            )
+            .is_err()
+        );
+
+        // With the pinned graph stored, include_tokens = true and IR/SSA/HIR document reads
+        // derive the exact same lines, tokens, and JSON documents as a full non-derived pack.
+        let full_store = TestStore::new()?;
+        let saved_graph = crate::store::stage_function(
+            &full_store.0,
+            BINARY_ID,
+            &graph,
+            crate::analysis::AnalysisProfile::Current,
+        )?
+        .publish()?;
+        let full_saved =
+            save_output(&full_store.0, BINARY_ID, &saved_graph.artifact_id, &output)?;
+        let (v2_saved, staged) = stage_output_batch(
+            &full_store.0,
+            BINARY_ID,
+            &saved_graph.artifact_id,
+            &output,
+            Some(&CalleeLog::default()),
+        )?;
+        let mut writer = batch_pack::BatchWriter::new(&full_store.0, BINARY_ID)?;
+        writer.append(staged.context("expected staged v2 entry")?)?;
+        writer.commit()?;
+
+        let full_page = read_decompilation_page(
+            &full_store.0,
+            BINARY_ID,
+            graph.entry,
+            &full_saved.artifact_id,
+            0,
+            100,
+        )?;
+        let v2_page = read_decompilation_page(
+            &full_store.0,
+            BINARY_ID,
+            graph.entry,
+            &v2_saved.artifact_id,
+            0,
+            100,
+        )?;
+        assert_eq!(
+            serde_json::to_value(&v2_page.lines)?,
+            serde_json::to_value(&full_page.lines)?
+        );
+        assert!(v2_page.lines.iter().any(|line| !line.tokens.is_empty()));
+
+        let mut docs = vec![SemanticDocument::Ir, SemanticDocument::Ssa];
+        if output.hir.is_some() {
+            docs.push(SemanticDocument::Hir);
+        }
+        for doc in docs {
+            let full_doc = read_semantic_document_page(
+                &full_store.0,
+                BINARY_ID,
+                graph.entry,
+                &full_saved.artifact_id,
+                doc,
+                0,
+                MAX_SEMANTIC_PAGE_BYTES,
+            )?;
+            let v2_doc = read_semantic_document_page(
+                &full_store.0,
+                BINARY_ID,
+                graph.entry,
+                &v2_saved.artifact_id,
+                doc,
+                0,
+                MAX_SEMANTIC_PAGE_BYTES,
+            )?;
+            assert_eq!(v2_doc.document_sha256, full_doc.document_sha256);
+            assert_eq!(v2_doc.document_bytes, full_doc.document_bytes);
+            assert_eq!(v2_doc.data_base64, full_doc.data_base64);
+        }
         Ok(())
     }
 }
