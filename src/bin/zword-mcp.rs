@@ -840,6 +840,24 @@ struct Cli {
     #[arg(long = "import-root", value_name = "DIR")]
     import_root: Vec<PathBuf>,
 
+    /// Windows: treat this exact SID as trusted when the store and output
+    /// folders are checked, beside the user, SYSTEM and Administrators.
+    /// For an access list entry Zword refuses and you accept (the refusal
+    /// names the SID). Repeatable; broad groups such as Everyone or Users
+    /// are refused. ZWORD_TRUST_WINDOWS_SIDS does the same. Only the
+    /// operator sets it, at start-up; no request can.
+    #[arg(long = "trust-windows-sid", value_name = "SID")]
+    trust_windows_sid: Vec<String>,
+
+    /// Windows: refuse a store or output folder when any of its parents
+    /// can be changed by an account other than you, SYSTEM, Administrators
+    /// or TrustedInstaller. Without it such parents are noted once and
+    /// Zword keeps its own folders private. For computers that other
+    /// people can log on to. ZWORD_STRICT_PATH_TRUST=1 does the same. Only
+    /// the operator sets it, at start-up; no request can.
+    #[arg(long = "strict-path-trust")]
+    strict_path_trust: bool,
+
     /// Turn the debugger tools (debug_open, debug_read, debug_breakpoint,
     /// debug_run, debug_write, debug_close) on. They run, modify and kill
     /// live processes; off by default. Clients can then open only what
@@ -4498,8 +4516,8 @@ impl Zword {
 
     /// A server offering only the selected tools: `all`, the groups of
     /// [`TOOL_GROUPS`], and tool names, separated by commas. A client then
-    /// loads only those tools' metadata.
-    #[cfg(test)]
+    /// loads only those tools' metadata. `setup --print` uses it to report
+    /// the catalog the server advertises.
     fn with_tools(state: Arc<State>, selection: &str) -> Result<Self> {
         let capsule_mode = state.read_only();
         let router = Self::selected_tool_router(selection, capsule_mode)?;
@@ -15286,8 +15304,15 @@ fn xa_unsupported(error: &anyhow::Error) -> bool {
         .is_some_and(|cause| cause.kind() == io::ErrorKind::Unsupported)
 }
 
+/// What a client is told when the Windows access-control check refused the
+/// store or an output folder. Fixed text: the folder, the principal and the
+/// commands are the operator's, on standard error.
+const STORE_TRUST_REFUSED: &str = "the server's store or output location failed the Windows access-control check, so nothing can be written there. Only the person who runs the server can fix this, and no tool call can: zword-mcp printed the folder, the principal that holds rights on it and the exact commands on its standard error at start-up, and `zword-mcp setup --print` shows them again. See \"Windows: when Zword refuses a folder\" in docs/install.md";
+
 fn public_error_message(error: &anyhow::Error) -> String {
-    if error.chain().any(|cause| cause.is::<io::Error>()) {
+    if format!("{error:#}").contains(zword::windows_path_trust::principal::REFUSAL_MARKER) {
+        STORE_TRUST_REFUSED.to_owned()
+    } else if error.chain().any(|cause| cause.is::<io::Error>()) {
         "local data I/O failed. Verify the input and store are available, then retry".to_owned()
     } else {
         format!("{error:#}")
@@ -15524,12 +15549,58 @@ fn canonical_directory(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The catalog a `--tools` selection makes the server advertise, as
+/// `setup --print` reports it: the compact catalog's one-line summaries and
+/// shared argument descriptions are part of what a client loads, unlike the
+/// canonical descriptions exact-name discovery returns.
+fn advertised_tool_list(selection: &str) -> Result<setup::ToolList> {
+    let state = Arc::new(State::new(
+        PathBuf::new(),
+        PathBuf::new(),
+        1024,
+        WorkerLimits::new(4, None, None)?,
+    ));
+    let listed = Zword::with_tools(state, selection)?.advertised_tools();
+    Ok(setup::ToolList {
+        bytes: serde_json::to_vec(&listed)?.len(),
+        names: listed
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect(),
+    })
+}
+
 #[path = "zword_mcp/panic_hook.rs"]
 mod panic_hook;
+
+/// Whether the store location passes the Windows access-control check the
+/// store applies before it writes, and the notes of entries it ignored.
+fn store_trust_check(store: &Path) -> Result<Vec<String>> {
+    #[cfg(windows)]
+    zword::windows_path_trust::windows_profile::preflight_confidential_directory(store)?;
+    // The folder there must be the one recorded for the path; it is then
+    // held open until the process ends.
+    zword::store::trust::admit_store_location(store)?;
+    Ok(zword::windows_path_trust::take_ignored_notes())
+}
 
 fn main() -> Result<()> {
     panic_hook::install();
     let cli = Cli::parse();
+    // The operator override of the Windows access-control check: fixed
+    // here from the command line and the environment, before anything
+    // opens the store. No request reaches it.
+    let mut trusted = cli.trust_windows_sid.clone();
+    if let Some(CliCommand::Setup(args)) = &cli.command {
+        trusted.extend(args.trust_windows_sid.iter().cloned());
+    }
+    zword::windows_path_trust::install_operator_trusted_sids(&trusted)?;
+    let strict = cli.strict_path_trust
+        || matches!(&cli.command, Some(CliCommand::Setup(args)) if args.strict_path_trust);
+    zword::windows_path_trust::install_strict_path_trust(strict)?;
+    // Windows: a store whose parents other accounts can change is held
+    // open while the server, or a worker, runs.
+    zword::store::trust::hold_store_roots();
     // A worker applies its limits and waits for its parent before it
     // opens the store; it then runs on threads with large stacks.
     let worker = isolation_glue::prepare_worker(&cli)?;
@@ -15538,18 +15609,15 @@ fn main() -> Result<()> {
 
 async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
     if let Some(CliCommand::Setup(args)) = &cli.command {
-        let environment = setup::Environment::current()?;
+        let mut environment = setup::Environment::current()?;
+        environment.store_check = store_trust_check;
+        if let Some(note) = zword::windows_path_trust::principal::override_note(
+            zword::windows_path_trust::operator_trusted_sids()?,
+        ) {
+            eprintln!("zword-mcp: {note}");
+        }
         // The tools a --tools list selects, resolved as the server does.
-        let tools = |selection: &str| -> Result<setup::ToolList> {
-            let listed = Zword::selected_tool_router(selection, false)?.list_all();
-            Ok(setup::ToolList {
-                bytes: serde_json::to_vec(&listed)?.len(),
-                names: listed
-                    .into_iter()
-                    .map(|tool| tool.name.into_owned())
-                    .collect(),
-            })
-        };
+        let tools = advertised_tool_list;
         let outcomes = setup::run(args, &environment, &tools, &mut std::io::stdout().lock())?;
         let failed = outcomes
             .iter()
@@ -15687,6 +15755,30 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
                 " and pass --recompute-unauthenticated"
             }
         ));
+    }
+    if let Some(note) = zword::windows_path_trust::principal::override_note(
+        zword::windows_path_trust::operator_trusted_sids()?,
+    ) {
+        notes.push(format!("zword-mcp: {note}"));
+    }
+    // Say at start-up, with the folder, the principal and the commands,
+    // when the store location will be refused: a client is told only that
+    // it was. A read-only capsule store is not written.
+    if !capsule_mode && worker.is_none() {
+        match store_trust_check(&state.store) {
+            Ok(ignored) => {
+                notes.extend(ignored.into_iter().map(|note| format!("zword-mcp: {note}")));
+            }
+            Err(error) => notes.push(format!(
+                "zword-mcp: WARNING: the store {} will be refused, so tools that read or write it fail until this is fixed.\n{error:#}",
+                state.store.display()
+            )),
+        }
+    }
+    // A store folder that is not the one recorded for its path is not
+    // served at all, by the server or by a worker.
+    if !capsule_mode {
+        zword::store::trust::admit_store_location(&state.store)?;
     }
     // An analysis worker's notes would repeat the server's own.
     if cli.listen.is_none() && worker.is_none() {
@@ -25552,6 +25644,108 @@ mod tests {
         assert_eq!(post(vec![host, bearer]).await?, 200);
         stop();
         server.abort();
+        Ok(())
+    }
+
+    /// A refusal of the Windows access-control check reaches a client as
+    /// fixed text that says what happened and who can fix it: not the
+    /// generic I/O failure, and without the folder or the SID.
+    #[test]
+    fn store_trust_refusal_tells_the_client_what_failed_without_the_path() -> Result<()> {
+        use zword::windows_path_trust::principal::{Account, Refusal, Verdict};
+
+        let message = Refusal {
+            path: r"C:\Users\example\private-name".to_owned(),
+            sid: "S-1-5-21-1000000001-1000000002-1000000003-1001".to_owned(),
+            account: Account::NoneMapped,
+            mask: Some(0x001f_01ff),
+            inherit_only: false,
+            confidential: true,
+            verdict: Verdict::Directory,
+            user_sid: "S-1-5-21-7-8-9-1001".to_owned(),
+        }
+        .message();
+        // As the store reports it: an I/O error below other context.
+        let error = anyhow::Error::new(io::Error::new(io::ErrorKind::PermissionDenied, message))
+            .context("opening the store");
+        let reply = failure(error)
+            .structured_content
+            .context("expected a structured failure")?;
+        assert_eq!(reply["status"], "failed");
+        assert_eq!(reply["message"], STORE_TRUST_REFUSED);
+        let text = reply.to_string();
+        assert!(text.contains("Windows access-control check"), "{text}");
+        assert!(!text.contains("local data I/O failed"), "{text}");
+        assert!(!text.contains("private-name"), "{text}");
+        assert!(!text.contains("S-1-5-21-1000000001"), "{text}");
+        Ok(())
+    }
+
+    /// The trusted-SID override is the operator's: a start-up flag, passed
+    /// on to workers, and nothing in any tool's schema or description.
+    #[test]
+    fn trusted_windows_sids_are_a_start_up_flag_and_no_tool_argument() -> Result<()> {
+        let sid = "S-1-5-21-1000000001-1000000002-1000000003-1001";
+        let cli = Cli::try_parse_from([
+            "zword-mcp",
+            "--trust-windows-sid",
+            sid,
+            "--trust-windows-sid",
+            "S-1-5-80-1-2-3-4-5",
+        ])?;
+        assert_eq!(cli.trust_windows_sid, [sid, "S-1-5-80-1-2-3-4-5"]);
+        assert!(
+            Cli::try_parse_from(["zword-mcp"])?
+                .trust_windows_sid
+                .is_empty()
+        );
+        let setup = Cli::try_parse_from(["zword-mcp", "setup", "--trust-windows-sid", sid])?;
+        match setup.command {
+            Some(CliCommand::Setup(args)) => assert_eq!(args.trust_windows_sid, [sid]),
+            None => bail!("setup was not parsed"),
+        }
+        let state = Arc::new(State::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            1024,
+            WorkerLimits::new(4, None, None)?,
+        ));
+        let catalog = serde_json::to_string(&Zword::with_tools(state, "all")?.advertised_tools())?
+            .to_ascii_lowercase();
+        // Strict path trust is a start-up switch of the same kind.
+        assert!(!Cli::try_parse_from(["zword-mcp"])?.strict_path_trust);
+        assert!(Cli::try_parse_from(["zword-mcp", "--strict-path-trust"])?.strict_path_trust);
+        match Cli::try_parse_from(["zword-mcp", "setup", "--strict-path-trust"])?.command {
+            Some(CliCommand::Setup(args)) => assert!(args.strict_path_trust),
+            None => bail!("setup was not parsed"),
+        }
+        for word in [
+            "trust-windows-sid",
+            "trust_windows_sid",
+            "zword_trust_windows_sids",
+            "strict-path-trust",
+            "strict_path_trust",
+        ] {
+            assert!(!catalog.contains(word), "a tool mentions {word}");
+        }
+        Ok(())
+    }
+
+    /// `setup --print` reports the catalog the server sends, not the
+    /// canonical descriptions exact-name discovery returns.
+    #[test]
+    fn setup_prints_the_advertised_catalog_bytes() -> Result<()> {
+        let state = Arc::new(State::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            1024,
+            WorkerLimits::new(4, None, None)?,
+        ));
+        let service = Zword::with_tools(state, "compact")?;
+        let sent = serde_json::to_vec(&service.advertised_tools())?.len();
+        let printed = advertised_tool_list("compact")?;
+        assert_eq!(printed.bytes, sent);
+        assert_eq!(printed.names.len(), 22);
         Ok(())
     }
 }

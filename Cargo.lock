@@ -2233,6 +2233,7 @@ dependencies = [
  "flate2",
  "hkdf 0.12.4",
  "hmac 0.12.1",
+ "http-body",
  "iced-x86",
  "libc",
  "lzfse_rust",

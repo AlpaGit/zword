@@ -32,7 +32,7 @@ const VERSION: &str = concat!(
     name = "zword",
     version = VERSION,
     about = "Fast, low-resource reverse engineering for agents: inspect, find, decompile and cross-reference binaries",
-    after_help = "Start here (a path is imported on first use; no sweep needed):\n  zword inspect <file>\n  zword find-function <file> <name> [--contains]\n  zword decompile <file> <name-or-0xaddress> --text\n  zword callers <file> <name-or-0xaddress>\n  zword find-string <file> <text>\n\nResults are JSON on stdout. Inferred fields are labelled; partial, unsupported and failed states are explicit.\nThe store defaults to ./.zword. For agents, run zword-mcp (see docs/quickstart-agents.md)."
+    after_help = "Start here (a path is imported on first use; no sweep needed):\n  zword inspect <file>\n  zword find-function <file> <name> [--contains]\n  zword decompile <file> <name-or-0xaddress> --text\n  zword callers <file> <name-or-0xaddress>\n  zword find-string <file> <text>\n\nResults are JSON on stdout. Inferred fields are labelled; partial, unsupported and failed states are explicit.\nThe store defaults to ./.zword. For agents, run zword-mcp (see docs/quickstart-agents.md).\nWindows: --strict-path-trust (or ZWORD_STRICT_PATH_TRUST=1), given with any command, refuses a store or\noutput folder whose parent folders another account can change (docs/install.md)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -2344,10 +2344,61 @@ fn parse_focused_args<T: Args>(args: impl Iterator<Item = std::ffi::OsString>) -
     T::from_arg_matches_mut(&mut matches).ok()
 }
 
+/// Take `--strict-path-trust` out of the arguments, wherever it stands
+/// before a `--`, and say whether it was there. It is a start-up switch of
+/// the Windows folder check, not an option of one command.
+fn take_strict_path_trust(args: &mut Vec<OsString>) -> bool {
+    let flag = zword::windows_path_trust::principal::STRICT_FLAG;
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let before = args.len();
+    let mut index = 0;
+    args.retain(|arg| {
+        index += 1;
+        index > end || index == 1 || arg != flag
+    });
+    args.len() != before
+}
+
 fn main() {
-    let args: Vec<_> = std::env::args_os().collect();
+    let mut args: Vec<_> = std::env::args_os().collect();
+    // Windows: a store whose parents other accounts can change is held
+    // open while this process runs.
+    zword::store::trust::hold_store_roots();
+    // Strict path trust (Windows): fixed here from the command line and
+    // the environment, before anything opens the store.
+    let strict = take_strict_path_trust(&mut args);
+    if let Err(error) = zword::windows_path_trust::install_strict_path_trust(strict) {
+        println!(
+            "{}",
+            serde_json::json!({ "status": "error", "message": format!("{error:#}") })
+        );
+        std::process::exit(1);
+    }
+    // The operator override of the Windows access-control check comes from
+    // the environment only; say so when it is in effect.
+    match zword::windows_path_trust::operator_trusted_sids() {
+        Ok(sids) => {
+            if let Some(note) = zword::windows_path_trust::principal::override_note(sids) {
+                eprintln!("zword: {note}");
+            }
+        }
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({ "status": "error", "message": format!("{error:#}") })
+            );
+            std::process::exit(1);
+        }
+    }
     let (command, store) = parse_command(&args);
     let result = run_with_store(command, store.as_deref(), &args);
+    // An access list entry of an orphaned SID was ignored: say which.
+    for note in zword::windows_path_trust::take_ignored_notes() {
+        eprintln!("zword: {note}");
+    }
     // A cache entry that named a missing or damaged pack was dropped and
     // the answer rendered again: say so beside the answer.
     for repair in zword::decomp_store::take_cache_repairs() {
@@ -2412,6 +2463,9 @@ fn run_with_store(
     let Some(requested) = requested else {
         return run(command);
     };
+    // Windows: the folder at the store path must be the one recorded for
+    // it when other accounts can change its parents.
+    zword::store::trust::admit_store_location(requested)?;
     #[cfg(target_os = "linux")]
     if let Some(bootstrap) = bootstrap::probe(requested)? {
         return run_bootstrap_store(command, bootstrap, _args);

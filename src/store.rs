@@ -546,7 +546,8 @@ impl ImportRootAnchor {
                             store_root,
                             ObjectKind::ContainerForConfidentialFile,
                             true,
-                        )?;
+                        )
+                        .with_context(|| macos_path_trust::refusal("store root", store_root))?;
                         let resolved = self.resolve(requested, false, true, None)?;
                         after_missing_resolution();
                         match fs::symlink_metadata(store_root) {
@@ -572,17 +573,20 @@ impl ImportRootAnchor {
                     store_root,
                     ObjectKind::ConfidentialDirectory,
                     false,
-                )?;
+                )
+                .with_context(|| macos_path_trust::refusal("store root", store_root))?;
                 let canonical = fs::canonicalize(store_root)
                     .context("resolving the store root to exclude it")?;
                 macos_path_trust::admit_original_path(
                     &canonical,
                     ObjectKind::ConfidentialDirectory,
                     false,
-                )?;
+                )
+                .with_context(|| macos_path_trust::refusal("store root", &canonical))?;
                 let store = import_paths::open_root(&canonical)
                     .context("opening the canonical store root to exclude it")?;
-                macos_path_trust::admit_fd(store.as_raw_fd(), ObjectKind::ConfidentialDirectory)?;
+                macos_path_trust::admit_fd(store.as_raw_fd(), ObjectKind::ConfidentialDirectory)
+                    .with_context(|| macos_path_trust::refusal("store root", &canonical))?;
                 let live =
                     fs::canonicalize(store_root).context("rechecking the original store path")?;
                 ensure!(
@@ -788,14 +792,17 @@ pub fn transient_input_under_root(
 }
 
 /// A pathname for legacy path-based readers that resolves back to the already
-/// admitted file descriptor. Keep this value alive through every reopen. On
-/// Windows, where there is no portable descriptor pathname, it owns a private
-/// bounded copy instead.
+/// admitted file descriptor. Keep this value alive through every reopen.
+/// Linux and Android name the descriptor under /proc/self/fd, macOS under
+/// /dev/fd. Elsewhere it owns a private bounded copy instead: on Windows
+/// there is no descriptor pathname, FreeBSD's /dev/fd holds only 0 to 2
+/// unless fdescfs is mounted, and NetBSD's and OpenBSD's /dev/fd nodes
+/// stop at a fixed count and share the file offset of the descriptor.
 pub struct PinnedInput {
     path: PathBuf,
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     _file: File,
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     _captured: TransientInput,
 }
 
@@ -817,18 +824,18 @@ pub fn pin_input_under_root(
 
 pub fn pin_input_from_file(file: File, store_root: &Path, max_bytes: u64) -> Result<PinnedInput> {
     validate_bounded_input(&file, max_bytes)?;
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     {
         use std::os::fd::AsRawFd;
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         let path = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
         let _ = store_root;
         Ok(PinnedInput { path, _file: file })
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     {
         let captured = transient_input_from_file(file, store_root, max_bytes)?;
         Ok(PinnedInput {
@@ -1869,6 +1876,47 @@ pub(crate) fn private_directory_builder(recursive: bool) -> fs::DirBuilder {
     builder
 }
 
+/// Create one directory, private to the user from its first moment: 0700
+/// on Unix; on Windows an access list of the user, SYSTEM and
+/// Administrators that inherits nothing from the parent. Fails when the
+/// name exists, like `create_dir`.
+pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::windows_path_trust::windows_profile::create_private_directory(path)
+    }
+    #[cfg(not(windows))]
+    {
+        private_directory_builder(false).create(path)
+    }
+}
+
+/// [`create_private_directory`] for a directory that may exist, with its
+/// missing parents. On Windows the parents inherit as usual: only the
+/// directory named is Zword's own.
+pub(crate) fn create_private_directory_all(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if path.is_dir() {
+            return Ok(());
+        }
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            private_directory_builder(true).create(parent)?;
+        }
+        match create_private_directory(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            other => other,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        private_directory_builder(true).create(path)
+    }
+}
+
 /// Options that create a new file of a store, never an existing name and
 /// never through a link in the last component, readable and writable by the
 /// user only on Unix (0600). See [`private_directory_builder`] for Windows.
@@ -1898,7 +1946,8 @@ fn create_private_store_file(path: &Path) -> Result<File> {
 fn mac_private_container(path: &Path) -> Result<File> {
     use crate::macos_path_trust::{self, ObjectKind};
 
-    let directory = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialDirectory)?;
+    let directory = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialDirectory)
+        .with_context(|| macos_path_trust::refusal("store directory", path))?;
     ensure!(
         trust::owned_private(&directory.metadata()?, true),
         "store directory is not private to this user"
@@ -1911,7 +1960,8 @@ fn mac_private_created_file(file: &File) -> Result<()> {
     use crate::macos_path_trust::{self, ObjectKind};
     use std::os::fd::AsRawFd;
 
-    macos_path_trust::admit_fd(file.as_raw_fd(), ObjectKind::ConfidentialFile)?;
+    macos_path_trust::admit_fd(file.as_raw_fd(), ObjectKind::ConfidentialFile)
+        .context("new store file failed the macOS path trust check")?;
     ensure!(
         trust::owned_private(&file.metadata()?, true),
         "new store file is not private to this user"
@@ -1936,7 +1986,8 @@ fn mac_remove_created_file(opened: &File, path: &Path) {
 fn mac_private_existing_file(path: &Path) -> Result<File> {
     use crate::macos_path_trust::{self, ObjectKind};
 
-    let file = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialFile)?;
+    let file = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialFile)
+        .with_context(|| macos_path_trust::refusal("store file", path))?;
     ensure!(
         trust::owned_private(&file.metadata()?, true),
         "store file is not private to this user"
