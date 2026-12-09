@@ -2430,7 +2430,7 @@ mod tests {
         assert_eq!(convert.source.as_ref().unwrap().bytes, "800c439e");
         assert!(convert.text.contains("a64_u64_to_f64("));
         assert!(convert.text.contains("frac=61, round=fpcr"));
-        assert!(!convert.text.contains("merge="));
+        assert!(convert.text.contains("merge="));
         let round = &instruction(0x1004).text;
         let fpsr = convert
             .text
