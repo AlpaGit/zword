@@ -1925,12 +1925,12 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
             } if targets.is_empty()
                 && x86_64
                 && code_pointer(function, *target)
-                && in_tail_position(function, values, image_convention) =>
+                && in_tail_position(function, values, direct_convention) =>
             {
                 (
                     Target::Indirect { value: *target },
                     values,
-                    image_convention,
+                    direct_convention,
                     true,
                 )
             }

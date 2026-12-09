@@ -2934,3 +2934,58 @@ fn go_internal_amd64_preserves_r14_xmm15_df_and_models_multi_returns() {
         text(&clobbered)
     );
 }
+
+#[test]
+fn go_indirect_tail_jump_uses_go_internal_convention() {
+    use crate::decompile::ssa_build::tests::{based, constant, load, read, write};
+
+    // Case 1 (calls::prepare path): Go amd64 ABIInternal function with an
+    // indirect tail jump through a preserved entry code pointer (`load(r14+0x10)`).
+    // Case 2 (structure_tail::indirect_tail_calls path): indirect tail jump
+    // through a register clobbered by the preceding Go call (`r13`).
+    // Both must inherit GoInternalAmd64 (passing rax=11, rbx=22), NOT SysvAmd64.
+    for target in [load(based("r14", 0x10)), read("r13")] {
+        let ir = program(vec![
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x2100 },
+                convention: CallConvention::GoInternalAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            write("rax", constant(11)),
+            write("rbx", constant(22)),
+            Effect::Branch {
+                target: ControlTarget::Indirect { value: target },
+                condition: None,
+            },
+        ]);
+        let options = crate::decompile::ssa_build::BuildOptions {
+            call_results: true,
+            ..crate::decompile::ssa_build::BuildOptions::default()
+        };
+        let output = crate::decompile::pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &options,
+            &crate::decompile::calls::NoCallees,
+        );
+        let rendered = text(&output);
+        let emitted = output.emitted.as_ref().expect("emitted output");
+        let tail_call = emitted
+            .calls
+            .calls
+            .iter()
+            .find(|call| call.tail)
+            .unwrap_or_else(|| panic!("expected promoted indirect tail call in:\n{rendered}"));
+        assert_eq!(
+            tail_call.convention,
+            Some(CallConvention::GoInternalAmd64),
+            "indirect tail jump in Go function must inherit GoInternalAmd64:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("(11, 22)") || rendered.contains("(0xb, 0x16)"),
+            "Go indirect tail jump should pass Go register args rax=11, rbx=22:\n{rendered}"
+        );
+    }
+}

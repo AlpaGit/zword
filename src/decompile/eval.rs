@@ -2235,11 +2235,15 @@ impl Machine {
                     .retain(|segment, _| convention.preserves_segment_base(segment));
                 self.flags = FlagsValue::default();
                 self.nzcv = FlagsValue::default();
-                // Both x86-64 conventions return with DF clear (System V
-                // ABI 3.2.1; Microsoft x64 calling convention).
+                // x86-64 conventions return with DF clear (System V ABI 3.2.1,
+                // Microsoft x64 calling convention, and Go ABIInternal amd64).
                 self.direction = matches!(
                     convention,
-                    CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
+                    CallConvention::SysvAmd64
+                        | CallConvention::MicrosoftX64
+                        | CallConvention::GoInternalAmd64
+                        | CallConvention::GoMorestackAmd64
+                        | CallConvention::GoWriteBarrierAmd64
                 )
                 .then_some(0);
                 self.clobber_memory();

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Reference evaluator against results worked out by hand from the IR's
 //! documented semantics and the instruction-set manuals.
 
@@ -2555,6 +2556,62 @@ fn conditional_compare_flags_refine_the_ir() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn go_amd64_calls_clear_direction_flag_in_reference_evaluator() {
+    use crate::decompile::ssa_build::{self, BuildOptions};
+    use crate::ir::{X86Repeat, X86StringOp};
+    let options = BuildOptions {
+        observe_all_exits: true,
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    for convention in [
+        CallConvention::GoInternalAmd64,
+        CallConvention::GoMorestackAmd64,
+        CallConvention::GoWriteBarrierAmd64,
+    ] {
+        let program = vec![
+            exact(vec![Effect::X86FlagUpdate {
+                flag: X86Flag::Direction,
+                update: X86BitUpdate::Set,
+            }]),
+            exact(vec![Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x2000 },
+                convention,
+                link_address: None,
+                go_evidence: None,
+            }]),
+            set("rdi", 0x2000),
+            set("rcx", 2),
+            set("rax", 0x5a),
+            exact(vec![Effect::X86String {
+                op: X86StringOp::Store,
+                element_bits: 8,
+                repeat: X86Repeat::Count,
+            }]),
+            exact(vec![Effect::Return { stack_pop_bytes: 0 }]),
+        ];
+        let ir = straight_line(program);
+        let function = ssa_build::build(&ir, &options).unwrap().function;
+        for seed in 1..4 {
+            let expected = run_ir(&ir, seed, 32).unwrap();
+            assert_eq!(
+                expected.machine.variable(&Variable::DirectionFlag),
+                V::Int(Some(0)),
+                "IR reference evaluator must clear DF after {convention:?}"
+            );
+            assert_eq!(
+                expected.machine.load(0x2000, 16),
+                Some(0x5a5a),
+                "REP STOSB after {convention:?} must advance forward with DF=0"
+            );
+            let actual = run_hir(&function, seed, 32).unwrap();
+            check_refines(&expected, &actual)
+                .unwrap_or_else(|error| panic!("{convention:?} seed {seed}: {error:?}"));
         }
     }
 }

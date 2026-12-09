@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Indirect jumps that leave the function as tail calls.
 //!
 //! `calls::prepare` turns a jump through an observed import slot into a tail
@@ -264,11 +265,22 @@ pub(crate) fn link_is_the_callers(
 /// Turn every indirect jump of one of the two shapes into a tail call
 /// under the image's convention. Returns how many were converted.
 pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
-    let Some(convention) =
+    let Some(image_convention) =
         side.and_then(|side| convention_for_image(&side.format, &side.architecture))
     else {
         return 0;
     };
+    let convention = function
+        .assumptions
+        .iter()
+        .find_map(|assumption| match assumption.kind {
+            AssumptionKind::CallAbi {
+                convention:
+                    convention @ (CallConvention::GoInternalAmd64 | CallConvention::GoInternalArm64),
+            } => Some(convention),
+            _ => None,
+        })
+        .unwrap_or(image_convention);
     let Some(sp_root) = stack_pointer(convention) else {
         return 0;
     };

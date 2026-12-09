@@ -48,6 +48,10 @@ pub(crate) use pe_eh::{
 pub use ps3_ppu::{PpuDescriptor, PpuElfPage};
 
 pub const MAX_MAPPED_BYTE_READ: usize = 4096;
+/// Maximum number of functions accepted from a Go `.gopclntab` table.
+/// Large production Go binaries (such as Caddy) regularly exceed 20,000
+/// functions, so keep the bound generous while preventing hostile OOMs.
+const MAX_GO_FUNCTIONS: usize = 500_000;
 /// Largest static dispatch table read: 512 rows of 8 bytes.
 pub(crate) const MAX_STATIC_TABLE_BYTES: usize = 4096;
 
@@ -2770,7 +2774,6 @@ impl Image {
     }
 
     fn read_go_call_index(&self) -> Result<Option<GoImageFunctions>> {
-        const MAX_GO_FUNCTIONS: usize = 20_000;
         let architecture = self.info.architecture.as_str();
         let is_i386 = architecture == "i386" && matches!(self.info.format.as_str(), "elf" | "pe");
         if !(is_i386 || matches!(architecture, "x86_64" | "aarch64"))
@@ -11369,6 +11372,61 @@ mod tests {
             .map(|entry| (entry.address, entry.size))
             .collect();
         assert_eq!(addrs, vec![(0x1000, Some(0x10)), (0x1020, Some(0x10))]);
+        Ok(())
+    }
+
+    #[test]
+    fn go_call_index_limit_accepts_large_go_pclntab_above_20k_functions() -> Result<()> {
+        let count = 25_000usize;
+        assert!(MAX_GO_FUNCTIONS >= count);
+        let pointer_size = 8usize;
+        let header_bytes = 8 + 8 * pointer_size;
+        let names_offset = header_bytes;
+        let names = b"main.f\0";
+        let functab_offset = (names_offset + names.len()).next_multiple_of(8);
+        // functab has `count` (entryoff, funcoff) pairs + 1 sentinel entryoff,
+        // followed by `count` distinct 48-byte aligned Go 1.20 _func records (>= 44 bytes).
+        let functab_pairs_bytes = count * 8 + 4;
+        let records_rel = functab_pairs_bytes.next_multiple_of(8);
+        let func_record_bytes = 48usize;
+        let total = functab_offset + records_rel + count * func_record_bytes;
+        let mut bytes = vec![0u8; total];
+        bytes[0..4].copy_from_slice(&0xffff_fff1u32.to_le_bytes()); // Go 1.20+
+        bytes[6] = 1; // minLC (amd64)
+        bytes[7] = pointer_size as u8;
+        let text_base = 0x40_1000u64;
+        let words = [
+            count as u64,
+            0u64,
+            text_base,
+            names_offset as u64,
+            functab_offset as u64,
+            functab_offset as u64,
+            functab_offset as u64,
+            functab_offset as u64,
+        ];
+        for (idx, word) in words.into_iter().enumerate() {
+            let start = 8 + idx * pointer_size;
+            bytes[start..start + pointer_size].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes[names_offset..names_offset + names.len()].copy_from_slice(names);
+        for i in 0..count {
+            let off = functab_offset + i * 8;
+            let entry_off = (i as u32) * 16;
+            let rec_rel = (records_rel + i * func_record_bytes) as u32;
+            bytes[off..off + 4].copy_from_slice(&entry_off.to_le_bytes());
+            bytes[off + 4..off + 8].copy_from_slice(&rec_rel.to_le_bytes());
+            let rec_abs = functab_offset + rec_rel as usize;
+            bytes[rec_abs..rec_abs + 4].copy_from_slice(&entry_off.to_le_bytes());
+        }
+        let sentinel_off = functab_offset + count * 8;
+        let end_off = (count as u32) * 16;
+        bytes[sentinel_off..sentinel_off + 4].copy_from_slice(&end_off.to_le_bytes());
+        let code_range = text_base..(text_base + u64::from(end_off));
+        let table = crate::go_pclntab::parse(&bytes, code_range, MAX_GO_FUNCTIONS)?;
+        assert_eq!(table.total, count);
+        assert_eq!(table.entries.len(), count);
+        assert!(!table.truncated);
         Ok(())
     }
 }
