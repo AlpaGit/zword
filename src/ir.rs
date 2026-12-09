@@ -4075,7 +4075,7 @@ fn lift_sequential(instruction: &Instruction, schema_version: u32) -> (LiftStatu
         | Mnemonic::Tzcnt
             if schema_version >= WIDE_INTEGER_IR_SCHEMA_VERSION =>
         {
-            x86_integer_bits::lift(instruction)
+            x86_integer_bits::lift(instruction, schema_version >= X86_SIMD_IR_SCHEMA_VERSION)
                 .unwrap_or_else(|| unsupported("instruction semantics are not implemented"))
         }
         Mnemonic::Bswap | Mnemonic::Movbe if schema_version >= BITFIELD_IR_SCHEMA_VERSION => {
