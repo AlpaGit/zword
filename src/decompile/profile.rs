@@ -1841,8 +1841,7 @@ pub(crate) fn with_pe_i386_import_thunks(
             .flat_map(|block| &block.instructions)
             .any(|record| record.flow == "call")
     };
-    if base == i386_abi() && graph.format == "pe" && graph.architecture == "i386" && direct_call()
-    {
+    if base == i386_abi() && graph.format == "pe" && graph.architecture == "i386" && direct_call() {
         pe_i386_import_thunks()
     } else {
         base

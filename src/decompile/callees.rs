@@ -3119,10 +3119,19 @@ impl Builder {
         // Overlapping scan windows see a thunk twice: sorted and deduped
         // below, which a hash table would only do with more memory.
         let mut thunks: Vec<(u64, u64)> = Vec::new();
-        for segment in image.info.segments.iter().filter(|segment| segment.executable) {
+        for segment in image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| segment.executable)
+        {
             let length = segment.file_size.min(segment.memory_size);
-            let complete =
-                scan_windows(image, segment.address, length, &mut scanned, |address, bytes| {
+            let complete = scan_windows(
+                image,
+                segment.address,
+                length,
+                &mut scanned,
+                |address, bytes| {
                     for at in 0..bytes.len().saturating_sub(5) {
                         if bytes[at] != 0xff || bytes[at + 1] != 0x25 {
                             continue;
@@ -3137,7 +3146,8 @@ impl Builder {
                             thunks.push((address + at as u64, slot));
                         }
                     }
-                });
+                },
+            );
             if !complete {
                 break;
             }
