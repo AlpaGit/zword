@@ -1047,12 +1047,25 @@ impl Printer<'_> {
         match step {
             Step::Elements(elements) => {
                 let shown = self.function.value(address);
-                let text = if elements < 0 {
-                    format!("-{}", literal(u128::from(elements.unsigned_abs())))
+                if elements < 0 {
+                    let abs = literal(u128::from(elements.unsigned_abs()));
+                    let mut buf = [0u8; 40];
+                    buf[0] = b'-';
+                    let n = abs.as_str().len();
+                    buf[1..1 + n].copy_from_slice(abs.as_str().as_bytes());
+                    // INVARIANT: '-' and LiteralBuf are ASCII.
+                    let text = std::str::from_utf8(&buf[..1 + n]).expect("ASCII literal");
+                    self.token(line, text, TokenKind::Literal, shown.origin, shown.basis);
                 } else {
-                    literal(elements as u128)
-                };
-                self.token(line, &text, TokenKind::Literal, shown.origin, shown.basis);
+                    let text = literal(elements as u128);
+                    self.token(
+                        line,
+                        text.as_str(),
+                        TokenKind::Literal,
+                        shown.origin,
+                        shown.basis,
+                    );
+                }
             }
             Step::Bytes(index) => self.operand(line, index, TOP),
             Step::Index(index) => {

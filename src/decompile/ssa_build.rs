@@ -18,7 +18,7 @@
 //! the renamer that emits values. The liveness the phi placement relies on
 //! therefore describes exactly the reads the renamer performs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::fast_hash::FastHashMap;
 
@@ -44,9 +44,73 @@ use super::limits::{
     Budget, LimitHit, MAX_BLOCKS, MAX_EFFECTS, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
     MAX_INSTRUCTIONS, MAX_VALUES, MAX_VARIABLES, Stage, WORK_BUDGET,
 };
-use super::liveness::{self, BitMatrix, iter_bits};
+use super::liveness::{self, BitMatrix, LivenessScratch, iter_bits};
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx, OriginId, OriginTable};
+use super::scratch::{
+    MAX_SCRATCH_BIT_WORDS, MAX_SCRATCH_BLOCKS, MAX_SCRATCH_MAP_CAP, MAX_SCRATCH_VALUES,
+    clear_map_capped, clear_vec_capped, reset_vec_filled,
+};
 use super::xmm_results::Sites as FloatSites;
+
+/// Reused scratch buffers for [`build_with_float_sites_scratch`].
+#[derive(Default)]
+pub(crate) struct SsaScratch {
+    recorded: Vec<u64>,
+    plans: Vec<Plan>,
+    block_first: Vec<InsnIx>,
+    insns: Vec<Insn>,
+    go_calls: Vec<(InsnIx, CallConvention)>,
+    uses: BitMatrix,
+    defs: BitMatrix,
+    any_reads: BitMatrix,
+    exit_uses: BitMatrix,
+    live: LivenessScratch,
+    phi_inputs: FastHashMap<ValueId, Vec<(BlockId, Reach)>>,
+    live_in_values: Vec<Option<ValueId>>,
+    symbols: FastHashMap<String, Symbol>,
+    body: Vec<ValueId>,
+    pending: Vec<(VarId, Reach)>,
+    unknown_values: FastHashMap<(InsnIx, VarId), ValueId>,
+    deferred: Vec<(ValueId, ValueId)>,
+    pushed: Vec<VarId>,
+    phi_candidates_bits: Vec<u64>,
+    phi_candidates: Vec<usize>,
+    phi_placed: Vec<u32>,
+    phi_queued: Vec<u32>,
+    phi_work: Vec<u32>,
+    phi_list: Vec<(usize, VarId)>,
+    recount: super::hir::RecountScratch,
+}
+
+impl SsaScratch {
+    pub(crate) fn reset_capped(&mut self) {
+        clear_vec_capped(&mut self.recorded, 64);
+        clear_vec_capped(&mut self.plans, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.block_first, MAX_SCRATCH_BLOCKS + 1);
+        clear_vec_capped(&mut self.insns, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.go_calls, MAX_SCRATCH_BLOCKS);
+        self.uses.clear_capped(MAX_SCRATCH_BIT_WORDS);
+        self.defs.clear_capped(MAX_SCRATCH_BIT_WORDS);
+        self.any_reads.clear_capped(MAX_SCRATCH_BIT_WORDS);
+        self.exit_uses.clear_capped(MAX_SCRATCH_BIT_WORDS);
+        self.live.reset_capped();
+        clear_map_capped(&mut self.phi_inputs, MAX_SCRATCH_MAP_CAP);
+        clear_vec_capped(&mut self.live_in_values, MAX_SCRATCH_BLOCKS);
+        clear_map_capped(&mut self.symbols, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.body, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.pending, 64);
+        clear_map_capped(&mut self.unknown_values, MAX_SCRATCH_MAP_CAP);
+        clear_vec_capped(&mut self.deferred, 64);
+        clear_vec_capped(&mut self.pushed, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.phi_candidates_bits, 256);
+        clear_vec_capped(&mut self.phi_candidates, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.phi_placed, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.phi_queued, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.phi_work, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.phi_list, MAX_SCRATCH_VALUES);
+        self.recount.reset_capped();
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
@@ -198,11 +262,35 @@ pub(super) fn build_with_float_sites(
     callee_overwrites_preserved: &[(u64, Vec<String>)],
     float_sites: &FloatSites,
 ) -> Result<Build, BuildError> {
+    let mut scratch = SsaScratch::default();
+    build_with_float_sites_scratch(
+        ir,
+        options,
+        objc_arc_calls,
+        darwin_stack_checks,
+        keeps_darwin_stack_check_x12,
+        callee_overwrites_preserved,
+        float_sites,
+        &mut scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_with_float_sites_scratch(
+    ir: &FunctionIr,
+    options: &BuildOptions,
+    objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
+    darwin_stack_checks: &BTreeMap<u64, u64>,
+    keeps_darwin_stack_check_x12: bool,
+    callee_overwrites_preserved: &[(u64, Vec<String>)],
+    float_sites: &FloatSites,
+    scratch: &mut SsaScratch,
+) -> Result<Build, BuildError> {
     if !supports_schema(ir.schema_version) {
         return Err(BuildError::UnsupportedSchema);
     }
     let mut budget = Budget::new(options.work_budget);
-    let cfg = Cfg::build(ir, &mut budget).map_err(stop_error)?;
+    let cfg = Cfg::build(ir, &mut budget, &mut scratch.recorded).map_err(stop_error)?;
     let mut builder = Builder::new(
         ir,
         options,
@@ -212,13 +300,18 @@ pub(super) fn build_with_float_sites(
         darwin_stack_checks,
         keeps_darwin_stack_check_x12,
         callee_overwrites_preserved,
+        scratch,
     );
     builder.float_sites = float_sites;
-    builder.collect().map_err(stop_error)?;
-    builder.solve().map_err(BuildError::Limit)?;
-    builder.place_phis().map_err(BuildError::Limit)?;
-    builder.rename().map_err(stop_error)?;
-    builder.finish().map_err(BuildError::Limit)
+    let result = (|| {
+        builder.collect().map_err(stop_error)?;
+        builder.solve().map_err(BuildError::Limit)?;
+        builder.place_phis(scratch).map_err(BuildError::Limit)?;
+        builder.rename().map_err(stop_error)?;
+        builder.finish(&mut scratch.recount).map_err(BuildError::Limit)
+    })();
+    builder.reclaim_into(scratch);
+    result
 }
 
 fn stop_error(stop: Stop) -> BuildError {
@@ -419,7 +512,7 @@ struct Cfg {
 }
 
 impl Cfg {
-    fn build(ir: &FunctionIr, budget: &mut Budget) -> Result<Self, Stop> {
+    fn build(ir: &FunctionIr, budget: &mut Budget, recorded: &mut Vec<u64>) -> Result<Self, Stop> {
         budget.enter(Stage::Cfg);
         if ir.blocks.len() > MAX_BLOCKS {
             return Err(budget.limit().into());
@@ -487,7 +580,8 @@ impl Cfg {
             let last = (segment.end > segment.first)
                 .then(|| &block.instructions[segment.end as usize - 1]);
             let control = last.map_or(Control::None, control_of);
-            let mut recorded = block.successors.clone();
+            recorded.clear();
+            recorded.extend_from_slice(&block.successors);
             recorded.sort_unstable();
             recorded.dedup();
             budget.spend(recorded.len() as u64 + 1)?;
@@ -3998,7 +4092,7 @@ struct Builder<'a> {
     defs: BitMatrix,
     any_reads: BitMatrix,
     exit_uses: BitMatrix,
-    live: Option<liveness::Liveness>,
+    live: LivenessScratch,
     call_masks: Vec<((CallConvention, bool), Vec<u64>)>,
     // Renaming state.
     function: Function,
@@ -4006,7 +4100,7 @@ struct Builder<'a> {
     phi_inputs: FastHashMap<ValueId, Vec<(BlockId, Reach)>>,
     stacks: Vec<Vec<Reach>>,
     live_in_values: Vec<Option<ValueId>>,
-    symbols: HashMap<String, Symbol>,
+    symbols: FastHashMap<String, Symbol>,
     assumptions: Vec<(CallConvention, AssumptionId)>,
     return_assumption: Option<AssumptionId>,
     value_ops: Vec<(ValueOp, IntrinsicId)>,
@@ -4027,6 +4121,7 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ir: &'a FunctionIr,
         options: &'a BuildOptions,
@@ -4036,8 +4131,22 @@ impl<'a> Builder<'a> {
         darwin_stack_checks: &'a BTreeMap<u64, u64>,
         keeps_darwin_stack_check_x12: bool,
         callee_overwrites_preserved: &'a [(u64, Vec<String>)],
+        scratch: &mut SsaScratch,
     ) -> Self {
         let blocks = cfg.nodes.len();
+        scratch.plans.clear();
+        scratch.block_first.clear();
+        scratch.block_first.reserve(blocks + 1);
+        scratch.insns.clear();
+        scratch.go_calls.clear();
+        scratch.phi_inputs.clear();
+        scratch.live_in_values.clear();
+        scratch.symbols.clear();
+        scratch.body.clear();
+        scratch.pending.clear();
+        scratch.unknown_values.clear();
+        scratch.deferred.clear();
+        scratch.pushed.clear();
         Self {
             ir,
             options,
@@ -4048,15 +4157,15 @@ impl<'a> Builder<'a> {
             float_sites: &NO_FLOAT_SITES,
             budget,
             vars: Vars::default(),
-            plans: Vec::new(),
-            block_first: Vec::with_capacity(blocks),
-            insns: Vec::new(),
-            go_calls: Vec::new(),
-            uses: BitMatrix::new(0, 0),
-            defs: BitMatrix::new(0, 0),
-            any_reads: BitMatrix::new(0, 0),
-            exit_uses: BitMatrix::new(0, 0),
-            live: None,
+            plans: std::mem::take(&mut scratch.plans),
+            block_first: std::mem::take(&mut scratch.block_first),
+            insns: std::mem::take(&mut scratch.insns),
+            go_calls: std::mem::take(&mut scratch.go_calls),
+            uses: std::mem::take(&mut scratch.uses),
+            defs: std::mem::take(&mut scratch.defs),
+            any_reads: std::mem::take(&mut scratch.any_reads),
+            exit_uses: std::mem::take(&mut scratch.exit_uses),
+            live: std::mem::take(&mut scratch.live),
             call_masks: Vec::new(),
             function: Function {
                 entry: ir.entry,
@@ -4077,10 +4186,10 @@ impl<'a> Builder<'a> {
                 fragment_exits: Vec::new(),
             },
             block_phis: vec![Vec::new(); blocks],
-            phi_inputs: FastHashMap::default(),
+            phi_inputs: std::mem::take(&mut scratch.phi_inputs),
             stacks: Vec::new(),
-            live_in_values: Vec::new(),
-            symbols: HashMap::new(),
+            live_in_values: std::mem::take(&mut scratch.live_in_values),
+            symbols: std::mem::take(&mut scratch.symbols),
             assumptions: Vec::new(),
             return_assumption: None,
             value_ops: Vec::new(),
@@ -4088,14 +4197,34 @@ impl<'a> Builder<'a> {
             stats: BuildStats::default(),
             current: 0,
             origin: EMPTY_ORIGIN,
-            body: Vec::new(),
-            pending: Vec::new(),
-            unknown_values: FastHashMap::default(),
-            deferred: Vec::new(),
-            pushed: Vec::new(),
+            body: std::mem::take(&mut scratch.body),
+            pending: std::mem::take(&mut scratch.pending),
+            unknown_values: std::mem::take(&mut scratch.unknown_values),
+            deferred: std::mem::take(&mut scratch.deferred),
+            pushed: std::mem::take(&mut scratch.pushed),
             last_call: None,
             cfg,
         }
+    }
+
+    fn reclaim_into(self, scratch: &mut SsaScratch) {
+        scratch.plans = self.plans;
+        scratch.block_first = self.block_first;
+        scratch.insns = self.insns;
+        scratch.go_calls = self.go_calls;
+        scratch.uses = self.uses;
+        scratch.defs = self.defs;
+        scratch.any_reads = self.any_reads;
+        scratch.exit_uses = self.exit_uses;
+        scratch.live = self.live;
+        scratch.phi_inputs = self.phi_inputs;
+        scratch.live_in_values = self.live_in_values;
+        scratch.symbols = self.symbols;
+        scratch.body = self.body;
+        scratch.pending = self.pending;
+        scratch.unknown_values = self.unknown_values;
+        scratch.deferred = self.deferred;
+        scratch.pushed = self.pushed;
     }
 
     fn instructions(&self, block: usize) -> &'a [InstructionIr] {
@@ -4395,10 +4524,10 @@ impl<'a> Builder<'a> {
         for (convention, darwin_stack_check) in conventions {
             self.call_mask(convention, darwin_stack_check);
         }
-        self.uses = BitMatrix::new(blocks, variables);
-        self.defs = BitMatrix::new(blocks, variables);
-        self.any_reads = BitMatrix::new(blocks, variables);
-        self.exit_uses = BitMatrix::new(blocks, variables);
+        self.uses.reset(blocks, variables);
+        self.defs.reset(blocks, variables);
+        self.any_reads.reset(blocks, variables);
+        self.exit_uses.reset(blocks, variables);
         for block in 0..blocks {
             for index in self.block_first[block]..self.block_first[block + 1] {
                 self.budget.spend(words + 1)?;
@@ -4411,30 +4540,32 @@ impl<'a> Builder<'a> {
                     }
                 }
                 let unknowns = plan.unknowns.unwrap_or(Unknowns::None);
-                let explicit: Vec<VarId> = plan.defs.clone();
-                let bounded: Vec<VarId> = plan.bounded.clone();
                 match unknowns {
                     Unknowns::None => {}
                     Unknowns::Bounded => {
-                        for var in bounded {
+                        for &var in &plan.bounded {
                             self.defs.set(block, usize::from(var));
                         }
                     }
                     Unknowns::Call(_) if plan.restarts => self.defs.fill_row(block),
                     Unknowns::Call(convention) => {
                         let stack_check = plan.darwin_stack_check.is_some();
-                        let mask = self.call_mask(convention, stack_check);
-                        let mask = &self.call_masks[mask].1;
-                        for (slot, &word) in self.defs.row_mut(block).iter_mut().zip(mask) {
-                            *slot |= word;
+                        if let Some((_, mask)) = self
+                            .call_masks
+                            .iter()
+                            .find(|(key, _)| *key == (convention, stack_check))
+                        {
+                            for (slot, &word) in self.defs.row_mut(block).iter_mut().zip(mask) {
+                                *slot |= word;
+                            }
                         }
-                        for var in bounded {
+                        for &var in &plan.bounded {
                             self.defs.set(block, usize::from(var));
                         }
                     }
                     Unknowns::All => self.defs.fill_row(block),
                 }
-                for var in explicit {
+                for &var in &plan.defs {
                     self.defs.set(block, usize::from(var));
                 }
             }
@@ -4553,15 +4684,15 @@ impl<'a> Builder<'a> {
 
     fn solve(&mut self) -> Result<(), LimitHit> {
         self.budget.enter(Stage::Liveness);
-        self.live = Some(liveness::solve(
+        liveness::solve_into(
             &self.cfg.successors,
             &self.cfg.predecessors,
             &self.uses,
             &self.defs,
             &self.exit_uses,
             &mut self.budget,
-        )?);
-        Ok(())
+            &mut self.live,
+        )
     }
 
     fn new_value(
@@ -4592,53 +4723,63 @@ impl<'a> Builder<'a> {
 
     /// Phis at the iterated dominance frontier of each variable's
     /// definitions, kept only where the variable is live in.
-    fn place_phis(&mut self) -> Result<(), LimitHit> {
+    fn place_phis(&mut self, scratch: &mut SsaScratch) -> Result<(), LimitHit> {
         self.budget.enter(Stage::PhiPlacement);
         let frontiers = dom::frontiers(&self.cfg.tree, &self.cfg.predecessors, &mut self.budget)?;
         let blocks = self.cfg.nodes.len();
-        let live = self.live.as_ref().expect("liveness is solved first");
         // Only a variable live into some join can need a phi.
-        let mut candidates = vec![0u64; live.live_in.words()];
+        reset_vec_filled(
+            &mut scratch.phi_candidates_bits,
+            self.live.live_in.words(),
+            0u64,
+        );
         for block in 0..blocks {
             if self.cfg.predecessors[block].len() >= 2 {
-                for (slot, &word) in candidates.iter_mut().zip(live.live_in.row(block)) {
+                for (slot, &word) in scratch
+                    .phi_candidates_bits
+                    .iter_mut()
+                    .zip(self.live.live_in.row(block))
+                {
                     *slot |= word;
                 }
             }
         }
-        let candidates: Vec<usize> = iter_bits(&candidates).collect();
-        let mut placed = vec![u32::MAX; blocks];
-        let mut queued = vec![u32::MAX; blocks];
-        let mut work = Vec::new();
-        let mut phis: Vec<(usize, VarId)> = Vec::new();
-        for var in candidates {
+        scratch.phi_candidates.clear();
+        scratch
+            .phi_candidates
+            .extend(iter_bits(&scratch.phi_candidates_bits));
+        reset_vec_filled(&mut scratch.phi_placed, blocks, u32::MAX);
+        reset_vec_filled(&mut scratch.phi_queued, blocks, u32::MAX);
+        scratch.phi_work.clear();
+        scratch.phi_list.clear();
+        for &var in &scratch.phi_candidates {
             let stamp = var as u32;
             for block in 0..blocks {
                 self.budget.spend(1)?;
                 if self.defs.get(block, var) {
-                    queued[block] = stamp;
-                    work.push(block as u32);
+                    scratch.phi_queued[block] = stamp;
+                    scratch.phi_work.push(block as u32);
                 }
             }
-            while let Some(block) = work.pop() {
+            while let Some(block) = scratch.phi_work.pop() {
                 for &join in &frontiers[block as usize] {
                     self.budget.spend(1)?;
                     let join = join as usize;
-                    if placed[join] == stamp || !live.live_in.get(join, var) {
+                    if scratch.phi_placed[join] == stamp || !self.live.live_in.get(join, var) {
                         continue;
                     }
-                    placed[join] = stamp;
-                    phis.push((join, var as VarId));
-                    if queued[join] != stamp {
-                        queued[join] = stamp;
-                        work.push(join as u32);
+                    scratch.phi_placed[join] = stamp;
+                    scratch.phi_list.push((join, var as VarId));
+                    if scratch.phi_queued[join] != stamp {
+                        scratch.phi_queued[join] = stamp;
+                        scratch.phi_work.push(join as u32);
                     }
                 }
             }
         }
         // Phis of a block are ordered by variable.
-        phis.sort_unstable();
-        for (block, var) in phis {
+        scratch.phi_list.sort_unstable();
+        for &(block, var) in &scratch.phi_list {
             let info = &self.vars.list[usize::from(var)];
             let (bits, class) = (info.bits, info.class);
             let id = self
@@ -4721,10 +4862,9 @@ impl<'a> Builder<'a> {
         let darwin_stack_check = self.plans[self.current as usize]
             .darwin_stack_check
             .is_some();
-        let live = self.live.as_ref().expect("liveness is solved first");
-        let words = live.live_out.words();
+        let words = self.live.live_out.words();
         // Only state something may read later needs a definition.
-        let mut needed: Vec<u64> = live.live_out.row(block).to_vec();
+        let mut needed: Vec<u64> = self.live.live_out.row(block).to_vec();
         for (slot, &word) in needed.iter_mut().zip(self.any_reads.row(block)) {
             *slot |= word;
         }
@@ -5212,7 +5352,7 @@ impl<'a> Builder<'a> {
         let blocks = self.cfg.nodes.len();
         self.function.vars = self.vars.list.clone();
         self.stacks = vec![Vec::new(); self.vars.list.len()];
-        self.live_in_values = vec![None; self.vars.list.len()];
+        reset_vec_filled(&mut self.live_in_values, self.vars.list.len(), None);
         self.function.blocks = (0..blocks)
             .map(|_| Block {
                 start: 0,
@@ -5592,12 +5732,12 @@ impl<'a> Builder<'a> {
         Ok(id)
     }
 
-    fn finish(mut self) -> Result<Build, LimitHit> {
+    fn finish(&mut self, recount: &mut super::hir::RecountScratch) -> Result<Build, LimitHit> {
         self.budget.enter(Stage::Taint);
         self.resolve_phis()?;
         self.drop_unread_unknowns()?;
         self.function
-            .recount_charging(|steps| self.budget.spend(steps))?;
+            .recount_charging_with_scratch(recount, |steps| self.budget.spend(steps))?;
 
         if self.ir.status != AnalysisStatus::Complete {
             self.add_issue(IssueKind::SourcePartial, None);
@@ -5632,9 +5772,29 @@ impl<'a> Builder<'a> {
         self.stats.unknowns = self.function.unknown_count();
         self.stats.work = self.options.work_budget - self.budget.remaining();
         Ok(Build {
-            function: self.function,
+            function: std::mem::replace(
+                &mut self.function,
+                Function {
+                    entry: 0,
+                    source_schema_version: 0,
+                    status: Status::Complete,
+                    boundary_confidence: crate::analysis::BoundaryConfidence::Unknown,
+                    insns: Vec::new(),
+                    blocks: Vec::new(),
+                    values: Vec::new(),
+                    vars: Vec::new(),
+                    intrinsics: Vec::new(),
+                    symbols: Vec::new(),
+                    imports: Vec::new(),
+                    origins: OriginTable::new(),
+                    assumptions: Vec::new(),
+                    issues: Vec::new(),
+                    omitted_issues: 0,
+                    fragment_exits: Vec::new(),
+                },
+            ),
             stats: self.stats,
-            bindings: self.bindings,
+            bindings: self.bindings.take(),
         })
     }
 

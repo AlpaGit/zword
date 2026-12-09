@@ -10,7 +10,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-use crate::analysis::{AnalysisProfile, AnalysisStatus, Limits, analyze_function_with_profile};
+use crate::analysis::{
+    AnalysisProfile, AnalysisScratch, AnalysisStatus, Limits, analyze_function_with_profile,
+    analyze_function_with_profile_scratch,
+};
 use crate::arm32::ArmMode;
 use crate::batch_pack::{self, PublicationStep};
 #[cfg(test)]
@@ -21,6 +24,7 @@ use crate::decomp_store::{
 };
 use crate::decompile::callees::{self, SweepCalleeNames};
 use crate::decompile::profile::{self as semantic_profiles, SemanticProfile};
+use crate::decompile::scratch::DecompileScratch;
 use crate::decompile::{DecompilationStatus, pipeline};
 #[cfg(test)]
 use crate::discovery::discover;
@@ -3146,6 +3150,22 @@ struct CandidateContext {
     attach_fault: AtomicBool,
 }
 
+/// Reusable per-worker scratch buffers shared across consecutive candidates.
+/// Call [`Self::reset_capped`] after every candidate so a giant function cannot
+/// pin oversized heap buffers on a worker thread.
+#[derive(Default)]
+struct WorkerScratch {
+    analysis: AnalysisScratch,
+    decompile: DecompileScratch,
+}
+
+impl WorkerScratch {
+    fn reset_capped(&mut self) {
+        self.analysis.reset_capped();
+        self.decompile.reset_capped();
+    }
+}
+
 /// Packs encoded for the batch container that a result row will pin.
 type StagedPacks = Vec<batch_pack::Staged>;
 
@@ -3293,6 +3313,7 @@ impl CandidateContext {
     /// With `staging`, new packs are encoded into it for the batch container
     /// of the candidate's result row instead of being published as files of
     /// their own. They belong to the row of a `Row` outcome only.
+    #[allow(clippy::too_many_arguments)]
     fn analyze(
         &self,
         image: &Image,
@@ -3302,12 +3323,13 @@ impl CandidateContext {
         staging: Option<&mut StagedPacks>,
         fresh_text: Option<&mut Option<export::FreshText>>,
         callee_names: Option<&SweepCalleeNames>,
+        scratch: Option<&mut WorkerScratch>,
     ) -> CandidateOutcome {
         if let Some(cause) = self.input_failed.get() {
             return CandidateOutcome::InputFailed(cause.clone());
         }
         let outcome = sweep_results::isolate(|| {
-            analyze_candidate(
+            analyze_candidate_with_scratch(
                 self,
                 image,
                 index,
@@ -3316,6 +3338,7 @@ impl CandidateContext {
                 staging,
                 fresh_text,
                 callee_names,
+                scratch,
             )
         })
         .unwrap_or_else(|diagnostic| {
@@ -4476,6 +4499,7 @@ impl SweepRunner {
         let mut processed = 0;
         if !claims.is_empty() {
             let mut image = None;
+            let mut scratch = WorkerScratch::default();
             let mut rows = Vec::with_capacity(claims.len());
             let mut stopped = None;
             // Every pack of this slice goes to one container, which is made
@@ -4503,9 +4527,21 @@ impl SweepRunner {
                 let candidate = self.addresses[index];
                 let mut packs = StagedPacks::new();
                 let staging = self.containers.then_some(&mut packs);
-                let outcome =
-                    self.context
-                        .analyze(opened, index, candidate, &|| false, staging, None, None);
+                let outcome = self.context.analyze(
+                    opened,
+                    index,
+                    candidate,
+                    &|| false,
+                    staging,
+                    None,
+                    None,
+                    Some(&mut scratch),
+                );
+                if matches!(outcome, CandidateOutcome::Panicked(_)) {
+                    scratch = WorkerScratch::default();
+                } else {
+                    scratch.reset_capped();
+                }
                 match outcome {
                     CandidateOutcome::Row(row) => {
                         (streak, streak_rows) = (0, 0);
@@ -4631,11 +4667,16 @@ impl SweepRunner {
                 Some(image) => image,
                 None => image.insert(open_image()?),
             };
-            let result =
-                match self
-                    .context
-                    .analyze(opened, index, candidate, &|| false, None, None, None)
-                {
+            let result = match self.context.analyze(
+                opened,
+                index,
+                candidate,
+                &|| false,
+                None,
+                None,
+                None,
+                None,
+            ) {
                     CandidateOutcome::Row(row) => row,
                     CandidateOutcome::Panicked(row) => {
                         // The panic may have poisoned a lock owned by the image.
@@ -4876,7 +4917,33 @@ fn page_end(offset: usize, limit: usize, total: usize) -> Result<usize> {
 /// owner of its expired deadline has already recorded the candidate.
 const ABANDONED_ANALYSIS: &str = "abandoned after its deadline expired";
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn analyze_candidate(
+    context: &CandidateContext,
+    image: &Image,
+    index: usize,
+    candidate: (u64, Option<ArmMode>),
+    abandoned: &dyn Fn() -> bool,
+    staging: Option<&mut StagedPacks>,
+    fresh_text: Option<&mut Option<export::FreshText>>,
+    callee_names: Option<&SweepCalleeNames>,
+) -> CandidateOutcome {
+    analyze_candidate_with_scratch(
+        context,
+        image,
+        index,
+        candidate,
+        abandoned,
+        staging,
+        fresh_text,
+        callee_names,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_candidate_with_scratch(
     context: &CandidateContext,
     image: &Image,
     index: usize,
@@ -4885,6 +4952,7 @@ fn analyze_candidate(
     mut staging: Option<&mut StagedPacks>,
     fresh_text: Option<&mut Option<export::FreshText>>,
     callee_names: Option<&SweepCalleeNames>,
+    mut scratch: Option<&mut WorkerScratch>,
 ) -> CandidateOutcome {
     let (root, binary_id) = (context.root.as_path(), context.binary_id.as_str());
     let (profile, semantic_profile) = (context.analysis_profile, context.semantic_profile);
@@ -4985,8 +5053,17 @@ fn analyze_candidate(
                 (graph, artifact_id, None)
             }
             None => {
-                let graph =
-                    analyze_function_with_profile(image, address, limits, profile, arm_mode)?;
+                let graph = match scratch.as_deref_mut() {
+                    Some(scratch) => analyze_function_with_profile_scratch(
+                        image,
+                        address,
+                        limits,
+                        profile,
+                        arm_mode,
+                        &mut scratch.analysis,
+                    )?,
+                    None => analyze_function_with_profile(image, address, limits, profile, arm_mode)?,
+                };
                 result.graph_status = Some(graph.status);
                 if let Some(packs) = staging.as_deref_mut() {
                     let (artifact_id, staged) =
@@ -5032,15 +5109,31 @@ fn analyze_candidate(
             Ok(None)
         };
         // The answers it gave are stored with the documents derived later.
+        let decompile_scratch = scratch.map(|scratch| &mut scratch.decompile);
         let render_graph = move || {
             let context = pipeline::Context::for_profile(semantic_profile);
-            let (mut output, answers) = match callees {
-                Some(callees) => {
+            let (mut output, answers) = match (callees, decompile_scratch) {
+                (Some(callees), Some(scratch)) => {
+                    let recording = crate::decomp_store::Recording::new(callees.as_ref());
+                    let output =
+                        pipeline::run_owned_with_scratch(graph, &context, &recording, scratch);
+                    (output, Some(recording.into_log()))
+                }
+                (Some(callees), None) => {
                     let recording = crate::decomp_store::Recording::new(callees.as_ref());
                     let output = pipeline::run_owned_with(graph, &context, &recording);
                     (output, Some(recording.into_log()))
                 }
-                None => (pipeline::run_owned(graph, &context), None),
+                (None, Some(scratch)) => (
+                    pipeline::run_owned_with_scratch(
+                        graph,
+                        &context,
+                        &crate::decompile::calls::NoCallees,
+                        scratch,
+                    ),
+                    None,
+                ),
+                (None, None) => (pipeline::run_owned(graph, &context), None),
             };
             // The sweep only stores the output: what no stored document
             // reads is not held while the documents are encoded.

@@ -81,6 +81,7 @@ pub(crate) mod resource_calls;
 pub mod return_uses;
 pub mod rules;
 pub mod sccp;
+pub(crate) mod scratch;
 pub mod simplify;
 pub mod ssa_build;
 mod stack;

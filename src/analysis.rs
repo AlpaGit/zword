@@ -1698,6 +1698,25 @@ pub(crate) fn analyze_function_with_profile(
     profile: AnalysisProfile,
     inferred_arm_mode: Option<ArmMode>,
 ) -> Result<FunctionGraph> {
+    let mut scratch = AnalysisScratch::default();
+    analyze_function_with_profile_scratch(
+        image,
+        entry,
+        limits,
+        profile,
+        inferred_arm_mode,
+        &mut scratch,
+    )
+}
+
+pub(crate) fn analyze_function_with_profile_scratch(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+    profile: AnalysisProfile,
+    inferred_arm_mode: Option<ArmMode>,
+    scratch: &mut AnalysisScratch,
+) -> Result<FunctionGraph> {
     // Only `Current` reads PE x64 unwind records in read-only code. Sweeps
     // v112 to v123 arrive as `PrePeUnwindInCode` and keep every other rule
     // of `Current`.
@@ -1722,6 +1741,7 @@ pub(crate) fn analyze_function_with_profile(
         pe_handler_kinds,
         matches!(profile, AnalysisProfile::Current),
         unwind_in_code,
+        scratch,
     )
 }
 
@@ -1733,6 +1753,7 @@ pub(crate) fn analyze_function_by_handler_kind(
     entry: u64,
     limits: Limits,
 ) -> Result<FunctionGraph> {
+    let mut scratch = AnalysisScratch::default();
     analyze_function_as(
         image,
         entry,
@@ -1742,6 +1763,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         true,
         false,
         false,
+        &mut scratch,
     )
 }
 
@@ -1755,6 +1777,7 @@ fn analyze_function_as(
     pe_handler_kinds: bool,
     prove_fh4_rethrows: bool,
     unwind_in_code: bool,
+    scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
     if matches!(profile, AnalysisProfile::I386Abi) {
         let mut graph = analyze_function_as(
@@ -1766,6 +1789,7 @@ fn analyze_function_as(
             pe_handler_kinds,
             prove_fh4_rethrows,
             unwind_in_code,
+            scratch,
         )?;
         crate::x86_32_abi::annotate(image, &mut graph);
         return Ok(graph);
@@ -1958,8 +1982,8 @@ fn analyze_function_as(
         other => other,
     };
     let mut graph = if function_bounds {
-        let analyze = |defer_x86_text| {
-            let graph = traverse_for_refinement(
+        let analyze = |defer_x86_text, scratch: &mut AnalysisScratch| {
+            let graph = traverse_for_refinement_scratch(
                 image,
                 entry,
                 limits,
@@ -1970,6 +1994,7 @@ fn analyze_function_as(
                 decode_profile,
                 defer_x86_text,
                 early_stack_failure,
+                scratch,
             )?;
             refine(
                 image,
@@ -1982,6 +2007,7 @@ fn analyze_function_as(
                 MAX_NORETURN_DEPTH,
                 defer_x86_text,
                 early_stack_failure,
+                scratch,
             )
         };
         // x86-64 refinement can discard preliminary instruction records across
@@ -1989,9 +2015,9 @@ fn analyze_function_as(
         // refinement, and nothing there reads their assembly text.
         let defer_x86_text = isa == InstructionSet::X86
             && matches!(image.info.format.as_str(), "macho" | "pe" | "elf");
-        let mut graph = analyze(defer_x86_text)?;
-        if defer_x86_text && !render_retained_x86_text(&mut graph) {
-            graph = analyze(false)?;
+        let mut graph = analyze(defer_x86_text, scratch)?;
+        if defer_x86_text && !render_retained_x86_text_with(&mut graph, &mut scratch.formatter) {
+            graph = analyze(false, scratch)?;
         }
         graph
     } else {
@@ -2880,10 +2906,11 @@ fn refine(
     depth: u32,
     defer_x86_text: bool,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
+    scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
     let profile = analysis_profile.decoding();
-    let analyze = |tables: &[crate::jump_table::Dispatch], noreturn: &BTreeMap<u64, String>| {
-        traverse_for_refinement_tracked(
+    let mut analyze = |tables: &[crate::jump_table::Dispatch], noreturn: &BTreeMap<u64, String>| {
+        traverse_for_refinement_tracked_scratch(
             image,
             entry,
             limits,
@@ -2894,6 +2921,7 @@ fn refine(
             profile,
             defer_x86_text,
             early_stack_failure,
+            scratch,
         )
     };
     let reentry_image = (matches!(
@@ -5101,8 +5129,16 @@ fn analyze_with_isa(
 
 /// Render valid deferred records from their exact original bytes and
 /// address. Invalid and truncated decodes already have their eager text.
+#[cfg(test)]
 fn render_retained_x86_text(graph: &mut FunctionGraph) -> bool {
     let mut formatter = None;
+    render_retained_x86_text_with(graph, &mut formatter)
+}
+
+fn render_retained_x86_text_with(
+    graph: &mut FunctionGraph,
+    formatter: &mut Option<MasmFormatter>,
+) -> bool {
     let mut buffer = [0; 15];
     for record in graph
         .blocks
@@ -5118,11 +5154,12 @@ fn render_retained_x86_text(graph: &mut FunctionGraph) -> bool {
         if instruction.flow().is_none() || instruction.len() != bytes.len() {
             return false;
         }
-        record.text = instruction.text(&mut formatter);
+        record.text = instruction.text(formatter);
     }
     true
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn traverse_for_refinement(
     source: &impl CodeSource,
@@ -5136,7 +5173,8 @@ fn traverse_for_refinement(
     defer_x86_text: bool,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
 ) -> Result<FunctionGraph> {
-    traverse_for_refinement_tracked(
+    let mut scratch = AnalysisScratch::default();
+    traverse_for_refinement_scratch(
         source,
         entry,
         limits,
@@ -5147,12 +5185,12 @@ fn traverse_for_refinement(
         profile,
         defer_x86_text,
         early_stack_failure,
+        &mut scratch,
     )
-    .map(|(graph, _)| graph)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn traverse_for_refinement_tracked(
+fn traverse_for_refinement_scratch(
     source: &impl CodeSource,
     entry: u64,
     limits: Limits,
@@ -5163,9 +5201,40 @@ fn traverse_for_refinement_tracked(
     profile: AnalysisProfile,
     defer_x86_text: bool,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
+    scratch: &mut AnalysisScratch,
+) -> Result<FunctionGraph> {
+    traverse_for_refinement_tracked_scratch(
+        source,
+        entry,
+        limits,
+        isa,
+        tables,
+        noreturn,
+        go,
+        profile,
+        defer_x86_text,
+        early_stack_failure,
+        scratch,
+    )
+    .map(|(graph, _)| graph)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traverse_for_refinement_tracked_scratch(
+    source: &impl CodeSource,
+    entry: u64,
+    limits: Limits,
+    isa: InstructionSet,
+    tables: &[crate::jump_table::Dispatch],
+    noreturn: &BTreeMap<u64, String>,
+    go: Option<&GoImageFunctions>,
+    profile: AnalysisProfile,
+    defer_x86_text: bool,
+    early_stack_failure: Option<&BTreeMap<u64, u64>>,
+    scratch: &mut AnalysisScratch,
 ) -> Result<(FunctionGraph, bool)> {
     if defer_x86_text {
-        analyze_seeded_with_text::<true, true>(
+        analyze_seeded_with_text_scratch::<true, true>(
             source,
             entry,
             &[],
@@ -5176,9 +5245,10 @@ fn traverse_for_refinement_tracked(
             go,
             profile,
             early_stack_failure,
+            scratch,
         )
     } else {
-        analyze_seeded_with_text::<true, false>(
+        analyze_seeded_with_text_scratch::<true, false>(
             source,
             entry,
             &[],
@@ -5189,6 +5259,7 @@ fn traverse_for_refinement_tracked(
             go,
             profile,
             early_stack_failure,
+            scratch,
         )
     }
 }
@@ -5273,6 +5344,41 @@ impl Default for DecodedInstructions {
     }
 }
 
+/// Reusable working buffers for [`analyze_function_with_profile_scratch`].
+/// Call [`Self::reset_capped`] after each function so a giant function cannot
+/// leave oversized heap allocations pinned on a worker thread.
+#[derive(Default)]
+pub(crate) struct AnalysisScratch {
+    queue: VecDeque<u64>,
+    leaders: crate::fast_hash::FastHashSet<u64>,
+    decoded: DecodedInstructions,
+    order: Vec<(u64, usize)>,
+    calls: crate::fast_hash::FastHashMap<u64, u64>,
+    // Iced initializes its x86 formatting tables once per worker thread.
+    formatter: Option<MasmFormatter>,
+    windows: VecDeque<CodeWindow>,
+}
+
+impl AnalysisScratch {
+    pub(crate) fn reset_capped(&mut self) {
+        use crate::decompile::scratch::{
+            MAX_SCRATCH_BLOCKS, MAX_SCRATCH_MAP_CAP, MAX_SCRATCH_VALUES, clear_deque_capped,
+            clear_map_capped, clear_set_capped, clear_vec_capped,
+        };
+        clear_deque_capped(&mut self.queue, MAX_SCRATCH_BLOCKS);
+        clear_set_capped(&mut self.leaders, MAX_SCRATCH_BLOCKS);
+        self.decoded
+            .clear_capped(MAX_SCRATCH_MAP_CAP, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.order, MAX_SCRATCH_VALUES);
+        clear_map_capped(&mut self.calls, MAX_SCRATCH_BLOCKS);
+        self.windows.clear();
+        if self.windows.capacity() > MAX_CACHED_WINDOWS * 2 {
+            self.windows = VecDeque::new();
+        }
+    }
+}
+
+#[cfg(test)]
 enum SortedDecoded {
     Ascending(std::vec::IntoIter<Option<InstructionRecord>>),
     Ordered {
@@ -5281,6 +5387,7 @@ enum SortedDecoded {
     },
 }
 
+#[cfg(test)]
 impl Iterator for SortedDecoded {
     type Item = (u64, InstructionRecord);
 
@@ -5297,7 +5404,49 @@ impl Iterator for SortedDecoded {
     }
 }
 
+enum DrainedDecoded<'a> {
+    Ascending(std::vec::Drain<'a, Option<InstructionRecord>>),
+    Ordered {
+        order: std::vec::Drain<'a, (u64, usize)>,
+        records: &'a mut Vec<Option<InstructionRecord>>,
+    },
+}
+
+impl Iterator for DrainedDecoded<'_> {
+    type Item = (u64, InstructionRecord);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Ascending(iter) => iter.find_map(|slot| slot.map(|rec| (rec.address, rec))),
+            Self::Ordered { order, records } => order.next().map(|(address, slot)| {
+                (
+                    address,
+                    records[slot].take().expect("live instruction slot"),
+                )
+            }),
+        }
+    }
+}
+
 impl DecodedInstructions {
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.records.clear();
+        self.max_size = 0;
+        self.highest_byte = None;
+        self.ascending = true;
+        self.last_address = None;
+    }
+
+    fn clear_capped(&mut self, max_slots: usize, max_records: usize) {
+        crate::decompile::scratch::clear_map_capped(&mut self.slots, max_slots);
+        crate::decompile::scratch::clear_vec_capped(&mut self.records, max_records);
+        self.max_size = 0;
+        self.highest_byte = None;
+        self.ascending = true;
+        self.last_address = None;
+    }
+
     fn len(&self) -> usize {
         self.slots.len()
     }
@@ -5331,6 +5480,7 @@ impl DecodedInstructions {
         }
     }
 
+    #[cfg(test)]
     fn into_sorted(self) -> SortedDecoded {
         let Self {
             slots,
@@ -5348,6 +5498,25 @@ impl DecodedInstructions {
         SortedDecoded::Ordered {
             order: order.into_iter(),
             records,
+        }
+    }
+
+    fn drain_sorted<'a>(&'a mut self, order_buf: &'a mut Vec<(u64, usize)>) -> DrainedDecoded<'a> {
+        let ascending = self.ascending;
+        self.max_size = 0;
+        self.highest_byte = None;
+        self.ascending = true;
+        self.last_address = None;
+        if ascending {
+            self.slots.clear();
+            return DrainedDecoded::Ascending(self.records.drain(..));
+        }
+        order_buf.clear();
+        order_buf.extend(self.slots.drain());
+        order_buf.sort_unstable_by_key(|&(address, _)| address);
+        DrainedDecoded::Ordered {
+            order: order_buf.drain(..),
+            records: &mut self.records,
         }
     }
 
@@ -5372,6 +5541,36 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
     go: Option<&GoImageFunctions>,
     profile: AnalysisProfile,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
+) -> Result<(FunctionGraph, bool)> {
+    let mut scratch = AnalysisScratch::default();
+    analyze_seeded_with_text_scratch::<RENDER_TEXT, DEFER_X86_TEXT>(
+        source,
+        entry,
+        extra_entries,
+        limits,
+        isa,
+        tables,
+        noreturn,
+        go,
+        profile,
+        early_stack_failure,
+        &mut scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_seeded_with_text_scratch<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>(
+    source: &impl CodeSource,
+    entry: u64,
+    extra_entries: &[u64],
+    limits: Limits,
+    isa: InstructionSet,
+    tables: &[crate::jump_table::Dispatch],
+    noreturn: &BTreeMap<u64, String>,
+    go: Option<&GoImageFunctions>,
+    profile: AnalysisProfile,
+    early_stack_failure: Option<&BTreeMap<u64, u64>>,
+    scratch: &mut AnalysisScratch,
 ) -> Result<(FunctionGraph, bool)> {
     if limits.max_instructions == 0 || limits.max_blocks == 0 {
         bail!("analysis limits must be positive");
@@ -5401,24 +5600,31 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
             })
         })
     };
-    let mut queue = VecDeque::from([entry]);
+    let queue = &mut scratch.queue;
+    queue.clear();
+    queue.push_back(entry);
     queue.extend(extra_entries.iter().copied());
-    let mut leaders = BTreeSet::from([entry]);
+    let leaders = &mut scratch.leaders;
+    leaders.clear();
+    leaders.insert(entry);
     leaders.extend(extra_entries.iter().copied());
-    let mut decoded = DecodedInstructions::default();
+    let decoded = &mut scratch.decoded;
+    decoded.clear();
     // Instructions starting above this byte cannot intersect an existing record.
     let mut highest_decoded_byte = 0;
-    let mut calls = BTreeMap::<u64, u64>::new();
+    let calls = &mut scratch.calls;
+    calls.clear();
     let mut warnings = TrackedWarnings::default();
     let mut partial = false;
-    // Iced initializes its x86 formatting tables on first use.
-    let mut formatter = None;
+    // Iced initializes its x86 formatting tables on first use and keeps them in scratch.
+    let formatter = &mut scratch.formatter;
     let cache_capacity = if source.can_reuse_code_windows() {
         MAX_CACHED_WINDOWS
     } else {
         0
     };
-    let mut windows = VecDeque::with_capacity(cache_capacity.max(1));
+    let windows = &mut scratch.windows;
+    windows.clear();
     let max_instruction_bytes = isa.max_instruction_bytes();
     let ppu_symbol_end = if matches!(isa, InstructionSet::Cell(crate::cell_decode::CellIsa::Ppu)) {
         source
@@ -5448,7 +5654,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
         if decoded.contains_key(&start) || source.already_decoded(start) {
             continue;
         }
-        if let Some(owner) = covering_instruction(&decoded, start) {
+        if let Some(owner) = covering_instruction(decoded, start) {
             partial = true;
             push_warning(
                 &mut warnings,
@@ -5481,12 +5687,12 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
             }
             if decoded.contains_key(&cursor) {
                 if let Some(slot) = thumb_it.slot_at(cursor) {
-                    mark_thumb_it_conflict(&mut decoded, &mut calls, cursor, slot, &mut warnings);
+                    mark_thumb_it_conflict(decoded, calls, cursor, slot, &mut warnings);
                     partial = true;
                 }
                 break;
             }
-            if let Some(owner) = covering_instruction(&decoded, cursor) {
+            if let Some(owner) = covering_instruction(decoded, cursor) {
                 partial = true;
                 push_warning(
                     &mut warnings,
@@ -5558,7 +5764,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
 
             let bytes = code_window(
                 source,
-                &mut windows,
+                windows,
                 cursor,
                 cache_capacity,
                 max_instruction_bytes,
@@ -5598,8 +5804,8 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                     if decoded.contains_key(&current) {
                         if let Some(slot) = thumb_it.slot_at(current) {
                             mark_thumb_it_conflict(
-                                &mut decoded,
-                                &mut calls,
+                                decoded,
+                                calls,
                                 current,
                                 slot,
                                 &mut warnings,
@@ -5609,7 +5815,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                         stop_path = true;
                         break;
                     }
-                    if let Some(owner) = covering_instruction(&decoded, current) {
+                    if let Some(owner) = covering_instruction(decoded, current) {
                         partial = true;
                         push_warning(
                             &mut warnings,
@@ -5646,8 +5852,8 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                 {
                     if let Some(slot) = thumb_it.slot_at(current) {
                         mark_thumb_it_conflict(
-                            &mut decoded,
-                            &mut calls,
+                            decoded,
+                            calls,
                             owner,
                             slot,
                             &mut warnings,
@@ -5902,7 +6108,7 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                     size: length as u32,
                     bytes: hex(source_bytes),
                     text: if RENDER_TEXT && (!DEFER_X86_TEXT || original_flow.is_none()) {
-                        instruction.text(&mut formatter)
+                        instruction.text(formatter)
                     } else {
                         String::new()
                     },
@@ -5986,23 +6192,25 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
     }
 
     if saw_thumb_it {
-        partial |= remove_illegal_it_entries(entry, &mut decoded, &mut calls, &mut warnings);
+        partial |= remove_illegal_it_entries(entry, decoded, calls, &mut warnings);
     }
-    Ok(finalize_tracked(
+    let result = finalize_tracked(
         entry,
         extra_entries,
-        decoded.into_sorted(),
-        leaders,
-        calls,
+        decoded.drain_sorted(&mut scratch.order),
+        |address| leaders.contains(&address),
+        |address| calls.get(&address).copied(),
         warnings,
         partial,
         limits,
-    ))
+    );
+    decoded.clear();
+    Ok(result)
 }
 
 fn mark_thumb_it_conflict(
     decoded: &mut DecodedInstructions,
-    calls: &mut BTreeMap<u64, u64>,
+    calls: &mut crate::fast_hash::FastHashMap<u64, u64>,
     address: u64,
     slot: ThumbItSlot,
     warnings: &mut TrackedWarnings,
@@ -6022,7 +6230,7 @@ fn mark_thumb_it_conflict(
 fn remove_illegal_it_entries(
     entry: u64,
     decoded: &mut DecodedInstructions,
-    calls: &mut BTreeMap<u64, u64>,
+    calls: &mut crate::fast_hash::FastHashMap<u64, u64>,
     warnings: &mut TrackedWarnings,
 ) -> bool {
     let slots: BTreeMap<_, _> = decoded
@@ -6119,8 +6327,8 @@ fn finalize(
         entry,
         extra_entries,
         decoded,
-        leaders,
-        calls,
+        |address| leaders.contains(&address),
+        |address| calls.get(&address).copied(),
         TrackedWarnings {
             list: warnings,
             omitted_non_relaxed: false,
@@ -6131,12 +6339,13 @@ fn finalize(
     .0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_tracked(
     entry: u64,
     extra_entries: &[u64],
     decoded: impl IntoIterator<Item = (u64, InstructionRecord)>,
-    leaders: BTreeSet<u64>,
-    calls: BTreeMap<u64, u64>,
+    is_leader: impl Fn(u64) -> bool,
+    call_target_at: impl Fn(u64) -> Option<u64>,
     mut warnings: TrackedWarnings,
     mut partial: bool,
     limits: Limits,
@@ -6147,7 +6356,7 @@ fn finalize_tracked(
 
     for (address, record) in decoded {
         let starts_new =
-            !current.is_empty() && (leaders.contains(&address) || expected_next != Some(address));
+            !current.is_empty() && (is_leader(address) || expected_next != Some(address));
         if starts_new {
             push_block(&mut blocks, &mut current);
         }
@@ -6218,7 +6427,7 @@ fn finalize_tracked(
     let mut call_targets: Vec<u64> = blocks
         .iter()
         .flat_map(|block| block.instructions.iter())
-        .filter_map(|instruction| calls.get(&instruction.address).copied())
+        .filter_map(|instruction| call_target_at(instruction.address))
         .collect();
     call_targets.sort_unstable();
     call_targets.dedup();
@@ -6484,6 +6693,97 @@ mod tests {
         assert_eq!(covering_instruction(&scrambled, 0x200c), None);
         let scrambled_addrs: Vec<u64> = scrambled.into_sorted().map(|(addr, _)| addr).collect();
         assert_eq!(scrambled_addrs, vec![0x2000, 0x2006, 0x2008]);
+    }
+
+    #[test]
+    fn analysis_scratch_reuse_matches_fresh_and_caps_allocations() -> Result<()> {
+        // Large function with >5,000 instructions (past MAX_SCRATCH_VALUES) and
+        // out-of-order block targets, followed by a tiny function reusing the same scratch.
+        let mut large_code = Vec::with_capacity(5_200 * 4);
+        // Jump over a cold block at 0x1005..0x1010 to force non-ascending decode order.
+        // 0x1000: jmp +10 (to 0x100c)
+        large_code.extend_from_slice(&[0xe9, 0x07, 0x00, 0x00, 0x00]);
+        // 0x1005: cold block: xor eax, eax; ret (7 bytes)
+        large_code.extend_from_slice(&[0x31, 0xc0, 0xc3, 0x90, 0x90, 0x90, 0x90]);
+        // 0x100c: test rdi, rdi; jz 0x1005 (backward jump!)
+        large_code.extend_from_slice(&[0x48, 0x85, 0xff, 0x0f, 0x84, 0xf0, 0xff, 0xff, 0xff]);
+        // 5,000 NOPs + add eax, 1 + ret
+        large_code.resize(large_code.len() + 5_000, 0x90);
+        large_code.extend_from_slice(&[0x83, 0xc0, 0x01, 0xc3]);
+
+        let small_code = vec![
+            0x48, 0x8d, 0x04, 0x37, // lea rax, [rdi + rsi]
+            0xc3, // ret
+        ];
+        let limits = Limits {
+            max_instructions: 10_000,
+            max_blocks: 1_024,
+        };
+        let mut scratch = AnalysisScratch::default();
+        let (large_reused, _) = analyze_seeded_with_text_scratch::<true, false>(
+            &TestCode(large_code.clone()),
+            0x1000,
+            &[],
+            limits,
+            InstructionSet::X86,
+            &[],
+            &BTreeMap::new(),
+            None,
+            AnalysisProfile::Current,
+            None,
+            &mut scratch,
+        )?;
+        let (large_fresh, _) = analyze_seeded_with_text::<true, false>(
+            &TestCode(large_code),
+            0x1000,
+            &[],
+            limits,
+            InstructionSet::X86,
+            &[],
+            &BTreeMap::new(),
+            None,
+            AnalysisProfile::Current,
+            None,
+        )?;
+        assert_eq!(
+            serde_json::to_vec(&large_reused)?,
+            serde_json::to_vec(&large_fresh)?
+        );
+
+        scratch.reset_capped();
+        assert!(scratch.decoded.records.capacity() <= crate::decompile::scratch::MAX_SCRATCH_VALUES);
+        assert!(scratch.order.capacity() <= crate::decompile::scratch::MAX_SCRATCH_VALUES);
+
+        let (small_reused, _) = analyze_seeded_with_text_scratch::<true, false>(
+            &TestCode(small_code.clone()),
+            0x1000,
+            &[],
+            limits,
+            InstructionSet::X86,
+            &[],
+            &BTreeMap::new(),
+            None,
+            AnalysisProfile::Current,
+            None,
+            &mut scratch,
+        )?;
+        let (small_fresh, _) = analyze_seeded_with_text::<true, false>(
+            &TestCode(small_code),
+            0x1000,
+            &[],
+            limits,
+            InstructionSet::X86,
+            &[],
+            &BTreeMap::new(),
+            None,
+            AnalysisProfile::Current,
+            None,
+        )?;
+        assert_eq!(
+            serde_json::to_vec(&small_reused)?,
+            serde_json::to_vec(&small_fresh)?
+        );
+        Ok(())
     }
 
     struct TestCode(Vec<u8>);

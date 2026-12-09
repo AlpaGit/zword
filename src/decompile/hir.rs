@@ -18,6 +18,27 @@ use crate::pe_import_calls::PeImportTransfer;
 use crate::ssa::Variable;
 
 use super::origin::{AssumptionId, Basis, Evidence, InsnIx, OriginId, OriginTable, RuleId};
+use super::scratch::{MAX_SCRATCH_VALUES, clear_vec_capped};
+
+/// Reused scratch buffers for [`Function::recount_charging_with_scratch`].
+#[derive(Default)]
+pub(crate) struct RecountScratch {
+    uses: Vec<u32>,
+    pending: Vec<ValueId>,
+    offsets: Vec<u32>,
+    users: Vec<u32>,
+    tainted: Vec<bool>,
+}
+
+impl RecountScratch {
+    pub(crate) fn reset_capped(&mut self) {
+        clear_vec_capped(&mut self.uses, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.pending, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.offsets, MAX_SCRATCH_VALUES + 1);
+        clear_vec_capped(&mut self.users, MAX_SCRATCH_VALUES * 2);
+        clear_vec_capped(&mut self.tainted, MAX_SCRATCH_VALUES);
+    }
+}
 
 pub type ValueId = u32;
 pub type BlockId = u32;
@@ -1095,16 +1116,35 @@ impl Function {
         let _ = self.recount_charging(|_| Ok(()));
     }
 
+    /// As [`recount`], reusing scratch buffers across calls and functions.
+    pub(crate) fn recount_with_scratch(&mut self, scratch: &mut RecountScratch) {
+        let _ = self.recount_charging_with_scratch(scratch, |_| Ok(()));
+    }
+
     /// The construction pass charges for the same operand count and each
     /// tainted value visited. Leave the function unchanged on exhaustion.
     pub(super) fn recount_charging(
         &mut self,
+        charge: impl FnMut(u64) -> Result<(), super::limits::LimitHit>,
+    ) -> Result<(), super::limits::LimitHit> {
+        let mut scratch = RecountScratch::default();
+        self.recount_charging_with_scratch(&mut scratch, charge)
+    }
+
+    /// As [`recount_charging`], reusing scratch buffers across calls and functions.
+    pub(super) fn recount_charging_with_scratch(
+        &mut self,
+        scratch: &mut RecountScratch,
         mut charge: impl FnMut(u64) -> Result<(), super::limits::LimitHit>,
     ) -> Result<(), super::limits::LimitHit> {
+        use super::scratch::reset_vec_filled;
+
         let count = self.values.len();
-        let mut uses = vec![0u32; count];
+        reset_vec_filled(&mut scratch.uses, count, 0);
+        let uses = &mut scratch.uses;
         let mut edges = 0;
-        let mut pending = Vec::new();
+        scratch.pending.clear();
+        let pending = &mut scratch.pending;
         for (index, value) in self.values.iter().enumerate() {
             value.op.for_each_operand(|operand| {
                 uses[operand as usize] += 1;
@@ -1118,12 +1158,13 @@ impl Function {
         charge(edges + count as u64)?;
         // Terminators are counted as uses but do not propagate taint. Keep
         // the value-only counts available long enough to build their offsets.
-        let mut offsets = Vec::new();
+        scratch.offsets.clear();
+        let offsets = &mut scratch.offsets;
         if !pending.is_empty() {
-            offsets.reserve_exact(count + 1);
+            offsets.reserve(count + 1);
             offsets.push(0u32);
             let mut offset = 0;
-            for &reads in &uses {
+            for &reads in uses.iter() {
                 offset += reads;
                 offsets.push(offset);
             }
@@ -1134,7 +1175,7 @@ impl Function {
                 .for_each_operand(|operand| uses[operand as usize] += 1);
         }
         if pending.is_empty() {
-            for (value, uses) in self.values.iter_mut().zip(uses) {
+            for (value, &uses) in self.values.iter_mut().zip(uses.iter()) {
                 value.uses = uses;
                 value.tainted = false;
             }
@@ -1142,7 +1183,8 @@ impl Function {
         }
 
         let edge_count = offsets[count];
-        let mut users = vec![0u32; edge_count as usize];
+        reset_vec_filled(&mut scratch.users, edge_count as usize, 0);
+        let users = &mut scratch.users;
         // Fill backwards from the end of each range. Lists retain the
         // forward value order, without a separate cursor array.
         for (index, value) in self.values.iter().enumerate().rev() {
@@ -1154,8 +1196,9 @@ impl Function {
         }
         offsets.copy_within(1.., 0);
         offsets[count] = edge_count;
-        let mut tainted = vec![false; count];
-        for &id in &pending {
+        reset_vec_filled(&mut scratch.tainted, count, false);
+        let tainted = &mut scratch.tainted;
+        for &id in pending.iter() {
             tainted[id as usize] = true;
         }
         while let Some(value) = pending.pop() {
@@ -1167,7 +1210,11 @@ impl Function {
                 }
             }
         }
-        for (value, (uses, tainted)) in self.values.iter_mut().zip(uses.into_iter().zip(tainted)) {
+        for (value, (&uses, &tainted)) in self
+            .values
+            .iter_mut()
+            .zip(uses.iter().zip(tainted.iter()))
+        {
             value.uses = uses;
             value.tainted = tainted;
         }

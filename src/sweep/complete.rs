@@ -22,7 +22,7 @@ use super::export::{FreshText, StagedPseudocodeExport};
 use super::{
     CandidateContext, CandidateOutcome, Claim, ClaimReservation, MAX_PACK_GROUP_BATCHES,
     MAX_SWEEP_SLICE_CANDIDATES, MAX_TRANSIENT_ATTEMPTS, SMALL_PACK_GROUP_BATCHES, StagedPacks,
-    SweepInputFailed, SweepProgress, SweepResult, SweepResultStatus, SweepRunner,
+    SweepInputFailed, SweepProgress, SweepResult, SweepResultStatus, SweepRunner, WorkerScratch,
     finalize_progress, inline_draft_barriers, sweep_results, sync_directory,
     sync_private_file_with, sync_staged_batches, sync_sweep_plan,
 };
@@ -375,6 +375,7 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
         abandoned: false,
     };
     let mut image: Option<Image> = None;
+    let mut scratch = WorkerScratch::default();
     loop {
         let job = {
             let mut queue = lock(&pool.queue);
@@ -430,12 +431,17 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
                     .load(Ordering::Relaxed)
                     .then_some(&mut fresh),
                 Some(&pool.callee_names),
+                Some(&mut scratch),
             )
         });
         drop(token);
         if matches!(outcome, CandidateOutcome::Panicked(_)) {
-            // The panic may have poisoned a lock owned by the image.
+            // The panic may have poisoned a lock owned by the image or left
+            // scratch buffers partially populated.
             image = None;
+            scratch = WorkerScratch::default();
+        } else {
+            scratch.reset_capped();
         }
         if state
             .phase

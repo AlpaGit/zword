@@ -17,6 +17,7 @@
 //! that no token cites is reported with the reason, so the caller can
 //! record what became of every instruction.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 #[path = "emit_text_inferred.rs"]
@@ -46,6 +47,9 @@ use super::limits::Budget;
 use super::listing::issue_reason;
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx, OriginId};
 use super::profile::SemanticProfile;
+use super::scratch::{
+    MAX_SCRATCH_BLOCKS, MAX_SCRATCH_VALUES, clear_vec_capped, reset_vec_filled,
+};
 use super::ssa_build::integer_return_register;
 use super::summary::{FunctionSummary, ParamPlace, Returns};
 use super::switch;
@@ -173,10 +177,216 @@ impl Returned {
     }
 }
 
+const SPACES: &str = "                                                                                                                                ";
+
+/// Stack buffer for decimal/hex integer literals (`literal` without heap allocation).
+struct LiteralBuf {
+    buf: [u8; 48],
+    len: usize,
+}
+
+impl LiteralBuf {
+    #[inline]
+    fn format(constant: u128) -> Self {
+        let mut buf = [0u8; 48];
+        let len = if constant < 10 {
+            buf[0] = b'0' + constant as u8;
+            1
+        } else if constant <= u128::from(u64::MAX) {
+            buf[0] = b'0';
+            buf[1] = b'x';
+            2 + write_hex_u64(&mut buf[2..], constant as u64)
+        } else {
+            let prefix = b"__u128(0x";
+            buf[..prefix.len()].copy_from_slice(prefix);
+            let mut pos = prefix.len();
+            pos += write_hex_u64(&mut buf[pos..], (constant >> 64) as u64);
+            let mid = b", 0x";
+            buf[pos..pos + mid.len()].copy_from_slice(mid);
+            pos += mid.len();
+            pos += write_hex_u64(&mut buf[pos..], constant as u64);
+            buf[pos] = b')';
+            pos + 1
+        };
+        Self { buf, len }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // INVARIANT: `format` writes only ASCII digits, lowercase hex, and punctuation.
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::ops::Deref for LiteralBuf {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for LiteralBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Stack buffer for `v<u32>` local names without heap allocation.
+struct VarNameBuf {
+    buf: [u8; 16],
+    len: usize,
+}
+
+impl VarNameBuf {
+    #[inline]
+    fn format(number: u32) -> Self {
+        let mut buf = [0u8; 16];
+        buf[0] = b'v';
+        let mut digits = [0u8; 10];
+        let mut n = number;
+        let mut dlen = 0;
+        if n == 0 {
+            digits[0] = b'0';
+            dlen = 1;
+        } else {
+            while n > 0 {
+                digits[dlen] = b'0' + (n % 10) as u8;
+                n /= 10;
+                dlen += 1;
+            }
+        }
+        for i in 0..dlen {
+            buf[1 + i] = digits[dlen - 1 - i];
+        }
+        Self { buf, len: 1 + dlen }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // INVARIANT: `format` writes only ASCII `'v'` and decimal digits.
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::ops::Deref for VarNameBuf {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Stack buffer for `<prefix><hex_u64>` names (`sub_...`, `g_...`) without heap allocation.
+struct HexPrefixedBuf {
+    buf: [u8; 24],
+    len: usize,
+}
+
+impl HexPrefixedBuf {
+    #[inline]
+    fn format(prefix: &[u8], value: u64) -> Self {
+        let mut buf = [0u8; 24];
+        let plen = prefix.len().min(8);
+        buf[..plen].copy_from_slice(&prefix[..plen]);
+        let len = plen + write_hex_u64(&mut buf[plen..], value);
+        Self { buf, len }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // INVARIANT: `prefix` is ASCII (`b"sub_"` or `b"g_"`) and hex digits are ASCII.
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::ops::Deref for HexPrefixedBuf {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+#[inline]
+fn write_hex_u64(dst: &mut [u8], value: u64) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if value == 0 {
+        dst[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 16];
+    let mut n = value;
+    let mut len = 0;
+    while n > 0 {
+        tmp[len] = HEX[(n & 0xf) as usize];
+        n >>= 4;
+        len += 1;
+    }
+    for i in 0..len {
+        dst[i] = tmp[len - 1 - i];
+    }
+    len
+}
+
+/// Reused scratch buffers for [`emit_typed_scratch`].
+#[derive(Default)]
+pub(crate) struct EmitScratch {
+    names: Vec<u32>,
+    declared: Vec<bool>,
+    hoisted: Vec<bool>,
+    block_open: Vec<bool>,
+    open_blocks: Vec<u32>,
+    declared_in: Vec<u32>,
+    escaped: Vec<bool>,
+    cited: Vec<bool>,
+    unknown_seen: Vec<bool>,
+    hidden: Vec<Piece>,
+    folded: Vec<(VarIx, ValueId, ValueId)>,
+    top_declared: Vec<bool>,
+    named_used: Vec<bool>,
+    arrays_used: Vec<bool>,
+    struct_arrays_used: Vec<bool>,
+    stack_structs_used: Vec<bool>,
+    by_value: Vec<bool>,
+    ends_block: Vec<bool>,
+}
+
+impl EmitScratch {
+    pub(crate) fn reset_capped(&mut self) {
+        clear_vec_capped(&mut self.names, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.declared, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.hoisted, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.block_open, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.open_blocks, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.declared_in, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.escaped, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.cited, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.unknown_seen, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.hidden, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.folded, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.top_declared, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.named_used, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.arrays_used, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.struct_arrays_used, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.stack_structs_used, MAX_SCRATCH_BLOCKS);
+        clear_vec_capped(&mut self.by_value, MAX_SCRATCH_VALUES);
+        clear_vec_capped(&mut self.ends_block, MAX_SCRATCH_VALUES);
+    }
+}
+
 impl Line {
     fn new(indent: usize) -> Self {
+        let spaces = indent.saturating_mul(4);
+        let mut text = String::with_capacity(spaces.saturating_add(64));
+        let mut rem = spaces;
+        while rem > 0 {
+            let take = rem.min(SPACES.len());
+            text.push_str(&SPACES[..take]);
+            rem -= take;
+        }
         Self {
-            text: " ".repeat(indent * 4),
+            text,
             tokens: Vec::new(),
             call_sites: Vec::new(),
             pieces: Vec::new(),
@@ -198,10 +408,65 @@ fn call_site_bytes(sites: &[CallSiteEvidence]) -> usize {
     sites.iter().map(CallSiteEvidence::encoded_size_hint).sum()
 }
 
-fn type_name(bits: u16) -> String {
+#[inline]
+fn type_name(bits: u16) -> Cow<'static, str> {
     match bits {
-        1 => "bool".to_owned(),
-        bits => format!("uint{bits}_t"),
+        1 => Cow::Borrowed("bool"),
+        8 => Cow::Borrowed("uint8_t"),
+        16 => Cow::Borrowed("uint16_t"),
+        32 => Cow::Borrowed("uint32_t"),
+        64 => Cow::Borrowed("uint64_t"),
+        128 => Cow::Borrowed("uint128_t"),
+        bits => Cow::Owned(format!("uint{bits}_t")),
+    }
+}
+
+#[inline]
+fn signed_type_name(bits: u16) -> Cow<'static, str> {
+    match bits {
+        8 => Cow::Borrowed("int8_t"),
+        16 => Cow::Borrowed("int16_t"),
+        32 => Cow::Borrowed("int32_t"),
+        64 => Cow::Borrowed("int64_t"),
+        128 => Cow::Borrowed("int128_t"),
+        bits => Cow::Owned(format!("int{bits}_t")),
+    }
+}
+
+#[inline]
+fn ptr_type_name(bits: u16) -> Cow<'static, str> {
+    match bits {
+        8 => Cow::Borrowed("uint8_t *"),
+        16 => Cow::Borrowed("uint16_t *"),
+        32 => Cow::Borrowed("uint32_t *"),
+        64 => Cow::Borrowed("uint64_t *"),
+        128 => Cow::Borrowed("uint128_t *"),
+        bits => Cow::Owned(format!("uint{bits}_t *")),
+    }
+}
+
+#[inline]
+fn deref_cast(bits: u16) -> Cow<'static, str> {
+    match bits {
+        1 => Cow::Borrowed("*(bool*)"),
+        8 => Cow::Borrowed("*(uint8_t*)"),
+        16 => Cow::Borrowed("*(uint16_t*)"),
+        32 => Cow::Borrowed("*(uint32_t*)"),
+        64 => Cow::Borrowed("*(uint64_t*)"),
+        128 => Cow::Borrowed("*(uint128_t*)"),
+        bits => Cow::Owned(format!("*(uint{bits}_t*)")),
+    }
+}
+
+#[inline]
+fn deref_ptr_cast(width: u16) -> Cow<'static, str> {
+    match width {
+        8 => Cow::Borrowed("*(uint8_t **)"),
+        16 => Cow::Borrowed("*(uint16_t **)"),
+        32 => Cow::Borrowed("*(uint32_t **)"),
+        64 => Cow::Borrowed("*(uint64_t **)"),
+        128 => Cow::Borrowed("*(uint128_t **)"),
+        width => Cow::Owned(format!("*(uint{width}_t **)")),
     }
 }
 
@@ -217,18 +482,9 @@ fn mask(bits: u16) -> u128 {
     }
 }
 
-fn literal(constant: u128) -> String {
-    if constant < 10 {
-        format!("{constant}")
-    } else if constant <= u128::from(u64::MAX) {
-        format!("0x{constant:x}")
-    } else {
-        format!(
-            "__u128(0x{:x}, 0x{:x})",
-            (constant >> 64) as u64,
-            constant as u64
-        )
-    }
+#[inline]
+fn literal(constant: u128) -> LiteralBuf {
+    LiteralBuf::format(constant)
 }
 
 /// A C string literal holding the bytes of `text` (objc-swift track:
@@ -245,7 +501,12 @@ pub(crate) fn c_string_literal(text: &str) -> String {
                 out.push(byte as char);
             }
             0x20..=0x7e => out.push(byte as char),
-            _ => out.push_str(&format!("\\{byte:03o}")),
+            _ => {
+                out.push('\\');
+                out.push((b'0' + (byte >> 6)) as char);
+                out.push((b'0' + ((byte >> 3) & 7)) as char);
+                out.push((b'0' + (byte & 7)) as char);
+            }
         }
     }
     out.push('"');
@@ -263,7 +524,7 @@ pub(crate) fn c_string_literal(text: &str) -> String {
 pub(crate) fn signed_literal(constant: u128, bits: u16) -> String {
     let constant = constant & mask(bits);
     if constant >> (bits - 1) & 1 == 0 {
-        return literal(constant);
+        return literal(constant).as_str().to_owned();
     }
     let magnitude = (mask(bits) - constant + 1) & mask(bits);
     if magnitude == constant && bits >= 32 {
@@ -604,8 +865,8 @@ impl Printer<'_> {
         self.names[slot]
     }
 
-    fn var_name(&mut self, var: VarIx) -> String {
-        format!("v{}", self.number(var))
+    fn var_name(&mut self, var: VarIx) -> VarNameBuf {
+        VarNameBuf::format(self.number(var))
     }
 
     /// Note that a statement here names a variable: one declared in a
@@ -713,13 +974,14 @@ impl Printer<'_> {
             let typed = self.types.and_then(|types| types.var_type(var));
             let decl = self.decls.var(var);
             let inferred = decl.map(|decl| self.decls.spelling(decl));
-            let name = match decl {
+            let name: Cow<'_, str> = match decl {
                 Some(super::inferred_types::Decl::Struct(_)) => inferred
-                    .clone()
+                    .as_deref()
+                    .map(Cow::Borrowed)
                     .unwrap_or_else(|| self.type_of(info.bits, info.class)),
                 _ => typed
-                    .map(str::to_owned)
-                    .or(inferred.clone())
+                    .map(Cow::Borrowed)
+                    .or_else(|| inferred.as_deref().map(Cow::Borrowed))
                     .unwrap_or_else(|| self.type_of(info.bits, info.class)),
             };
             let basis = if typed.is_some() || inferred.is_some() {
@@ -758,9 +1020,9 @@ impl Printer<'_> {
         }
     }
 
-    fn type_of(&self, bits: u16, class: Class) -> String {
+    fn type_of(&self, bits: u16, class: Class) -> Cow<'static, str> {
         match class {
-            Class::Flags => "flags_t".to_owned(),
+            Class::Flags => Cow::Borrowed("flags_t"),
             _ => type_name(bits),
         }
     }
@@ -1047,8 +1309,22 @@ impl Printer<'_> {
 
     fn cast(&mut self, line: &mut Line, id: ValueId, name: &str) {
         let value = self.function.value(id);
-        let text = format!("({name})");
-        self.token(line, &text, TokenKind::Type, value.origin, value.basis);
+        let start = line.text.len() as u32;
+        let total_len = name.len().saturating_add(2);
+        line.tokens.push(Token {
+            start,
+            len: total_len.min(usize::from(u16::MAX)) as u16,
+            kind: TokenKind::Type,
+            origin: value.origin,
+            basis: value.basis,
+            origin_truncated: self.function.origins.truncated(value.origin),
+            entity: None,
+            assumption: None,
+        });
+        line.text.reserve(total_len);
+        line.text.push('(');
+        line.text.push_str(name);
+        line.text.push(')');
     }
 
     /// An empty token citing what `id` computes where the readable-text
@@ -1357,7 +1633,7 @@ impl Printer<'_> {
                 }
                 self.pointer_ok = None;
             } else {
-                self.cast(line, id, &format!("uint{bits}_t *"));
+                self.cast(line, id, &ptr_type_name(bits));
                 if operation {
                     self.operation(line, id, UNARY);
                 } else {
@@ -1606,7 +1882,7 @@ impl Printer<'_> {
             }
             self.cast(line, id, &type_name(bits));
             line.text.push('(');
-            self.cast(line, id, &format!("int{bits}_t"));
+            self.cast(line, id, &signed_type_name(bits));
             self.signed_operand(line, a, bits);
             let _ = write!(line.text, " >> {count})");
             if parens {
@@ -1772,7 +2048,7 @@ impl Printer<'_> {
             line.text.push('(');
         }
         if signed {
-            let name = format!("int{bits}_t");
+            let name = signed_type_name(bits);
             if self.inferred()
                 && (self.signed_already(a, bits) || self.promoted_nonnegative(a, bits))
             {
@@ -2006,7 +2282,7 @@ impl Printer<'_> {
                         self.cite(line, id);
                         self.signed_operand(line, *v, from);
                     } else {
-                        self.cast(line, id, &format!("int{from}_t"));
+                        self.cast(line, id, &signed_type_name(from));
                         self.operand(line, *v, UNARY);
                     }
                 } else {
@@ -2431,7 +2707,7 @@ impl Printer<'_> {
             let base = self.decls.global_arrays[array].0;
             self.token(
                 line,
-                &format!("g_{base:x}"),
+                &HexPrefixedBuf::format(b"g_", base),
                 TokenKind::Global,
                 computed.origin,
                 computed.basis,
@@ -2481,8 +2757,8 @@ impl Printer<'_> {
         }
         let text = match self.decls.pointer_loads.get(&id) {
             // The value of a pointer the inferred-types layer types.
-            Some(&width) if self.inferred() => format!("*(uint{width}_t **)"),
-            _ => format!("*({}*)", type_name(bits)),
+            Some(&width) if self.inferred() => deref_ptr_cast(width),
+            _ => deref_cast(bits),
         };
         self.token(line, &text, TokenKind::Operator, value.origin, value.basis);
         // The start of a stack buffer is a name (`readable_text`).
@@ -2722,7 +2998,7 @@ impl Printer<'_> {
                 );
             }
             (None, Target::Direct { address }) => {
-                let name = format!("sub_{address:x}");
+                let name = HexPrefixedBuf::format(b"sub_", address);
                 self.token_with(line, &name, kind, site_origin, basis, entity, None);
                 line.text.push('(');
             }
@@ -6057,6 +6333,33 @@ pub fn emit_typed(
     budget: Budget,
     types: Option<&super::library_types::Typing>,
 ) -> Result<Emitted, EmitError> {
+    let mut scratch = EmitScratch::default();
+    emit_typed_scratch(
+        ir,
+        function,
+        calls,
+        summary,
+        profile,
+        jump_tables,
+        budget,
+        types,
+        &mut scratch,
+    )
+}
+
+/// As [`emit_typed`], reusing scratch buffers across functions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_typed_scratch(
+    ir: &FunctionIr,
+    function: &Function,
+    calls: &CallTable,
+    summary: &FunctionSummary,
+    profile: &SemanticProfile,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    budget: Budget,
+    types: Option<&super::library_types::Typing>,
+    scratch: &mut EmitScratch,
+) -> Result<Emitted, EmitError> {
     emit_with(
         ir,
         function,
@@ -6067,6 +6370,7 @@ pub fn emit_typed(
         budget,
         false,
         types,
+        scratch,
     )
     .map(|(emitted, _)| emitted)
 }
@@ -6084,6 +6388,7 @@ pub fn emit_recorded(
     budget: Budget,
     types: Option<&super::library_types::Typing>,
 ) -> Result<(Emitted, Recorded), EmitError> {
+    let mut scratch = EmitScratch::default();
     let (emitted, recorded) = emit_with(
         ir,
         function,
@@ -6094,6 +6399,7 @@ pub fn emit_recorded(
         budget,
         true,
         types,
+        &mut scratch,
     )?;
     Ok((
         emitted,
@@ -6112,6 +6418,7 @@ fn emit_with(
     budget: Budget,
     record: bool,
     types: Option<&super::library_types::Typing>,
+    scratch: &mut EmitScratch,
 ) -> Result<(Emitted, Option<Recorded>), EmitError> {
     let switches = switch::recover(function, jump_tables);
     let tree = emit::build_with_layout_options(
@@ -6270,7 +6577,50 @@ fn emit_with(
     } else {
         Vec::new()
     };
-    let print = |hoisted: Vec<bool>, condensed: condense::Plan| {
+    let reclaim_printer = |printer: Printer<'_>, scratch: &mut EmitScratch| {
+        scratch.names = printer.names;
+        scratch.declared = printer.declared;
+        scratch.hoisted = printer.hoisted;
+        scratch.block_open = printer.block_open;
+        scratch.open_blocks = printer.open_blocks;
+        scratch.declared_in = printer.declared_in;
+        scratch.escaped = printer.escaped;
+        scratch.cited = printer.cited;
+        scratch.unknown_seen = printer.unknown_seen;
+        scratch.hidden = printer.hidden;
+        scratch.folded = printer.folded;
+        scratch.top_declared = printer.top_declared;
+        scratch.named_used = printer.named_used;
+        scratch.arrays_used = printer.arrays_used;
+        scratch.struct_arrays_used = printer.struct_arrays_used;
+        scratch.stack_structs_used = printer.stack_structs_used;
+    };
+    let print = |hoisted: Vec<bool>, condensed: condense::Plan, scratch: &mut EmitScratch| {
+        reset_vec_filled(&mut scratch.names, tree.vars.len(), 0);
+        reset_vec_filled(&mut scratch.declared, tree.vars.len(), false);
+        scratch.block_open.clear();
+        scratch.block_open.push(true);
+        scratch.open_blocks.clear();
+        scratch.open_blocks.push(0);
+        reset_vec_filled(&mut scratch.declared_in, tree.vars.len(), 0);
+        reset_vec_filled(&mut scratch.escaped, tree.vars.len(), false);
+        reset_vec_filled(&mut scratch.cited, function.insns.len(), false);
+        reset_vec_filled(&mut scratch.unknown_seen, function.values.len(), false);
+        scratch.hidden.clear();
+        scratch.folded.clear();
+        reset_vec_filled(&mut scratch.top_declared, tree.vars.len(), false);
+        reset_vec_filled(&mut scratch.named_used, decls.named.len(), false);
+        reset_vec_filled(&mut scratch.arrays_used, decls.global_arrays.len(), false);
+        reset_vec_filled(
+            &mut scratch.struct_arrays_used,
+            decls.struct_arrays.len(),
+            false,
+        );
+        reset_vec_filled(
+            &mut scratch.stack_structs_used,
+            decls.stack_structs.len(),
+            false,
+        );
         let mut printer = Printer {
             ir,
             function,
@@ -6284,31 +6634,31 @@ fn emit_with(
             explicit_call_arguments: profile.has_explicit_call_arguments(),
             precise_noreturn: profile.has_precise_noreturn(),
             qualified_abi_header: profile.has_qualified_abi_header(),
-            names: vec![0; tree.vars.len()],
+            names: std::mem::take(&mut scratch.names),
             next_name: 0,
-            declared: vec![false; tree.vars.len()],
+            declared: std::mem::take(&mut scratch.declared),
             hoisted,
             // Block zero is the function body, which never ends.
-            block_open: vec![true],
-            open_blocks: vec![0],
-            declared_in: vec![0; tree.vars.len()],
-            escaped: vec![false; tree.vars.len()],
-            cited: vec![false; function.insns.len()],
-            unknown_seen: vec![false; function.values.len()],
+            block_open: std::mem::take(&mut scratch.block_open),
+            open_blocks: std::mem::take(&mut scratch.open_blocks),
+            declared_in: std::mem::take(&mut scratch.declared_in),
+            escaped: std::mem::take(&mut scratch.escaped),
+            cited: std::mem::take(&mut scratch.cited),
+            unknown_seen: std::mem::take(&mut scratch.unknown_seen),
             substitute: None,
             stats: EmitStats {
                 tree: tree.stats,
                 ..EmitStats::default()
             },
             record,
-            hidden: Vec::new(),
+            hidden: std::mem::take(&mut scratch.hidden),
             runs: Vec::new(),
             orphans: 0,
             orphan_joins: 0,
             condensed,
-            folded: Vec::new(),
+            folded: std::mem::take(&mut scratch.folded),
             fold_failed: false,
-            top_declared: vec![false; tree.vars.len()],
+            top_declared: std::mem::take(&mut scratch.top_declared),
             header_end: 0,
             types: rendered.as_ref(),
             readable_text: profile.has_readable_text(),
@@ -6326,10 +6676,10 @@ fn emit_with(
                 && profile.has_inferred_types()
                 && profile.has_exact_casts()
                 && profile.has_propagated_types(),
-            named_used: vec![false; decls.named.len()],
-            arrays_used: vec![false; decls.global_arrays.len()],
-            struct_arrays_used: vec![false; decls.struct_arrays.len()],
-            stack_structs_used: vec![false; decls.stack_structs.len()],
+            named_used: std::mem::take(&mut scratch.named_used),
+            arrays_used: std::mem::take(&mut scratch.arrays_used),
+            struct_arrays_used: std::mem::take(&mut scratch.struct_arrays_used),
+            stack_structs_used: std::mem::take(&mut scratch.stack_structs_used),
             array_types: profile.has_array_types(),
             cast_types: profile.has_exact_casts() && profile.has_cast_types(),
             field_types: profile.has_exact_casts() && profile.has_field_types(),
@@ -6361,21 +6711,28 @@ fn emit_with(
     // A printing that is given up is released before the next one starts:
     // its lines and tokens are as large as the ones that replace them, and
     // a large function would otherwise hold both at once.
-    let mut printer = print(vec![false; tree.vars.len()], condensed.clone());
+    reset_vec_filled(&mut scratch.hoisted, tree.vars.len(), false);
+    let initial_hoisted = std::mem::take(&mut scratch.hoisted);
+    let mut printer = print(initial_hoisted, condensed.clone(), scratch);
     if printer.fold_failed {
         // A fold the plan made did not print: print without folds.
-        drop(printer);
+        reclaim_printer(printer, scratch);
         let mut plain = condensed;
         plain.fold.iter_mut().for_each(|fold| *fold = false);
-        printer = print(vec![false; tree.vars.len()], plain);
+        reset_vec_filled(&mut scratch.hoisted, tree.vars.len(), false);
+        let hoisted = std::mem::take(&mut scratch.hoisted);
+        printer = print(hoisted, plain, scratch);
     }
     if printer.escaped.contains(&true) {
         // The rest of the first printing ends with this block.
         let (hoisted, plan) = {
-            let first = printer;
-            (first.escaped, first.condensed)
+            let mut first = printer;
+            let hoisted = std::mem::take(&mut first.escaped);
+            let plan = std::mem::take(&mut first.condensed);
+            reclaim_printer(first, scratch);
+            (hoisted, plan)
         };
-        printer = print(hoisted, plan);
+        printer = print(hoisted, plan, scratch);
     }
     let Printer {
         mut lines,
@@ -6387,8 +6744,34 @@ fn emit_with(
         orphans,
         orphan_joins,
         names,
+        declared,
+        hoisted,
+        block_open,
+        open_blocks,
+        declared_in,
+        escaped,
+        unknown_seen,
+        folded,
+        top_declared,
+        named_used,
+        arrays_used,
+        struct_arrays_used,
+        stack_structs_used,
         ..
     } = printer;
+    scratch.declared = declared;
+    scratch.hoisted = hoisted;
+    scratch.block_open = block_open;
+    scratch.open_blocks = open_blocks;
+    scratch.declared_in = declared_in;
+    scratch.escaped = escaped;
+    scratch.unknown_seen = unknown_seen;
+    scratch.folded = folded;
+    scratch.top_declared = top_declared;
+    scratch.named_used = named_used;
+    scratch.arrays_used = arrays_used;
+    scratch.struct_arrays_used = struct_arrays_used;
+    scratch.stack_structs_used = stack_structs_used;
     let mut library_types = rendered
         .as_ref()
         .and_then(|rendered| rendered.report(function, summary, &names));
@@ -6689,20 +7072,22 @@ fn emit_with(
     result.lines = lines;
 
     // What became of every instruction no token cites.
-    let mut by_value = vec![false; function.insns.len()];
+    reset_vec_filled(&mut scratch.by_value, function.insns.len(), false);
     for value in &function.values {
         for &instruction in function.origins.members(value.origin) {
-            if let Some(slot) = by_value.get_mut(instruction as usize) {
+            if let Some(slot) = scratch.by_value.get_mut(instruction as usize) {
                 *slot = true;
             }
         }
     }
-    let mut ends_block = vec![false; function.insns.len()];
+    reset_vec_filled(&mut scratch.ends_block, function.insns.len(), false);
     for block in &function.blocks {
         if block.insn_count > 0
             && matches!(block.term, Terminator::Jump(_) | Terminator::Branch { .. })
             && let Some(slot) =
-                ends_block.get_mut((block.first_insn + block.insn_count - 1) as usize)
+                scratch
+                    .ends_block
+                    .get_mut((block.first_insn + block.insn_count - 1) as usize)
         {
             *slot = true;
         }
@@ -6714,15 +7099,18 @@ fn emit_with(
         }
         let reason = if limited {
             Elimination::OutputLimit
-        } else if by_value[index] {
+        } else if scratch.by_value[index] {
             Elimination::Unobserved
-        } else if ends_block[index] {
+        } else if scratch.ends_block[index] {
             Elimination::Structured
         } else {
             Elimination::Forwarded
         };
         elided.push((index as InsnIx, reason));
     }
+    scratch.names = names;
+    scratch.cited = cited;
+    scratch.hidden = hidden;
     Ok((
         Emitted {
             decompilation: result,

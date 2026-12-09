@@ -576,6 +576,17 @@ pub fn run_owned_with(
     context: &Context,
     callees: &dyn CalleeSource,
 ) -> Output {
+    let mut scratch = super::scratch::DecompileScratch::default();
+    run_owned_with_scratch(graph, context, callees, &mut scratch)
+}
+
+/// As [`run_owned_with`], reusing per-worker scratch buffers across functions.
+pub(crate) fn run_owned_with_scratch(
+    graph: FunctionGraph,
+    context: &Context,
+    callees: &dyn CalleeSource,
+    scratch: &mut super::scratch::DecompileScratch,
+) -> Output {
     super::cancel::scoped(context.token(), || {
         let profile = profile::for_graph_with_callees(context.profile, &graph, callees);
         let ir = lift_function_for_schema(&graph, profile.ir_schema);
@@ -587,11 +598,12 @@ pub fn run_owned_with(
         let continuations = exception_continuations(&graph, profile);
         drop(graph);
         with_detached_documents(
-            with_exception_continuations(
-                run_lifted(ir, side, profile, callees),
+            with_exception_continuations_scratch(
+                run_lifted_with_scratch(ir, side, profile, callees, scratch),
                 continuations,
                 profile,
                 callees,
+                scratch,
             ),
             recovery,
             expected,
@@ -643,10 +655,21 @@ fn exception_continuations(
 /// that could not be cut out of the graph, a routine that is partial and a
 /// text that does not fit are each a reason of the function.
 fn with_exception_continuations(
+    output: Output,
+    sections: Vec<pe_catch::Section>,
+    profile: &'static SemanticProfile,
+    callees: &dyn CalleeSource,
+) -> Output {
+    let mut scratch = super::scratch::DecompileScratch::default();
+    with_exception_continuations_scratch(output, sections, profile, callees, &mut scratch)
+}
+
+fn with_exception_continuations_scratch(
     mut output: Output,
     sections: Vec<pe_catch::Section>,
     profile: &'static SemanticProfile,
     callees: &dyn CalleeSource,
+    scratch: &mut super::scratch::DecompileScratch,
 ) -> Output {
     if sections.is_empty() {
         return output;
@@ -698,7 +721,7 @@ fn with_exception_continuations(
         let ir = lift_function_for_schema(&graph, profile.ir_schema);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         drop(graph);
-        let routine = run_lifted(ir, side, profile, callees);
+        let routine = run_lifted_with_scratch(ir, side, profile, callees, scratch);
         if routine.fallback.is_some()
             || matches!(
                 routine.decompilation.status,
@@ -885,6 +908,17 @@ fn run_lifted(
     profile: &'static SemanticProfile,
     callees: &dyn CalleeSource,
 ) -> Output {
+    let mut scratch = super::scratch::DecompileScratch::default();
+    run_lifted_with_scratch(ir, side, profile, callees, &mut scratch)
+}
+
+fn run_lifted_with_scratch(
+    ir: FunctionIr,
+    side: Option<GraphSideInfo>,
+    profile: &'static SemanticProfile,
+    callees: &dyn CalleeSource,
+    scratch: &mut super::scratch::DecompileScratch,
+) -> Output {
     if profile.is_legacy() {
         let ssa = build_ssa(&ir);
         let decompilation = render(&ir, &ssa);
@@ -910,7 +944,7 @@ fn run_lifted(
         aarch64_ccmp_flags: profile.has_readable_structure(),
         ..BuildOptions::default()
     };
-    let mut output = native(ir, side, profile, &options, callees);
+    let mut output = native_with_scratch(ir, side, profile, &options, callees, scratch);
     super::resource_calls::annotate(&mut output, callees);
     output
 }
@@ -1059,11 +1093,23 @@ fn call_shapes(
 /// The native pipeline with explicit build options. Tests use it to reach
 /// the resource fallback.
 pub(crate) fn native(
+    ir: FunctionIr,
+    side: Option<GraphSideInfo>,
+    profile: &'static SemanticProfile,
+    options: &BuildOptions,
+    callees: &dyn CalleeSource,
+) -> Output {
+    let mut scratch = super::scratch::DecompileScratch::default();
+    native_with_scratch(ir, side, profile, options, callees, &mut scratch)
+}
+
+fn native_with_scratch(
     mut ir: FunctionIr,
     mut side: Option<GraphSideInfo>,
     profile: &'static SemanticProfile,
     options: &BuildOptions,
     callees: &dyn CalleeSource,
+    scratch: &mut super::scratch::DecompileScratch,
 ) -> Output {
     let calls_pass = profile.passes.contains(PassSet::CALLS);
     let objc_arc_calls = if profile::has_objc_arc_register_profile(profile.id) {
@@ -1123,7 +1169,7 @@ pub(crate) fn native(
     if let Some(side) = side.as_mut() {
         side.float_sites = sites.clone();
     }
-    let mut built = ssa_build::build_with_float_sites(
+    let mut built = ssa_build::build_with_float_sites_scratch(
         &ir,
         options,
         &objc_arc_calls,
@@ -1132,6 +1178,7 @@ pub(crate) fn native(
         side.as_ref()
             .map_or(&[][..], |side| &side.callee_overwrites_preserved),
         &sites,
+        &mut scratch.ssa,
     );
     // Construction work spent on builds that were discarded for a retry,
     // charged against the function's budget with the kept build's own.
@@ -1205,7 +1252,7 @@ pub(crate) fn native(
                 };
                 let retry_sites = float_sites(&again, Some(&trimmed_side));
                 trimmed_side.float_sites = retry_sites.clone();
-                let Ok(mut retried) = ssa_build::build_with_float_sites(
+                let Ok(mut retried) = ssa_build::build_with_float_sites_scratch(
                     &again,
                     &retry_options,
                     &objc_arc_calls,
@@ -1213,6 +1260,7 @@ pub(crate) fn native(
                     keeps_stack_check_x12,
                     &trimmed_side.callee_overwrites_preserved,
                     &retry_sites,
+                    &mut scratch.ssa,
                 ) else {
                     // Out of budget (or otherwise failed): keep the build
                     // already made, whose refused jumps stay explicit
@@ -1264,7 +1312,7 @@ pub(crate) fn native(
                     conditions: profile.passes.contains(PassSet::CONDITIONS),
                     aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
                 };
-                let stats = simplify::run(&mut function, &options);
+                let stats = simplify::run_with_scratch(&mut function, &options, &mut scratch.simplify);
                 let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
                 super::condense_canary::run_and_simplify(&mut function, &options, stats)
             });
@@ -1390,7 +1438,7 @@ pub(crate) fn native(
                         typing.unread_by_callers(unread.clone());
                         typing
                     });
-                match emit_text::emit_typed(
+                match emit_text::emit_typed_scratch(
                     &ir,
                     &function,
                     &table,
@@ -1399,6 +1447,7 @@ pub(crate) fn native(
                     jump_tables,
                     budget,
                     types.as_ref(),
+                    &mut scratch.emit,
                 ) {
                     Ok(result) => {
                         let mut decompilation = result.decompilation;
