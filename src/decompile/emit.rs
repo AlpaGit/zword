@@ -1948,6 +1948,10 @@ struct Builder<'a> {
     /// the most it may make (`region_copyable`).
     extra_copied: u32,
     extra_copy_budget: u32,
+    /// The blocks the region copies in progress have laid out, each with
+    /// the end it was copied towards (`copy_region`): a copy that comes
+    /// back to one of them would repeat itself without end.
+    copy_path: Vec<(BlockId, BlockId)>,
     /// The readable-structure layer: copied tails rejoin where their arms
     /// meet (`joins`), and each copied block starts with its label so that
     /// `structure_merge` can find the copies.
@@ -2674,7 +2678,28 @@ impl Builder<'_> {
     /// Lay out a copy of the region at `block` up to `end`, whose edge
     /// copies are already out. Paths that reach `end` fall out of the
     /// copy; the others leave explicitly.
+    ///
+    /// `region_copyable` bounds the paths of the region, but a copy also
+    /// goes on from where the arms of a branch meet (`region_join`), and a
+    /// branch's post-dominator can lie behind it on a cycle that no arm
+    /// takes. The copy would then lay out the same blocks again and again,
+    /// each time one call deeper, until the stack ran out (issue #4). What a
+    /// copy does next depends only on the block and the end it copies
+    /// towards, so a copy that reaches a pair already on its path stops
+    /// with an internal error.
     fn copy_region(
+        &mut self,
+        block: BlockId,
+        end: BlockId,
+        out: &mut Vec<Node>,
+    ) -> Result<(), EmitError> {
+        let base = self.copy_path.len();
+        let copied = self.copy_region_from(block, end, out);
+        self.copy_path.truncate(base);
+        copied
+    }
+
+    fn copy_region_from(
         &mut self,
         block: BlockId,
         end: BlockId,
@@ -2687,6 +2712,17 @@ impl Builder<'_> {
         let mut block = block;
         loop {
             self.budget.spend(1)?;
+            if self.copy_path.contains(&(block, end)) {
+                #[cfg(test)]
+                COPY_CYCLES.with(|cycles| cycles.set(cycles.get() + 1));
+                return Err(EmitError::Internal(
+                    "a copied region returns to a block it is already copying",
+                ));
+            }
+            if self.copy_path.len() >= MAX_COPY_PATH {
+                return Err(EmitError::Internal("a copied region is too long"));
+            }
+            self.copy_path.push((block, end));
             self.copied[block as usize] = true;
             if self.structured {
                 out.push(Node::Label(block | super::structure_merge::COPY_MARK));
@@ -4187,6 +4223,18 @@ const MAX_REGION_COST: u32 = 64;
 /// Measured on the gate's samples: 100 keeps most of the gotos 160 removes
 /// for a quarter of the extra lines.
 const READABLE_REGION_COST: u32 = 100;
+#[cfg(test)]
+thread_local! {
+    /// Region copies on this thread that came back to a block they were
+    /// already copying (`copy_region`).
+    pub(crate) static COPY_CYCLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Blocks the copies of one region may lay out along a single path
+/// (`copy_region`). A copyable region prints at most `READABLE_REGION_COST`
+/// lines, so a path this long only comes from a copy that does not end;
+/// the bound also keeps the copy's recursion far from the stack's end.
+const MAX_COPY_PATH: usize = 1024;
 
 /// Whether a terminator ends the function: see `Builder::exits_at`.
 fn ends_function(term: &Terminator, readable: bool) -> bool {
@@ -4894,6 +4942,7 @@ fn build_inner(
             readable,
             extra_copied: 0,
             extra_copy_budget,
+            copy_path: Vec::new(),
             structured,
             joins: if structured {
                 joins.clone()

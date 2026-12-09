@@ -60,15 +60,16 @@ use crate::store::{
 use crate::sweep_results;
 
 pub use crate::sweep_results::{
-    DEADLINE_DIAGNOSTIC_PREFIX, IntegrityEntry, IntegrityPage as SweepIntegrityPage,
-    MAX_TRANSIENT_ATTEMPTS, PANIC_DIAGNOSTIC_PREFIX, RETRIES_EXHAUSTED_DIAGNOSTIC_PREFIX,
-    ResultIntegrity,
+    ABORTED_DIAGNOSTIC_PREFIX, DEADLINE_DIAGNOSTIC_PREFIX, IntegrityEntry,
+    IntegrityPage as SweepIntegrityPage, MAX_TRANSIENT_ATTEMPTS, PANIC_DIAGNOSTIC_PREFIX,
+    RETRIES_EXHAUSTED_DIAGNOSTIC_PREFIX, ResultIntegrity,
 };
 
 #[cfg(test)]
 mod action_pad_tests;
 mod complete;
 mod export;
+mod in_flight;
 mod inventory;
 
 use inventory::InventoryIndex;
@@ -2022,6 +2023,9 @@ pub enum SweepFailureKind {
     RetriesExhausted,
     /// The candidate ran past the caller's per-candidate deadline.
     Deadline,
+    /// The sweep process ended while the candidate was being analyzed (see
+    /// `in_flight`): it is recorded instead of being analyzed again.
+    Aborted,
 }
 
 impl SweepFailureKind {
@@ -2033,6 +2037,8 @@ impl SweepFailureKind {
             Self::RetriesExhausted
         } else if diagnostic.starts_with(DEADLINE_DIAGNOSTIC_PREFIX) {
             Self::Deadline
+        } else if diagnostic.starts_with(ABORTED_DIAGNOSTIC_PREFIX) {
+            Self::Aborted
         } else {
             Self::Analysis
         }
@@ -3171,6 +3177,12 @@ pub struct SweepRunner {
     context: Arc<CandidateContext>,
     synced_plan_path: OnceLock<()>,
     synced_object_path: OnceLock<()>,
+    /// Set once a pack commit has made the pack directory's ancestors durable.
+    /// Later commits of this sweep sync only the leaf directory.
+    packs_chain_synced: OnceLock<()>,
+    /// The result files this runner's scans have admitted, so that a scan
+    /// checks only the files published since the one before it.
+    admitted_results: Mutex<sweep_results::AdmittedResults>,
     summary: SweepProgress,
     writable: bool,
     batched: bool,
@@ -3202,6 +3214,9 @@ struct CandidateContext {
     /// records nothing afterwards, whatever handle it is given: the sweep
     /// has to be opened again.
     input_failed: OnceLock<String>,
+    /// The candidates being analyzed, on disk, for a writable sweep; see
+    /// [`in_flight`].
+    in_flight: Option<in_flight::InFlight>,
     #[cfg(test)]
     fault: Mutex<Option<FaultHook>>,
     /// Makes [`CandidateContext::attach`] panic, as a malformed index would.
@@ -3387,6 +3402,25 @@ impl CandidateContext {
         if let Some(cause) = self.input_failed.get() {
             return CandidateOutcome::InputFailed(cause.clone());
         }
+        // A candidate whose analysis ended an earlier process of this sweep
+        // is recorded, not analyzed again.
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|in_flight| in_flight.aborted(index))
+        {
+            return CandidateOutcome::Row(SweepResult::failed(
+                candidate.0,
+                in_flight::aborted_diagnostic(),
+            ));
+        }
+        // Marked before the analysis starts and cleared when it returns,
+        // whatever it returns, so that only an analysis that ends the
+        // process leaves its candidate marked.
+        let _in_flight = self
+            .in_flight
+            .as_ref()
+            .and_then(|in_flight| in_flight.begin(index));
         let outcome = sweep_results::isolate(|| {
             analyze_candidate_with_scratch(
                 self,
@@ -3997,6 +4031,7 @@ impl SweepRunner {
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 })
             };
+        let in_flight = writable.then(|| in_flight::InFlight::new(directory.join("claims")));
         Ok(Self {
             root: root.to_owned(),
             directory,
@@ -4014,6 +4049,7 @@ impl SweepRunner {
                 no_published_candidates,
                 attach_panicked: AtomicBool::new(false),
                 input_failed: OnceLock::new(),
+                in_flight,
                 #[cfg(test)]
                 fault: Mutex::new(None),
                 #[cfg(test)]
@@ -4021,6 +4057,8 @@ impl SweepRunner {
             }),
             synced_plan_path: OnceLock::new(),
             synced_object_path: OnceLock::new(),
+            packs_chain_synced: OnceLock::new(),
+            admitted_results: Mutex::default(),
             addresses,
             export_plan: seal.zip(manifest.inventory).map(export::ExportPlan::new),
             summary,
@@ -4095,11 +4133,37 @@ impl SweepRunner {
             sync_sweep_plan(&self.root, &self.directory)?;
             let _ = self.synced_plan_path.set(());
         }
+        self.recover_in_flight()?;
         if self.batched {
             self.run_batch(max_candidates, open_image)
         } else {
             self.run_legacy_slice(max_candidates, open_image)
         }
+    }
+
+    /// Find the candidates whose analysis ended an earlier process of this
+    /// sweep (see [`in_flight`]), so that they are recorded as failed
+    /// instead of being analyzed again.
+    fn recover_in_flight(&self) -> Result<()> {
+        let Some(in_flight) = &self.context.in_flight else {
+            return Ok(());
+        };
+        in_flight.recover(|| self.scan_statuses(&self.directory.join("results")))
+    }
+
+    /// The published status of every candidate, from the names in
+    /// `results`, this sweep's results directory.
+    fn scan_statuses(&self, results: &Path) -> Result<Vec<Option<SweepResultStatus>>> {
+        let mut admitted = self
+            .admitted_results
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        sweep_results::scan_statuses_for_runner(
+            &self.root,
+            results,
+            self.addresses.len(),
+            &mut admitted,
+        )
     }
 
     fn sync_function_paths(&self, address: u64) -> Result<()> {
@@ -4234,7 +4298,7 @@ impl SweepRunner {
         let count = self.addresses.len();
         let mut scanned = false;
         if completed.len() != count {
-            *completed = sweep_results::scan_statuses_for_store(&self.root, &results, count)?;
+            *completed = self.scan_statuses(&results)?;
             scanned = true;
         }
         let chunked = self.chunked_claims();
@@ -4268,14 +4332,14 @@ impl SweepRunner {
             }
             // A worker can commit and release its claim after our first scan.
             // Rescan while holding every selected claim before analyzing it.
-            *completed = sweep_results::scan_statuses_for_store(&self.root, &results, count)?;
+            *completed = self.scan_statuses(&results)?;
             scanned = true;
             claims.retain(|(_, reservation)| completed[reservation.index].is_none());
         }
         if !scanned {
             // Nothing was claimed from a carried-over view: report what is
             // published now.
-            *completed = sweep_results::scan_statuses_for_store(&self.root, &results, count)?;
+            *completed = self.scan_statuses(&results)?;
         }
         Ok(claims)
     }
@@ -4444,7 +4508,13 @@ impl SweepRunner {
         packs: Option<&mut batch_pack::BatchWriter>,
     ) -> Result<()> {
         if let Some(packs) = packs {
-            packs.commit()?;
+            if self.packs_chain_synced.get().is_some() {
+                packs.commit_leaf_only()?;
+            } else if packs.commit()?.is_some() {
+                // Only a commit that published a container synced the
+                // ancestors. An empty writer returns `None` without syncing.
+                let _ = self.packs_chain_synced.set(());
+            }
         }
         if let Some((_, pinned)) = rows.iter().find(|(_, row)| row.graph_artifact_id.is_some()) {
             self.sync_function_paths(pinned.address)?;
@@ -4469,11 +4539,10 @@ impl SweepRunner {
         );
         let results = self.directory.join("results");
         if *linked_chunks < batch_count {
-            let staged = rows
-                .chunks(MAX_SWEEP_SLICE_CANDIDATES)
-                .skip(*linked_chunks)
-                .map(|batch| sweep_results::stage_compressed_batch(&results, batch))
-                .collect::<Result<Vec<_>>>()?;
+            let staged = sweep_results::stage_publication_chunks(
+                &results,
+                rows.chunks(MAX_SWEEP_SLICE_CANDIDATES).skip(*linked_chunks),
+            )?;
             let inline = inline_draft_barriers(&self.root);
             let sync_files = || sync_staged_batches(&staged, inline);
             // A failed private-file sync discards these stages. Retrying
@@ -4561,7 +4630,6 @@ impl SweepRunner {
         open_image: impl Fn() -> Result<Image>,
     ) -> Result<SweepProgress> {
         let results = self.directory.join("results");
-        let count = self.addresses.len();
         let mut completed = Vec::new();
         let mut claims = self.claim_pending(max_candidates, &mut completed, false)?;
         let mut processed = 0;
@@ -4674,7 +4742,7 @@ impl SweepRunner {
         }
         let mut needs_result_sync = processed == 0;
         if completed.iter().any(Option::is_none) {
-            let latest = sweep_results::scan_statuses_for_store(&self.root, &results, count)?;
+            let latest = self.scan_statuses(&results)?;
             needs_result_sync |= completed
                 .iter()
                 .zip(&latest)
@@ -6288,10 +6356,12 @@ mod tests {
 
         fn build_with_code(machine: u16, code: &[u8]) -> Self {
             let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            // Milliseconds keep a deep Windows temporary path under
+            // MAX_PATH, which icacls still enforces.
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos();
+                .as_millis();
             #[cfg(windows)]
             let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
             #[cfg(not(windows))]
@@ -6460,6 +6530,79 @@ mod tests {
             "{error:#}"
         );
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runner_scan_checks_a_result_file_once_and_a_replaced_name_again() -> Result<()> {
+        let fixture = Fixture::build(62);
+        let sweep_id = fixture.prepare().sweep_id;
+        let results = sweep_dir(&fixture.root, &fixture.binary_id, &sweep_id)?.join("results");
+        fs::create_dir_all(&results)?;
+        let mut admitted = sweep_results::AdmittedResults::default();
+        let refused = |scan: Result<Vec<Option<SweepResultStatus>>>, what: &str| {
+            let error = scan.err().with_context(|| format!("{what} was admitted"))?;
+            ensure!(
+                error.is::<crate::store::trust::UnsafeLocalCache>(),
+                "{what}: {error:#}"
+            );
+            Ok(())
+        };
+
+        let first = result_path(&results, 0, SweepResultStatus::Complete);
+        fs::write(&first, b"{}")?;
+        for _ in 0..2 {
+            let scanned =
+                sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted)?;
+            assert_eq!(scanned, [Some(SweepResultStatus::Complete), None]);
+            assert_eq!(admitted.len(), 1);
+        }
+        assert_eq!(
+            sweep_results::scan_statuses_for_store(&fixture.root, &results, 2)?,
+            [Some(SweepResultStatus::Complete), None]
+        );
+
+        // A file that appears after the first scan is checked when it appears.
+        let second = result_path(&results, 1, SweepResultStatus::Failed);
+        fs::write(&second, b"{}")?;
+        grant_world_mutation(&second)?;
+        refused(
+            sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted),
+            "a public result file published after the first scan",
+        )?;
+        fs::remove_file(&second)?;
+
+        // An admitted name that now stands for another file is checked again.
+        fs::remove_file(&first)?;
+        fs::write(&first, b"{}")?;
+        grant_world_mutation(&first)?;
+        refused(
+            sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted),
+            "a public file under an admitted name",
+        )?;
+
+        // A private file under the name is admitted and remembered, and a
+        // name that is gone is forgotten.
+        fs::remove_file(&first)?;
+        fs::write(&first, b"{}")?;
+        let scanned =
+            sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted)?;
+        assert_eq!(scanned, [Some(SweepResultStatus::Complete), None]);
+        assert_eq!(admitted.len(), 1);
+        fs::remove_file(&first)?;
+        let scanned =
+            sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted)?;
+        assert_eq!(scanned, [None, None]);
+        assert_eq!(admitted.len(), 0);
+
+        // Every scan checks the directory, whatever it remembers of its files.
+        fs::write(&first, b"{}")?;
+        sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted)?;
+        grant_world_mutation(&results)?;
+        refused(
+            sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted),
+            "a public results directory",
+        )
     }
 
     #[cfg(windows)]

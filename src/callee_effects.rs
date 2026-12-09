@@ -152,9 +152,9 @@ pub(crate) struct Summary {
     pub preserved_writes: Vec<(&'static str, bool)>,
 }
 
-/// Summaries one thread keeps, for one image at a time.
+/// Summaries one capture keeps, for one image at a time.
 const MAX_CACHED_SUMMARIES: usize = 1 << 16;
-/// Fingerprint bytes one thread keeps; the cache starts over beyond it, so
+/// Fingerprint bytes one capture keeps; the cache starts over beyond it, so
 /// that callees of hostile size cannot grow it without bound.
 const MAX_CACHED_BYTES: usize = 16 << 20;
 /// Bytes at a callee's start read for the cache's image key.
@@ -170,7 +170,8 @@ const CHECKED_BYTES: usize = 64;
 /// the cache does not keep a second copy of the callees' code.
 type Fingerprint = Vec<(u64, Vec<u8>)>;
 
-struct Cache {
+#[derive(Default)]
+pub(crate) struct Cache {
     image: u64,
     /// The verified capture the summaries were computed from, for an image
     /// that reads one.
@@ -179,15 +180,6 @@ struct Cache {
     summaries: crate::fast_hash::FastHashMap<(u64, u32, SummaryMode), (Arc<Fingerprint>, Summary)>,
     /// Fingerprint bytes held in `summaries`.
     bytes: usize,
-}
-
-thread_local! {
-    static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(Cache {
-        image: 0,
-        capture: None,
-        summaries: crate::fast_hash::FastHashMap::default(),
-        bytes: 0,
-    });
 }
 
 /// The fingerprint of every summary of a verified capture.
@@ -332,23 +324,28 @@ fn summarize_at(
 ) -> (Summary, Option<Arc<Fingerprint>>) {
     let capture = image.verified_capture_id();
     let cache_key = (target, depth, mode);
-    let cached = CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.image != key || cache.capture != capture {
-            cache.image = key;
-            cache.capture = capture;
-            cache.summaries.clear();
-            cache.bytes = 0;
-        }
-        let entry = cache.summaries.get(&cache_key)?;
-        // The bytes of a verified capture cannot have changed.
-        if capture.is_some() || still_holds(image, &entry.0) {
-            Some((entry.1.clone(), Arc::clone(&entry.0)))
+    let candidate = {
+        let cache = image
+            .callee_summaries()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.image == key && cache.capture == capture {
+            cache
+                .summaries
+                .get(&cache_key)
+                .map(|(fp, summary)| (summary.clone(), Arc::clone(fp)))
         } else {
+            None
+        }
+    };
+    let cached = match candidate {
+        Some((summary, fp)) if capture.is_some() || still_holds(image, &fp) => Some((summary, fp)),
+        Some(_) => {
             crate::io_stats::count(crate::io_stats::Event::SummaryStale);
             None
         }
-    });
+        None => None,
+    };
     if let Some((summary, fingerprint)) = cached {
         crate::io_stats::count(crate::io_stats::Event::SummaryHit);
         return (summary, Some(fingerprint));
@@ -372,12 +369,17 @@ fn summarize_at(
     if let Some(fingerprint) = &fingerprint
         && image.capture_failure().is_none()
     {
-        CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.image == key && cache.capture == capture {
-                cache.remember(cache_key, Arc::clone(fingerprint), summary.clone());
-            }
-        });
+        let mut cache = image
+            .callee_summaries()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.image != key || cache.capture != capture {
+            cache.image = key;
+            cache.capture = capture;
+            cache.summaries.clear();
+            cache.bytes = 0;
+        }
+        cache.remember(cache_key, Arc::clone(fingerprint), summary.clone());
     }
     (summary, fingerprint)
 }
