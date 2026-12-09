@@ -3992,11 +3992,12 @@ mod callee_log {
     // report `other_version` / stale instead of failing on trailing bytes.
     const CALLEE_ARITY_VERSION: u8 = 6;
     const DARWIN_STACK_CHECK_ARITY_VERSION: u8 = 7;
-    const MAX_CONVENTION_TAG: u8 = 31;
+    const MAX_CONVENTION_TAG: u8 = 35;
 
-    /// Stable 6-bit wire tag (`1..=31`, with `0` reserved for legacy untagged
+    /// Stable 6-bit wire tag (`1..=35`, with `0` reserved for legacy untagged
     /// logs) so `callee_arities` keeps answers separate when multiple calling
-    /// conventions coexist in one image (for example Go and SysV).
+    /// conventions coexist in one image (for example Go and SysV, or i386
+    /// fastcall and thiscall).
     fn convention_tag(convention: CallConvention) -> u8 {
         match convention {
             CallConvention::SysvAmd64 => 1,
@@ -4029,7 +4030,13 @@ mod callee_log {
             CallConvention::GoMorestackArm64 => 28,
             CallConvention::GoWriteBarrierAmd64 => 29,
             CallConvention::GoWriteBarrierArm64 => 30,
-            CallConvention::I386(_) => 31,
+            CallConvention::I386(call) => match call.kind {
+                crate::ir::I386Kind::Cdecl => 31,
+                crate::ir::I386Kind::Stdcall => 32,
+                crate::ir::I386Kind::Fastcall => 33,
+                crate::ir::I386Kind::Thiscall => 34,
+                crate::ir::I386Kind::StackProbe => 35,
+            },
         }
     }
 
@@ -8613,6 +8620,65 @@ mod tests {
         let packs = batch_pack::directory(&oversized_store.0, BINARY_ID)?;
         let located = batch_pack::find(&packs, graph.entry, batch_pack::Kind::Semantic, None)?;
         assert!(located[0].open_derived(1024, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn callee_log_keeps_i386_calling_conventions_distinct() -> Result<()> {
+        use crate::decompile::callee_reads::CalleeArity;
+        use crate::decompile::calls::CalleeSource;
+        use crate::ir::{CallConvention, I386Basis, I386Call, I386Kind};
+
+        let i386 = |kind| {
+            CallConvention::I386(I386Call {
+                kind,
+                callee_pops: 0,
+                stack_words: Some(0),
+                basis: I386Basis::CalleeCode,
+            })
+        };
+        let fastcall = i386(I386Kind::Fastcall);
+        let thiscall = i386(I386Kind::Thiscall);
+        let cdecl = i386(I386Kind::Cdecl);
+        let fast_arity = CalleeArity {
+            reads: 0b11,
+            exact: true,
+            exact_extended: true,
+        };
+        let this_arity = CalleeArity {
+            reads: 0b01,
+            exact: true,
+            exact_extended: true,
+        };
+        let cdecl_arity = CalleeArity {
+            reads: 0,
+            exact: true,
+            exact_extended: true,
+        };
+        struct MultiI386(CalleeArity, CalleeArity, CalleeArity);
+        impl CalleeSource for MultiI386 {
+            fn callee_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
+                if address != 0x401000 {
+                    return None;
+                }
+                match convention {
+                    CallConvention::I386(c) if c.kind == I386Kind::Fastcall => Some(self.0),
+                    CallConvention::I386(c) if c.kind == I386Kind::Thiscall => Some(self.1),
+                    CallConvention::I386(c) if c.kind == I386Kind::Cdecl => Some(self.2),
+                    _ => None,
+                }
+            }
+        }
+        let source = MultiI386(fast_arity, this_arity, cdecl_arity);
+        let recording = callee_log::Recording::new(&source);
+        assert_eq!(recording.callee_arity(0x401000, fastcall), Some(fast_arity));
+        assert_eq!(recording.callee_arity(0x401000, thiscall), Some(this_arity));
+        assert_eq!(recording.callee_arity(0x401000, cdecl), Some(cdecl_arity));
+        let encoded = recording.into_log().encode(0x401000)?;
+        let decoded = callee_log::CalleeLog::decode(&encoded, 0x401000)?;
+        assert_eq!(decoded.callee_arity(0x401000, fastcall), Some(fast_arity));
+        assert_eq!(decoded.callee_arity(0x401000, thiscall), Some(this_arity));
+        assert_eq!(decoded.callee_arity(0x401000, cdecl), Some(cdecl_arity));
         Ok(())
     }
 }

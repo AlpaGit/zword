@@ -25,7 +25,6 @@
 
 use crate::fast_hash::FastHashMap;
 use std::fmt;
-use std::mem::Discriminant;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -39,7 +38,6 @@ use super::calls::{Callee, CalleeSource, argument_registers, stack_pointer};
 use super::hir::{ArgLoc, Function, IssueKind, Op, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
-use super::protos::{self, TypeKind};
 use super::return_uses::{CallerIndex, UnreadResult};
 use super::ssa_build::{self, BuildOptions};
 
@@ -199,7 +197,7 @@ fn scan_reads(
     tail_jumps: &[u64],
     lazy_extract: bool,
     resolve_slot: &dyn Fn(u64) -> Option<u64>,
-) -> (BodyReads, Vec<bool>, bool) {
+) -> (BodyReads, Vec<bool>, bool, bool) {
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
         function.vars.iter().position(
@@ -250,15 +248,19 @@ fn scan_reads(
             None => forwarded.push((destination, bit)),
         }
     };
-    // The argument a call or jump hands on in register `var`, when it is
-    // that register's own entry value.
-    let handed_bit = |var: usize, value: ValueId| -> u32 {
+    // The argument a call or jump hands on in register `var`, including
+    // values flowing through `Op::Phi` or preserved upper bits of `Op::Insert`.
+    let mut reachable_overflow = false;
+    let forwarded_bit = |var: usize, value: ValueId, overflowed: &mut bool| -> u32 {
         let bit = bit_of.get(&var).copied().unwrap_or(0);
-        if bit != 0 && entry_bit(value) == bit {
-            bit
-        } else {
-            0
+        if bit == 0 {
+            return 0;
         }
+        let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
+        if over {
+            *overflowed = true;
+        }
+        src_bits & bit
     };
     let mut operands: Vec<ValueId> = Vec::new();
     // Values the body only stores, decided below.
@@ -287,7 +289,7 @@ fn scan_reads(
                             let ArgLoc::Register(var) = arg.loc;
                             forward(
                                 address,
-                                handed_bit(usize::from(var), arg.value),
+                                forwarded_bit(usize::from(var), arg.value, &mut reachable_overflow),
                                 &mut forwarded,
                             );
                         }
@@ -345,7 +347,7 @@ fn scan_reads(
                     for &(loc, value) in values {
                         forward(
                             destination,
-                            handed_bit(usize::from(loc.var()), value),
+                            forwarded_bit(usize::from(loc.var()), value, &mut reachable_overflow),
                             &mut forwarded,
                         );
                     }
@@ -371,7 +373,7 @@ fn scan_reads(
                 for &(loc, value) in values {
                     forward(
                         *destination,
-                        handed_bit(usize::from(loc.var()), value),
+                        forwarded_bit(usize::from(loc.var()), value, &mut reachable_overflow),
                         &mut forwarded,
                     );
                 }
@@ -428,7 +430,7 @@ fn scan_reads(
     }
     forwarded.sort_unstable();
     result.forwarded = forwarded;
-    (result, used, variadic)
+    (result, used, variadic, reachable_overflow)
 }
 
 /// Whether two values are the same bits of one value: the same value, or
@@ -651,17 +653,20 @@ fn analyze_arity_with(
 }
 
 /// Entry argument register bits reachable from `value` through simple moves,
-/// joins, and width conversions (never through arithmetic or memory).
+/// joins, partial writes (`Op::Insert` both `into` and `v`), and width
+/// conversions (never through arithmetic or memory). Returns `(mask, overflowed)`
+/// where `overflowed` is true when the bounded worklist could not finish.
 fn reachable_entry_bits(
     function: &Function,
     value: ValueId,
     bit_of: &FastHashMap<usize, u32>,
-) -> u32 {
+) -> (u32, bool) {
     let mut mask = 0u32;
-    let mut stack = [value; 16];
+    let mut stack = [value; 32];
     let mut len = 1usize;
     let mut steps = 0usize;
-    while len > 0 && steps < 32 {
+    let mut overflowed = false;
+    while len > 0 && steps < 64 {
         len -= 1;
         steps += 1;
         let id = stack[len];
@@ -677,19 +682,35 @@ fn reachable_entry_bits(
                     if len < stack.len() {
                         stack[len] = input;
                         len += 1;
+                    } else {
+                        overflowed = true;
                     }
                 }
             }
-            Op::Insert { v, .. } | Op::Extract { v, .. } | Op::Ext { v, .. }
-                if len < stack.len() =>
-            {
-                stack[len] = *v;
-                len += 1;
+            Op::Insert { into, v, .. } => {
+                if len + 2 <= stack.len() {
+                    stack[len] = *into;
+                    stack[len + 1] = *v;
+                    len += 2;
+                } else {
+                    overflowed = true;
+                }
+            }
+            Op::Extract { v, .. } | Op::Ext { v, .. } => {
+                if len < stack.len() {
+                    stack[len] = *v;
+                    len += 1;
+                } else {
+                    overflowed = true;
+                }
             }
             _ => {}
         }
     }
-    mask
+    if len > 0 {
+        overflowed = true;
+    }
+    (mask, overflowed)
 }
 
 /// Whether `name` is a floating-point or vector register root.
@@ -788,17 +809,28 @@ fn body_arity_with(
 
 /// Whether `var` is unconditionally zeroed via a 32-bit or 64-bit self-xor or
 /// self-sub idiom (`xor edi, edi` / `sub rdi, rdi`) in the entry block before
-/// any call or opaque effect.
-fn zeroed_in_entry(function: &Function, var: usize) -> bool {
+/// any call or opaque effect on a 2-operand x86 architecture, and `LiveIn(var)`
+/// does not survive as the live value of `var` at any call, terminator, or phi.
+fn zeroed_in_entry(function: &Function, var: usize, convention: CallConvention) -> bool {
+    if !matches!(
+        convention,
+        CallConvention::SysvAmd64
+            | CallConvention::MicrosoftX64
+            | CallConvention::GoInternalAmd64
+            | CallConvention::I386(_)
+    ) {
+        return false;
+    }
     let Some(entry) = function.blocks.first() else {
         return false;
     };
+    let mut found_zeroing = false;
     for &id in &entry.body {
         let Some(value) = function.values.get(id as usize) else {
             continue;
         };
         match &value.op {
-            Op::Call(_) | Op::OpaqueEffect { .. } => return false,
+            Op::Call(_) | Op::OpaqueEffect { .. } => break,
             Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b)
                 if value.bits >= 32 && same_bits(function, *a, *b) =>
             {
@@ -806,15 +838,64 @@ fn zeroed_in_entry(function: &Function, var: usize) -> bool {
                 for _ in 0..4 {
                     match function.values.get(cur as usize).map(|v| &v.op) {
                         Some(Op::Extract { lo: 0, v }) => cur = *v,
-                        Some(Op::LiveIn(live)) if usize::from(*live) == var => return true,
+                        Some(Op::LiveIn(live)) if usize::from(*live) == var => {
+                            found_zeroing = true;
+                            break;
+                        }
                         _ => break,
                     }
+                }
+                if found_zeroing {
+                    break;
                 }
             }
             _ => {}
         }
     }
-    false
+    if !found_zeroing {
+        return false;
+    }
+    let is_live_in_var = |id: ValueId| {
+        matches!(
+            function.values.get(id as usize).map(|v| &v.op),
+            Some(Op::LiveIn(live)) if usize::from(*live) == var
+        )
+    };
+    for block in &function.blocks {
+        for &id in &block.body {
+            match function.values.get(id as usize).map(|v| &v.op) {
+                Some(Op::Call(site)) => {
+                    if site.args.iter().any(|arg| {
+                        let ArgLoc::Register(arg_var) = arg.loc;
+                        usize::from(arg_var) == var && is_live_in_var(arg.value)
+                    }) {
+                        return false;
+                    }
+                }
+                Some(Op::Phi { inputs, .. }) => {
+                    if inputs.iter().any(|&(_, input)| is_live_in_var(input)) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let term_values = match &block.term {
+            Terminator::Return { values, .. }
+            | Terminator::IndirectJump { values, .. }
+            | Terminator::Unrecovered { values, .. }
+            | Terminator::TailCall { values, .. } => Some(values.as_slice()),
+            _ => None,
+        };
+        if let Some(values) = term_values
+            && values
+                .iter()
+                .any(|&(loc, val)| usize::from(loc.var()) == var && is_live_in_var(val))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -828,7 +909,7 @@ fn body_arity_with_slots(
     resolve_slot: &dyn Fn(u64) -> Option<u64>,
     resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
 ) -> BodyArity {
-    let (mut reads, used, variadic) =
+    let (mut reads, used, variadic, reachable_overflow) =
         scan_reads(function, convention, tail_jumps, true, resolve_slot);
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
@@ -882,9 +963,18 @@ fn body_arity_with_slots(
     let mut has_noreturn = graph_has_noreturn_or_trap;
     let mut has_tail_jump = false;
     let mut has_unforwarded_tail_jump = false;
-    let mut has_non_call_inexact = false;
+    let mut has_unforwarded_float_risk_call = false;
+    let mut has_non_call_inexact = reachable_overflow;
+    if reachable_overflow {
+        exact = false;
+        exact_extended = false;
+    }
     let mut has_unresolved_first_wave_indirect = false;
     let positional_c = is_positional_c_abi(convention);
+    let separate_float_bank = matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::Aapcs64 | CallConvention::RiscvLp64
+    );
     let mut reachable_without_call: Option<Vec<bool>> = None;
     for (block_idx, block) in function.blocks.iter().enumerate() {
         let mut seen_clobbering_call = false;
@@ -914,6 +1004,7 @@ fn body_arity_with_slots(
                         None
                     };
                     let mut indirect_unread_entry_bits = 0u32;
+                    let mut call_forwarded_bits = 0u32;
                     for arg in &site.args {
                         let ArgLoc::Register(var) = arg.loc;
                         if let Some(arg_val) = function.values.get(arg.value as usize)
@@ -922,7 +1013,13 @@ fn body_arity_with_slots(
                             used_float_live_in = true;
                         }
                         let target_bit = bit_of.get(&usize::from(var)).copied().unwrap_or(0);
-                        let src_bits = reachable_entry_bits(function, arg.value, &bit_of);
+                        let (src_bits, over) = reachable_entry_bits(function, arg.value, &bit_of);
+                        if over {
+                            exact = false;
+                            exact_extended = false;
+                            has_non_call_inexact = true;
+                        }
+                        call_forwarded_bits |= src_bits & target_bit;
                         // Moving an entry argument into a different argument
                         // register for a call proves the source argument is read.
                         reads.direct |= src_bits & !target_bit;
@@ -938,26 +1035,40 @@ fn body_arity_with_slots(
                         exact = false;
                         exact_extended = false;
                         has_non_call_inexact = true;
-                    } else if !is_direct {
-                        // Preserve archived `CALLEE_ARITY` (`exact = false`)
-                        // on any indirect call while letting `EXTENDED_ABI_ARITY`
-                        // resolve verified local GOT/RELRO slots, known import
-                        // prototypes, and post-call indirect calls whose
-                        // caller-saved entry registers were already clobbered.
-                        exact = false;
-                        if resolved_slot.is_none() && resolved_import_mask.is_none() {
-                            if positional_c {
-                                let reach = reachable_without_call.get_or_insert_with(|| {
-                                    blocks_reachable_without_call(function, convention)
-                                });
-                                let post_call = seen_clobbering_call || !reach[block_idx];
-                                if !post_call
-                                    || (indirect_unread_entry_bits & !reads.direct) != 0
-                                {
-                                    has_unresolved_first_wave_indirect = true;
+                    } else {
+                        if separate_float_bank
+                            && resolved_slot.is_some()
+                            && resolved_import_mask.is_none()
+                            && call_forwarded_bits == 0
+                        {
+                            let reach = reachable_without_call.get_or_insert_with(|| {
+                                blocks_reachable_without_call(function, convention)
+                            });
+                            if !seen_clobbering_call && reach[block_idx] {
+                                has_unforwarded_float_risk_call = true;
+                            }
+                        }
+                        if !is_direct {
+                            // Preserve archived `CALLEE_ARITY` (`exact = false`)
+                            // on any indirect call while letting `EXTENDED_ABI_ARITY`
+                            // resolve verified local GOT/RELRO slots, known import
+                            // prototypes, and post-call indirect calls whose
+                            // caller-saved entry registers were already clobbered.
+                            exact = false;
+                            if resolved_slot.is_none() && resolved_import_mask.is_none() {
+                                if positional_c {
+                                    let reach = reachable_without_call.get_or_insert_with(|| {
+                                        blocks_reachable_without_call(function, convention)
+                                    });
+                                    let post_call = seen_clobbering_call || !reach[block_idx];
+                                    if !post_call
+                                        || (indirect_unread_entry_bits & !reads.direct) != 0
+                                    {
+                                        has_unresolved_first_wave_indirect = true;
+                                    }
+                                } else {
+                                    exact_extended = false;
                                 }
-                            } else {
-                                exact_extended = false;
                             }
                         }
                     }
@@ -1004,7 +1115,12 @@ fn body_arity_with_slots(
                     }
                     for &(loc, value) in values {
                         let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
-                        let src_bits = reachable_entry_bits(function, value, &bit_of);
+                        let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
+                        if over {
+                            exact = false;
+                            exact_extended = false;
+                            has_non_call_inexact = true;
+                        }
                         reads.direct |= src_bits & !target_bit;
                     }
                 } else if let Some(import_mask) = slot_addr.and_then(resolve_slot_proto) {
@@ -1015,7 +1131,13 @@ fn body_arity_with_slots(
                     for &(loc, value) in values {
                         let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
                         if (target_bit & import_mask) != 0 {
-                            reads.direct |= reachable_entry_bits(function, value, &bit_of);
+                            let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
+                            if over {
+                                exact = false;
+                                exact_extended = false;
+                                has_non_call_inexact = true;
+                            }
+                            reads.direct |= src_bits;
                         }
                     }
                 } else {
@@ -1040,7 +1162,12 @@ fn body_arity_with_slots(
                 }
                 for &(loc, value) in values {
                     let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
-                    let src_bits = reachable_entry_bits(function, value, &bit_of);
+                    let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
+                    if over {
+                        exact = false;
+                        exact_extended = false;
+                        has_non_call_inexact = true;
+                    }
                     reads.direct |= src_bits & !target_bit;
                 }
             }
@@ -1064,6 +1191,7 @@ fn body_arity_with_slots(
             )
         })
     });
+    let body_closed = graph_complete_extended && issues_clean && !has_non_call_inexact;
     let mut killed_args = 0u32;
     if !function.blocks.is_empty()
         && !variadic
@@ -1074,14 +1202,15 @@ fn body_arity_with_slots(
         for (index, root) in registers.iter().enumerate().take(32) {
             let bit = 1u32 << index;
             if let Some(var) = var_of(root) {
-                let no_live_in = !function
-                    .values
-                    .iter()
-                    .any(|value| matches!(value.op, Op::LiveIn(v) if usize::from(v) == var));
+                let no_live_in = body_closed
+                    && !function
+                        .values
+                        .iter()
+                        .any(|value| matches!(value.op, Op::LiveIn(v) if usize::from(v) == var));
                 let zeroed = !no_live_in
                     && (reads.direct & bit) == 0
                     && !reads.forwarded.iter().any(|&(_, handed)| (handed & bit) != 0)
-                    && zeroed_in_entry(function, var);
+                    && zeroed_in_entry(function, var, convention);
                 if no_live_in || zeroed {
                     killed_args |= bit;
                 }
@@ -1089,12 +1218,15 @@ fn body_arity_with_slots(
         }
     }
     let arg0_killed = (killed_args & 1) != 0 && (reads.direct & 1) == 0;
-    let positional_no_tail_jump =
-        positional_c && graph_complete_extended && issues_clean && !has_non_call_inexact && !has_tail_jump;
+    let positional_no_tail_jump = positional_c && body_closed && !has_tail_jump;
     if has_unresolved_first_wave_indirect
-        && !(positional_no_tail_jump && reads.direct == 0 && arg0_killed)
+        || has_unforwarded_tail_jump
+        || has_unforwarded_float_risk_call
     {
         exact_extended = false;
+    }
+    if has_unforwarded_tail_jump || has_unforwarded_float_risk_call {
+        exact = false;
     }
     // A body is proved `noreturn_or_trap` on its own only when its entire
     // closed CFG is complete (`exact_extended`), has at least one `NoReturn`/trap
@@ -1122,48 +1254,17 @@ fn prototype_integer_mask(
     convention: CallConvention,
 ) -> Option<u32> {
     let prototype = callees.prototype(callee)?;
-    if prototype.variadic {
-        return None;
-    }
-    let row = protos::by_row_id(protos::RowId(prototype.row))?;
-    if row.is_unprototyped() || row.is_variadic() {
-        return None;
-    }
     let max_regs = argument_registers(convention).len().min(32);
-    let count = row.param_count();
-    if count > max_regs {
+    let (int_count, float_count) = super::calls::prototype_param_banks(prototype, convention)?;
+    if float_count != 0 || int_count > max_regs {
         return None;
     }
-    for param in row.params() {
-        let mut ty = param.ty;
-        let mut depth = 0usize;
-        let kind = loop {
-            match ty.kind() {
-                TypeKind::Typedef { target, .. } if depth < 16 => {
-                    ty = target;
-                    depth += 1;
-                }
-                other => break other,
-            }
-        };
-        if !matches!(
-            kind,
-            TypeKind::Bool
-                | TypeKind::Int(_)
-                | TypeKind::Pointer { .. }
-                | TypeKind::Enum(_)
-                | TypeKind::Handle
-                | TypeKind::VaList
-        ) {
-            return None;
-        }
-    }
-    Some(if count == 0 {
+    Some(if int_count == 0 {
         0
-    } else if count == 32 {
+    } else if int_count == 32 {
         u32::MAX
     } else {
-        (1u32 << count) - 1
+        (1u32 << int_count) - 1
     })
 }
 
@@ -1213,19 +1314,15 @@ fn resolve_arity_arc(
         entry: u64,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<Arc<BodyArity>>,
-    ) -> Option<(CalleeArity, u32, bool, bool)> {
+    ) -> Option<(CalleeArity, u32)> {
         let info = body(entry)?;
         let mut mask = info.reads.direct;
         let mut exact = info.exact;
-        // Only a complete closed body (`exact_extended`) with no return path
-        // can be or become `noreturn_or_trap`.
-        let mut noreturn_or_trap = info.exact_extended && !info.has_return && info.noreturn_or_trap;
+        let killed = info.killed_args | u32::from(info.arg0_killed);
         let mut uncertain = if info.exact_extended {
             0
-        } else if info.arg0_killed {
-            !mask & !1
         } else {
-            !mask
+            !mask & !killed
         };
         let has_unresolved_forward = info
             .reads
@@ -1233,144 +1330,59 @@ fn resolve_arity_arc(
             .iter()
             .any(|&(_, handed)| handed & !mask != 0);
         if chain.len() >= MAX_DEPTH {
-            let mut rebound_arg0 = info.exact_extended && info.positional_no_tail_jump;
             if info.exact_extended {
                 for &(_, handed) in &info.reads.forwarded {
-                    let edge_uncertain = handed & !mask;
-                    uncertain |= edge_uncertain;
-                    if edge_uncertain != 0 && (handed & 1) != 0 {
-                        rebound_arg0 = false;
-                    }
+                    uncertain |= handed & !mask;
                 }
             }
-            let zero_arg_c = info.positional_no_tail_jump
-                && mask == 0
-                && info.arg0_killed
-                && (uncertain & 1) == 0
-                && rebound_arg0;
-            let noreturn_rebound = noreturn_or_trap
-                && info.positional_no_tail_jump
-                && (mask & (mask.wrapping_add(1))) == 0
-                && rebound_arg0;
-            let exact_extended = info.exact_extended
-                && (uncertain == 0
-                    || (noreturn_or_trap && mask == 0 && (uncertain & 1) == 0)
-                    || zero_arg_c
-                    || noreturn_rebound);
-            let out_uncertain = if exact_extended { 0 } else { uncertain };
+            let exact_extended = info.exact_extended && uncertain == 0;
             return Some((
                 CalleeArity {
                     reads: mask,
                     exact: exact && !has_unresolved_forward,
                     exact_extended,
                 },
-                out_uncertain,
-                noreturn_or_trap,
-                info.exact_extended,
+                uncertain,
             ));
         }
-        // Only check transitive `noreturn_or_trap` when the body is complete
-        // (`exact_extended`), has no return path, has at least one forwarded
-        // target, and either can promote `exact_extended` or is being queried
-        // recursively by an ancestor wrapper. Uses universal ALL semantics:
-        // every forwarded target must be proved `noreturn_or_trap`.
-        let mut all_forwarded_noreturn = info.exact_extended
-            && !info.has_return
-            && !noreturn_or_trap
-            && !info.reads.forwarded.is_empty()
-            && (!chain.is_empty()
-                || (mask == 0 && (uncertain & 1) == 0)
-                || info.positional_no_tail_jump);
-        let killed = info.killed_args | u32::from(info.arg0_killed);
-        let mut all_uncertain_killed = info.exact_extended
-            && mask == 0
-            && info.arg0_killed
-            && (uncertain & 1) == 0
-            && !info.reads.forwarded.is_empty();
-        let mut all_uncertain_rebound_arg0 = info.exact_extended && info.positional_no_tail_jump;
         chain.push(entry);
         for &(destination, handed) in &info.reads.forwarded {
             let needed = handed & !mask;
-            if needed == 0 && !all_forwarded_noreturn {
+            if needed == 0 {
                 continue;
             }
             if chain.contains(&destination) {
-                all_forwarded_noreturn = false;
-                if needed != 0 {
-                    exact = false;
-                    uncertain |= needed;
-                    all_uncertain_killed = false;
-                    all_uncertain_rebound_arg0 = false;
-                }
+                exact = false;
+                uncertain |= needed;
                 continue;
             }
             match visit(destination, chain, body) {
-                Some((child, child_uncertain, child_noreturn, _child_body_closed)) => {
-                    if !child_noreturn {
-                        all_forwarded_noreturn = false;
+                Some((child, child_uncertain)) => {
+                    mask |= handed & child.reads;
+                    if !child.exact && (handed & !mask) != 0 {
+                        exact = false;
                     }
-                    if needed != 0 {
-                        mask |= handed & child.reads;
-                        if !child.exact && (handed & !mask) != 0 {
-                            exact = false;
-                        }
-                        let edge_uncertain = handed & child_uncertain & !mask;
-                        uncertain |= edge_uncertain;
-                        if (edge_uncertain & !killed) != 0 {
-                            all_uncertain_killed = false;
-                        }
-                        if edge_uncertain != 0 && (handed & 1) != 0 {
-                            all_uncertain_rebound_arg0 = false;
-                        }
-                    }
+                    uncertain |= handed & child_uncertain & !mask;
                 }
                 None => {
-                    all_forwarded_noreturn = false;
-                    if needed != 0 {
-                        exact = false;
-                        uncertain |= needed;
-                        all_uncertain_killed = false;
-                        if (handed & 1) != 0 {
-                            all_uncertain_rebound_arg0 = false;
-                        }
-                    }
+                    exact = false;
+                    uncertain |= needed;
                 }
             }
         }
         chain.pop();
-        if all_forwarded_noreturn {
-            noreturn_or_trap = true;
-        }
         uncertain &= !mask;
-        let killed_target_args =
-            all_uncertain_killed && mask == 0 && info.arg0_killed && (uncertain & 1) == 0;
-        let zero_arg_c = info.positional_no_tail_jump
-            && mask == 0
-            && info.arg0_killed
-            && (uncertain & 1) == 0
-            && all_uncertain_rebound_arg0;
-        let noreturn_rebound = noreturn_or_trap
-            && info.positional_no_tail_jump
-            && (mask & (mask.wrapping_add(1))) == 0
-            && all_uncertain_rebound_arg0;
-        let exact_extended = info.exact_extended
-            && (uncertain == 0
-                || ((noreturn_or_trap || killed_target_args) && mask == 0 && uncertain & 1 == 0)
-                || zero_arg_c
-                || noreturn_rebound);
-        let out_uncertain = if exact_extended { 0 } else { uncertain };
+        let exact_extended = info.exact_extended && uncertain == 0;
         Some((
             CalleeArity {
                 reads: mask,
                 exact,
                 exact_extended,
             },
-            out_uncertain,
-            noreturn_or_trap,
-            info.exact_extended,
+            uncertain,
         ))
     }
-    visit(entry, &mut Vec::new(), &mut limited).map(|(arity, _, _, _)| arity)
+    visit(entry, &mut Vec::new(), &mut limited).map(|(arity, _)| arity)
 }
 
 struct CacheShard<K, V> {
@@ -1443,7 +1455,49 @@ impl<K: Eq + std::hash::Hash, V: Clone> ShardedCache<K, V> {
     }
 }
 
-type BodyKey = (u64, Discriminant<CallConvention>);
+const fn convention_key(convention: CallConvention) -> u8 {
+    match convention {
+        CallConvention::SysvAmd64 => 1,
+        CallConvention::MicrosoftX64 => 2,
+        CallConvention::Aapcs64 => 3,
+        CallConvention::MipsO32 => 4,
+        CallConvention::RiscvLp64 => 5,
+        CallConvention::Ppc64ElfV2 => 6,
+        CallConvention::Ppc64ElfV1 => 7,
+        CallConvention::Ppc32Sysv => 8,
+        CallConvention::Sparc32 => 9,
+        CallConvention::Sparc64 => 10,
+        CallConvention::AvrGcc => 11,
+        CallConvention::XtensaCall0 => 12,
+        CallConvention::XtensaWindowed => 13,
+        CallConvention::XtensaCall4 => 14,
+        CallConvention::XtensaCall8 => 15,
+        CallConvention::XtensaCall12 => 16,
+        CallConvention::Mips32O32 => 17,
+        CallConvention::Mips32O32Be => 18,
+        CallConvention::MipsN32 => 19,
+        CallConvention::MipsN32Be => 20,
+        CallConvention::MipsN64 => 21,
+        CallConvention::MipsN64Be => 22,
+        CallConvention::GoInternalAmd64 => 23,
+        CallConvention::GoInternalArm64 => 24,
+        CallConvention::GoStackI386 => 25,
+        CallConvention::GoUnresolved => 26,
+        CallConvention::GoMorestackAmd64 => 27,
+        CallConvention::GoMorestackArm64 => 28,
+        CallConvention::GoWriteBarrierAmd64 => 29,
+        CallConvention::GoWriteBarrierArm64 => 30,
+        CallConvention::I386(call) => match call.kind {
+            crate::ir::I386Kind::Cdecl => 31,
+            crate::ir::I386Kind::Stdcall => 32,
+            crate::ir::I386Kind::Fastcall => 33,
+            crate::ir::I386Kind::Thiscall => 34,
+            crate::ir::I386Kind::StackProbe => 35,
+        },
+    }
+}
+
+type BodyKey = (u64, u8);
 
 /// The argument registers the functions of one stored binary read, opened
 /// lazily from the store and remembered for the process.
@@ -1511,7 +1565,7 @@ impl StoredReads {
     }
 
     fn body(&self, entry: u64, convention: CallConvention) -> Option<Arc<BodyReads>> {
-        let key = (entry, std::mem::discriminant(&convention));
+        let key = (entry, convention_key(convention));
         if let Some(known) = self.bodies.get(entry, &key) {
             return known;
         }
@@ -1604,7 +1658,7 @@ impl StoredReads {
         convention: CallConvention,
         callees: &dyn CalleeSource,
     ) -> Option<Arc<BodyArity>> {
-        let key = (entry, std::mem::discriminant(&convention));
+        let key = (entry, convention_key(convention));
         if let Some(known) = self.arities.get(entry, &key) {
             return known;
         }
@@ -1635,7 +1689,7 @@ impl StoredReads {
                 exact_extended: true,
             });
         }
-        let key = (target, std::mem::discriminant(&convention));
+        let key = (target, convention_key(convention));
         if let Some(known) = self.resolved_arities.get(target, &key) {
             return known;
         }

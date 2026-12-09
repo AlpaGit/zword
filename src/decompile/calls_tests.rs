@@ -3124,3 +3124,162 @@ fn sp_entry_offset_rejects_nested_phi_loop_drift_and_accepts_zero_drift() {
         "zero-drift loop at frame offset -16 must resolve to Some(-16)"
     );
 }
+
+#[test]
+fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
+    use crate::decompile::protos::{self, Family};
+
+    let proto_of = |name: &str| -> Prototype {
+        let lookup = protos::lookup(Family::Posix, None, name).expect("posix row exists");
+        Prototype {
+            parameters: lookup.prototype.param_count() as u8,
+            variadic: lookup.prototype.is_variadic(),
+            row: lookup.prototype.row_id().0,
+        }
+    };
+
+    // 1. `ldexp(double, int)`: independent banks on SysV/AAPCS64, positional on
+    //    Microsoft x64, rejected on non-independent float ABIs (PPC64/MIPS).
+    let ldexp = proto_of("ldexp");
+    assert_eq!(
+        prototype_param_banks(ldexp, CallConvention::SysvAmd64),
+        Some((1, 1))
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(ldexp, CallConvention::SysvAmd64),
+        Some(0b01)
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(ldexp, CallConvention::Aapcs64),
+        Some(0b01)
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(ldexp, CallConvention::MicrosoftX64),
+        Some(0b10)
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(ldexp, CallConvention::Ppc64ElfV2),
+        None
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(ldexp, CallConvention::MipsO32),
+        None
+    );
+
+    // 2. `long double` (`ldexpl`) passes on the stack on SysV AMD64 and must
+    //    return None (never misclassified as an XMM float parameter).
+    let ldexpl = proto_of("ldexpl");
+    assert_eq!(prototype_param_banks(ldexpl, CallConvention::SysvAmd64), None);
+    assert_eq!(
+        prototype_integer_arg_mask(ldexpl, CallConvention::SysvAmd64),
+        None
+    );
+
+    // 3. Composite return type (`div` returns `struct div_t`, potential hidden
+    //    `sret` register) must return None.
+    let div_proto = proto_of("div");
+    assert_eq!(
+        prototype_param_banks(div_proto, CallConvention::SysvAmd64),
+        None
+    );
+    assert_eq!(
+        prototype_integer_arg_mask(div_proto, CallConvention::SysvAmd64),
+        None
+    );
+
+    // 4. 64-bit `long long` (`llabs`) fits in 1 register on 64-bit SysV AMD64
+    //    but requires 2 registers on 32-bit MIPS O32.
+    let llabs = proto_of("llabs");
+    assert_eq!(
+        prototype_param_banks(llabs, CallConvention::SysvAmd64),
+        Some((1, 0))
+    );
+    assert_eq!(
+        prototype_param_banks(llabs, CallConvention::MipsO32),
+        None
+    );
+
+    // 5. `append_sysv_float_arguments` interleaves `ldexp(double x, int exp)`
+    //    in declared prototype parameter order `(xmm0, rdi)` rather than `(rdi, xmm0)`.
+    let ir = program(vec![
+        write("rdi", constant(5)),
+        Effect::Write {
+            destination: crate::ir::Location::Register {
+                slice: crate::ir::RegisterSlice {
+                    root: "xmm0".into(),
+                    low_bit: 0,
+                    bits: 128,
+                },
+            },
+            value: crate::ir::Value::Extend {
+                value: Box::new(load(based("rsp", 8))),
+                bits: 128,
+                signed: false,
+            },
+            zero_extend_upper: false,
+        },
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    let sites = crate::decompile::xmm_results::sites_for(&ir, CallConvention::SysvAmd64);
+    let built = crate::decompile::ssa_build::build_with_float_sites(
+        &ir,
+        &options,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        false,
+        &[],
+        &sites,
+    )
+    .expect("build");
+    let site = built
+        .function
+        .values
+        .iter()
+        .find_map(|v| match &v.op {
+            crate::decompile::hir::Op::Call(site) => Some(site),
+            _ => None,
+        })
+        .expect("call site");
+    let (args, source) = arguments(
+        &built.function,
+        site,
+        None,
+        Some(ldexp),
+        &NoCallees,
+        0,
+        &BTreeSet::new(),
+        true,
+        true,
+        None,
+    );
+    assert_eq!(source, Source::Prototype);
+    assert_eq!(args.len(), 2, "expected (xmm0, rdi) for ldexp");
+    assert!(args[0].float.is_some(), "param 0 of ldexp must be float (xmm0)");
+    assert!(args[1].float.is_none(), "param 1 of ldexp must be integer (rdi)");
+
+    // 5b. `ldexpl(long double, int)` with `xmm0` live must NOT append a spurious
+    //     `xmm0` argument via heuristic fallback.
+    let (ldexpl_args, ldexpl_source) = arguments(
+        &built.function,
+        site,
+        None,
+        Some(ldexpl),
+        &NoCallees,
+        0,
+        &BTreeSet::new(),
+        true,
+        true,
+        None,
+    );
+    assert_eq!(ldexpl_source, Source::Prototype);
+    assert!(
+        ldexpl_args.iter().all(|arg| arg.float.is_none()),
+        "ldexpl must not append heuristic xmm0: {:?}",
+        ldexpl_args
+    );
+}

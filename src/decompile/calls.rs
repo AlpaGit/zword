@@ -3119,40 +3119,101 @@ fn passed_through<'a>(
         .then_some(arg)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtoParamBank {
+    Int,
+    Float,
+}
+
+fn convention_data_model_and_reg_bytes(
+    convention: CallConvention,
+) -> Option<(super::protos::DataModel, u8)> {
+    use super::protos::DataModel;
+    match convention {
+        CallConvention::MicrosoftX64 => Some((DataModel::Llp64, 8)),
+        CallConvention::SysvAmd64
+        | CallConvention::Aapcs64
+        | CallConvention::RiscvLp64
+        | CallConvention::Ppc64ElfV2
+        | CallConvention::Ppc64ElfV1
+        | CallConvention::Sparc64
+        | CallConvention::MipsN64
+        | CallConvention::MipsN64Be
+        | CallConvention::GoInternalAmd64
+        | CallConvention::GoInternalArm64
+        | CallConvention::GoMorestackAmd64
+        | CallConvention::GoMorestackArm64
+        | CallConvention::GoWriteBarrierAmd64
+        | CallConvention::GoWriteBarrierArm64 => Some((DataModel::Lp64, 8)),
+        CallConvention::MipsO32
+        | CallConvention::Mips32O32
+        | CallConvention::Mips32O32Be
+        | CallConvention::MipsN32
+        | CallConvention::MipsN32Be
+        | CallConvention::Ppc32Sysv
+        | CallConvention::Sparc32
+        | CallConvention::XtensaCall0
+        | CallConvention::XtensaWindowed
+        | CallConvention::XtensaCall4
+        | CallConvention::XtensaCall8
+        | CallConvention::XtensaCall12
+        | CallConvention::I386(_)
+        | CallConvention::GoStackI386 => Some((DataModel::Ilp32, 4)),
+        CallConvention::AvrGcc | CallConvention::GoUnresolved => None,
+    }
+}
+
+fn prototype_return_avoids_sret(row: super::protos::Prototype) -> bool {
+    !matches!(
+        row.return_type().resolved().kind(),
+        super::protos::TypeKind::Struct(_)
+            | super::protos::TypeKind::Union(_)
+            | super::protos::TypeKind::Unsupported(_)
+    )
+}
+
+fn classify_param_bank(
+    ty: super::protos::TypeRef,
+    model: super::protos::DataModel,
+    reg_bytes: u8,
+) -> Option<ProtoParamBank> {
+    use super::protos::{FloatKind, TypeKind};
+    match ty.resolved().kind() {
+        TypeKind::Bool
+        | TypeKind::Pointer { .. }
+        | TypeKind::Enum(_)
+        | TypeKind::Handle
+        | TypeKind::VaList => Some(ProtoParamBank::Int),
+        TypeKind::Int(kind) if kind.bytes(model) <= reg_bytes => Some(ProtoParamBank::Int),
+        TypeKind::Float(FloatKind::Float | FloatKind::Double) => Some(ProtoParamBank::Float),
+        _ => None,
+    }
+}
+
 /// Classify the parameters of a non-variadic prototype into `(integer, float)`
-/// counts by stripping typedefs. Returns `None` if the prototype is unprototyped,
-/// variadic, missing from the table, or contains composite/unsupported parameter
-/// classes whose ABI register assignment is not purely scalar.
-pub(super) fn prototype_param_banks(prototype: Prototype) -> Option<(usize, usize)> {
+/// counts under `convention` by stripping typedefs. Returns `None` if the
+/// prototype is unprototyped, variadic, missing from the table, has a composite
+/// or unsupported return type (potential hidden `sret` register), or contains
+/// parameter classes that do not map to single scalar registers (such as
+/// `__int128`, 64-bit `long long` on 32-bit ABIs, `long double`, `_Float128`,
+/// or structs/unions).
+pub(super) fn prototype_param_banks(
+    prototype: Prototype,
+    convention: CallConvention,
+) -> Option<(usize, usize)> {
     if prototype.variadic {
         return None;
     }
+    let (model, reg_bytes) = convention_data_model_and_reg_bytes(convention)?;
     let row = super::protos::by_row_id(super::protos::RowId(prototype.row))?;
-    if row.is_unprototyped() || row.is_variadic() {
+    if row.is_unprototyped() || row.is_variadic() || !prototype_return_avoids_sret(row) {
         return None;
     }
     let (mut int_count, mut float_count) = (0usize, 0usize);
     for param in row.params() {
-        let mut ty = param.ty;
-        let mut depth = 0usize;
-        let kind = loop {
-            match ty.kind() {
-                super::protos::TypeKind::Typedef { target, .. } if depth < 16 => {
-                    ty = target;
-                    depth += 1;
-                }
-                other => break other,
-            }
-        };
-        match kind {
-            super::protos::TypeKind::Bool
-            | super::protos::TypeKind::Int(_)
-            | super::protos::TypeKind::Pointer { .. }
-            | super::protos::TypeKind::Enum(_)
-            | super::protos::TypeKind::Handle
-            | super::protos::TypeKind::VaList => int_count += 1,
-            super::protos::TypeKind::Float(_) => float_count += 1,
-            _ => return None,
+        match classify_param_bank(param.ty, model, reg_bytes)? {
+            ProtoParamBank::Int => int_count += 1,
+            ProtoParamBank::Float => float_count += 1,
         }
     }
     Some((int_count, float_count))
@@ -3172,42 +3233,30 @@ pub(super) fn prototype_integer_arg_mask(
     if arg_regs.is_empty() {
         return None;
     }
+    let (model, reg_bytes) = convention_data_model_and_reg_bytes(convention)?;
     let max_regs = arg_regs.len().min(32);
     if convention == CallConvention::MicrosoftX64 {
         let row = super::protos::by_row_id(super::protos::RowId(prototype.row))?;
-        if row.is_unprototyped() || row.is_variadic() {
+        if row.is_unprototyped() || row.is_variadic() || !prototype_return_avoids_sret(row) {
             return None;
         }
         let mut mask = 0u32;
         for (pos, param) in row.params().enumerate() {
-            if pos >= max_regs {
-                break;
-            }
-            let mut ty = param.ty;
-            let mut depth = 0usize;
-            let kind = loop {
-                match ty.kind() {
-                    super::protos::TypeKind::Typedef { target, .. } if depth < 16 => {
-                        ty = target;
-                        depth += 1;
-                    }
-                    other => break other,
-                }
-            };
-            match kind {
-                super::protos::TypeKind::Bool
-                | super::protos::TypeKind::Int(_)
-                | super::protos::TypeKind::Pointer { .. }
-                | super::protos::TypeKind::Enum(_)
-                | super::protos::TypeKind::Handle
-                | super::protos::TypeKind::VaList => mask |= 1u32 << pos,
-                super::protos::TypeKind::Float(_) => {}
-                _ => return None,
+            let bank = classify_param_bank(param.ty, model, reg_bytes)?;
+            if pos < max_regs && bank == ProtoParamBank::Int {
+                mask |= 1u32 << pos;
             }
         }
         return Some(mask);
     }
-    let (int_count, _) = prototype_param_banks(prototype)?;
+    let (int_count, float_count) = prototype_param_banks(prototype, convention)?;
+    let independent_float_bank = matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::Aapcs64 | CallConvention::RiscvLp64
+    );
+    if !independent_float_bank && float_count > 0 {
+        return None;
+    }
     let count = int_count.min(max_regs);
     if count == 0 {
         Some(0)
@@ -3219,7 +3268,8 @@ pub(super) fn prototype_integer_arg_mask(
 }
 
 /// Append scalar floating-point arguments from System V AMD64's independent
-/// XMM0..XMM7 register bank (observed via `xmm_results::sites_for`).
+/// XMM0..XMM7 register bank (observed via `xmm_results::sites_for`),
+/// interleaving them in declared parameter order for known prototypes.
 fn append_sysv_float_arguments(
     args: &mut Vec<RecoveredArg>,
     function: &Function,
@@ -3232,17 +3282,27 @@ fn append_sysv_float_arguments(
     if !extended_abi_arity || convention != CallConvention::SysvAmd64 {
         return;
     }
-    let proto_floats = (source == Source::Prototype)
-        .then_some(prototype)
-        .flatten()
-        .and_then(prototype_param_banks)
-        .map(|(_, float_count)| float_count);
-    if proto_floats == Some(0) {
+    let proto_info = if source == Source::Prototype {
+        let Some(proto) = prototype else {
+            return;
+        };
+        let Some((_, float_count)) = prototype_param_banks(proto, convention) else {
+            // Non-scalar/LongDouble/sret prototype: do not append heuristic XMMs.
+            return;
+        };
+        let Some(row) = super::protos::by_row_id(super::protos::RowId(proto.row)) else {
+            return;
+        };
+        Some((float_count, row))
+    } else {
+        None
+    };
+    if let Some((0, _)) = proto_info {
         return;
     }
-    let limit = proto_floats.map_or(
+    let limit = proto_info.map_or(
         super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS.len(),
-        |count| count.min(super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS.len()),
+        |(count, _)| count.min(super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS.len()),
     );
     let mut fp_entries: Vec<Option<(VarId, ValueId, FloatLane)>> = Vec::with_capacity(limit);
     for root in super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS
@@ -3255,7 +3315,7 @@ fn append_sysv_float_arguments(
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
             let h = float_held(function, arg);
-            if proto_floats.is_some() {
+            if proto_info.is_some() {
                 if h == Held::Unknown {
                     return None;
                 }
@@ -3267,25 +3327,53 @@ fn append_sysv_float_arguments(
         });
         fp_entries.push(entry);
     }
-    let fp_count = if proto_floats.is_some() {
-        fp_entries.len()
-    } else {
-        fp_entries
-            .iter()
-            .rposition(Option::is_some)
-            .map_or(0, |last| last + 1)
-    };
-    let confidence = if proto_floats.is_some() {
-        Confidence::High
-    } else {
-        Confidence::Medium
-    };
+    if let Some((_, row)) = proto_info {
+        let mut int_iter = std::mem::take(args).into_iter();
+        let mut fp_iter = fp_entries.into_iter();
+        let Some((model, reg_bytes)) = convention_data_model_and_reg_bytes(convention) else {
+            return;
+        };
+        for param in row.params() {
+            match classify_param_bank(param.ty, model, reg_bytes) {
+                Some(ProtoParamBank::Int) => {
+                    if let Some(int_arg) = int_iter.next() {
+                        args.push(int_arg);
+                    }
+                }
+                Some(ProtoParamBank::Float) => {
+                    if let Some(Some((var, value, lane))) = fp_iter.next() {
+                        args.push(RecoveredArg {
+                            place: ArgPlace::Register(var),
+                            value,
+                            confidence: Confidence::High,
+                            float: Some(lane),
+                        });
+                    }
+                }
+                None => {}
+            }
+        }
+        args.extend(int_iter);
+        for (var, value, lane) in fp_iter.flatten() {
+            args.push(RecoveredArg {
+                place: ArgPlace::Register(var),
+                value,
+                confidence: Confidence::High,
+                float: Some(lane),
+            });
+        }
+        return;
+    }
+    let fp_count = fp_entries
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |last| last + 1);
     for entry in fp_entries.into_iter().take(fp_count).flatten() {
         let (var, value, lane) = entry;
         args.push(RecoveredArg {
             place: ArgPlace::Register(var),
             value,
-            confidence,
+            confidence: Confidence::Medium,
             float: Some(lane),
         });
     }
@@ -3340,7 +3428,7 @@ fn arguments(
     let (count, source) = match prototype {
         Some(prototype) if !prototype.variadic => {
             let int_count = if convention == CallConvention::SysvAmd64 {
-                prototype_param_banks(prototype)
+                prototype_param_banks(prototype, convention)
                     .map_or(usize::from(prototype.parameters), |(ints, _)| ints)
             } else {
                 usize::from(prototype.parameters)

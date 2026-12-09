@@ -2175,8 +2175,6 @@ impl Image {
         }
         let dt_flags = tags.get(&30).copied().unwrap_or(0);
         let dt_flags_1 = tags.get(&0x6fff_fffb).copied().unwrap_or(0);
-        let bind_now =
-            tags.contains_key(&24) || (dt_flags & 0x8) != 0 || (dt_flags_1 & 0x1) != 0;
         let symbolic = tags.contains_key(&16) || (dt_flags & 0x2) != 0;
         let is_shared_library = self.elf_metadata.lifecycle_file_type == Some(elf::ET_DYN)
             && !self.elf_metadata.has_interpreter
@@ -2265,9 +2263,8 @@ impl Image {
                     else {
                         continue;
                     };
-                    let slot_protected = rel_type == jump_slot_type
-                        || self.is_elf_relro_or_readonly(slot)
-                        || bind_now;
+                    let slot_protected =
+                        rel_type == jump_slot_type || self.is_elf_relro_or_readonly(slot);
                     let local_target = candidate_local_target
                         .filter(|_| addend == 0 && slot_protected);
                     let relocation = start + index as u64 * RELA_BYTES;

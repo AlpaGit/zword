@@ -329,7 +329,7 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
     let mut reads = StoredReads::new(PathBuf::from("unused"), "unused".to_owned());
     reads.use_owned_snapshot(handle.owned_snapshot().expect("a verified capture"));
     let convention = CallConvention::SysvAmd64;
-    let key = (0x1000_u64, std::mem::discriminant(&convention));
+    let key = (0x1000_u64, convention_key(convention));
     let remembered = |reads: &StoredReads| reads.bodies.contains_key(key.0, &key);
     // The reader's own handle opens while the capture reads well.
     assert!(reads.image().is_some());
@@ -542,15 +542,44 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
     assert!(helper_arity.arg0_killed);
     assert!(helper_arity.noreturn_or_trap);
 
-    // Even if the inner runtime helper is unanalyzed (`None`), overwriting
-    // `rdi` (arg 0) before forwarding only higher registers leaves `arg 0`
-    // proved unread, so `exact_extended` resolves to 0 arguments.
-    let resolved = resolve_arity(0x1000, |addr| match addr {
+    // When the inner runtime helper is unanalyzed (`None`), overwriting `rdi`
+    // (arg 0) does NOT prove `rsi..r9` are unread: `exact_extended` stays false
+    // (B4: never drop `arg1..arg5` on an unclosed callee).
+    let resolved_unclosed = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(helper_arity.clone()),
         _ => None,
     });
     assert_eq!(
-        resolved,
+        resolved_unclosed,
+        Some(CalleeArity {
+            reads: 0,
+            exact: false,
+            exact_extended: false,
+        })
+    );
+
+    // When the inner runtime helper IS closed (`exact_extended = true`) and
+    // reads only `rdi` (which the wrapper overwrote), `exact_extended` resolves
+    // to exact 0 arguments.
+    let resolved_closed = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(helper_arity.clone()),
+        0x9000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b0001,
+                forwarded: Vec::new(),
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: false,
+            killed_args: 0,
+            noreturn_or_trap: true,
+            has_return: false,
+            positional_no_tail_jump: true,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        resolved_closed,
         Some(CalleeArity {
             reads: 0,
             exact: false,
@@ -613,9 +642,9 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
         })
     );
 
-    // A nested throw wrapper that overwrites arg 0, has no normal return, and
-    // tail-calls or calls an inner noreturn/trap helper inherits noreturn_or_trap
-    // and resolves to an exact 0-argument signature under EXTENDED_ABI_ARITY.
+    // A nested throw wrapper calling a closed inner noreturn helper whose own
+    // callee is unanalyzed (`0x9000` -> `None`) must NOT guess `arg1..arg5`
+    // are unused: `exact_extended` stays false (B4).
     let nested_noreturn = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
@@ -650,7 +679,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
         Some(CalleeArity {
             reads: 0,
             exact: false,
-            exact_extended: true,
+            exact_extended: false,
         })
     );
 }
@@ -754,8 +783,9 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
         })
     );
 
-    // 3. A complete function whose ONLY two exits are BOTH proved noreturn_or_trap
-    //    still propagates noreturn_or_trap and resolves to exact_extended = true.
+    // 3. A complete function whose two exits both forward `arg1..` to an
+    //    unanalyzed target (`0x9000` -> `None`) must NOT promote `exact_extended`
+    //    (B4: `die(unused, msg)` must never silently drop `msg`).
     let all_noreturn = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
@@ -790,7 +820,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
         Some(CalleeArity {
             reads: 0,
             exact: false,
-            exact_extended: true,
+            exact_extended: false,
         })
     );
 }
@@ -1103,8 +1133,9 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
     );
     assert!(!first_wave_arity.exact_extended);
 
-    // 2. 0-arg C helper (`sqlite3Initialize` pattern): kills arg0 (rdi) with
-    //    no entry reads and no tail jump, then calls an indirect function.
+    // 2. Callback wrapper `int wrapper(int unused, void *ctx) { return g_cb(2, ctx); }`:
+    //    overwriting `rdi` before an unresolved first-wave indirect call must
+    //    NOT set `exact_extended = true` (B4: `ctx` in `rsi` may be read by `g_cb`).
     let init_ir = program(vec![
         write("rdi", constant(2)),
         indirect_call(fn_ptr()),
@@ -1124,7 +1155,7 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
     assert!(init_arity.arg0_killed);
     assert!(init_arity.positional_no_tail_jump);
     assert!(!init_arity.exact);
-    assert!(init_arity.exact_extended);
+    assert!(!init_arity.exact_extended);
 
     // 2b. Direct callee that actually reads rsi still surfaces bit 1 (not
     //     dropped to 0 args!).
@@ -1166,8 +1197,8 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
         })
     );
 
-    // 2c. 0-arg C helper calling a callee that hits LIMITS (`None`) resolves
-    //     to exact 0 args when `positional_no_tail_jump` and `arg0_killed`.
+    // 2c. Method/adapter `log(&self, msg) { log_impl(TAG, msg); }` calling an
+    //     unclosed callee (`None`) must NOT promote `exact_extended` (B4).
     let zero_arg_with_big_callee = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
@@ -1189,7 +1220,7 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
         Some(CalleeArity {
             reads: 0,
             exact: false,
-            exact_extended: true,
+            exact_extended: false,
         })
     );
 }
@@ -1257,12 +1288,11 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
         pb_with_slot.reads.forwarded
     );
 
-    // 2. Full Rust panic chain: `panic_bounds_check` (0x1000) -> `panic_fmt`
-    //    (0x2000, reads 0b111, overwrites rdi) -> `rust_begin_unwind` (0x3000,
-    //    reads 0b1, overwrites rdi) -> `begin_panic_handler` (0x4000, exceeds
-    //    MAX_DEPTH / LIMITS). `panic_bounds_check` must resolve to exact 3 args
-    //    (`0b111`: index, len, location).
-    let panic_chain = resolve_arity(0x1000, |addr| match addr {
+    // 2. Closed panic chain: `panic_bounds_check` (0x1000) -> `panic_fmt`
+    //    (0x2000, reads 0b111) -> `rust_begin_unwind` (0x3000, closed, reads 0b1).
+    //    Resolves to exact 3 args (`0b111`). If `0x3000` instead forwards to an
+    //    unclosed `0x4000`, `exact_extended` stays false (B4: never drop `arg1..`).
+    let panic_chain_closed = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(pb_with_slot.clone()),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
@@ -1280,6 +1310,31 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
         0x3000 => Some(BodyArity {
             reads: BodyReads {
                 direct: 0b0001,
+                forwarded: Vec::new(),
+            },
+            exact: false,
+            exact_extended: true,
+            arg0_killed: false,
+            killed_args: 0,
+            noreturn_or_trap: true,
+            has_return: false,
+            positional_no_tail_jump: true,
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        panic_chain_closed,
+        Some(CalleeArity {
+            reads: 0b0111,
+            exact: false,
+            exact_extended: true,
+        })
+    );
+
+    let fail_at_unclosed = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b0001,
                 forwarded: vec![(0x4000, 0b11_1110)],
             },
             exact: false,
@@ -1293,11 +1348,11 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
         _ => None,
     });
     assert_eq!(
-        panic_chain,
+        fail_at_unclosed,
         Some(CalleeArity {
-            reads: 0b0111,
+            reads: 0b0001,
             exact: false,
-            exact_extended: true,
+            exact_extended: false,
         })
     );
 
@@ -1556,7 +1611,23 @@ fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
     );
     assert_eq!(init_xor_arity.reads.direct, 0);
     assert!(init_xor_arity.arg0_killed);
-    assert!(init_xor_arity.exact_extended);
+    // Unresolved first-wave indirect call keeps `exact_extended = false` (B4).
+    assert!(!init_xor_arity.exact_extended);
+    // When the slot has a known 1-arg prototype (using only the zeroed `rdi`),
+    // `exact_extended` IS proved true with 0 args.
+    let init_xor_known_slot = body_arity_with_slots(
+        &init_xor_rdi.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        true,
+        false,
+        &|_| None,
+        &|slot| (slot == 0x7000).then_some(0b01),
+    );
+    assert_eq!(init_xor_known_slot.reads.direct, 0);
+    assert!(init_xor_known_slot.arg0_killed);
+    assert!(init_xor_known_slot.exact_extended);
 
     let read_then_xor_rdi_ir = function(vec![block(
         0,
@@ -1703,8 +1774,9 @@ fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
     );
 
     // 5. End-to-end `analyze_arity_with` on a real x86-64 ELF machine-code function
-    //    that emits `unresolved indirect call at ...` (`mov edi, 2; call *[rip+0x100]; ret`,
-    //    matching `sqlite3Initialize`): `exact_extended` must resolve to 0-arg exact.
+    //    (`mov edi, 2; call *[rip+0x100]; ret`): without a known slot prototype
+    //    `exact_extended` stays false (B4: cannot assume `rsi..` are unused),
+    //    while with a known 1-arg slot prototype it resolves to 0-arg exact.
     let code: [u8; 12] = [
         0xbf, 0x02, 0x00, 0x00, 0x00, // mov edi, 2
         0xff, 0x15, 0x00, 0x01, 0x00, 0x00, // call qword ptr [rip + 0x100]
@@ -1738,5 +1810,260 @@ fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
     assert_eq!(init_elf.reads.direct, 0);
     assert!(init_elf.arg0_killed);
     assert!(!init_elf.exact);
-    assert!(init_elf.exact_extended);
+    assert!(!init_elf.exact_extended);
+    let init_elf_known = analyze_arity_with(&image, 0x1000, CallConvention::SysvAmd64, &|slot| {
+        (slot == 0x110b).then_some(0b01)
+    })
+    .expect("analyzes");
+    assert_eq!(init_elf_known.reads.direct, 0);
+    assert!(init_elf_known.arg0_killed);
+    assert!(init_elf_known.exact_extended);
+}
+
+#[test]
+fn b5_b6_i2_i8_soundness_phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
+    use crate::ir::{BinaryOp, ControlTarget, Effect, Location, RegisterSlice, Value};
+
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+
+    // B5a: `void f(int x) { if (flag) x = 0; bar(x); }` -> `Op::Phi` forwarding
+    // `LiveIn(rdi)` into `bar` MUST forward bit 0 and NEVER yield `reads=0, exact=true`.
+    let phi_forward_ir = function(vec![
+        block(
+            0,
+            &[2, 0x20],
+            vec![
+                compare(read("rbx"), constant(0)),
+                Effect::Branch {
+                    target: ControlTarget::Direct { address: 0x20 },
+                    condition: Some("ne".to_string()),
+                },
+            ],
+        ),
+        block(
+            2,
+            &[0x20],
+            vec![
+                write("rdi", constant(0)),
+                Effect::Branch {
+                    target: ControlTarget::Direct { address: 0x20 },
+                    condition: None,
+                },
+            ],
+        ),
+        block(
+            0x20,
+            &[],
+            vec![
+                call(CallConvention::SysvAmd64, None),
+                Effect::Return { stack_pop_bytes: 0 },
+            ],
+        ),
+    ]);
+    let phi_built = ssa_build::build(&phi_forward_ir, &options).expect("builds");
+    let phi_arity = body_arity(&phi_built.function, CallConvention::SysvAmd64, &[], true);
+    assert!(
+        phi_arity
+            .reads
+            .forwarded
+            .iter()
+            .any(|&(dst, handed)| dst == 0x9000 && (handed & 0b01) != 0),
+        "expected Phi-joined rdi to be forwarded to callee: {:?}",
+        phi_arity.reads.forwarded
+    );
+    let resolved_phi = resolve_arity(0x1000, |addr| match addr {
+        0x1000 => Some(phi_arity.clone()),
+        0x9000 => Some(BodyArity {
+            reads: BodyReads {
+                direct: 0b01,
+                forwarded: Vec::new(),
+            },
+            exact: true,
+            exact_extended: true,
+            ..BodyArity::default()
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        resolved_phi,
+        Some(CalleeArity {
+            reads: 0b01,
+            exact: true,
+            exact_extended: true,
+        })
+    );
+
+    // B5b: partial write `mov dil, 1; call bar` keeps upper bits of `LiveIn(rdi)`
+    // in `Op::Insert.into`; `rdi` must still be forwarded to `bar`.
+    let partial_write_ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            Effect::Write {
+                destination: Location::Register {
+                    slice: RegisterSlice {
+                        root: "rdi".into(),
+                        low_bit: 0,
+                        bits: 8,
+                    },
+                },
+                value: Value::Constant { value: 1, bits: 8 },
+                zero_extend_upper: false,
+            },
+            call(CallConvention::SysvAmd64, None),
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )]);
+    let partial_built = ssa_build::build(&partial_write_ir, &options).expect("builds");
+    let partial_arity = body_arity(&partial_built.function, CallConvention::SysvAmd64, &[], true);
+    assert!(
+        partial_arity
+            .reads
+            .forwarded
+            .iter()
+            .any(|&(dst, handed)| dst == 0x9000 && (handed & 0b01) != 0),
+        "expected partial write `mov dil, 1` to preserve LiveIn(rdi) in forwarded: {:?}",
+        partial_arity.reads.forwarded
+    );
+
+    // B6a: incomplete CFG (`graph_complete_extended = false`) that overwrites
+    // `rdi` only in block 1 MUST NOT set `arg0_killed = true` via `no_live_in`.
+    let incomplete_cfg_ir = function(vec![
+        block(
+            0,
+            &[0x10],
+            vec![Effect::Branch {
+                target: ControlTarget::Direct { address: 0x10 },
+                condition: Some("e".to_string()),
+            }],
+        ),
+        block(
+            0x10,
+            &[],
+            vec![
+                write("rdi", constant(1)),
+                Effect::Return { stack_pop_bytes: 0 },
+            ],
+        ),
+    ]);
+    let incomplete_built = ssa_build::build(&incomplete_cfg_ir, &options).expect("builds");
+    let incomplete_arity = body_arity_with(
+        &incomplete_built.function,
+        CallConvention::SysvAmd64,
+        &[],
+        false,
+        false,
+        false,
+        &|_| None,
+    );
+    assert!(
+        !incomplete_arity.arg0_killed,
+        "incomplete CFG must not mark arg0_killed via no_live_in"
+    );
+
+    // B6b: 3-operand AArch64 `eor x1, x0, x0` does NOT overwrite `x0`;
+    // `zeroed_in_entry` must return false and `arg0_killed` must be false.
+    let aarch64_3op_ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            Effect::Write {
+                destination: Location::Register {
+                    slice: RegisterSlice {
+                        root: "x1".into(),
+                        low_bit: 0,
+                        bits: 64,
+                    },
+                },
+                value: Value::Binary {
+                    op: BinaryOp::Xor,
+                    left: Box::new(read("x0")),
+                    right: Box::new(read("x0")),
+                    bits: 64,
+                },
+                zero_extend_upper: false,
+            },
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )]);
+    let aarch64_3op_built = ssa_build::build(&aarch64_3op_ir, &options).expect("builds");
+    let aarch64_3op_arity =
+        body_arity(&aarch64_3op_built.function, CallConvention::Aapcs64, &[], true);
+    assert!(
+        !aarch64_3op_arity.arg0_killed,
+        "AArch64 `eor x1, x0, x0` must not mark x0 killed"
+    );
+
+    // I2: `convention_key` keeps i386 calling convention variants distinct.
+    let i386_key = |kind: crate::ir::I386Kind| {
+        convention_key(CallConvention::I386(crate::ir::I386Call {
+            kind,
+            callee_pops: 0,
+            stack_words: Some(0),
+            basis: crate::ir::I386Basis::CalleeCode,
+        }))
+    };
+    assert_ne!(
+        i386_key(crate::ir::I386Kind::Fastcall),
+        i386_key(crate::ir::I386Kind::Thiscall)
+    );
+    assert_ne!(
+        i386_key(crate::ir::I386Kind::Cdecl),
+        i386_key(crate::ir::I386Kind::Stdcall)
+    );
+
+    // I8a: unforwarded tail jump overwriting all 4 Win64 integer regs must NOT
+    // mark `exact` or `exact_extended` true (target may read 5th stack arg).
+    let win64_tail_ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            write("rcx", constant(1)),
+            write("rdx", constant(2)),
+            write("r8", constant(3)),
+            write("r9", constant(4)),
+            Effect::Branch {
+                target: ControlTarget::Direct { address: 0x2000 },
+                condition: None,
+            },
+        ],
+    )]);
+    let win64_tail_built = ssa_build::build(&win64_tail_ir, &options).expect("builds");
+    let win64_tail_arity = body_arity_with(
+        &win64_tail_built.function,
+        CallConvention::MicrosoftX64,
+        &[4],
+        true,
+        true,
+        false,
+        &|_| None,
+    );
+    assert!(win64_tail_arity.reads.forwarded.is_empty());
+    assert!(!win64_tail_arity.exact);
+    assert!(!win64_tail_arity.exact_extended);
+
+    // I8b: SysV first-wave direct call overwriting all 6 integer regs must NOT
+    // mark `exact`/`exact_extended` true (callee may read unobserved `xmm0`).
+    let sysv_6int_ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            write("rdi", constant(1)),
+            write("rsi", constant(2)),
+            write("rdx", constant(3)),
+            write("rcx", constant(4)),
+            write("r8", constant(5)),
+            write("r9", constant(6)),
+            call(CallConvention::SysvAmd64, None),
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )]);
+    let sysv_6int_built = ssa_build::build(&sysv_6int_ir, &options).expect("builds");
+    let sysv_6int_arity =
+        body_arity(&sysv_6int_built.function, CallConvention::SysvAmd64, &[], true);
+    assert!(!sysv_6int_arity.exact);
+    assert!(!sysv_6int_arity.exact_extended);
 }
