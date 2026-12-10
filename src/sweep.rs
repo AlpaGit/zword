@@ -4172,6 +4172,15 @@ impl SweepRunner {
                         || *key == sliced_strings_newest_key(profile(&key.name))
                         || *key == merged_exits_semantic_key(profile(&key.name))
                         || *key == merged_exits_newest_key(profile(&key.name))
+                        // The plans of Iteration 24B (recorded answers) and
+                        // of Iterations 26 and 27 (shown arity, sweeps v135
+                        // and v136 among them) resume under their own
+                        // semantic profile, callee digest and analysis
+                        // profile, so a plan never mixes renderings.
+                        || *key == recorded_answers_semantic_key(profile(&key.name))
+                        || *key == recorded_answers_newest_key(profile(&key.name))
+                        || *key == shown_arity_semantic_key(profile(&key.name))
+                        || *key == shown_arity_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -10302,6 +10311,61 @@ mod tests {
             serde_json::to_value(new.entries)?
         );
         assert_eq!(fs::read(legacy_dir.join("manifest.json"))?, bytes);
+        Ok(())
+    }
+
+    /// A v135 plan, as Iteration 27 wrote it (the shown-arity key of bit 47
+    /// over sweep v135), resumes under this build with the rules it was made
+    /// with: `AnalysisProfile::PreStrictTraps` and its own semantic profile,
+    /// never the strict layer of bit 48.
+    #[test]
+    fn a_v135_plan_of_iteration_27_resumes_under_its_own_rules() -> Result<()> {
+        let fixture = Fixture::build(62);
+        let current = fixture.prepare();
+        let root = &fixture.root;
+        let binary_id = &fixture.binary_id;
+        let current_dir = sweep_dir(root, binary_id, &current.sweep_id)?;
+        let original = fs::read(current_dir.join("manifest.json"))?;
+        let mut plan: SealedPlan = serde_json::from_slice(sealed_body(&original)?.unwrap())?;
+        let key = shown_arity_newest_key(profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE));
+        let id = profile_id_for(plan.discovery.limits, &key)?;
+        assert_ne!(id, current.sweep_id);
+        plan.sweep_id = id.clone();
+        plan.profile_version = ELF_X64_TRAP_NORETURN_SWEEP_PROFILE.to_owned();
+        plan.profile = key.clone();
+        let dir = sweep_dir(root, binary_id, &id)?;
+        fs::create_dir_all(dir.join("results"))?;
+        fs::create_dir_all(dir.join("claims"))?;
+        for entry in fs::read_dir(current_dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("inventory-")
+            {
+                fs::copy(entry.path(), dir.join(entry.file_name()))?;
+            }
+        }
+        let body = serde_json::to_vec(&plan)?;
+        let mut bytes = format!(
+            "{:x}
+",
+            Sha256::digest(&body)
+        )
+        .into_bytes();
+        bytes.extend(body);
+        fs::write(dir.join("manifest.json"), &bytes)?;
+
+        let runner = SweepRunner::open(root, binary_id, &id)?;
+        assert!(runner.writable);
+        assert!(matches!(
+            runner.context.analysis_profile,
+            AnalysisProfile::PreStrictTraps
+        ));
+        let rendering = rendering_profile_of(Some(&key));
+        assert!(rendering.has_shown_arity() && !rendering.has_strict_shown_arity());
+        assert_eq!(run_sweep_slice(root, binary_id, &id, 8)?.pending, 0);
+        assert_eq!(fs::read(dir.join("manifest.json"))?, bytes);
         Ok(())
     }
 
