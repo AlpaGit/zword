@@ -228,9 +228,24 @@ impl InFlight {
                 // A link in the claims folder is no journal of this store.
                 options.custom_flags(libc::O_NOFOLLOW);
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Nor a reparse point: it is opened as itself and skipped,
+                // as the rest of the store does.
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
             let Ok(file) = options.open(&path) else {
                 continue;
             };
+            #[cfg(windows)]
+            if !file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && !crate::store::is_redirect(&metadata))
+            {
+                continue;
+            }
             match file.try_lock() {
                 Ok(()) => {}
                 // A live process holds it, this one included.

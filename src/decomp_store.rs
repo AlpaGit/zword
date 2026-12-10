@@ -6415,13 +6415,7 @@ mod callee_log {
                     library,
                     name,
                     ordinal,
-                } => self
-                    .render
-                    .void_imports
-                    .iter()
-                    .any(|(held, held_name, held_ordinal)| {
-                        held == library && held_name.as_deref() == name && *held_ordinal == ordinal
-                    }),
+                } => holds_import(&self.render.void_imports, library, name, ordinal),
             }
         }
 
@@ -6479,6 +6473,23 @@ mod callee_log {
                 .get(&(address, bits))
                 .map(|&value| u128::from(value))
         }
+    }
+
+    /// Whether an import is in a set of them, without copying its names:
+    /// the set is ordered by library first, so the walk stops past it.
+    fn holds_import(
+        imports: &BTreeSet<ImportKey>,
+        library: &str,
+        name: Option<&str>,
+        ordinal: Option<u16>,
+    ) -> bool {
+        imports
+            .iter()
+            .skip_while(|(held, ..)| held.as_str() < library)
+            .take_while(|(held, ..)| held == library)
+            .any(|(_, held_name, held_ordinal)| {
+                held_name.as_deref() == name && *held_ordinal == ordinal
+            })
     }
 
     /// A callee source that records the answers of another.
@@ -6616,11 +6627,15 @@ mod callee_log {
                         name,
                         ordinal,
                     } => {
-                        render.void_imports.insert((
-                            library.to_owned(),
-                            name.map(str::to_owned),
-                            ordinal,
-                        ));
+                        // Each call of an import asks again: the names are
+                        // copied the first time only.
+                        if !holds_import(&render.void_imports, library, name, ordinal) {
+                            render.void_imports.insert((
+                                library.to_owned(),
+                                name.map(str::to_owned),
+                                ordinal,
+                            ));
+                        }
                     }
                 }
             }

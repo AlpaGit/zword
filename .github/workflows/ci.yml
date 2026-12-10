@@ -87,8 +87,9 @@ jobs:
 
   clippy:
     # The lints set to "deny" in Cargo.toml ([lints.rust], [lints.clippy])
-    # are errors, so this job fails on them: unsafe code outside the five
-    # file-system FFI modules, unsafe operations without their own block,
+    # are errors, so this job fails on them: unsafe code outside the
+    # operating-system modules and functions SECURITY.md lists, unsafe
+    # operations without their own block,
     # several unsafe-pointer lints, dbg!, todo! and unimplemented!. The
     # unsafe modules are compiled per operating system, hence the matrix.
     # Every other clippy finding is a warning: counted in the job summary,
