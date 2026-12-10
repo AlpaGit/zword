@@ -43,6 +43,7 @@ import evidence as EV  # noqa: E402
 import layout as L  # noqa: E402
 import sample as S  # noqa: E402
 import translate as T  # noqa: E402
+import translate_kuna as TK  # noqa: E402
 from common import Config, loadavg, read_json, write_json  # noqa: E402
 from image import Image, merged, module_id, sanitize  # noqa: E402
 from m4_quality import analyze_borer, analyze_ghidra, analyze_zword  # noqa: E402
@@ -51,12 +52,19 @@ from m4_quality import analyze_borer, analyze_ghidra, analyze_zword  # noqa: E40
 # directory holding <binary>.json.gz (ZwBench.java `list` output for the sampled entries)
 # and <binary>.inventory.json.gz, Ghidra is replayed as a third tool under the same rules.
 GHIDRA_TEXTS = os.environ.get("GHIDRA_TEXTS")
+# Kuna's texts (ghidra-compare `kuna_texts`): <binary>.json.gz (address -> record),
+# <binary>.header.json.gz (the export's type block and global declarations) and
+# <binary>.inventory.json.gz. Kuna is replayed as a fourth tool under the same rules, its
+# text translated by translate_kuna.kuna_unit (generic_unit after Kuna's rules).
+KUNA_TEXTS = os.environ.get("KUNA_TEXTS")
 
 
 def tools_for(name):
     tools = ["zword", "borer"]
     if GHIDRA_TEXTS and (Path(GHIDRA_TEXTS) / f"{name}.json.gz").exists():
         tools.append("ghidra")
+    if KUNA_TEXTS and (Path(KUNA_TEXTS) / f"{name}.json.gz").exists():
+        tools.append("kuna")
     return tools
 
 VECTORS = 8
@@ -755,7 +763,7 @@ def unreplayable(set_aside):
 def structured(tool, lines, meta, address):
     if tool == "zword":
         row = analyze_zword(lines, meta or {}, address)
-    elif tool == "ghidra":
+    elif tool in ("ghidra", "kuna"):  # Kuna prints Ghidra-style C (its `{` on its own line)
         row = analyze_ghidra(lines)
     else:
         row = analyze_borer(lines)
@@ -836,6 +844,20 @@ def replay_binary(cfg, row, size, tc, keep_sources):
         inv = Path(GHIDRA_TEXTS) / f"{name}.inventory.json.gz"
         if inv.exists():
             ghidra_listing = {int(f["address"], 16) for f in read_json(inv)["functions"]}
+    kuna_listing = set()
+    if "kuna" in tools:
+        ktexts = read_json(Path(KUNA_TEXTS) / f"{name}.json.gz")
+        hpath = Path(KUNA_TEXTS) / f"{name}.header.json.gz"
+        kheader = read_json(hpath) if hpath.exists() else {}
+        for address in picked:
+            rec = dict(ktexts.get(address) or {"status": "not_captured"})
+            texts[address]["kuna"] = (rec.get("c") or "").splitlines() if rec.get("status") == "ok" else []
+            # The export's .h applies to a text taken from the export, not to a selection run's.
+            rec["header"] = kheader if rec.get("source") == "project" else {}
+            texts[address]["kuna_meta"] = rec
+        inv = Path(KUNA_TEXTS) / f"{name}.inventory.json.gz"
+        if inv.exists():
+            kuna_listing = {int(f["address"], 16) for f in read_json(inv)["functions"]}
     names = Names(image, inventory)
     tc.harness(arch)
     borer_rows = {r["address"]: r for r in inventory["borer"]}
@@ -871,6 +893,11 @@ def replay_binary(cfg, row, size, tc, keep_sources):
         for line in t.get("ghidra", []):
             for m in re.finditer(r"\b(?:FUN_|func_0x)([0-9a-f]{3,})\b", line):
                 gmentioned.add(int(m.group(1), 16) - gdelta)
+        # Kuna's sub_<hex> names (file addresses: Kuna loads every input at its link address).
+        kmentioned = set()
+        for line in t.get("kuna", []):
+            for m in re.finditer(r"\bsub_([0-9a-f]{3,})\b", line):
+                kmentioned.add(int(m.group(1), 16))
 
         def trapped(entries):
             return sorted(a for a in entries
@@ -905,6 +932,11 @@ def replay_binary(cfg, row, size, tc, keep_sources):
         if "ghidra" in tools:
             gpatches = trapped(known | mentioned | ghidra_listing | gmentioned)
             runs["ghidra"] = runs["base"] if gpatches == patches else original(gpatches, "native-ghidra")
+        if "kuna" in tools:
+            # Ghidra's rule, applied to Kuna: its listing and its names join the known entries
+            # for Kuna's own original run only.
+            kpatches = trapped(known | mentioned | kuna_listing | kmentioned)
+            runs["kuna"] = runs["base"] if kpatches == patches else original(kpatches, "native-kuna")
         base = runs["base"]
         tail_runs = {}
 
@@ -942,9 +974,15 @@ def replay_binary(cfg, row, size, tc, keep_sources):
             record["ghidra_original"] = {"patches": len(g["patches"]),
                                          **original_record(g["native"], g["defined"], g["set_aside"])}
             record["ghidra_original"].pop("native_failures", None)
+        if "kuna" in runs and runs["kuna"] is not base:
+            k = runs["kuna"]
+            record["kuna_original"] = {"patches": len(k["patches"]),
+                                       **original_record(k["native"], k["defined"], k["set_aside"])}
+            record["kuna_original"].pop("native_failures", None)
         for tool in tools:
-            run = runs["ghidra"] if tool == "ghidra" else base
+            run = runs[tool] if tool in ("ghidra", "kuna") else base
             lines = t[tool]
+            meta = t.get(f"{tool}_meta")
             st, has = structured(tool, lines, t.get("zword_meta"), address)
             res = {"output": has, "structured": st, "compiled": False, "ran": False, "passed": False}
             record["tools"][tool] = res
@@ -962,20 +1000,25 @@ def replay_binary(cfg, row, size, tc, keep_sources):
                                                       "reason": "the followed original run completed on no input"}
             if not has:
                 res["failure"] = "no_output"
-                if tool == "ghidra":
-                    meta = t.get("ghidra_meta") or {}
+                if tool in ("ghidra", "kuna"):
+                    meta = meta or {}
                     res["detail"] = f"{meta.get('status')} {meta.get('message', '')}".strip()[:300]
                 continue
 
-            def execute(tool=tool, lines=lines, run=run):
-                return run_text(tc, tool, lines, t.get("ghidra_meta"), abi, arch, image, image_file, names, shim,
+            def execute(tool=tool, lines=lines, run=run, meta=meta):
+                if tool == "kuna":
+                    # run_text's last branch, with Kuna's rules (translate_kuna.dialect).
+                    with TK.dialect((meta or {}).get("header") or {}, kuna_shim()):
+                        return run_text(tc, tool, lines, meta, abi, arch, image, image_file, names, shim,
+                                        fdir, run)
+                return run_text(tc, tool, lines, meta, abi, arch, image, image_file, names, shim,
                                 fdir, run)
             if tool == "zword":
                 res.update(execute())
             else:
                 # A competitor's replay result is a function of its text and the original
                 # run; through the competitor-output cache when COMPETITOR_CACHE is set.
-                res.update(competitor_result(cfg, tool, row, address, lines, t.get("ghidra_meta"), run, vectors,
+                res.update(competitor_result(cfg, tool, row, address, lines, meta, run, vectors,
                                              extent - entry, context, execute))
         if not keep_sources:
             for f in fdir.glob("*.exe*"):
@@ -1008,6 +1051,13 @@ REPLAY_PRODUCER = [
     ("native-replay/harness/launch.c", None),
 ]
 _TOOLCHAIN = {}
+
+
+def kuna_shim():
+    """Names Kuna's text compiles against: borer.h, generic.h (every other tool's shim) and
+    shims/kuna.h (Kuna's own prelude names)."""
+    parts = [T.shim_names(HERE / "shims" / h) for h in ("borer.h", "generic.h", "kuna.h")]
+    return tuple(a | b | c for a, b, c in zip(*parts))
 
 
 def run_text(tc, tool, lines, meta, abi, arch, image, image_file, names, shim, fdir, run):
@@ -1128,6 +1178,8 @@ def competitor_result(cfg, tool, row, address, lines, meta, run, vectors, extent
         return execute()
     if tool == "borer":
         ident = borer_cache.identity(cfg.borer)
+    elif tool == "kuna":
+        return execute()  # Kuna's texts have no verified cache identity yet: never cached
     else:
         path = Path(GHIDRA_TEXTS or "") / "identity.json"
         if not GHIDRA_TEXTS or not path.exists():

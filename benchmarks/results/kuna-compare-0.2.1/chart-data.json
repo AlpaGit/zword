@@ -1,0 +1,153 @@
+{
+ "draft_note": "",
+ "title": "Zword 0.2.1 vs Kuna and Ghidra: every function of eight real binaries",
+ "subtitle": "One CPU core each, same machine and sandbox. Lower time and memory are better. Kuna and Ghidra in the fastest of their modes.",
+ "tiles": [
+  [
+   "≥ 6×",
+   "faster than Kuna",
+   "on every binary: 6.4× to 21×, python3.12 aside"
+  ],
+  [
+   "54%",
+   "more functions pass replay",
+   "than Kuna: 1,203 vs 779 (Ghidra 988)"
+  ],
+  [
+   "9.8×",
+   "less peak memory than Kuna",
+   "338 vs 3,331 MiB; at least 6× on each"
+  ]
+ ],
+ "rows": [
+  {
+   "name": "notepad.exe",
+   "kind": "Windows x64",
+   "zword_wall": 0.68,
+   "kuna_wall": 14.28,
+   "ghidra_wall": 56.9,
+   "zword_funcs": 522,
+   "kuna_funcs": 520,
+   "ghidra_funcs": 518,
+   "zword_rss": 41.0,
+   "kuna_rss": 427.8,
+   "ghidra_rss": 1609.6,
+   "zword_replay": 175,
+   "kuna_replay": 132,
+   "ghidra_replay": 148
+  },
+  {
+   "name": "GNU tar",
+   "kind": "Linux x64",
+   "zword_wall": 1.75,
+   "kuna_wall": 19.41,
+   "ghidra_wall": 38.0,
+   "zword_funcs": 1038,
+   "kuna_funcs": 826,
+   "ghidra_funcs": 816,
+   "zword_rss": 27.9,
+   "kuna_rss": 177.3,
+   "ghidra_rss": 595.3,
+   "zword_replay": 163,
+   "kuna_replay": 128,
+   "ghidra_replay": 149
+  },
+  {
+   "name": "gofmt",
+   "kind": "Linux arm64",
+   "zword_wall": 5.05,
+   "kuna_wall": 38.71,
+   "ghidra_wall": 64.38,
+   "zword_funcs": 3181,
+   "kuna_funcs": 3181,
+   "ghidra_funcs": 2190,
+   "zword_rss": 29.8,
+   "kuna_rss": 194.7,
+   "ghidra_rss": 566.9,
+   "zword_replay": 139,
+   "kuna_replay": 52,
+   "ghidra_replay": 97
+  },
+  {
+   "name": "gofmt",
+   "kind": "macOS arm64",
+   "zword_wall": 5.35,
+   "kuna_wall": 34.28,
+   "ghidra_wall": 112.34,
+   "zword_funcs": 3254,
+   "kuna_funcs": 3322,
+   "ghidra_funcs": 3321,
+   "zword_rss": 31.5,
+   "kuna_rss": 209.6,
+   "ghidra_rss": 690.1,
+   "zword_replay": 143,
+   "kuna_replay": 51,
+   "ghidra_replay": 76
+  },
+  {
+   "name": "ntdll.dll",
+   "kind": "Windows x64",
+   "zword_wall": 8.9,
+   "kuna_wall": 76.6,
+   "ghidra_wall": 96.33,
+   "zword_funcs": 6351,
+   "kuna_funcs": 4651,
+   "ghidra_funcs": 4655,
+   "zword_rss": 42.1,
+   "kuna_rss": 325.4,
+   "ghidra_rss": 816.8,
+   "zword_replay": 127,
+   "kuna_replay": 88,
+   "ghidra_replay": 122
+  },
+  {
+   "name": "BootabilityBrain",
+   "kind": "macOS arm64",
+   "zword_wall": 12.83,
+   "kuna_wall": 92.18,
+   "ghidra_wall": 314.75,
+   "zword_funcs": 13905,
+   "kuna_funcs": 13957,
+   "ghidra_funcs": 14228,
+   "zword_rss": 45.8,
+   "kuna_rss": 427.9,
+   "ghidra_rss": 908.2,
+   "zword_replay": 171,
+   "kuna_replay": 113,
+   "ghidra_replay": 122
+  },
+  {
+   "name": "python3.12",
+   "kind": "Linux x64",
+   "zword_wall": 16.72,
+   "kuna_wall": 2942.89,
+   "ghidra_wall": 1001.47,
+   "zword_funcs": 12247,
+   "kuna_funcs": 25449,
+   "ghidra_funcs": 7178,
+   "zword_rss": 44.4,
+   "kuna_rss": 797.8,
+   "ghidra_rss": 2872.2,
+   "zword_replay": 113,
+   "kuna_replay": 69,
+   "ghidra_replay": 110
+  },
+  {
+   "name": "shell32.dll",
+   "kind": "Windows x64",
+   "zword_wall": 26.92,
+   "kuna_wall": 494.48,
+   "ghidra_wall": 656.62,
+   "zword_funcs": 34279,
+   "kuna_funcs": 32153,
+   "ghidra_funcs": 32444,
+   "zword_rss": 75.8,
+   "kuna_rss": 770.3,
+   "ghidra_rss": 5098.6,
+   "zword_replay": 172,
+   "kuna_replay": 146,
+   "ghidra_replay": 164
+  }
+ ],
+ "footnote": "Replay: 100 functions per binary for each of two seeds; a function passes when its pseudocode, compiled and run, agrees with the original on every input. Kuna's count is with glibc and CFString layouts supplied (772 without them). Each tool finds functions by its own rule: on python3.12 Kuna also starts functions inside .eh_frame ranges (25,449 decompiled, Zword 12,247), and 233 of them stop at its 10 s per-function limit, which is why that row is left out of the speed range; Ghidra stops a function at 30 s (26 on python3.12, 3 on shell32.dll, 1 on notepad.exe). Zword 0.2.1 release build and Kuna 1.1017 measured 2026-12-10, Ghidra 12.2 on 2026-12-09 with the same harness, machine and core: an AMD Ryzen 9 9950X3D under WSL2. Medians of three runs (Kuna on python3.12 and shell32.dll: one run)."
+}

@@ -1,0 +1,1639 @@
+{
+ "rows": [
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-notepad.exe",
+   "measure": "wall, every function decompiled",
+   "values": {
+    "zword": 0.6776031399967906,
+    "borer": 3.3850976710018585,
+    "ghidra": 56.903697774978355,
+    "kuna": 14.283655735998764
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra: fastest of default 193 s CPU, tuned 95 s CPU, fast 57 s CPU; Kuna: faster of default (aggressive) 93.8 s CPU, 3/3 trials, fast (fast) 13.5 s CPU, 3/3 trials",
+   "cells": {
+    "zword": "677.6 ms",
+    "borer": "3.39 s",
+    "ghidra": "56.90 s",
+    "kuna": "14.28 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-notepad.exe",
+   "measure": "CPU time",
+   "values": {
+    "zword": 0.613917,
+    "borer": 3.177468,
+    "ghidra": 56.645741,
+    "kuna": 13.496728000000001
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "613.9 ms",
+    "borer": "3.18 s",
+    "ghidra": "56.65 s",
+    "kuna": "13.50 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-notepad.exe",
+   "measure": "peak RSS (all processes)",
+   "values": {
+    "zword": 41940,
+    "borer": 117416,
+    "ghidra": 1648264,
+    "kuna": 438080
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "41.0 MiB",
+    "borer": "114.7 MiB",
+    "ghidra": "1609.6 MiB",
+    "kuna": "427.8 MiB"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-notepad.exe",
+   "measure": "functions found",
+   "values": {
+    "zword": 522,
+    "borer": 523,
+    "ghidra": 519,
+    "kuna": 521
+   },
+   "better": "high",
+   "winner": "Borer",
+   "note": "each tool's own discovery rule (Ghidra's and Kuna's from the run the speed rows use)",
+   "cells": {
+    "zword": "522",
+    "borer": "523",
+    "ghidra": "519",
+    "kuna": "521"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-notepad.exe",
+   "measure": "functions decompiled",
+   "values": {
+    "zword": 522,
+    "borer": 523,
+    "ghidra": 518,
+    "kuna": 520
+   },
+   "better": "high",
+   "winner": "Borer",
+   "note": "Ghidra timeouts 1 (30 s default), failures 0; Kuna failed 1, of them stopped by its per-function budget 1 (10 s in an unfiltered fast export, 120 s otherwise)",
+   "cells": {
+    "zword": "522",
+    "borer": "523",
+    "ghidra": "518",
+    "kuna": "520"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-x64-tar",
+   "measure": "wall, every function decompiled",
+   "values": {
+    "zword": 1.7468884190020617,
+    "borer": 5.659256451999681,
+    "ghidra": 37.99943032604642,
+    "kuna": 19.407947332998447
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra: fastest of default 42 s CPU, tuned 40 s CPU, fast 38 s CPU; Kuna: faster of default (aggressive) 22.8 s CPU, 3/3 trials, fast (fast) 18.3 s CPU, 3/3 trials",
+   "cells": {
+    "zword": "1.75 s",
+    "borer": "5.66 s",
+    "ghidra": "38.00 s",
+    "kuna": "19.41 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-x64-tar",
+   "measure": "CPU time",
+   "values": {
+    "zword": 1.594884,
+    "borer": 5.306141,
+    "ghidra": 37.55441,
+    "kuna": 18.323381
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "1.59 s",
+    "borer": "5.31 s",
+    "ghidra": "37.55 s",
+    "kuna": "18.32 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-x64-tar",
+   "measure": "peak RSS (all processes)",
+   "values": {
+    "zword": 28532,
+    "borer": 81304,
+    "ghidra": 609580,
+    "kuna": 181516
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "27.9 MiB",
+    "borer": "79.4 MiB",
+    "ghidra": "595.3 MiB",
+    "kuna": "177.3 MiB"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-x64-tar",
+   "measure": "functions found",
+   "values": {
+    "zword": 1038,
+    "borer": 820,
+    "ghidra": 816,
+    "kuna": 826
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "each tool's own discovery rule (Ghidra's and Kuna's from the run the speed rows use)",
+   "cells": {
+    "zword": "1038",
+    "borer": "820",
+    "ghidra": "816",
+    "kuna": "826"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-x64-tar",
+   "measure": "functions decompiled",
+   "values": {
+    "zword": 1038,
+    "borer": 820,
+    "ghidra": 816,
+    "kuna": 826
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "Ghidra timeouts 0 (30 s default), failures 0; Kuna failed 0, of them stopped by its per-function budget 0 (10 s in an unfiltered fast export, 120 s otherwise)",
+   "cells": {
+    "zword": "1038",
+    "borer": "820",
+    "ghidra": "816",
+    "kuna": "826"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "macho-arm64-gofmt",
+   "measure": "wall, every function decompiled",
+   "values": {
+    "zword": 5.348399236001569,
+    "borer": 18.049501802001032,
+    "ghidra": 112.33664844301529,
+    "kuna": 34.27849621600035
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra: fastest of default 126 s CPU, tuned 117 s CPU, fast 112 s CPU; Kuna: faster of default (fast) 32.4 s CPU, 3/3 trials",
+   "cells": {
+    "zword": "5.35 s",
+    "borer": "18.05 s",
+    "ghidra": "112.34 s",
+    "kuna": "34.28 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "macho-arm64-gofmt",
+   "measure": "CPU time",
+   "values": {
+    "zword": 4.941714,
+    "borer": 16.913195,
+    "ghidra": 111.592138,
+    "kuna": 32.412082
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "4.94 s",
+    "borer": "16.91 s",
+    "ghidra": "111.59 s",
+    "kuna": "32.41 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "macho-arm64-gofmt",
+   "measure": "peak RSS (all processes)",
+   "values": {
+    "zword": 32220,
+    "borer": 107004,
+    "ghidra": 706616,
+    "kuna": 214616
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "31.5 MiB",
+    "borer": "104.5 MiB",
+    "ghidra": "690.1 MiB",
+    "kuna": "209.6 MiB"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "macho-arm64-gofmt",
+   "measure": "functions found",
+   "values": {
+    "zword": 3254,
+    "borer": 3252,
+    "ghidra": 3321,
+    "kuna": 3322
+   },
+   "better": "high",
+   "winner": "Kuna",
+   "note": "each tool's own discovery rule (Ghidra's and Kuna's from the run the speed rows use)",
+   "cells": {
+    "zword": "3254",
+    "borer": "3252",
+    "ghidra": "3321",
+    "kuna": "3322"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "macho-arm64-gofmt",
+   "measure": "functions decompiled",
+   "values": {
+    "zword": 3254,
+    "borer": 3252,
+    "ghidra": 3321,
+    "kuna": 3322
+   },
+   "better": "high",
+   "winner": "Kuna",
+   "note": "Ghidra timeouts 0 (30 s default), failures 0; Kuna failed 0, of them stopped by its per-function budget 0 (10 s in an unfiltered fast export, 120 s otherwise)",
+   "cells": {
+    "zword": "3254",
+    "borer": "3252",
+    "ghidra": "3321",
+    "kuna": "3322"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-a64-gofmt",
+   "measure": "wall, every function decompiled",
+   "values": {
+    "zword": 5.054099377994135,
+    "borer": 17.338689734999207,
+    "ghidra": 64.38341893500183,
+    "kuna": 38.71090611999898
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra: fastest of default 77 s CPU, tuned 70 s CPU, fast 64 s CPU; Kuna: faster of default (fast) 36.7 s CPU, 3/3 trials",
+   "cells": {
+    "zword": "5.05 s",
+    "borer": "17.34 s",
+    "ghidra": "64.38 s",
+    "kuna": "38.71 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-a64-gofmt",
+   "measure": "CPU time",
+   "values": {
+    "zword": 4.738107,
+    "borer": 16.266948,
+    "ghidra": 63.812673,
+    "kuna": 36.654106
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "4.74 s",
+    "borer": "16.27 s",
+    "ghidra": "63.81 s",
+    "kuna": "36.65 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-a64-gofmt",
+   "measure": "peak RSS (all processes)",
+   "values": {
+    "zword": 30488,
+    "borer": 95572,
+    "ghidra": 580524,
+    "kuna": 199404
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "29.8 MiB",
+    "borer": "93.3 MiB",
+    "ghidra": "566.9 MiB",
+    "kuna": "194.7 MiB"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-a64-gofmt",
+   "measure": "functions found",
+   "values": {
+    "zword": 3181,
+    "borer": 3179,
+    "ghidra": 2190,
+    "kuna": 3181
+   },
+   "better": "high",
+   "winner": "tie (zword, Kuna)",
+   "note": "each tool's own discovery rule (Ghidra's and Kuna's from the run the speed rows use)",
+   "cells": {
+    "zword": "3181",
+    "borer": "3179",
+    "ghidra": "2190",
+    "kuna": "3181"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-a64-gofmt",
+   "measure": "functions decompiled",
+   "values": {
+    "zword": 3181,
+    "borer": 3179,
+    "ghidra": 2190,
+    "kuna": 3181
+   },
+   "better": "high",
+   "winner": "tie (zword, Kuna)",
+   "note": "Ghidra timeouts 0 (30 s default), failures 0; Kuna failed 0, of them stopped by its per-function budget 0 (10 s in an unfiltered fast export, 120 s otherwise)",
+   "cells": {
+    "zword": "3181",
+    "borer": "3179",
+    "ghidra": "2190",
+    "kuna": "3181"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-ntdll.dll",
+   "measure": "wall, every function decompiled",
+   "values": {
+    "zword": 8.902533868000319,
+    "borer": 26.933216406996507,
+    "ghidra": 96.3326319969492,
+    "kuna": 76.60160110300058
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra: fastest of default 131 s CPU, tuned 115 s CPU, fast 96 s CPU; Kuna: faster of default (fast) 72.4 s CPU, 3/3 trials",
+   "cells": {
+    "zword": "8.90 s",
+    "borer": "26.93 s",
+    "ghidra": "96.33 s",
+    "kuna": "76.60 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-ntdll.dll",
+   "measure": "CPU time",
+   "values": {
+    "zword": 8.348863999999999,
+    "borer": 25.272651000000003,
+    "ghidra": 96.23090499999999,
+    "kuna": 72.448944
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "8.35 s",
+    "borer": "25.27 s",
+    "ghidra": "96.23 s",
+    "kuna": "72.45 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-ntdll.dll",
+   "measure": "peak RSS (all processes)",
+   "values": {
+    "zword": 43140,
+    "borer": 142484,
+    "ghidra": 836444,
+    "kuna": 333192
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "42.1 MiB",
+    "borer": "139.1 MiB",
+    "ghidra": "816.8 MiB",
+    "kuna": "325.4 MiB"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-ntdll.dll",
+   "measure": "functions found",
+   "values": {
+    "zword": 6351,
+    "borer": 4690,
+    "ghidra": 4655,
+    "kuna": 4651
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "each tool's own discovery rule (Ghidra's and Kuna's from the run the speed rows use)",
+   "cells": {
+    "zword": "6351",
+    "borer": "4690",
+    "ghidra": "4655",
+    "kuna": "4651"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-ntdll.dll",
+   "measure": "functions decompiled",
+   "values": {
+    "zword": 6351,
+    "borer": 4690,
+    "ghidra": 4655,
+    "kuna": 4651
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "Ghidra timeouts 0 (30 s default), failures 0; Kuna failed 0, of them stopped by its per-function budget 0 (10 s in an unfiltered fast export, 120 s otherwise)",
+   "cells": {
+    "zword": "6351",
+    "borer": "4690",
+    "ghidra": "4655",
+    "kuna": "4651"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-x64-python3.12",
+   "measure": "wall, every function decompiled",
+   "values": {
+    "zword": 16.720798900001682,
+    "borer": 75.6073405269999,
+    "ghidra": 1001.4684320570668,
+    "kuna": 2942.8920238209976
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra: fastest of default 5783 s CPU, fast 990 s CPU; Kuna: faster of default (fast) 2782.8 s CPU, 1/1 trials",
+   "cells": {
+    "zword": "16.72 s",
+    "borer": "75.61 s",
+    "ghidra": "1001.47 s",
+    "kuna": "2942.89 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-x64-python3.12",
+   "measure": "CPU time",
+   "values": {
+    "zword": 15.729964,
+    "borer": 71.084812,
+    "ghidra": 989.8285020000001,
+    "kuna": 2782.81441
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "15.73 s",
+    "borer": "71.08 s",
+    "ghidra": "989.83 s",
+    "kuna": "2782.81 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-x64-python3.12",
+   "measure": "peak RSS (all processes)",
+   "values": {
+    "zword": 45500,
+    "borer": 285916,
+    "ghidra": 2941096,
+    "kuna": 816992
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "44.4 MiB",
+    "borer": "279.2 MiB",
+    "ghidra": "2872.2 MiB",
+    "kuna": "797.8 MiB"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-x64-python3.12",
+   "measure": "functions found",
+   "values": {
+    "zword": 12247,
+    "borer": 11882,
+    "ghidra": 7204,
+    "kuna": 25682
+   },
+   "better": "high",
+   "winner": "Kuna",
+   "note": "each tool's own discovery rule (Ghidra's and Kuna's from the run the speed rows use)",
+   "cells": {
+    "zword": "12247",
+    "borer": "11882",
+    "ghidra": "7204",
+    "kuna": "25682"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "elf-x64-python3.12",
+   "measure": "functions decompiled",
+   "values": {
+    "zword": 12247,
+    "borer": 11880,
+    "ghidra": 7178,
+    "kuna": 25449
+   },
+   "better": "high",
+   "winner": "Kuna",
+   "note": "Ghidra timeouts 26 (30 s default), failures 0; Kuna failed 233, of them stopped by its per-function budget 233 (10 s in an unfiltered fast export, 120 s otherwise)",
+   "cells": {
+    "zword": "12247",
+    "borer": "11880",
+    "ghidra": "7178",
+    "kuna": "25449"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "macho-arm64-BootabilityBrain",
+   "measure": "wall, every function decompiled",
+   "values": {
+    "zword": 12.826719821998267,
+    "borer": 49.433118583998294,
+    "ghidra": 314.7491126540117,
+    "kuna": 92.18392863700137
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra: fastest of default 374 s CPU, tuned 366 s CPU, fast 312 s CPU; Kuna: faster of default (fast) 87.1 s CPU, 3/3 trials",
+   "cells": {
+    "zword": "12.83 s",
+    "borer": "49.43 s",
+    "ghidra": "314.75 s",
+    "kuna": "92.18 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "macho-arm64-BootabilityBrain",
+   "measure": "CPU time",
+   "values": {
+    "zword": 12.029248,
+    "borer": 46.40271499999999,
+    "ghidra": 312.329698,
+    "kuna": 87.104266
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "12.03 s",
+    "borer": "46.40 s",
+    "ghidra": "312.33 s",
+    "kuna": "87.10 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "macho-arm64-BootabilityBrain",
+   "measure": "peak RSS (all processes)",
+   "values": {
+    "zword": 46868,
+    "borer": 230448,
+    "ghidra": 929996,
+    "kuna": 438188
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "45.8 MiB",
+    "borer": "225.0 MiB",
+    "ghidra": "908.2 MiB",
+    "kuna": "427.9 MiB"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "macho-arm64-BootabilityBrain",
+   "measure": "functions found",
+   "values": {
+    "zword": 13905,
+    "borer": 13952,
+    "ghidra": 14228,
+    "kuna": 13957
+   },
+   "better": "high",
+   "winner": "Ghidra",
+   "note": "each tool's own discovery rule (Ghidra's and Kuna's from the run the speed rows use)",
+   "cells": {
+    "zword": "13905",
+    "borer": "13952",
+    "ghidra": "14228",
+    "kuna": "13957"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "macho-arm64-BootabilityBrain",
+   "measure": "functions decompiled",
+   "values": {
+    "zword": 13905,
+    "borer": 13952,
+    "ghidra": 14228,
+    "kuna": 13957
+   },
+   "better": "high",
+   "winner": "Ghidra",
+   "note": "Ghidra timeouts 0 (30 s default), failures 0; Kuna failed 0, of them stopped by its per-function budget 0 (10 s in an unfiltered fast export, 120 s otherwise)",
+   "cells": {
+    "zword": "13905",
+    "borer": "13952",
+    "ghidra": "14228",
+    "kuna": "13957"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-shell32.dll",
+   "measure": "wall, every function decompiled",
+   "values": {
+    "zword": 26.924614704996202,
+    "borer": 157.7381548000012,
+    "ghidra": 656.6180301149143,
+    "kuna": 494.47874952500206
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra: fastest of default 1141 s CPU, fast 656 s CPU; Kuna: faster of default (fast) 467.3 s CPU, 1/1 trials",
+   "cells": {
+    "zword": "26.92 s",
+    "borer": "157.74 s",
+    "ghidra": "656.62 s",
+    "kuna": "494.48 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-shell32.dll",
+   "measure": "CPU time",
+   "values": {
+    "zword": 25.250092000000002,
+    "borer": 148.042926,
+    "ghidra": 655.715073,
+    "kuna": 467.290255
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "25.25 s",
+    "borer": "148.04 s",
+    "ghidra": "655.72 s",
+    "kuna": "467.29 s"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-shell32.dll",
+   "measure": "peak RSS (all processes)",
+   "values": {
+    "zword": 77568,
+    "borer": 394196,
+    "ghidra": 5221016,
+    "kuna": 788776
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "75.8 MiB",
+    "borer": "385.0 MiB",
+    "ghidra": "5098.6 MiB",
+    "kuna": "770.3 MiB"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-shell32.dll",
+   "measure": "functions found",
+   "values": {
+    "zword": 34279,
+    "borer": 34261,
+    "ghidra": 32447,
+    "kuna": 32159
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "each tool's own discovery rule (Ghidra's and Kuna's from the run the speed rows use)",
+   "cells": {
+    "zword": "34279",
+    "borer": "34261",
+    "ghidra": "32447",
+    "kuna": "32159"
+   }
+  },
+  {
+   "axis": "1 whole binary",
+   "binary": "pe-x64-shell32.dll",
+   "measure": "functions decompiled",
+   "values": {
+    "zword": 34279,
+    "borer": 34261,
+    "ghidra": 32444,
+    "kuna": 32153
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "Ghidra timeouts 3 (30 s default), failures 0; Kuna failed 6, of them stopped by its per-function budget 6 (10 s in an unfiltered fast export, 120 s otherwise)",
+   "cells": {
+    "zword": "34279",
+    "borer": "34261",
+    "ghidra": "32444",
+    "kuna": "32153"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "pe-x64-notepad.exe",
+   "measure": "cold, one process: wall",
+   "values": {
+    "zword": 0.06565734299874748,
+    "borer": 0.06349821200274164,
+    "ghidra": 4.857989721931517,
+    "kuna": 0.2952586239989614
+   },
+   "better": "low",
+   "winner": "Borer",
+   "note": "Ghidra without auto-analysis (3/3 ok); Kuna `decompile --addr` (3/3 ok)",
+   "cells": {
+    "zword": "65.7 ms",
+    "borer": "63.5 ms",
+    "ghidra": "4.86 s",
+    "kuna": "295.3 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "pe-x64-notepad.exe",
+   "measure": "cold: CPU",
+   "values": {
+    "zword": 0.03078,
+    "borer": 0.059343,
+    "ghidra": 4.572939,
+    "kuna": 0.279145
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "30.8 ms",
+    "borer": "59.3 ms",
+    "ghidra": "4.57 s",
+    "kuna": "279.1 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "pe-x64-notepad.exe",
+   "measure": "cold: peak RSS",
+   "values": {
+    "zword": 29936,
+    "borer": 61348,
+    "ghidra": 395784,
+    "kuna": 107608
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "29.2 MiB",
+    "borer": "59.9 MiB",
+    "ghidra": "386.5 MiB",
+    "kuna": "105.1 MiB"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "elf-x64-tar",
+   "measure": "cold, one process: wall",
+   "values": {
+    "zword": 0.04670057499970426,
+    "borer": 0.12243861499882769,
+    "ghidra": 5.513830960029736,
+    "kuna": 0.8824644260021159
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra without auto-analysis (3/3 ok); Kuna `decompile --addr` (3/3 ok)",
+   "cells": {
+    "zword": "46.7 ms",
+    "borer": "122.4 ms",
+    "ghidra": "5.51 s",
+    "kuna": "882.5 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "elf-x64-tar",
+   "measure": "cold: CPU",
+   "values": {
+    "zword": 0.030438,
+    "borer": 0.115172,
+    "ghidra": 5.269701,
+    "kuna": 0.835866
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "30.4 ms",
+    "borer": "115.2 ms",
+    "ghidra": "5.27 s",
+    "kuna": "835.9 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "elf-x64-tar",
+   "measure": "cold: peak RSS",
+   "values": {
+    "zword": 27552,
+    "borer": 52552,
+    "ghidra": 441828,
+    "kuna": 119088
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "26.9 MiB",
+    "borer": "51.3 MiB",
+    "ghidra": "431.5 MiB",
+    "kuna": "116.3 MiB"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "macho-arm64-gofmt",
+   "measure": "cold, one process: wall",
+   "values": {
+    "zword": 0.1305373260001943,
+    "borer": 0.28763425600118353,
+    "ghidra": 6.633155597024597,
+    "kuna": 0.14946857200266095
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra without auto-analysis (3/3 ok); Kuna `decompile --addr` (3/3 ok)",
+   "cells": {
+    "zword": "130.5 ms",
+    "borer": "287.6 ms",
+    "ghidra": "6.63 s",
+    "kuna": "149.5 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "macho-arm64-gofmt",
+   "measure": "cold: CPU",
+   "values": {
+    "zword": 0.09861799999999998,
+    "borer": 0.27192,
+    "ghidra": 6.392839,
+    "kuna": 0.14082899999999998
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "98.6 ms",
+    "borer": "271.9 ms",
+    "ghidra": "6.39 s",
+    "kuna": "140.8 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "macho-arm64-gofmt",
+   "measure": "cold: peak RSS",
+   "values": {
+    "zword": 31800,
+    "borer": 68032,
+    "ghidra": 438220,
+    "kuna": 108044
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "31.1 MiB",
+    "borer": "66.4 MiB",
+    "ghidra": "427.9 MiB",
+    "kuna": "105.5 MiB"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "elf-a64-gofmt",
+   "measure": "cold, one process: wall",
+   "values": {
+    "zword": 0.09440493700094521,
+    "borer": 0.5537025969970273,
+    "ghidra": 5.788322550011799,
+    "kuna": 0.13052290999985416
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra without auto-analysis (3/3 ok); Kuna `decompile --addr` (3/3 ok)",
+   "cells": {
+    "zword": "94.4 ms",
+    "borer": "553.7 ms",
+    "ghidra": "5.79 s",
+    "kuna": "130.5 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "elf-a64-gofmt",
+   "measure": "cold: CPU",
+   "values": {
+    "zword": 0.062616,
+    "borer": 0.523882,
+    "ghidra": 5.5673569999999994,
+    "kuna": 0.122949
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "62.6 ms",
+    "borer": "523.9 ms",
+    "ghidra": "5.57 s",
+    "kuna": "122.9 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "elf-a64-gofmt",
+   "measure": "cold: peak RSS",
+   "values": {
+    "zword": 31220,
+    "borer": 64048,
+    "ghidra": 430708,
+    "kuna": 106044
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "30.5 MiB",
+    "borer": "62.5 MiB",
+    "ghidra": "420.6 MiB",
+    "kuna": "103.6 MiB"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "pe-x64-ntdll.dll",
+   "measure": "cold, one process: wall",
+   "values": {
+    "zword": 0.11666161500033922,
+    "borer": 0.4680870110023534,
+    "ghidra": 5.63700885605067,
+    "kuna": 0.14654016500207945
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra without auto-analysis (3/3 ok); Kuna `decompile --addr` (3/3 ok)",
+   "cells": {
+    "zword": "116.7 ms",
+    "borer": "468.1 ms",
+    "ghidra": "5.64 s",
+    "kuna": "146.5 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "pe-x64-ntdll.dll",
+   "measure": "cold: CPU",
+   "values": {
+    "zword": 0.09323799999999999,
+    "borer": 0.44309199999999993,
+    "ghidra": 5.416918,
+    "kuna": 0.138031
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "93.2 ms",
+    "borer": "443.1 ms",
+    "ghidra": "5.42 s",
+    "kuna": "138.0 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "pe-x64-ntdll.dll",
+   "measure": "cold: peak RSS",
+   "values": {
+    "zword": 33816,
+    "borer": 75620,
+    "ghidra": 430692,
+    "kuna": 108908
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "33.0 MiB",
+    "borer": "73.8 MiB",
+    "ghidra": "420.6 MiB",
+    "kuna": "106.4 MiB"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "elf-x64-python3.12",
+   "measure": "cold, one process: wall",
+   "values": {
+    "zword": 0.21247182799925213,
+    "borer": 1.5306898429989815,
+    "ghidra": 8.542780345887877,
+    "kuna": 0.8113405879994389
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra without auto-analysis (3/3 ok); Kuna `decompile --addr` (3/3 ok)",
+   "cells": {
+    "zword": "212.5 ms",
+    "borer": "1.53 s",
+    "ghidra": "8.54 s",
+    "kuna": "811.3 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "elf-x64-python3.12",
+   "measure": "cold: CPU",
+   "values": {
+    "zword": 0.175923,
+    "borer": 1.434759,
+    "ghidra": 8.245531999999999,
+    "kuna": 0.7650229999999999
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "175.9 ms",
+    "borer": "1.43 s",
+    "ghidra": "8.25 s",
+    "kuna": "765.0 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "elf-x64-python3.12",
+   "measure": "cold: peak RSS",
+   "values": {
+    "zword": 47524,
+    "borer": 136420,
+    "ghidra": 458300,
+    "kuna": 170984
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "46.4 MiB",
+    "borer": "133.2 MiB",
+    "ghidra": "447.6 MiB",
+    "kuna": "167.0 MiB"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "macho-arm64-BootabilityBrain",
+   "measure": "cold, one process: wall",
+   "values": {
+    "zword": 0.07551715500085265,
+    "borer": 0.7885527510006796,
+    "ghidra": 8.382004757062532,
+    "kuna": 0.33055560600041645
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra without auto-analysis (3/3 ok); Kuna `decompile --addr` (3/3 ok)",
+   "cells": {
+    "zword": "75.5 ms",
+    "borer": "788.6 ms",
+    "ghidra": "8.38 s",
+    "kuna": "330.6 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "macho-arm64-BootabilityBrain",
+   "measure": "cold: CPU",
+   "values": {
+    "zword": 0.054868,
+    "borer": 0.7330599999999999,
+    "ghidra": 8.109092,
+    "kuna": 0.312584
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "54.9 ms",
+    "borer": "733.1 ms",
+    "ghidra": "8.11 s",
+    "kuna": "312.6 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "macho-arm64-BootabilityBrain",
+   "measure": "cold: peak RSS",
+   "values": {
+    "zword": 35284,
+    "borer": 109624,
+    "ghidra": 450956,
+    "kuna": 153324
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "34.5 MiB",
+    "borer": "107.1 MiB",
+    "ghidra": "440.4 MiB",
+    "kuna": "149.7 MiB"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "pe-x64-shell32.dll",
+   "measure": "cold, one process: wall",
+   "values": {
+    "zword": 0.24645223400148097,
+    "borer": 2.181922971998574,
+    "ghidra": 9.48743345506955,
+    "kuna": 0.49558174300182145
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "Ghidra without auto-analysis (3/3 ok); Kuna `decompile --addr` (3/3 ok)",
+   "cells": {
+    "zword": "246.5 ms",
+    "borer": "2.18 s",
+    "ghidra": "9.49 s",
+    "kuna": "495.6 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "pe-x64-shell32.dll",
+   "measure": "cold: CPU",
+   "values": {
+    "zword": 0.21289999999999998,
+    "borer": 2.056737,
+    "ghidra": 9.186829000000001,
+    "kuna": 0.469095
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "212.9 ms",
+    "borer": "2.06 s",
+    "ghidra": "9.19 s",
+    "kuna": "469.1 ms"
+   }
+  },
+  {
+   "axis": "2 first answer",
+   "binary": "pe-x64-shell32.dll",
+   "measure": "cold: peak RSS",
+   "values": {
+    "zword": 50868,
+    "borer": 218112,
+    "ghidra": 453000,
+    "kuna": 176512
+   },
+   "better": "low",
+   "winner": "zword",
+   "note": "",
+   "cells": {
+    "zword": "49.7 MiB",
+    "borer": "213.0 MiB",
+    "ghidra": "442.4 MiB",
+    "kuna": "172.4 MiB"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261119)",
+   "binary": "pe-x64-notepad.exe",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 88,
+    "borer": 65,
+    "ghidra": 76,
+    "kuna": 69
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 100, Borer 95, Ghidra 97, Kuna 95",
+   "cells": {
+    "zword": "88",
+    "borer": "65",
+    "ghidra": "76",
+    "kuna": "69"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261119)",
+   "binary": "elf-x64-tar",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 81,
+    "borer": 56,
+    "ghidra": 73,
+    "kuna": 55
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 100, Borer 89, Ghidra 97, Kuna 79",
+   "cells": {
+    "zword": "81",
+    "borer": "56",
+    "ghidra": "73",
+    "kuna": "55"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261119)",
+   "binary": "macho-arm64-gofmt",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 71,
+    "borer": 66,
+    "ghidra": 40,
+    "kuna": 25
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 94, Borer 96, Ghidra 85, Kuna 63",
+   "cells": {
+    "zword": "71",
+    "borer": "66",
+    "ghidra": "40",
+    "kuna": "25"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261119)",
+   "binary": "elf-a64-gofmt",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 68,
+    "borer": 55,
+    "ghidra": 53,
+    "kuna": 26
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 93, Borer 96, Ghidra 97, Kuna 66",
+   "cells": {
+    "zword": "68",
+    "borer": "55",
+    "ghidra": "53",
+    "kuna": "26"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261119)",
+   "binary": "pe-x64-ntdll.dll",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 71,
+    "borer": 55,
+    "ghidra": 65,
+    "kuna": 47
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 98, Borer 88, Ghidra 100, Kuna 78",
+   "cells": {
+    "zword": "71",
+    "borer": "55",
+    "ghidra": "65",
+    "kuna": "47"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261119)",
+   "binary": "elf-x64-python3.12",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 56,
+    "borer": 51,
+    "ghidra": 54,
+    "kuna": 31
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 100, Borer 98, Ghidra 100, Kuna 85",
+   "cells": {
+    "zword": "56",
+    "borer": "51",
+    "ghidra": "54",
+    "kuna": "31"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261119)",
+   "binary": "macho-arm64-BootabilityBrain",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 87,
+    "borer": 52,
+    "ghidra": 60,
+    "kuna": 56
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 99, Borer 82, Ghidra 96, Kuna 76",
+   "cells": {
+    "zword": "87",
+    "borer": "52",
+    "ghidra": "60",
+    "kuna": "56"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261119)",
+   "binary": "pe-x64-shell32.dll",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 88,
+    "borer": 66,
+    "ghidra": 84,
+    "kuna": 78
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 99, Borer 95, Ghidra 98, Kuna 96",
+   "cells": {
+    "zword": "88",
+    "borer": "66",
+    "ghidra": "84",
+    "kuna": "78"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261120)",
+   "binary": "pe-x64-notepad.exe",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 87,
+    "borer": 57,
+    "ghidra": 72,
+    "kuna": 63
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 100, Borer 88, Ghidra 98, Kuna 90",
+   "cells": {
+    "zword": "87",
+    "borer": "57",
+    "ghidra": "72",
+    "kuna": "63"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261120)",
+   "binary": "elf-x64-tar",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 82,
+    "borer": 63,
+    "ghidra": 76,
+    "kuna": 66
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 100, Borer 92, Ghidra 100, Kuna 92",
+   "cells": {
+    "zword": "82",
+    "borer": "63",
+    "ghidra": "76",
+    "kuna": "66"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261120)",
+   "binary": "macho-arm64-gofmt",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 72,
+    "borer": 64,
+    "ghidra": 36,
+    "kuna": 26
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 90, Borer 94, Ghidra 85, Kuna 57",
+   "cells": {
+    "zword": "72",
+    "borer": "64",
+    "ghidra": "36",
+    "kuna": "26"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261120)",
+   "binary": "elf-a64-gofmt",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 71,
+    "borer": 55,
+    "ghidra": 44,
+    "kuna": 26
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 93, Borer 100, Ghidra 95, Kuna 62",
+   "cells": {
+    "zword": "71",
+    "borer": "55",
+    "ghidra": "44",
+    "kuna": "26"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261120)",
+   "binary": "pe-x64-ntdll.dll",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 56,
+    "borer": 45,
+    "ghidra": 57,
+    "kuna": 41
+   },
+   "better": "high",
+   "winner": "Ghidra",
+   "note": "compiled: zword 94, Borer 82, Ghidra 100, Kuna 78",
+   "cells": {
+    "zword": "56",
+    "borer": "45",
+    "ghidra": "57",
+    "kuna": "41"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261120)",
+   "binary": "elf-x64-python3.12",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 57,
+    "borer": 47,
+    "ghidra": 56,
+    "kuna": 38
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 100, Borer 96, Ghidra 99, Kuna 86",
+   "cells": {
+    "zword": "57",
+    "borer": "47",
+    "ghidra": "56",
+    "kuna": "38"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261120)",
+   "binary": "macho-arm64-BootabilityBrain",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 84,
+    "borer": 59,
+    "ghidra": 62,
+    "kuna": 57
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 98, Borer 92, Ghidra 94, Kuna 77",
+   "cells": {
+    "zword": "84",
+    "borer": "59",
+    "ghidra": "62",
+    "kuna": "57"
+   }
+  },
+  {
+   "axis": "5 native replay (seed 20261120)",
+   "binary": "pe-x64-shell32.dll",
+   "measure": "functions whose text agrees on every input",
+   "values": {
+    "zword": 84,
+    "borer": 66,
+    "ghidra": 80,
+    "kuna": 68
+   },
+   "better": "high",
+   "winner": "zword",
+   "note": "compiled: zword 99, Borer 97, Ghidra 100, Kuna 93",
+   "cells": {
+    "zword": "84",
+    "borer": "66",
+    "ghidra": "80",
+    "kuna": "68"
+   }
+  }
+ ],
+ "kuna": {
+  "version": "1.1017",
+  "tag": "v1.1017",
+  "commit": "7b341790e20a2994dd19a4eb14525951d0406ab3",
+  "release_page": "https://github.com/Noelo-Lab/kuna/releases/tag/v1.1017",
+  "asset_url": "https://github.com/Noelo-Lab/kuna/releases/download/v1.1017/kuna-v1.1017-linux-x86_64.tar.gz",
+  "asset_sha256": "3118b06a0c1e2091d634dac51a02fe08de310d1637b4363847e92dfb6dad71fd",
+  "published_sha256": "3118b06a0c1e2091d634dac51a02fe08de310d1637b4363847e92dfb6dad71fd",
+  "published_sha256_source": "GitHub release asset digest",
+  "binary_sha256": "4e76c0549bb21360bc9ad0a1dd86e7f7af89a09b06824ee3b1f563c8ef08379a",
+  "expected_binary_sha256": "4e76c0549bb21360bc9ad0a1dd86e7f7af89a09b06824ee3b1f563c8ef08379a",
+  "specs_asset_url": "https://github.com/Noelo-Lab/kuna/releases/download/v1.1017/kuna-v1.1017-specs.tar.gz",
+  "specs_asset_sha256": "288405cdf3b65e1c202ff6e7adfc9d41fc8b68e1c38c33bb00671d0b0f81741a",
+  "specs_published_sha256": "288405cdf3b65e1c202ff6e7adfc9d41fc8b68e1c38c33bb00671d0b0f81741a",
+  "specs_tree_equals_asset": {
+   "files": 529,
+   "mismatches": 0,
+   "examples": []
+  },
+  "configuration": {
+   "mode": "auto (Kuna's default; per input: elf-a64-gofmt fast, elf-x64-python3.12 fast, elf-x64-tar aggressive, macho-arm64-BootabilityBrain fast, macho-arm64-gofmt fast, pe-x64-notepad.exe aggressive, pe-x64-ntdll.dll fast, pe-x64-shell32.dll fast)",
+   "second_whole_binary_configuration": "--mode fast where auto is not fast",
+   "jobs": "default (serial, no --jobs)",
+   "per_function_watchdog": "Kuna's default",
+   "env": {
+    "KUNA_SPECS": "/kuna-specs",
+    "XDG_CACHE_HOME": "/out/home/.cache"
+   }
+  },
+  "cpu": "16",
+  "load_average_1m_at_setup": 2.82275390625,
+  "rounds": 3,
+  "long_run_s": 300.0,
+  "whole_binary_timeout_s": 21600.0
+ }
+}
