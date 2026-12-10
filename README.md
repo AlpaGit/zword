@@ -67,13 +67,13 @@ The task was to analyse each binary and decompile every function in it. Across e
 
 The other open-source decompilers are slower still. Decompiling every function took radare2 and rizin between 34 seconds and 15 minutes of CPU time per binary; Zword took 0.4 to 20 seconds on the same binaries ([full comparison](benchmarks/results/mainstream-compare-3/summary.md)).
 
-### Zword vs Borer vs Ghidra
+### Zword vs Kuna vs Ghidra
 
 <p align="center">
-  <img src="docs/assets/zword-borer-ghidra.png" alt="Zword vs Borer 0.3 vs Ghidra 12.2 on eight binaries: wall time 61 s, 5 min and 39 min; peak memory 56 MB, 383 MB and 2.9 GB; first answer 90 ms, 363 ms and 6.3 s; 1,203, 918 and 974 decompiled functions that run correctly out of 1,600; 47, 47 and 37 agent questions answered correctly out of 47" width="900">
+  <img src="docs/assets/zword-vs-kuna-ghidra.png" alt="Zword 0.2.1 vs Kuna 1.1017 vs Ghidra 12.2, decompiling every function of eight binaries: total wall time 78 seconds, 62 minutes and 39 minutes; summed peak memory 338 MiB, 3,331 MiB and 13,158 MiB; 1,203, 779 and 988 of 1,600 decompiled functions that run correctly" width="900">
 </p>
 
-Same eight binaries, same machine, same sandbox, one core each. Zword decompiles every function **5.4 times faster than Borer and 39 times faster than Ghidra**, with **a fifth of Borer's memory and a fortieth of Ghidra's**. It also produces more correct code: when decompiled functions are recompiled and run against the original machine code, 1,203 of 1,600 of Zword's agree on every input, against Ghidra's 974 and Borer's 918. On the agent questions (find a function, follow cross-references, decompile), Zword answers all 47 correctly, each in a single call.
+Zword 0.2.1 against Kuna 1.1017 and Ghidra 12.2 on the same eight binaries, the same machine and the same sandbox, one core each. Zword decompiled every function of all eight in **78 seconds**; Kuna took **62 minutes** and Ghidra **39 minutes**. On each binary but python3.12, Kuna took 6.4 to 21 times as long as Zword. On python3.12 Kuna also decompiles code inside unwind ranges as functions, and stopped 233 of them at its 10-second limit. Zword's peak memory, summed over the eight binaries, was **338 MiB**, against Kuna's 3,331 MiB and Ghidra's 13,158 MiB. When decompiled functions are recompiled and run against the original machine code, **1,203 of 1,600** of Zword's agree on every input, against Ghidra's 988 and Kuna's 779. Zword and Kuna were measured on 10 December 2026 and Ghidra with the same harness on 9 December. The method, fairness notes and full table are in [benchmarks/results/kuna-compare-0.2.1](benchmarks/results/kuna-compare-0.2.1/README.md).
 
 ### What this changes in a real engagement
 
