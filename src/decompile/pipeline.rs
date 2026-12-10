@@ -868,6 +868,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_aapcs64_float_results)
         .map(profile::with_recorded_answers)
         .map(profile::with_shown_arity)
+        .map(profile::with_strict_shown_arity)
     })
 }
 
@@ -1411,7 +1412,7 @@ fn native_with_scratch(
                     profile.dispatches_guard_targets(),
                     profile.has_callee_arity(),
                     profile.has_extended_abi_arity(),
-                    profile.has_shown_arity(),
+                    calls::ShownArity::of(profile),
                     side.as_ref()
                         .filter(|_| profile.has_use_types())
                         .map(|side| side.format.as_str()),

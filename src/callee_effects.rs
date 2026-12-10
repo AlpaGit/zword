@@ -94,21 +94,35 @@ pub(crate) enum SummaryMode {
     /// The ELF AArch64 summaries of sweep `v133` (`AnalysisProfile::PreTrapNoReturn`).
     Current,
     /// `Current` with a partial graph summarized only when every trap that
-    /// ends one of its paths never returns (`partial_graph_traps_never_return`):
-    /// ELF AArch64 under `AnalysisProfile::Current` (sweep `v136`).
+    /// ends one of its paths is `brk #1` or `udf`
+    /// (`partial_graph_traps_never_return`): the ELF AArch64 summaries of
+    /// sweep `v136` (`AnalysisProfile::PreStrictTraps`).
     TrapChecked,
+    /// `Current` with a partial graph summarized only when every warning it
+    /// carries is one a summary explains (`partial_graph_is_explained`): a
+    /// call that does not return, a tail jump, an unresolved indirect call,
+    /// a nested callee's effects, or a trap that never returns, any
+    /// `brk #imm16` (GCC's `brk #1000` among them) or `udf #imm16`. ELF
+    /// AArch64 under `AnalysisProfile::Current` (sweep `v138`).
+    TrapCheckedStrict,
 }
 
 impl SummaryMode {
     /// The v2 rules (`v133` and later): `x18`, bounded opaque register
     /// sets, partial graphs, direct tail jumps and the raised caps.
     pub(crate) const fn is_v2(self) -> bool {
-        matches!(self, Self::Current | Self::TrapChecked)
+        matches!(
+            self,
+            Self::Current | Self::TrapChecked | Self::TrapCheckedStrict
+        )
     }
 
     /// The extended AArch64 analysis (`v130` and later).
     pub(crate) const fn is_extended(self) -> bool {
-        matches!(self, Self::BoundedV1 | Self::Current | Self::TrapChecked)
+        matches!(
+            self,
+            Self::BoundedV1 | Self::Current | Self::TrapChecked | Self::TrapCheckedStrict
+        )
     }
 }
 
@@ -127,7 +141,10 @@ fn candidates_for(architecture: &str, format: &str, mode: SummaryMode) -> &'stat
         (
             "elf",
             "aarch64",
-            SummaryMode::BoundedV1 | SummaryMode::Current | SummaryMode::TrapChecked,
+            SummaryMode::BoundedV1
+            | SummaryMode::Current
+            | SummaryMode::TrapChecked
+            | SummaryMode::TrapCheckedStrict,
         ) => &[
             "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
             "x14", "x15", "x18",
@@ -428,6 +445,32 @@ fn partial_graph_traps_never_return(graph: &crate::analysis::FunctionGraph) -> b
     })
 }
 
+/// Whether every warning of a partial AArch64 graph is one a callee summary
+/// explains (`SummaryMode::TrapCheckedStrict`): a call that does not return,
+/// a tail jump, an unresolved indirect call (the convention's clobbers
+/// stand for it), a nested callee's preserved or written registers, or a
+/// trap that never returns (any `brk #imm16` or `udf #imm16`). A graph that
+/// warns of nothing yet is partial, or whose warnings were cut at their
+/// limit, or that warns of anything else (an instruction that does not
+/// decode, a control flow it cannot follow, a system call that returns, a
+/// limit) is left unsummarized.
+fn partial_graph_is_explained(graph: &crate::analysis::FunctionGraph) -> bool {
+    !graph.warnings.is_empty()
+        && graph.warnings.iter().all(|warning| {
+            warning.starts_with(crate::analysis::NORETURN_WARNING_PREFIX)
+                || warning.starts_with(crate::analysis::TAIL_JUMP_WARNING_PREFIX)
+                || warning.starts_with("unresolved indirect call at 0x")
+                || warning.starts_with(CALLEE_PRESERVES_WARNING_PREFIX)
+                || warning.starts_with(CALLEE_WRITES_WARNING_PREFIX)
+                || warning.starts_with(CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX)
+                || warning
+                    .strip_prefix("interrupt or exception at 0x")
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .and_then(|address| crate::analysis::instruction_at(graph, address))
+                    .is_some_and(crate::analysis::is_aarch64_noreturn_trap)
+        })
+}
+
 /// The summary of `target` and, when it may be cached, the bytes it was
 /// computed from. A summary that also rests on bytes other than the
 /// callee's instructions (a jump table's entries), or on an analysis that
@@ -455,8 +498,9 @@ fn summarize_uncached_at(
     let aarch64_extended =
         mode.is_extended() && crate::aarch64::is_aarch64(&image.info.architecture);
     let aarch64_v2 = mode.is_v2() && crate::aarch64::is_aarch64(&image.info.architecture);
-    let trap_checked =
-        mode == SummaryMode::TrapChecked && crate::aarch64::is_aarch64(&image.info.architecture);
+    let aarch64 = crate::aarch64::is_aarch64(&image.info.architecture);
+    let trap_checked = mode == SummaryMode::TrapChecked && aarch64;
+    let trap_checked_strict = mode == SummaryMode::TrapCheckedStrict && aarch64;
     let limits = if aarch64_v2 {
         SUMMARY_LIMITS_V2
     } else {
@@ -495,19 +539,25 @@ fn summarize_uncached_at(
     // still summarized: its `Unrecovered` exits (a trap or a system call)
     // then give the default summary below, as `v133` was published.
     // Under `SummaryMode::TrapChecked` (`v136`) a trap warning is accepted
-    // only for a trap that never returns, `brk` or `udf`
-    // (`partial_graph_traps_never_return`).
+    // only for `brk #1` or `udf` (`partial_graph_traps_never_return`).
+    // Under `SummaryMode::TrapCheckedStrict` (`v138`) the check is positive:
+    // every warning must be one a summary explains
+    // (`partial_graph_is_explained`).
     if graph.status != AnalysisStatus::Complete {
-        let partial_safe_candidate = aarch64_v2
-            && !graph.warnings.iter().any(|warning| {
-                warning.contains("limit")
-                    || warning.starts_with("unresolved indirect branch")
-                    || warning.contains("outside executable")
-                    || warning.contains("overlaps")
-                    || warning.contains("decode")
-                    || warning.contains("unreadable")
-            })
-            && (!trap_checked || partial_graph_traps_never_return(&graph));
+        let partial_safe_candidate = if trap_checked_strict {
+            partial_graph_is_explained(&graph)
+        } else {
+            aarch64_v2
+                && !graph.warnings.iter().any(|warning| {
+                    warning.contains("limit")
+                        || warning.starts_with("unresolved indirect branch")
+                        || warning.contains("outside executable")
+                        || warning.contains("overlaps")
+                        || warning.contains("decode")
+                        || warning.contains("unreadable")
+                })
+                && (!trap_checked || partial_graph_traps_never_return(&graph))
+        };
         if !partial_safe_candidate {
             let summary = Summary {
                 preserved_writes: if check_preserved {

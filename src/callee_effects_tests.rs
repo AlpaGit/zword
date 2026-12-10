@@ -854,3 +854,28 @@ fn aarch64_trap_checked_summarizes_a_partial_graph_only_through_traps_that_never
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[test]
+fn aarch64_strict_trap_check_takes_any_brk_and_rejects_what_it_cannot_explain() {
+    // The shape of `aarch64_trap_checked_summarizes_...`: a path that stops
+    // at 0x1008, then `mov x9, #1; ret`, reached only if 0x1008 returns.
+    let summarize = |word: u32, mode: SummaryMode| {
+        let words = [0xb400_0040, 0xd65f_03c0, word, 0xd280_0029, 0xd65f_03c0];
+        let (path, image) = aarch64_elf_image(&words);
+        let key = image_key(&image);
+        let kept = summarize_with_mode(&image, key, 0x1000, mode)
+            .kept
+            .contains(&"x9");
+        drop(image);
+        let _ = std::fs::remove_file(&path);
+        kept
+    };
+    // GCC's `__builtin_trap` on Linux, `brk #1000`: it never returns.
+    assert!(summarize(0xd420_7d00, SummaryMode::TrapCheckedStrict));
+    // v136 took only `brk #1` (review of 895fd36, I1).
+    assert!(!summarize(0xd420_7d00, SummaryMode::TrapChecked));
+    // A system call returns to the next instruction, which writes x9.
+    assert!(!summarize(0xd400_0001, SummaryMode::TrapCheckedStrict));
+    // An instruction that does not decode explains nothing.
+    assert!(!summarize(0xffff_ffff, SummaryMode::TrapCheckedStrict));
+}

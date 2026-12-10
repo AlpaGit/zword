@@ -196,6 +196,39 @@ pub struct Prototype {
     pub row: u32,
 }
 
+/// Which shown-arity rules a profile prints (`PassSet::SHOWN_ARITY`, bit 47,
+/// and `PassSet::STRICT_SHOWN_ARITY`, bit 48).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShownArity {
+    /// Before the shown-arity layer.
+    Off,
+    /// The shown-arity layer as Iteration 26 printed it.
+    On,
+    /// The shown-arity layer with the review's corrections: an argument a
+    /// prototype declares wider than the bits written over its register's
+    /// entry value is not narrowed, and callee arity is asked with the
+    /// strict proofs (`CalleeSource::strict_shown_arity`).
+    Strict,
+}
+
+impl ShownArity {
+    /// The rules of `profile`.
+    pub(crate) const fn of(profile: &super::profile::SemanticProfile) -> Self {
+        if profile.has_strict_shown_arity() {
+            Self::Strict
+        } else if profile.has_shown_arity() {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
+
+    /// Whether the shown-arity layer applies at all.
+    pub(crate) const fn on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// A register-specific Objective-C ARC helper imported through a verified
 /// Mach-O stub. The written integer result is only modeled for retain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,6 +464,17 @@ pub trait CalleeSource {
         convention: CallConvention,
     ) -> Option<super::callee_reads::CalleeArity> {
         self.callee_arity(address, convention)
+    }
+
+    /// The strict shown-arity layer's answer (`PassSet::STRICT_SHOWN_ARITY`,
+    /// `callee_reads::StoredReads::shown_arity` with its strict rules). A
+    /// source without answers of its own gives `shown_arity`'s.
+    fn strict_shown_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.shown_arity(address, convention)
     }
 
     fn local_plt_target(&self, _address: u64) -> Option<u64> {
@@ -3299,19 +3343,111 @@ fn narrow_argument(function: &Function, value: ValueId, calls_at: &BTreeSet<Insn
 /// The value an argument shows: under the shown-arity layer, the low bits
 /// the function wrote over the register's own entry value
 /// (`callee_reads::narrowed_over_entry`), then as [`narrow_argument`].
+/// `declared` is `None` for a call without a prototype, and otherwise the
+/// width in bits the prototype gives the parameter, when it is a scalar it
+/// knows: under the strict rules a parameter declared wider than the bits
+/// written (a 64-bit integer or a pointer whose low byte the caller set) is
+/// the whole register, entry value included.
 fn shown_narrow(
     function: &Function,
     arg: &Arg,
     calls_at: &BTreeSet<InsnIx>,
-    shown_arity: bool,
+    shown_arity: ShownArity,
+    declared: Option<Option<u32>>,
 ) -> ValueId {
     let ArgLoc::Register(var) = arg.loc;
-    let value = if shown_arity {
-        super::callee_reads::narrowed_over_entry(function, usize::from(var), arg.value)
+    let value = if shown_arity.on() {
+        let narrowed =
+            super::callee_reads::narrowed_over_entry(function, usize::from(var), arg.value);
+        let keeps_entry = shown_arity == ShownArity::Strict
+            && narrowed != arg.value
+            && declared.is_some_and(|bits| {
+                bits.is_none_or(|bits| bits > u32::from(function.value(narrowed).bits))
+            });
+        if keeps_entry { arg.value } else { narrowed }
     } else {
         arg.value
     };
     narrow_argument(function, value, calls_at)
+}
+
+/// The width in bits of the `index`th integer-register parameter of a
+/// non-variadic prototype under `convention`, when the prototype gives it a
+/// scalar type whose width is known (an integer, `bool`, a pointer or a
+/// handle); `None` otherwise.
+fn prototype_integer_param_bits(
+    prototype: Prototype,
+    convention: CallConvention,
+    index: usize,
+) -> Option<u32> {
+    use super::protos::TypeKind;
+    if prototype.variadic {
+        return None;
+    }
+    let (model, reg_bytes) = convention_data_model_and_reg_bytes(convention)?;
+    let row = super::protos::by_row_id(super::protos::RowId(prototype.row))?;
+    let param = row
+        .params()
+        .filter(|param| {
+            classify_param_bank(param.ty, model, reg_bytes) == Some(ProtoParamBank::Int)
+        })
+        .nth(index)?;
+    let bytes = match param.ty.resolved().kind() {
+        TypeKind::Bool => 1,
+        TypeKind::Int(kind) => u32::from(kind.bytes(model)),
+        TypeKind::Pointer { .. } | TypeKind::Handle | TypeKind::VaList => u32::from(reg_bytes),
+        _ => return None,
+    };
+    Some(bytes * 8)
+}
+
+/// Where the argument registers an unresolved call or tail jump does not
+/// show begin, as a position among `convention`'s argument registers, and
+/// whether one of them at or past it is named in `site` and still holds
+/// the function's entry value there (`Held::Entry`): the unknown callee may
+/// read it, so what the call shows bounds nothing (strict shown arity, the
+/// review's B2). Registers the function never names are the caller's to
+/// check (`callee_reads::body_arity_full`).
+pub(super) fn entry_held_beyond(
+    function: &Function,
+    site: &CallSite,
+    shown: &[(VarId, ValueId)],
+) -> EntryBeyond {
+    let Some(convention) = site.convention else {
+        return EntryBeyond {
+            first_unshown: 0,
+            held: true,
+        };
+    };
+    let registers = argument_registers(convention);
+    let position = |var: VarId| {
+        registers
+            .iter()
+            .position(|root| register(function, root) == Some(var))
+    };
+    let first_unshown = shown
+        .iter()
+        .filter_map(|&(var, _)| position(var))
+        .max()
+        .map_or(0, |last| last + 1);
+    let held_beyond = site.args.iter().any(|arg| {
+        let ArgLoc::Register(var) = arg.loc;
+        position(var).is_some_and(|at| at >= first_unshown) && held(function, arg) == Held::Entry
+    });
+    EntryBeyond {
+        first_unshown,
+        held: held_beyond,
+    }
+}
+
+/// What [`entry_held_beyond`] finds past the arguments an unresolved call
+/// or tail jump shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EntryBeyond {
+    /// The position of the first argument register the call does not show.
+    pub(super) first_unshown: usize,
+    /// A named register at or past it still holds its entry value.
+    pub(super) held: bool,
 }
 
 /// The instructions of the calls of `function` that return (not its tail
@@ -3340,7 +3476,18 @@ pub(super) fn shown_arguments(
     calls_at: &BTreeSet<InsnIx>,
 ) -> Option<Vec<(VarId, ValueId)>> {
     let (args, source) = arguments(
-        function, site, None, None, &NoCallees, false, 0, calls_at, false, false, None, true,
+        function,
+        site,
+        None,
+        None,
+        &NoCallees,
+        false,
+        0,
+        calls_at,
+        false,
+        false,
+        None,
+        ShownArity::On,
     );
     let unknown = matches!(source, Source::Unknown | Source::AbiDefault)
         || (source == Source::Heuristic && args.is_empty());
@@ -3356,15 +3503,15 @@ pub(super) fn shown_arguments(
 
 /// [`shown_arguments`] for an indirect jump in tail position whose target
 /// is unresolved, from the registers it leaves (`values`): the tail call
-/// its text shows. `None` when that shows `(?)` or the jump leaves no
-/// memory state.
+/// its text shows, with [`entry_held_beyond`] of it. `None` when that shows
+/// `(?)` or the jump leaves no memory state.
 pub(super) fn shown_tail_arguments(
     function: &Function,
     target: ValueId,
     values: &[(RetLoc, ValueId)],
     convention: CallConvention,
     calls_at: &BTreeSet<InsnIx>,
-) -> Option<Vec<(VarId, ValueId)>> {
+) -> Option<(Vec<(VarId, ValueId)>, EntryBeyond)> {
     let &(_, mem) = values
         .iter()
         .find(|(loc, _)| matches!(loc, RetLoc::Memory(_)))?;
@@ -3391,7 +3538,9 @@ pub(super) fn shown_tail_arguments(
         link_address: None,
         assumption: None,
     };
-    shown_arguments(function, &site, calls_at)
+    let shown = shown_arguments(function, &site, calls_at)?;
+    let beyond = entry_held_beyond(function, &site, &shown);
+    Some((shown, beyond))
 }
 
 /// Whether a convention is Go's register convention (`ABIInternal`).
@@ -3527,7 +3676,18 @@ fn passed_through<'a>(
     // The earlier call's own argument list, as recovered without further
     // results, must reach the register.
     let (handed, _) = arguments(
-        function, earlier, None, None, callees, false, 0, calls_at, false, false, None, false,
+        function,
+        earlier,
+        None,
+        None,
+        callees,
+        false,
+        0,
+        calls_at,
+        false,
+        false,
+        None,
+        ShownArity::Off,
     );
     handed
         .iter()
@@ -3811,7 +3971,7 @@ fn arguments(
     callee_arity: bool,
     extended_abi_arity: bool,
     resolved_address: Option<u64>,
-    shown_arity: bool,
+    shown_arity: ShownArity,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
         return (Vec::new(), Source::Unknown);
@@ -3892,7 +4052,11 @@ fn arguments(
             Target::Indirect { .. } => resolved_address,
         }
         && reads_are_asked(convention)
-        && let Some(arity) = if shown_arity && super::callee_reads::has_shown_arity(convention) {
+        && let Some(arity) = if shown_arity == ShownArity::Strict
+            && super::callee_reads::has_shown_arity(convention)
+        {
+            callees.strict_shown_arity(address, convention)
+        } else if shown_arity.on() && super::callee_reads::has_shown_arity(convention) {
             callees.shown_arity(address, convention)
         } else {
             callees.callee_arity(address, convention)
@@ -3943,7 +4107,7 @@ fn arguments(
                 out.push(RecoveredArg {
                     place: ArgPlace::Register(var),
                     float: None,
-                    value: shown_narrow(function, arg, calls_at, shown_arity),
+                    value: shown_narrow(function, arg, calls_at, shown_arity, None),
                     confidence: if arity.reads & (1 << index) != 0 {
                         Confidence::Medium
                     } else {
@@ -4040,7 +4204,15 @@ fn arguments(
         args.push(RecoveredArg {
             place: ArgPlace::Register(var),
             float: None,
-            value: shown_narrow(function, arg, calls_at, shown_arity),
+            value: shown_narrow(
+                function,
+                arg,
+                calls_at,
+                shown_arity,
+                prototype
+                    .filter(|_| source == Source::Prototype)
+                    .map(|prototype| prototype_integer_param_bits(prototype, convention, index)),
+            ),
             confidence: match source {
                 Source::Prototype => Confidence::High,
                 _ => Confidence::Medium,
@@ -4067,7 +4239,7 @@ fn arguments(
             args.push(RecoveredArg {
                 place: ArgPlace::Register(var),
                 float: None,
-                value: shown_narrow(function, arg, calls_at, shown_arity),
+                value: shown_narrow(function, arg, calls_at, shown_arity, None),
                 confidence: Confidence::Low,
             });
         }
@@ -4247,7 +4419,7 @@ fn describe(
     guard_dispatch: bool,
     callee_arity: bool,
     extended_abi_arity: bool,
-    shown_arity: bool,
+    shown_arity: ShownArity,
     declared_format: Option<&str>,
 ) -> RecoveredCall {
     let import = function
@@ -4976,7 +5148,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
-        false,
+        ShownArity::Off,
         None,
     )
 }
@@ -5001,7 +5173,7 @@ pub(super) fn recover_with_objc_arc(
     guard_dispatch: bool,
     callee_arity: bool,
     extended_abi_arity: bool,
-    shown_arity: bool,
+    shown_arity: ShownArity,
     declared_format: Option<&str>,
 ) -> CallTable {
     let mut table = CallTable::default();

@@ -6450,6 +6450,17 @@ mod callee_log {
             }
         }
 
+        /// A log holds the answers of the one profile it was recorded under:
+        /// a strict profile's log (its own callee digest) holds the strict
+        /// answers under the same tags.
+        fn strict_shown_arity(
+            &self,
+            address: u64,
+            convention: CallConvention,
+        ) -> Option<CalleeArity> {
+            self.shown_arity(address, convention)
+        }
+
         fn resource_note(&self, query: u64) -> Option<String> {
             self.extension.resource_notes.get(&query).cloned()
         }
@@ -6596,6 +6607,25 @@ mod callee_log {
 
         pub(crate) fn into_log(self) -> CalleeLog {
             self.log.into_inner()
+        }
+
+        /// Keep a shown-arity answer under its tag. A log is recorded under
+        /// one profile, so the plain and the strict answers never meet in
+        /// one log.
+        fn record_shown_arity(
+            &self,
+            address: u64,
+            convention: CallConvention,
+            answer: Option<CalleeArity>,
+        ) {
+            if let Some(arity) = answer {
+                let tag = shown_arity_tag(convention).unwrap_or(convention_tag(convention));
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .callee_arities
+                    .insert((address, tag), arity);
+            }
         }
     }
 
@@ -7029,14 +7059,17 @@ mod callee_log {
 
         fn shown_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
             let answer = self.inner.shown_arity(address, convention);
-            if let Some(arity) = answer {
-                let tag = shown_arity_tag(convention).unwrap_or(convention_tag(convention));
-                self.log
-                    .borrow_mut()
-                    .extension
-                    .callee_arities
-                    .insert((address, tag), arity);
-            }
+            self.record_shown_arity(address, convention, answer);
+            answer
+        }
+
+        fn strict_shown_arity(
+            &self,
+            address: u64,
+            convention: CallConvention,
+        ) -> Option<CalleeArity> {
+            let answer = self.inner.strict_shown_arity(address, convention);
+            self.record_shown_arity(address, convention, answer);
             answer
         }
 
@@ -9924,14 +9957,14 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_shown_arity(profile::with_recorded_answers(
-                profile::with_aapcs64_float_results(profile::with_mba_add(
-                    profile::with_use_types(profile::with_extended_abi_arity(
-                        profile::with_var_storage(profile::with_merged_exits(
-                            profile::with_sliced_strings(profile::with_callee_arity(
-                                profile::with_field_types(profile::with_return_types(
-                                    profile::with_names(profile::with_cast_types(
-                                        profile::with_array_types(probe)
+            profile::with_strict_shown_arity(profile::with_shown_arity(
+                profile::with_recorded_answers(profile::with_aapcs64_float_results(
+                    profile::with_mba_add(profile::with_use_types(
+                        profile::with_extended_abi_arity(profile::with_var_storage(
+                            profile::with_merged_exits(profile::with_sliced_strings(
+                                profile::with_callee_arity(profile::with_field_types(
+                                    profile::with_return_types(profile::with_names(
+                                        profile::with_cast_types(profile::with_array_types(probe))
                                     ))
                                 ))
                             ))

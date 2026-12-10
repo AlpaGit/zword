@@ -2497,14 +2497,14 @@ fn shown_arity_reads_a_call_cycle_as_its_least_fixpoint() {
             _ => None,
         }
     };
-    let shown = resolve_shown_arity(0x1000, cycle(0)).expect("answers");
+    let shown = resolve_shown_arity(0x1000, false, cycle(0)).expect("answers");
     assert_eq!(shown.reads, 0b01);
     assert!(shown.exact_extended);
     // The archived answer leaves what goes around the cycle uncertain.
     let archived = resolve_arity(0x1000, cycle(0)).expect("answers");
     assert!(!archived.exact_extended);
     // A member that reads RSI makes the cycle read it.
-    let shown = resolve_shown_arity(0x1000, cycle(0b10)).expect("answers");
+    let shown = resolve_shown_arity(0x1000, false, cycle(0b10)).expect("answers");
     assert_eq!(shown.reads, 0b11);
     assert!(shown.exact_extended);
 }
@@ -2595,6 +2595,9 @@ fn an_unresolved_first_wave_indirect_call_reads_the_arguments_it_shows() {
     assert!(!arity.exact_extended);
     assert!(arity.shown_closed);
     assert_eq!(arity.shown_direct, 0);
+    // RSI..R9 still hold the entry values the handler may read: the strict
+    // rules leave the body open (review of 895fd36, B2).
+    assert!(arity.shown_entry_open);
     // An entry value moved into a shown argument is read.
     let arity = arity_of(
         &program(vec![
@@ -2671,4 +2674,57 @@ fn an_unresolved_indirect_tail_jump_reads_the_arguments_it_shows() {
     assert!(!arity.exact_extended);
     assert!(arity.shown_closed);
     assert_eq!(arity.shown_direct, 0);
+    assert!(arity.shown_entry_open);
+}
+
+#[test]
+fn strict_shown_arity_keeps_a_wrapper_open_while_later_arguments_hold_entry_values() {
+    use crate::ir::ControlTarget;
+    // `wrap(self, x, y) { return self->ops->method(self->inner, x, y); }`:
+    // `mov rdi, [rdi+8]; jmp [table]`, with RSI and RDX untouched.
+    let wrapper = |effects: Vec<Effect>| {
+        let mut effects = effects;
+        effects.push(Effect::Branch {
+            target: ControlTarget::Indirect {
+                value: load(crate::decompile::ssa_build::tests::absolute(0x6000)),
+            },
+            condition: None,
+        });
+        function(vec![block(0, &[], effects)])
+    };
+    let arity = arity_of(
+        &wrapper(vec![write("rdi", load(based("rdi", 8)))]),
+        CallConvention::SysvAmd64,
+    );
+    assert!(arity.shown_closed && arity.shown_entry_open);
+    let resolve =
+        |strict| resolve_shown_arity(0x1000, strict, |_| Some(arity.clone())).expect("answers");
+    // Iteration 26 closed it at one argument, and its callers dropped x
+    // and y.
+    let plain = resolve(false);
+    assert!(plain.exact);
+    assert_eq!(plain.reads, 0b1);
+    // The strict rules keep it open: its callers keep what they pass.
+    let strict = resolve(true);
+    assert!(!strict.exact);
+    assert_eq!(strict.reads, 0b1);
+    // A wrapper that writes every argument register it hands on shows them
+    // all, and closes under both.
+    let arity = arity_of(
+        &wrapper(vec![
+            write("rdi", load(based("rdi", 8))),
+            write("rsi", constant(1)),
+            write("rdx", constant(2)),
+            write("rcx", constant(3)),
+            write("r8", constant(4)),
+            write("r9", constant(5)),
+        ]),
+        CallConvention::SysvAmd64,
+    );
+    assert!(!arity.shown_entry_open);
+    assert!(
+        resolve_shown_arity(0x1000, true, |_| Some(arity.clone()))
+            .expect("answers")
+            .exact
+    );
 }

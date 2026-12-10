@@ -133,6 +133,14 @@ pub struct BodyArity {
     pub shown_closed: bool,
     /// `closed_if_callees_exact` under the same rules.
     pub shown_closed_if_callees_exact: bool,
+    /// An unresolved indirect call or tail jump of the body leaves an
+    /// argument register past the arguments it shows holding the body's
+    /// entry value: the unknown callee may read it, so under the strict
+    /// rules (`PassSet::STRICT_SHOWN_ARITY`) the body is open.
+    pub shown_entry_open: bool,
+    /// Direct tail jumps to a callee with a prototype, whose reads are
+    /// already in `shown_direct`: the strict rules follow no forward to them.
+    pub shown_prototyped_tails: Vec<u64>,
 }
 
 fn is_positional_c_abi(convention: CallConvention) -> bool {
@@ -294,9 +302,12 @@ fn variadic_save_area(
             named && entry_sp_offset(function, addr, sp, 0) == Some(offset)
         })
     };
-    // The entry-relative offsets of the stack stores of the entry value of
-    // `root`.
-    let offsets = |root: &str| -> Vec<i64> {
+    // The first index of the longest run of `roots` ending at the last one
+    // whose saves are one contiguous area, `width` bytes each in register
+    // order; `None` when the last root has no save. The saves of the last
+    // root are read as they are found.
+    let run_start = |roots: &[&str], width: i64| -> Option<usize> {
+        let last = roots.len().checked_sub(1)?;
         stores
             .iter()
             .filter(|&&(_, value)| {
@@ -304,20 +315,11 @@ fn variadic_save_area(
                     function.values.get(value as usize).map(|node| &node.op),
                     Some(Op::LiveIn(var)) if matches!(
                         function.vars.get(usize::from(*var)).map(|info| &info.variable),
-                        Some(Variable::Register { root: name }) if name == root
+                        Some(Variable::Register { root: name }) if name == roots[last]
                     )
                 )
             })
             .filter_map(|&(addr, _)| entry_sp_offset(function, addr, sp, 0))
-            .collect()
-    };
-    // The first index of the longest run of `roots` ending at the last one
-    // whose saves are one contiguous area, `width` bytes each in register
-    // order; `None` when the last root has no save.
-    let run_start = |roots: &[&str], width: i64| -> Option<usize> {
-        let last = roots.len().checked_sub(1)?;
-        offsets(roots[last])
-            .into_iter()
             .map(|top| {
                 let mut start = last;
                 while start > 0
@@ -336,8 +338,10 @@ fn variadic_save_area(
     match convention {
         CallConvention::Aapcs64 => {
             const VECTORS: [&str; 8] = ["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"];
-            match (run_start(registers, 8), run_start(&VECTORS, 16)) {
-                (Some(start), Some(_)) => mask_from(start),
+            // Most bodies save no `x7`: the vector run is read only after
+            // the integer one is found.
+            match run_start(registers, 8) {
+                Some(start) if run_start(&VECTORS, 16).is_some() => mask_from(start),
                 _ => 0,
             }
         }
@@ -1367,6 +1371,10 @@ fn body_arity_full(
     let mut later_reads = 0u32;
     let mut shown_reads = 0u32;
     let mut has_unshown_first_wave_indirect = false;
+    // An unresolved indirect call or tail jump leaves an argument register
+    // past what it shows holding its entry value (strict rules only).
+    let mut shown_entry_open = false;
+    let mut shown_prototyped_tails: Vec<u64> = Vec::new();
     // Entry values an unresolved indirect call is shown to take unchanged
     // in their own register: the body is closed only if it reads each of
     // them itself.
@@ -1556,6 +1564,16 @@ fn body_arity_full(
                                             function, site, calls_at,
                                         ) {
                                             Some(shown) => {
+                                                let super::calls::EntryBeyond {
+                                                    first_unshown,
+                                                    held: held_beyond,
+                                                } = super::calls::entry_held_beyond(
+                                                    function, site, &shown,
+                                                );
+                                                shown_entry_open |= held_beyond
+                                                    || unnamed
+                                                        .checked_shr(first_unshown as u32)
+                                                        .is_some_and(|bits| bits != 0);
                                                 for (var, value) in shown {
                                                     let (bits, over) = reachable_entry_bits(
                                                         function, value, &bit_of,
@@ -1663,7 +1681,17 @@ fn body_arity_full(
                     match super::calls::shown_tail_arguments(
                         function, *target, values, convention, calls_at,
                     ) {
-                        Some(shown) => {
+                        Some((
+                            shown,
+                            super::calls::EntryBeyond {
+                                first_unshown,
+                                held: held_beyond,
+                            },
+                        )) => {
+                            shown_entry_open |= held_beyond
+                                || unnamed
+                                    .checked_shr(first_unshown as u32)
+                                    .is_some_and(|bits| bits != 0);
                             for (var, value) in shown {
                                 let (bits, over) = reachable_entry_bits(function, value, &bit_of);
                                 if over {
@@ -1697,6 +1725,7 @@ fn body_arity_full(
                     // tail jumps.
                     exact = false;
                     reads.forwarded.retain(|&(addr, _)| addr != *destination);
+                    shown_prototyped_tails.push(*destination);
                     if !super::calls::unnamed_may_change(function, block_idx) {
                         reads.direct |= unnamed & import_mask;
                         later_reads |= unnamed & import_mask;
@@ -1833,6 +1862,8 @@ fn body_arity_full(
         shown_forwarded,
         shown_closed,
         shown_closed_if_callees_exact,
+        shown_entry_open,
+        shown_prototyped_tails,
     }
 }
 
@@ -1881,6 +1912,8 @@ fn prototype_integer_arity(
         shown_forwarded: Vec::new(),
         shown_closed: true,
         shown_closed_if_callees_exact: false,
+        shown_entry_open: false,
+        shown_prototyped_tails: Vec::new(),
     })
 }
 
@@ -2111,15 +2144,22 @@ struct Shown {
 /// not read itself: what a cycle reads is the least fixpoint of what its
 /// members read and hand on, so such a call leaves the answer exact. Both
 /// `exact` and `exact_extended` of the result carry that exactness.
+///
+/// Under the strict rules (`strict`, `PassSet::STRICT_SHOWN_ARITY`) a body
+/// whose unresolved call or tail jump leaves an argument register past what
+/// it shows holding its entry value (`BodyArity::shown_entry_open`) is
+/// open, and a direct tail jump to a callee with a prototype is no forward.
 pub fn resolve_shown_arity(
     entry: u64,
+    strict: bool,
     mut body: impl FnMut(u64) -> Option<BodyArity>,
 ) -> Option<CalleeArity> {
-    resolve_shown_arity_arc(entry, |address| body(address).map(Arc::new))
+    resolve_shown_arity_arc(entry, strict, |address| body(address).map(Arc::new))
 }
 
 fn resolve_shown_arity_arc(
     entry: u64,
+    strict: bool,
     mut body: impl FnMut(u64) -> Option<Arc<BodyArity>>,
 ) -> Option<CalleeArity> {
     let mut budget = MAX_BODIES;
@@ -2130,6 +2170,7 @@ fn resolve_shown_arity_arc(
     type Memo = FastHashMap<(u64, usize), Option<Shown>>;
     fn visit(
         entry: u64,
+        strict: bool,
         chain: &mut Vec<u64>,
         body: &mut dyn FnMut(u64) -> Option<Arc<BodyArity>>,
         memo: &mut Memo,
@@ -2143,7 +2184,14 @@ fn resolve_shown_arity_arc(
             return (None, false);
         };
         let killed = info.killed_args | u32::from(info.arg0_killed);
-        let closed = info.shown_closed || info.shown_closed_if_callees_exact;
+        let closed = (info.shown_closed || info.shown_closed_if_callees_exact)
+            && !(strict && info.shown_entry_open);
+        // The forwards the rules follow: under the strict rules, none to a
+        // direct tail jump's prototyped callee, whose reads are in
+        // `shown_direct` already.
+        let followed = |&&(destination, _): &&(u64, u32)| {
+            !(strict && info.shown_prototyped_tails.contains(&destination))
+        };
         let mut reads = info.shown_direct;
         if depth >= MAX_ARITY_DEPTH {
             // Past the depth nothing is followed: the body stands alone.
@@ -2152,6 +2200,7 @@ fn resolve_shown_arity_arc(
                 && info
                     .shown_forwarded
                     .iter()
+                    .filter(followed)
                     .all(|&(_, handed)| handed & !reads == 0);
             let uncertain = if exact { 0 } else { !reads & !killed };
             let result = Some(Shown {
@@ -2167,7 +2216,7 @@ fn resolve_shown_arity_arc(
         let mut cycle = false;
         let mut checked_visited: Vec<u64> = Vec::new();
         chain.push(entry);
-        for &(destination, handed) in &info.shown_forwarded {
+        for &(destination, handed) in info.shown_forwarded.iter().filter(followed) {
             let checked = info.checked_callees.binary_search(&destination).is_ok();
             if handed & !reads == 0 && !checked {
                 continue;
@@ -2176,7 +2225,7 @@ fn resolve_shown_arity_arc(
                 cycle = true;
                 continue;
             }
-            let (child, child_cycle) = visit(destination, chain, body, memo);
+            let (child, child_cycle) = visit(destination, strict, chain, body, memo);
             cycle |= child_cycle;
             match child {
                 Some(child) => {
@@ -2201,7 +2250,7 @@ fn resolve_shown_arity_arc(
                 cycle = true;
                 continue;
             }
-            let (child, child_cycle) = visit(destination, chain, body, memo);
+            let (child, child_cycle) = visit(destination, strict, chain, body, memo);
             cycle |= child_cycle;
             callees_exact &= child.is_some_and(|child| child.exact);
         }
@@ -2224,7 +2273,7 @@ fn resolve_shown_arity_arc(
         (result, cycle)
     }
     let mut memo = FastHashMap::default();
-    visit(entry, &mut Vec::new(), &mut limited, &mut memo)
+    visit(entry, strict, &mut Vec::new(), &mut limited, &mut memo)
         .0
         .map(|shown| CalleeArity {
             reads: shown.reads,
@@ -2359,6 +2408,9 @@ pub struct StoredReads {
     resolved_arities: ShardedCache<BodyKey, Option<CalleeArity>>,
     /// The shown-arity layer's resolved answers, by entry and convention.
     shown_arities: ShardedCache<BodyKey, Option<CalleeArity>>,
+    /// The strict shown-arity layer's resolved answers, by entry and
+    /// convention.
+    strict_shown_arities: ShardedCache<BodyKey, Option<CalleeArity>>,
     /// Callee signatures (the callee-types layer), by entry and profile.
     signatures: ShardedCache<(u64, ProfileId), Option<Arc<BodySignature>>>,
     /// The image's caller index (the return-types layer), built on first
@@ -2387,6 +2439,7 @@ impl StoredReads {
             arities: ShardedCache::new(MAX_CACHED),
             resolved_arities: ShardedCache::new(MAX_CACHED),
             shown_arities: ShardedCache::new(MAX_CACHED),
+            strict_shown_arities: ShardedCache::new(MAX_CACHED),
             signatures: ShardedCache::new(MAX_CACHED),
             callers: Mutex::new(None),
             unread: ShardedCache::new(MAX_CACHED),
@@ -2573,6 +2626,7 @@ impl StoredReads {
         entry: u64,
         convention: CallConvention,
         callees: &dyn CalleeSource,
+        strict: bool,
     ) -> Option<CalleeArity> {
         if !has_shown_arity(convention) {
             return self.callee_arity(entry, convention, callees);
@@ -2586,10 +2640,15 @@ impl StoredReads {
             });
         }
         let key = (target, convention_key(convention));
-        if let Some(known) = self.shown_arities.get(target, &key) {
+        let cache = if strict {
+            &self.strict_shown_arities
+        } else {
+            &self.shown_arities
+        };
+        if let Some(known) = cache.get(target, &key) {
             return known;
         }
-        let found = resolve_shown_arity_arc(target, |address| {
+        let found = resolve_shown_arity_arc(target, strict, |address| {
             let resolved = callees.local_plt_target(address).unwrap_or(address);
             prototype_integer_arity(callees, resolved, convention)
                 .map(Arc::new)
@@ -2602,7 +2661,7 @@ impl StoredReads {
             .is_some_and(|image| image.capture_failure().is_some())
             || super::cancel::requested();
         if !tainted {
-            self.shown_arities.insert(target, key, found);
+            cache.insert(target, key, found);
         }
         found
     }

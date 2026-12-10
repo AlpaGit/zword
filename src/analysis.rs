@@ -1394,7 +1394,12 @@ pub(crate) enum AnalysisProfile {
     /// `NoReturnRules::Archived` and the `v133` AArch64 callee summaries.
     /// Identical to `Current` for every other format and architecture.
     PreTrapNoReturn,
-    /// From sweep v124 for PE32+ x64, v135 for ELF x86-64, v136 for ELF
+    /// `Current` as sweeps v135 (ELF x86-64) and v136 (ELF AArch64) saved
+    /// it: noreturn proofs under `NoReturnRules::TrapAfterCallV1` and the
+    /// `v136` AArch64 callee summaries (`SummaryMode::TrapChecked`).
+    /// Identical to `Current` for every other format and architecture.
+    PreStrictTraps,
+    /// From sweep v124 for PE32+ x64, v137 for ELF x86-64, v138 for ELF
     /// AArch64, and one-function commands.
     Current,
     /// Sweep v120 for PE i386 inputs, and one-function commands on them
@@ -1427,6 +1432,7 @@ impl AnalysisProfile {
                 | Self::PreAarch64CalleeEffects
                 | Self::PreAarch64CalleeEffectsV2
                 | Self::PreTrapNoReturn
+                | Self::PreStrictTraps
                 | Self::Current
         )
     }
@@ -1451,6 +1457,7 @@ impl AnalysisProfile {
             | Self::PreAarch64CalleeEffects
             | Self::PreAarch64CalleeEffectsV2
             | Self::PreTrapNoReturn
+            | Self::PreStrictTraps
             | Self::PrePeDispatchReentry => Self::Current,
             other => other,
         }
@@ -1751,6 +1758,7 @@ pub(crate) fn analyze_function_with_profile_scratch(
         AnalysisProfile::Current
             | AnalysisProfile::PrePeUnwindInCode
             | AnalysisProfile::PreTrapNoReturn
+            | AnalysisProfile::PreStrictTraps
     ) && image.info.format == "pe"
         && image.info.architecture == "i386"
     {
@@ -1766,14 +1774,16 @@ pub(crate) fn analyze_function_with_profile_scratch(
     let elf_aarch64 =
         image.info.format == "elf" && crate::aarch64::is_aarch64(&image.info.architecture);
     // Select the ELF AArch64 callee-effects summary mode matching
-    // `store::analyzer_version`: `Current` uses v3 (`v136`), `PreTrapNoReturn`
-    // keeps v2 (`v133`), `PreAarch64CalleeEffectsV2` keeps v1 (`v130`), and
-    // earlier profiles plus Mach-O/PE AArch64 keep `Legacy`.
+    // `store::analyzer_version`: `Current` uses v4 (`v138`), `PreStrictTraps`
+    // keeps v3 (`v136`), `PreTrapNoReturn` keeps v2 (`v133`),
+    // `PreAarch64CalleeEffectsV2` keeps v1 (`v130`), and earlier profiles
+    // plus Mach-O/PE AArch64 keep `Legacy`.
     let aarch64_callee_mode = if !elf_aarch64 {
         crate::callee_effects::SummaryMode::Legacy
     } else {
         match profile {
-            AnalysisProfile::Current => crate::callee_effects::SummaryMode::TrapChecked,
+            AnalysisProfile::Current => crate::callee_effects::SummaryMode::TrapCheckedStrict,
+            AnalysisProfile::PreStrictTraps => crate::callee_effects::SummaryMode::TrapChecked,
             AnalysisProfile::PreTrapNoReturn => crate::callee_effects::SummaryMode::Current,
             AnalysisProfile::PreAarch64CalleeEffectsV2 => {
                 crate::callee_effects::SummaryMode::BoundedV1
@@ -1781,20 +1791,18 @@ pub(crate) fn analyze_function_with_profile_scratch(
             _ => crate::callee_effects::SummaryMode::Legacy,
         }
     };
-    // `Current` for ELF x86-64 images without Go functions (sweep v135,
+    // `Current` for ELF x86-64 images without Go functions (sweep v137,
     // one-function commands) proves calls that end in a trap noreturn
-    // (`NoReturnRules::TrapAfterCall`); every earlier profile keeps the
-    // archived rules, `PreTrapNoReturn` among them. Only x86-64 ELF images
-    // read the unwind facts that ground such a proof.
-    let rules = if matches!(profile, AnalysisProfile::Current)
-        && image.info.format == "elf"
-        && image.info.architecture == "x86_64"
-        && image.go_call_index().is_none()
-    {
-        NoReturnRules::TrapAfterCall
-    } else {
-        NoReturnRules::Archived
-    };
+    // (`NoReturnRules::TrapAfterCall`), and `PreStrictTraps` (sweep v135)
+    // as v135 did (`NoReturnRules::TrapAfterCallV1`); every earlier profile
+    // keeps the archived rules, `PreTrapNoReturn` among them. Only x86-64
+    // ELF images read the unwind facts that ground such a proof.
+    let rules = noreturn_rules(
+        profile,
+        &image.info.format,
+        &image.info.architecture,
+        || image.go_call_index().is_some(),
+    );
     // Stack-verified AArch64 tail-jump splitting was introduced for ELF AArch64
     // in sweep v128 (`PreAarch64CalleeEffects`) and kept in v130 (`PreAarch64CalleeEffectsV2`)
     // and `Current`. Earlier sweeps (`PrePeUnwindInCode` and older) and Mach-O/PE AArch64
@@ -1802,6 +1810,7 @@ pub(crate) fn analyze_function_with_profile_scratch(
     let aarch64_tail_jumps = matches!(
         profile,
         AnalysisProfile::Current
+            | AnalysisProfile::PreStrictTraps
             | AnalysisProfile::PreTrapNoReturn
             | AnalysisProfile::PreAarch64CalleeEffectsV2
             | AnalysisProfile::PreAarch64CalleeEffects
@@ -1812,6 +1821,7 @@ pub(crate) fn analyze_function_with_profile_scratch(
     let unwind_in_code = matches!(
         profile,
         AnalysisProfile::Current
+            | AnalysisProfile::PreStrictTraps
             | AnalysisProfile::PreTrapNoReturn
             | AnalysisProfile::PreAarch64CalleeEffectsV2
             | AnalysisProfile::PreAarch64CalleeEffects
@@ -1820,7 +1830,8 @@ pub(crate) fn analyze_function_with_profile_scratch(
         AnalysisProfile::PrePeUnwindInCode
         | AnalysisProfile::PreAarch64CalleeEffects
         | AnalysisProfile::PreAarch64CalleeEffectsV2
-        | AnalysisProfile::PreTrapNoReturn => AnalysisProfile::Current,
+        | AnalysisProfile::PreTrapNoReturn
+        | AnalysisProfile::PreStrictTraps => AnalysisProfile::Current,
         profile => profile,
     };
     // Earlier PE x64 sweeps reach this function as `PreXbeKernelImports` or
@@ -3929,7 +3940,7 @@ fn noreturn_calls_with_strength(
     isa: InstructionSet,
     depth: u32,
     rules: NoReturnRules,
-) -> Vec<(u64, String, bool)> {
+) -> Vec<(u64, String, Strength)> {
     let mut found = Vec::new();
     for block in &graph.blocks {
         for (index, record) in block.instructions.iter().enumerate() {
@@ -4004,20 +4015,42 @@ fn noreturn_calls_with_strength(
                 }),
                 _ => None,
             };
-            if let Some((evidence, strong)) = evidence {
+            if let Some((evidence, standalone)) = evidence {
                 // A callee that throws or unwinds may be caught in the very
                 // function that calls it, which then returns: such evidence
                 // never stands for that function on its own.
-                let strong = strong && !raises_catchable(&evidence);
+                let catchable = raises_catchable(&evidence);
                 found.push((
                     address,
                     format!("{NORETURN_WARNING_PREFIX}{evidence}"),
-                    strong,
+                    Strength {
+                        standalone,
+                        catchable,
+                    },
                 ));
             }
         }
     }
     found
+}
+
+/// How far the evidence that a call does not return goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Strength {
+    /// The callee's own proof stands alone: no evidence at the call site
+    /// was needed.
+    standalone: bool,
+    /// The evidence names a routine that raises something a handler may
+    /// catch ([`raises_catchable`]).
+    catchable: bool,
+}
+
+impl Strength {
+    /// The archived reading: evidence grounds a proof only if it stands
+    /// alone and raises nothing catchable.
+    const fn strong(self) -> bool {
+        self.standalone && !self.catchable
+    }
 }
 
 /// Whether noreturn evidence names a routine that raises something a
@@ -4133,17 +4166,27 @@ pub(crate) enum NoReturnRules {
     /// grounds nothing (Go's `BL runtime.newstack; UNDEF` returns to its
     /// caller another way), and `int3` ends no path.
     Archived,
+    /// The rules of sweep v135 (`AnalysisProfile::PreStrictTraps`), kept so
+    /// its graphs keep their bytes: any instruction that ends a path as a
+    /// trap right after a call grounds the proof, and a nested call that
+    /// needs its call site's evidence counts as one that stands alone.
+    TrapAfterCallV1,
     /// `AnalysisProfile::Current` for ELF x86-64 images without Go
-    /// functions: a trap, or `int3` padding, right after a call ends that
-    /// path, and grounds the proof as a call that does not return does.
-    /// The compiler of the callee put it there because the call does not
-    /// return: LLVM emits nothing after a call that does not return, so the
-    /// bytes that follow are the next function's `int3` padding (Rust's
-    /// `core::panicking` helpers end in `call panic_fmt` then `int3`), and
-    /// C's `__builtin_trap` after such a call is a `ud2`. Go images keep the
-    /// archived rules: Go pads its functions with `int3` too, and its stack
-    /// growth path calls `runtime.newstack`, which resumes the goroutine
-    /// another way.
+    /// functions (sweep v137): a trap that never returns (`ud2`,
+    /// `int 0x29`) or `int3` padding right after a call ends that path and
+    /// grounds the proof as a call that does not return does. The compiler
+    /// of the callee put it there because the call does not return: LLVM
+    /// emits nothing after such a call, so the bytes that follow are the
+    /// padding before the next function (Rust's `core::panicking` helpers end
+    /// in `call panic_fmt`, then `int3` up to the next function), and C's
+    /// `__builtin_trap` after it is a `ud2`. An `int3` inside the function's
+    /// declared extent (`__builtin_debugtrap`, which resumes) and an
+    /// `int n` (a system call or a handler that returns) end no path. A
+    /// nested call whose callee raises something catchable still grounds
+    /// the proof, one that needs its call site's evidence does not. Go
+    /// images keep the archived rules: Go pads its functions with `int3`
+    /// too, and its stack growth path calls `runtime.newstack`, which
+    /// resumes the goroutine another way.
     TrapAfterCall,
 }
 
@@ -4363,7 +4406,9 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
 }
 
 fn noreturn_proof_key(isa: InstructionSet, depth: u32, rules: NoReturnRules) -> u32 {
-    let depth = depth | u32::from(rules == NoReturnRules::TrapAfterCall) << 29;
+    let depth = depth
+        | u32::from(rules == NoReturnRules::TrapAfterCallV1) << 29
+        | u32::from(rules == NoReturnRules::TrapAfterCall) << 28;
     if hybrid_scope::active() {
         depth | 1 << 31 | u32::from(isa == InstructionSet::X86) << 30
     } else {
@@ -4889,11 +4934,109 @@ pub(crate) fn is_noreturn_trap_at(
     isa: InstructionSet,
     address: u64,
 ) -> bool {
-    graph
-        .all_blocks()
+    instruction_at(graph, address).is_some_and(|record| is_true_noreturn_trap(isa, record))
+}
+
+/// The instruction of `graph` at `address`: found by its block's start in
+/// the ordered blocks, else by a scan of every block (overlapping blocks of
+/// a graph that warns about them, and the detached cleanup blocks).
+pub(crate) fn instruction_at(graph: &FunctionGraph, address: u64) -> Option<&InstructionRecord> {
+    let in_blocks = graph
+        .blocks
+        .partition_point(|block| block.start <= address)
+        .checked_sub(1)
+        .and_then(|index| graph.blocks.get(index))
+        .and_then(|block| {
+            block
+                .instructions
+                .binary_search_by_key(&address, |record| record.address)
+                .ok()
+                .map(|at| &block.instructions[at])
+        });
+    in_blocks.or_else(|| {
+        graph
+            .all_blocks()
+            .flat_map(|block| block.instructions.iter())
+            .find(|record| record.address == address)
+    })
+}
+
+/// The noreturn rules of `profile` for an image of `format` and
+/// `architecture`; `has_go` says whether it holds Go functions, and is asked
+/// only for an ELF x86-64 image under a trap profile.
+fn noreturn_rules(
+    profile: AnalysisProfile,
+    format: &str,
+    architecture: &str,
+    has_go: impl FnOnce() -> bool,
+) -> NoReturnRules {
+    let trap_profile = matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::PreStrictTraps
+    );
+    if !trap_profile || format != "elf" || architecture != "x86_64" || has_go() {
+        return NoReturnRules::Archived;
+    }
+    if matches!(profile, AnalysisProfile::Current) {
+        NoReturnRules::TrapAfterCall
+    } else {
+        NoReturnRules::TrapAfterCallV1
+    }
+}
+
+/// The ends of the calls of `blocks`: where a trap right after a call sits.
+fn call_ends<'a>(blocks: impl Iterator<Item = &'a Block>) -> crate::fast_hash::FastHashSet<u64> {
+    blocks
         .flat_map(|block| block.instructions.iter())
-        .find(|record| record.address == address)
-        .is_some_and(|record| is_true_noreturn_trap(isa, record))
+        .filter(|record| matches!(record.flow.as_str(), "call" | "indirect_call"))
+        .filter_map(|record| record.address.checked_add(u64::from(record.size)))
+        .collect()
+}
+
+/// Whether the `int3` at `address` pads between functions rather than sits
+/// in one: the function the image declares before it ends at or before
+/// `address`, or, where no end is declared, only `int3` bytes run from it to
+/// the next declared function start. An `int3` inside a declared extent is
+/// a breakpoint the code resumes after (`__builtin_debugtrap`).
+fn is_int3_padding(image: &Image, address: u64) -> bool {
+    /// The longest run of padding read: a few alignment units.
+    const MAX_PADDING: u64 = 64;
+    let extents = image.function_extents();
+    if let Some((_, &Some(end))) = extents.range(..=address).next_back() {
+        return address >= end;
+    }
+    let Some((&next, _)) = extents.range(address.saturating_add(1)..).next() else {
+        return false;
+    };
+    let length = next - address;
+    length <= MAX_PADDING
+        && image
+            .read_code(address, length as usize)
+            .is_ok_and(|bytes| {
+                bytes.len() as u64 == length && bytes.iter().all(|&byte| byte == 0xcc)
+            })
+}
+
+/// Whether an AArch64 trap never returns, under the strict trap check of
+/// callee summaries (`callee_effects::SummaryMode::TrapCheckedStrict`): any
+/// `brk #imm16` (LLVM's `brk #1`, GCC's `brk #1000`, the checks' own
+/// immediates) or `udf #imm16`, as [`dead_fallthrough`] reads them.
+pub(crate) fn is_aarch64_noreturn_trap(record: &InstructionRecord) -> bool {
+    if record.bytes.len() != 8 {
+        return false;
+    }
+    let mut word = 0u32;
+    for index in 0..4 {
+        let Some(Ok(byte)) = record
+            .bytes
+            .get(2 * index..2 * index + 2)
+            .map(|pair| u8::from_str_radix(pair, 16))
+        else {
+            return false;
+        };
+        word |= u32::from(byte) << (8 * index);
+    }
+    word >> 16 == 0 || word & 0xffe0_001f == 0xd420_0000
 }
 
 fn is_true_noreturn_trap(isa: InstructionSet, record: &InstructionRecord) -> bool {
@@ -5024,9 +5167,9 @@ fn proves_no_return_inner(
         };
         let mut graph = analyze(&BTreeMap::new()).ok()?;
         let strengths = noreturn_calls_with_strength(image, &graph, isa, depth, rules);
-        let strong_calls: BTreeMap<u64, bool> = strengths
+        let strong_calls: BTreeMap<u64, Strength> = strengths
             .iter()
-            .map(|&(address, _, strong)| (address, strong))
+            .map(|&(address, _, strength)| (address, strength))
             .collect();
         let noreturn: BTreeMap<u64, String> = strengths
             .into_iter()
@@ -5073,26 +5216,41 @@ fn proves_no_return_inner(
         let mut reached_instructions = 0usize;
         let mut reached_noreturn_count = 0usize;
         let mut reached_all_strong = true;
+        // Under `NoReturnRules::TrapAfterCall`: every reached nested call
+        // stands alone, whatever it raises.
+        let mut reached_all_standalone = true;
         let mut call_free = true;
         let mut has_trap = false;
-        // Under `NoReturnRules::TrapAfterCall`, a trap (or `int3` padding)
-        // right after a call: the compiler placed it there because the call
-        // does not return.
+        // Under the trap rules, a trap (or `int3` padding) right after a
+        // call: the compiler placed it there because the call does not
+        // return.
         let mut trap_after_call = false;
         // The ends of the calls, built once per proof (a few hundred
         // instructions at most): a trap may start a block of its own, so the
-        // previous record in its block is not enough.
-        let call_ends: crate::fast_hash::FastHashSet<u64> = if rules == NoReturnRules::TrapAfterCall
-        {
-            graph
-                .blocks
-                .iter()
-                .flat_map(|block| block.instructions.iter())
-                .filter(|record| matches!(record.flow.as_str(), "call" | "indirect_call"))
-                .filter_map(|record| record.address.checked_add(u64::from(record.size)))
-                .collect()
-        } else {
-            crate::fast_hash::FastHashSet::default()
+        // previous record in its block is not enough. The v135 rules take
+        // every block; the strict rules only the reached ones, and only when
+        // a reached block holds a trap.
+        let call_ends: crate::fast_hash::FastHashSet<u64> = match rules {
+            NoReturnRules::TrapAfterCallV1 => call_ends(graph.blocks.iter()),
+            NoReturnRules::TrapAfterCall
+                if graph.blocks.iter().enumerate().any(|(index, block)| {
+                    reachable[index]
+                        && block
+                            .instructions
+                            .iter()
+                            .any(|record| record.flow == "trap")
+                }) =>
+            {
+                call_ends(
+                    graph
+                        .blocks
+                        .iter()
+                        .enumerate()
+                        .filter(|&(index, _)| reachable[index])
+                        .map(|(_, block)| block),
+                )
+            }
+            _ => crate::fast_hash::FastHashSet::default(),
         };
         let mut closed = active_edges_closed;
         for (block_idx, block) in graph.blocks.iter().enumerate() {
@@ -5115,18 +5273,29 @@ fn proves_no_return_inner(
                 break;
             }
             for record in &block.instructions {
-                if let Some(&strong) = strong_calls.get(&record.address) {
+                if let Some(&strength) = strong_calls.get(&record.address) {
                     reached_noreturn_count += 1;
-                    if !strong {
-                        reached_all_strong = false;
-                    }
+                    reached_all_strong &= strength.strong();
+                    reached_all_standalone &= strength.standalone;
                 }
                 match record.flow.as_str() {
                     "next" | "conditional_branch" | "branch" => {}
                     "call" | "indirect_call" => {
                         call_free = false;
                     }
-                    "trap" if call_ends.contains(&record.address) => {
+                    "trap"
+                        if rules == NoReturnRules::TrapAfterCallV1
+                            && call_ends.contains(&record.address) =>
+                    {
+                        trap_after_call = true;
+                    }
+                    "trap"
+                        if rules == NoReturnRules::TrapAfterCall
+                            && call_ends.contains(&record.address)
+                            && (is_true_noreturn_trap(isa, record)
+                                || (record.bytes == "cc"
+                                    && is_int3_padding(image, record.address))) =>
+                    {
                         trap_after_call = true;
                     }
                     "trap" if is_true_noreturn_trap(isa, record) => {
@@ -5163,14 +5332,21 @@ fn proves_no_return_inner(
         }
         // A nested call whose callee raises something a handler may catch
         // (`raises_catchable`: a Rust panic, a C++ throw) is weak evidence
-        // because a handler in `target` may catch it and return. Under
-        // `NoReturnRules::TrapAfterCall` it grounds the proof as well: the
-        // proof also requires that no handler covers `target`
-        // (`without_handlers` below), so nothing raised below it is caught
-        // in it. Without this, a named `core::panicking::panic_fmt` would
-        // leave `core::result::unwrap_failed` unproved in a binary with
-        // symbols, which its stripped twin proves.
-        let grounded = (reached_all_strong || rules == NoReturnRules::TrapAfterCall)
+        // because a handler in `target` may catch it and return. Under the
+        // trap rules it grounds the proof as well: the proof also requires
+        // that no handler covers `target` (`without_handlers` below), so
+        // nothing raised below it is caught in it. Without this, a named
+        // `core::panicking::panic_fmt` would leave
+        // `core::result::unwrap_failed` unproved in a binary with symbols,
+        // which its stripped twin proves. The strict rules lift only that:
+        // a nested call whose evidence needs its own call site still
+        // grounds nothing. The v135 rules lifted both.
+        let nested_grounded = match rules {
+            NoReturnRules::Archived => reached_all_strong,
+            NoReturnRules::TrapAfterCallV1 => true,
+            NoReturnRules::TrapAfterCall => reached_all_standalone,
+        };
+        let grounded = nested_grounded
             && (reached_noreturn_count > 0 || trap_after_call)
             && !has_trap
             && image.go_call_index().is_none()
@@ -9215,12 +9391,9 @@ mod table_proposal_tests {
         };
         code[0x20..0x32].copy_from_slice(&caller(0x1000, 0x1020));
         code[0x40..0x52].copy_from_slice(&caller(0x1010, 0x1040));
-        let functions = [
-            (0x1000, 0x10),
-            (0x1010, 0x10),
-            (0x1020, 0x12),
-            (0x1040, 0x12),
-        ];
+        // As compilers write them, each FDE ends after the function's last
+        // instruction; the `int3` bytes after it pad to the next function.
+        let functions = [(0x1000, 2), (0x1010, 4), (0x1020, 0x12), (0x1040, 0x12)];
         let bytes = elf64_with_unwind(&code, &functions, &[]);
         let limits = Limits {
             max_instructions: 64,
@@ -9295,17 +9468,17 @@ mod table_proposal_tests {
         ]);
         let bytes = elf64_with_unwind(
             &code,
-            &[(0x1000, 0x10), (0x1010, 0x10), (0x1020, 0x12)],
+            &[(0x1000, 2), (0x1010, 5), (0x1020, 0x12)],
             &[
                 (
                     "_ZN4core9panicking9panic_fmt17h0123456789abcdefE",
                     0x1000,
-                    0x10,
+                    2,
                 ),
                 (
                     "_ZN4core6result13unwrap_failed17h0123456789abcdefE",
                     0x1010,
-                    0x10,
+                    5,
                 ),
                 ("caller", 0x1020, 0x12),
             ],
@@ -9330,5 +9503,118 @@ mod table_proposal_tests {
         assert!(!reaches_fallthrough(AnalysisProfile::Current)?);
         assert!(reaches_fallthrough(AnalysisProfile::PreTrapNoReturn)?);
         Ok(())
+    }
+
+    /// Whether the fallthrough after the call of a [`caller_of`] at `caller`
+    /// (at `caller + 9`) is still reached, under `profile`.
+    fn reaches_after_call(bytes: &[u8], caller: u64, profile: AnalysisProfile) -> Result<bool> {
+        let image = Image::open_snapshot_bytes(
+            std::path::Path::new("trap.elf"),
+            std::sync::Arc::from(bytes.to_vec()),
+        )?;
+        let limits = Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        let graph = analyze_function_with_profile(&image, caller, limits, profile, None)?;
+        Ok(graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| record.address == caller + 9))
+    }
+
+    /// A caller at `at` of `target`: test edi, edi; jne +11; call target;
+    /// mov eax, 1; ret; xor eax, eax; ret.
+    fn caller_of(target: u64, at: u64) -> Vec<u8> {
+        let rel = (target as i64 - (at + 9) as i64) as i32;
+        let mut bytes = vec![0x85, 0xff, 0x75, 0x0b, 0xe8];
+        bytes.extend(rel.to_le_bytes());
+        bytes.extend([0xb8, 1, 0, 0, 0, 0xc3, 0x31, 0xc0, 0xc3]);
+        bytes
+    }
+
+    #[test]
+    fn an_interrupt_that_returns_or_a_breakpoint_inside_a_function_proves_nothing() -> Result<()> {
+        // 0x1000: call rax; int 0x80; ret (a 32-bit system call, which
+        //         returns to the next instruction)
+        // 0x1010: call rax; int3; mov eax, 1; ret (`__builtin_debugtrap`,
+        //         inside the function's declared extent)
+        let mut code = vec![0xcc_u8; 0x60];
+        code[0x00..0x05].copy_from_slice(&[0xff, 0xd0, 0xcd, 0x80, 0xc3]);
+        code[0x10..0x19].copy_from_slice(&[0xff, 0xd0, 0xcc, 0xb8, 1, 0, 0, 0, 0xc3]);
+        code[0x20..0x32].copy_from_slice(&caller_of(0x1000, 0x1020));
+        code[0x40..0x52].copy_from_slice(&caller_of(0x1010, 0x1040));
+        let functions = [(0x1000, 5), (0x1010, 9), (0x1020, 0x12), (0x1040, 0x12)];
+        let bytes = elf64_with_unwind(&code, &functions, &[]);
+        for caller in [0x1020, 0x1040] {
+            // Both helpers return: their callers go on after the call.
+            assert!(
+                reaches_after_call(&bytes, caller, AnalysisProfile::Current)?,
+                "{caller:x}"
+            );
+            // As v135 printed them, they did not (review of 895fd36, B1).
+            assert!(
+                !reaches_after_call(&bytes, caller, AnalysisProfile::PreStrictTraps)?,
+                "{caller:x}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_nested_call_that_needs_its_call_site_grounds_no_proof_under_current() -> Result<()> {
+        // 0x1000 inner: call rax; int3 padding. No unwind entry covers it,
+        //        so its proof does not stand alone: a call of it needs the
+        //        evidence of its call site.
+        // 0x1010 helper: call 0x1000, then `int3` padding (that evidence).
+        // 0x1020 caller: calls 0x1010.
+        let mut code = vec![0xcc_u8; 0x40];
+        code[0x00..0x02].copy_from_slice(&[0xff, 0xd0]);
+        code[0x10..0x15].copy_from_slice(&[0xe8, 0xeb, 0xff, 0xff, 0xff]);
+        code[0x20..0x32].copy_from_slice(&caller_of(0x1010, 0x1020));
+        let bytes = elf64_with_unwind(&code, &[(0x1010, 5), (0x1020, 0x12)], &[]);
+        // The helper's proof rests on a nested call that needs its call
+        // site: it does not stand alone, and its caller keeps the
+        // fallthrough. v135 lifted that too.
+        assert!(reaches_after_call(
+            &bytes,
+            0x1020,
+            AnalysisProfile::Current
+        )?);
+        assert!(!reaches_after_call(
+            &bytes,
+            0x1020,
+            AnalysisProfile::PreStrictTraps
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn trap_rules_apply_to_elf_x86_64_without_go_functions_only() {
+        let rules = |profile, format, architecture, go| {
+            noreturn_rules(profile, format, architecture, || go)
+        };
+        assert_eq!(
+            rules(AnalysisProfile::Current, "elf", "x86_64", false),
+            NoReturnRules::TrapAfterCall
+        );
+        assert_eq!(
+            rules(AnalysisProfile::PreStrictTraps, "elf", "x86_64", false),
+            NoReturnRules::TrapAfterCallV1
+        );
+        for (profile, format, architecture, go) in [
+            (AnalysisProfile::Current, "elf", "x86_64", true),
+            (AnalysisProfile::PreStrictTraps, "elf", "x86_64", true),
+            (AnalysisProfile::Current, "elf", "aarch64", false),
+            (AnalysisProfile::Current, "pe", "x86_64", false),
+            (AnalysisProfile::PreTrapNoReturn, "elf", "x86_64", false),
+        ] {
+            assert_eq!(
+                rules(profile, format, architecture, go),
+                NoReturnRules::Archived,
+                "{format} {architecture} {go}"
+            );
+        }
     }
 }

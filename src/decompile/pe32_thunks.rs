@@ -216,6 +216,14 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.shown_arity(address, convention)
     }
 
+    fn strict_shown_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.inner.strict_shown_arity(address, convention)
+    }
+
     fn local_plt_target(&self, address: u64) -> Option<u64> {
         self.inner.local_plt_target(address)
     }

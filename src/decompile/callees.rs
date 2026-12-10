@@ -118,6 +118,29 @@ fn arc_contract_source_digest() -> &'static str {
 /// (`entry_signature`) and the built-in rows of `library_types::known`;
 /// bump the suffix when either changes.
 pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
+    // Asked several times per function in a sweep: one read lock answers a
+    // profile seen before, instead of the locks of every layer below.
+    static DIGESTS: OnceLock<
+        std::sync::RwLock<crate::fast_hash::FastHashMap<super::profile::ProfileId, &'static str>>,
+    > = OnceLock::new();
+    let digests = DIGESTS.get_or_init(Default::default);
+    if let Some(&known) = digests
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&profile)
+    {
+        return known;
+    }
+    let digest = layered_source_digest(profile);
+    digests
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(profile, digest);
+    digest
+}
+
+/// [`source_digest_for_profile`] computed through every layer.
+fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_literal_answers(profile);
     let Some(semantic) =
         super::profile::profile(profile).filter(|semantic| records_every_answer(semantic))
@@ -128,7 +151,23 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     if !semantic.has_shown_arity() {
         return digest;
     }
-    shown_arity_digest(digest)
+    let digest = shown_arity_digest(digest);
+    if !semantic.has_strict_shown_arity() {
+        return digest;
+    }
+    strict_shown_arity_digest(digest)
+}
+
+/// The digest of a profile whose recorded runs keep the strict shown-arity
+/// answers (`CalleeSource::strict_shown_arity`) under the shown-arity tags:
+/// a log of the shown-arity layer holds the answers of the earlier rules,
+/// so it is never read for them. Called once per profile
+/// ([`source_digest_for_profile`] keeps the answer).
+fn strict_shown_arity_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0strict-shown-arity/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
 /// The digest of a profile whose recorded runs also keep the shown-arity
@@ -1919,7 +1958,19 @@ impl CalleeSource for CalleeNames {
         address: u64,
         convention: crate::ir::CallConvention,
     ) -> Option<super::callee_reads::CalleeArity> {
-        self.reads.as_ref()?.shown_arity(address, convention, self)
+        self.reads
+            .as_ref()?
+            .shown_arity(address, convention, self, false)
+    }
+
+    fn strict_shown_arity(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.reads
+            .as_ref()?
+            .shown_arity(address, convention, self, true)
     }
 
     fn local_plt_target(&self, address: u64) -> Option<u64> {

@@ -179,25 +179,45 @@ const ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-aarch64-callee-effects-v2"
 );
 
-/// ELF x86-64 under `AnalysisProfile::Current` (sweep v135 and one-function
-/// commands) for an image without Go functions: a call whose callee ends
-/// every path in a call followed by a trap (or `int3` padding) does not
-/// return (`analysis::NoReturnRules::TrapAfterCall`). v132 and earlier
-/// sweeps arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
+/// ELF x86-64 sweeps v135 (`AnalysisProfile::PreStrictTraps`) for an image
+/// without Go functions: a call whose callee ends every path in a call
+/// followed by a trap does not return
+/// (`analysis::NoReturnRules::TrapAfterCallV1`). v132 and earlier sweeps
+/// arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
 const ELF_X64_TRAP_NORETURN_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+reachable-disassembly-elf-x64-trap-noreturn-v1"
 );
 
-/// ELF AArch64 under `AnalysisProfile::Current` (sweep v136 and
-/// one-function commands): v3 callee summaries
-/// (`callee_effects::SummaryMode::TrapChecked`), which summarize a partial
-/// graph only when every trap that ends one of its paths never returns
-/// (`brk`, `udf`). v133 sweeps arrive as `AnalysisProfile::PreTrapNoReturn`
-/// and keep `ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER`.
+/// ELF AArch64 sweeps v136 (`AnalysisProfile::PreStrictTraps`): v3 callee
+/// summaries (`callee_effects::SummaryMode::TrapChecked`), which summarize
+/// a partial graph only when every trap that ends one of its paths is
+/// `brk #1` or `udf`. v133 sweeps arrive as
+/// `AnalysisProfile::PreTrapNoReturn` and keep
+/// `ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER`.
 const ELF_AARCH64_TRAP_NORETURN_ANALYZER: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "+reachable-disassembly-elf-aarch64-callee-effects-v3"
+);
+
+/// ELF x86-64 under `AnalysisProfile::Current` (sweep v137 and one-function
+/// commands) for an image without Go functions: v135's proofs, where only
+/// `ud2`, `int 0x29` or `int3` padding past the function's declared end
+/// after a call ends a path, and a nested call that needs its call site's
+/// evidence grounds nothing (`analysis::NoReturnRules::TrapAfterCall`).
+const ELF_X64_STRICT_TRAP_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-elf-x64-trap-noreturn-v2"
+);
+
+/// ELF AArch64 under `AnalysisProfile::Current` (sweep v138 and
+/// one-function commands): v4 callee summaries
+/// (`callee_effects::SummaryMode::TrapCheckedStrict`), which summarize a
+/// partial graph only when every warning is one a summary explains, any
+/// `brk #imm16` or `udf #imm16` among the traps.
+const ELF_AARCH64_STRICT_TRAP_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-elf-aarch64-callee-effects-v4"
 );
 
 fn analyzer_version(
@@ -215,6 +235,7 @@ fn analyzer_version(
             AnalysisProfile::Current
                 | AnalysisProfile::PrePeUnwindInCode
                 | AnalysisProfile::PreTrapNoReturn
+                | AnalysisProfile::PreStrictTraps
         ) && format == "pe"
             && architecture == "i386")
     {
@@ -224,7 +245,8 @@ fn analyzer_version(
     let elf_aarch64 = format == "elf" && crate::aarch64::is_aarch64(architecture);
     if elf_aarch64 {
         match profile {
-            AnalysisProfile::Current => return ELF_AARCH64_TRAP_NORETURN_ANALYZER,
+            AnalysisProfile::Current => return ELF_AARCH64_STRICT_TRAP_ANALYZER,
+            AnalysisProfile::PreStrictTraps => return ELF_AARCH64_TRAP_NORETURN_ANALYZER,
             AnalysisProfile::PreTrapNoReturn => return ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER,
             AnalysisProfile::PreAarch64CalleeEffectsV2 => {
                 return ELF_AARCH64_CALLEE_EFFECTS_ANALYZER;
@@ -232,15 +254,20 @@ fn analyzer_version(
             _ => {}
         }
     }
-    if matches!(profile, AnalysisProfile::Current) && format == "elf" && architecture == "x86_64" {
-        return ELF_X64_TRAP_NORETURN_ANALYZER;
+    if format == "elf" && architecture == "x86_64" {
+        match profile {
+            AnalysisProfile::Current => return ELF_X64_STRICT_TRAP_ANALYZER,
+            AnalysisProfile::PreStrictTraps => return ELF_X64_TRAP_NORETURN_ANALYZER,
+            _ => {}
+        }
     }
     let profile = match profile {
         AnalysisProfile::PrePeUnwindInCode if pe_x64 => return PE_FH4_RETHROW_ANALYZER,
         AnalysisProfile::PrePeUnwindInCode
         | AnalysisProfile::PreAarch64CalleeEffects
         | AnalysisProfile::PreAarch64CalleeEffectsV2
-        | AnalysisProfile::PreTrapNoReturn => AnalysisProfile::Current,
+        | AnalysisProfile::PreTrapNoReturn
+        | AnalysisProfile::PreStrictTraps => AnalysisProfile::Current,
         profile => profile,
     };
     if matches!(profile, AnalysisProfile::MachoEarlyStackFailure)
@@ -3303,6 +3330,8 @@ fn current_manifest(
                     | PE_UNWIND_IN_CODE_ANALYZER
                     | ELF_X64_TRAP_NORETURN_ANALYZER
                     | ELF_AARCH64_TRAP_NORETURN_ANALYZER
+                    | ELF_X64_STRICT_TRAP_ANALYZER
+                    | ELF_AARCH64_STRICT_TRAP_ANALYZER
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
                     | PE_DISPATCH_REENTRY_ANALYZER
@@ -3421,6 +3450,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreAarch64CalleeEffects
             | AnalysisProfile::PreAarch64CalleeEffectsV2
             | AnalysisProfile::PreTrapNoReturn
+            | AnalysisProfile::PreStrictTraps
             | AnalysisProfile::Current,
         ) => MACHO_CLEANUP_ANALYZER,
         None => concat!(
@@ -5228,12 +5258,15 @@ mod derived {
                 | ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER
                 | ELF_X64_TRAP_NORETURN_ANALYZER
                 | ELF_AARCH64_TRAP_NORETURN_ANALYZER
+                | ELF_X64_STRICT_TRAP_ANALYZER
+                | ELF_AARCH64_STRICT_TRAP_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
                 | PE_DISPATCH_REENTRY_ANALYZER
                 // `Current` names a PE i386 graph with the i386 ABI analyzer;
                 // a v70 graph of it keeps the function-bounds name.
                 | PE_I386_ABI_ANALYZER => &[
+                    AnalysisProfile::PreStrictTraps,
                     AnalysisProfile::PreTrapNoReturn,
                     AnalysisProfile::PreAarch64CalleeEffectsV2,
                     AnalysisProfile::PreAarch64CalleeEffects,
@@ -6851,7 +6884,11 @@ mod tests {
                 AnalysisProfile::PreTrapNoReturn,
                 ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER,
             ),
-            (AnalysisProfile::Current, ELF_AARCH64_TRAP_NORETURN_ANALYZER),
+            (
+                AnalysisProfile::PreStrictTraps,
+                ELF_AARCH64_TRAP_NORETURN_ANALYZER,
+            ),
+            (AnalysisProfile::Current, ELF_AARCH64_STRICT_TRAP_ANALYZER),
         ] {
             let (pin, staged) = stage_function_batch(&scratch.0, &id, &graph, profile)?;
             let mut writer = batch_pack::BatchWriter::new(&scratch.0, &id)?;

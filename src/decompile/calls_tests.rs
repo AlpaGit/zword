@@ -3308,7 +3308,7 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
         true,
         true,
         None,
-        false,
+        ShownArity::Off,
     );
     assert_eq!(source, Source::Prototype);
     assert_eq!(args.len(), 2, "expected (xmm0, rdi) for ldexp");
@@ -3335,7 +3335,7 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
         true,
         true,
         None,
-        false,
+        ShownArity::Off,
     );
     assert_eq!(ldexpl_source, Source::Prototype);
     assert!(
@@ -3343,4 +3343,72 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
         "ldexpl must not append heuristic xmm0: {:?}",
         ldexpl_args
     );
+}
+
+#[test]
+fn a_prototype_wider_than_the_written_bits_keeps_the_whole_register_under_strict_arity() {
+    // `mov dil, 1; call llabs`: only RDI's low byte written over its entry
+    // value, for a `long long` parameter.
+    let ir = program(vec![
+        Effect::Write {
+            destination: crate::decompile::ssa_build::tests::location("rdi", 0, 8),
+            value: crate::ir::Value::Constant { value: 1, bits: 8 },
+            zero_extend_upper: false,
+        },
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let built = crate::decompile::ssa_build::build_with_float_sites(
+        &ir,
+        &crate::decompile::ssa_build::BuildOptions {
+            call_results: true,
+            ..Default::default()
+        },
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        false,
+        &[],
+        &crate::decompile::xmm_results::sites_for(&ir, CallConvention::SysvAmd64),
+    )
+    .expect("build");
+    let site = built
+        .function
+        .values
+        .iter()
+        .find_map(|v| match &v.op {
+            crate::decompile::hir::Op::Call(site) => Some(site),
+            _ => None,
+        })
+        .expect("call site");
+    let first_bits = |prototype: Option<Prototype>, shown: ShownArity| {
+        let (args, _) = arguments(
+            &built.function,
+            site,
+            None,
+            prototype,
+            &NoCallees,
+            false,
+            0,
+            &BTreeSet::new(),
+            true,
+            true,
+            None,
+            shown,
+        );
+        built.function.value(args[0].value).bits
+    };
+    let llabs =
+        crate::decompile::protos::lookup(crate::decompile::protos::Family::Posix, None, "llabs")
+            .map(|lookup| Prototype {
+                parameters: lookup.prototype.param_count() as u8,
+                variadic: lookup.prototype.is_variadic(),
+                row: lookup.prototype.row_id().0,
+            });
+    assert!(llabs.is_some());
+    // Iteration 26 narrowed the argument to the byte (review of 895fd36, I2).
+    assert_eq!(first_bits(llabs, ShownArity::On), 8);
+    // The strict rules keep the 64-bit parameter whole.
+    assert_eq!(first_bits(llabs, ShownArity::Strict), 64);
+    // Without a prototype the written byte is the argument.
+    assert_eq!(first_bits(None, ShownArity::Strict), 8);
 }
