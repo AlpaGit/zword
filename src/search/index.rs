@@ -1159,7 +1159,7 @@ fn create_private(path: &Path) -> Result<File> {
     let _ = fs::remove_file(path);
     #[cfg(windows)]
     {
-        crate::windows_path_trust::windows_profile::create_private_store_file(path)
+        crate::windows_path_trust::windows_profile::create_private_generated_file(path)
     }
     #[cfg(not(windows))]
     {

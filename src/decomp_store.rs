@@ -4416,7 +4416,7 @@ fn temporary_file(directory: &Path) -> Result<(TempFile, File)> {
     let path = temporary_path(directory)?;
     #[cfg(windows)]
     let file = io_stats::timed(Op::Create, || {
-        crate::windows_path_trust::windows_profile::create_private_store_file(&path)
+        crate::windows_path_trust::windows_profile::create_private_generated_file(&path)
     })?;
     #[cfg(not(windows))]
     let file = io_stats::timed(Op::Create, || {

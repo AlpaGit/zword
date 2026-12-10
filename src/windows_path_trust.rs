@@ -1621,21 +1621,6 @@ pub mod windows_profile {
     }
 
     pub fn create_private_generated_file(path: &Path) -> Result<File> {
-        create_private_file(path, false)
-    }
-
-    /// [`create_private_generated_file`] for a file inside a store folder
-    /// zword made private with a protected access list (a verified store
-    /// directory): there the file inherits a private list at creation time,
-    /// and no change above that folder can reach it, so it needs no
-    /// `SetSecurityInfo` metadata rewrite of its own. Anywhere else (an
-    /// output folder the user chose) an inherited list follows later
-    /// changes of the folders above, and the file's list is protected.
-    pub fn create_private_store_file(path: &Path) -> Result<File> {
-        create_private_file(path, true)
-    }
-
-    fn create_private_file(path: &Path, in_store: bool) -> Result<File> {
         let mut options = OpenOptions::new();
         options
             .write(true)
@@ -1645,9 +1630,10 @@ pub mod windows_profile {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let created = options.open(path)?;
         let original = identity(&created)?;
-        let inherited_private =
-            in_store && trusted_acl(&created, Rule::PrivateFile, &trusted_sids()?).is_ok();
-        if !inherited_private && let Err(error) = protect_empty_file(&created) {
+        // Every file gets its own protected list, in a store folder too: an
+        // inherited list would follow a later change of the folder's own
+        // list, and the release verifier requires the explicit one.
+        if let Err(error) = protect_empty_file(&created) {
             drop(created);
             let _ = std::fs::remove_file(path);
             return Err(error);
