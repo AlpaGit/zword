@@ -4556,7 +4556,16 @@ mod callee_log {
     // the thunks, written before version 12, stay readable.
     const LATE_SECTIONS_VERSION: u8 = 12;
     const DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION: u8 = 13;
+    // Logs that hold a shown-arity answer (`CalleeSource::shown_arity`, the
+    // shown-arity layer) use version 14 (or 15 with Darwin stack-check
+    // answers): the version-12 layout, whose arity table also takes the
+    // shown-arity tags (`shown_arity_tag`). A build that knows none of them
+    // reports such a log as another version's (`other_version`).
+    const SHOWN_ARITY_VERSION: u8 = 14;
+    const DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION: u8 = 15;
     const MAX_CONVENTION_TAG: u8 = 35;
+    /// The last shown-arity tag (`shown_arity_tag`).
+    const MAX_SHOWN_ARITY_TAG: u8 = 38;
     /// Maximum reconstructed `StringWindow` length (`literals::MAX_STRING_BYTES + 2` is 4098).
     const MAX_STRING_WINDOW_LEN: u32 = 8192;
 
@@ -4606,6 +4615,18 @@ mod callee_log {
         }
     }
 
+    /// The arity-table tag of a shown-arity answer under `convention`
+    /// (`36..=38`, after the convention tags), for the conventions the layer
+    /// answers for (`callee_reads::has_shown_arity`).
+    fn shown_arity_tag(convention: CallConvention) -> Option<u8> {
+        match convention {
+            CallConvention::SysvAmd64 => Some(36),
+            CallConvention::MicrosoftX64 => Some(37),
+            CallConvention::Aapcs64 => Some(38),
+            _ => None,
+        }
+    }
+
     /// Whether `bytes` is a callee log of another version than this
     /// build's.
     pub(crate) fn other_version(bytes: &[u8]) -> bool {
@@ -4622,6 +4643,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
                     | LATE_SECTIONS_VERSION
                     | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION
+                    | SHOWN_ARITY_VERSION
+                    | DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION
             )
         })
     }
@@ -5295,6 +5318,13 @@ mod callee_log {
     }
 
     impl Extension {
+        /// Whether the arity table holds a shown-arity answer.
+        fn has_shown_arity(&self) -> bool {
+            self.callee_arities
+                .keys()
+                .any(|&(_, tag)| tag > MAX_CONVENTION_TAG)
+        }
+
         fn is_empty(&self) -> bool {
             self.defined_names.is_empty()
                 && self.name_evidence.is_empty()
@@ -5449,7 +5479,12 @@ mod callee_log {
             }
         }
 
-        fn decode(input: &mut Reader<'_>, entry: u64, binary_sigs: bool) -> Result<Self> {
+        fn decode(
+            input: &mut Reader<'_>,
+            entry: u64,
+            binary_sigs: bool,
+            shown_arity: bool,
+        ) -> Result<Self> {
             let defined_names = read_keyed(input, entry, Reader::string)?;
             let name_evidence = read_keyed(input, entry, Reader::string)?;
             let data_slot_names = read_keyed(input, entry, Reader::string)?;
@@ -5586,8 +5621,13 @@ mod callee_log {
                     let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
                     let flags = input.byte()?;
                     let conv_tag = flags >> 2;
+                    let max_tag = if shown_arity {
+                        MAX_SHOWN_ARITY_TAG
+                    } else {
+                        MAX_CONVENTION_TAG
+                    };
                     ensure!(
-                        conv_tag <= MAX_CONVENTION_TAG,
+                        conv_tag <= max_tag,
                         "callee answer has invalid arity convention tag"
                     );
                     let key = (address, conv_tag);
@@ -6019,6 +6059,7 @@ mod callee_log {
             !self.extension.msvc_x64_helpers.is_empty()
                 || !self.extension.pe32_thunks.is_empty()
                 || self.render.has_late_answers()
+                || self.extension.has_shown_arity()
         }
 
         pub(crate) fn encode(&self, entry: u64) -> Result<Vec<u8>> {
@@ -6077,9 +6118,12 @@ mod callee_log {
         /// The version-10 layout: version 10 (11), or with `late` version 12
         /// (13), where the render section is written only when not empty.
         fn encode_layout10(&self, entry: u64, late: bool) -> Result<Vec<u8>> {
+            let shown = late && self.extension.has_shown_arity();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
                 (false, true) => RENDER_ANSWERS_VERSION,
                 (false, false) => DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION,
+                (true, true) if shown => SHOWN_ARITY_VERSION,
+                (true, false) if shown => DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION,
                 (true, true) => LATE_SECTIONS_VERSION,
                 (true, false) => DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION,
             };
@@ -6116,10 +6160,15 @@ mod callee_log {
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
             let mut input = Reader(bytes);
             let version = input.byte()?;
-            let late = matches!(
+            let shown_arity = matches!(
                 version,
-                LATE_SECTIONS_VERSION | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION
+                SHOWN_ARITY_VERSION | DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION
             );
+            let late = shown_arity
+                || matches!(
+                    version,
+                    LATE_SECTIONS_VERSION | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION
+                );
             let has_render = late
                 || matches!(
                     version,
@@ -6135,12 +6184,14 @@ mod callee_log {
                 | CALLEE_ARITY_VERSION
                 | BINARY_SIG_VERSION
                 | RENDER_ANSWERS_VERSION
-                | LATE_SECTIONS_VERSION => BTreeMap::new(),
+                | LATE_SECTIONS_VERSION
+                | SHOWN_ARITY_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
                 | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
                 | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
-                | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION => {
+                | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION
+                | DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
                     slots
@@ -6195,7 +6246,7 @@ mod callee_log {
                         "callee answers extension length is invalid"
                     );
                     let mut ext_reader = Reader(input.take(ext_len)?);
-                    let ext = Extension::decode(&mut ext_reader, entry, true)?;
+                    let ext = Extension::decode(&mut ext_reader, entry, true, shown_arity)?;
                     ensure!(
                         ext_reader.0.is_empty(),
                         "callee answers extension has trailing bytes"
@@ -6227,7 +6278,7 @@ mod callee_log {
                 let extension = if input.0.is_empty() {
                     Extension::default()
                 } else {
-                    Extension::decode(&mut input, entry, binary_sigs)?
+                    Extension::decode(&mut input, entry, binary_sigs, false)?
                 };
                 (inferred_names, extension, RenderAnswers::default())
             };
@@ -6244,6 +6295,12 @@ mod callee_log {
                     "callee answers declare arity version with empty arity tables"
                 );
             }
+            // One encoding per log: a shown-arity answer takes version 14
+            // (15), and only it.
+            ensure!(
+                shown_arity == extension.has_shown_arity(),
+                "callee answers declare shown-arity version without shown-arity answers"
+            );
             if matches!(
                 version,
                 BINARY_SIG_VERSION | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
@@ -6384,6 +6441,13 @@ mod callee_log {
                 .get(&(address, tag))
                 .or_else(|| self.extension.callee_arities.get(&(address, 0)))
                 .copied()
+        }
+
+        fn shown_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
+            match shown_arity_tag(convention) {
+                Some(tag) => self.extension.callee_arities.get(&(address, tag)).copied(),
+                None => self.callee_arity(address, convention),
+            }
         }
 
         fn resource_note(&self, query: u64) -> Option<String> {
@@ -6963,6 +7027,19 @@ mod callee_log {
             answer
         }
 
+        fn shown_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
+            let answer = self.inner.shown_arity(address, convention);
+            if let Some(arity) = answer {
+                let tag = shown_arity_tag(convention).unwrap_or(convention_tag(convention));
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .callee_arities
+                    .insert((address, tag), arity);
+            }
+            answer
+        }
+
         fn resource_note(&self, query: u64) -> Option<String> {
             let answer = self.inner.resource_note(query);
             if let Some(note) = &answer {
@@ -7180,7 +7257,8 @@ mod callee_log_tests {
             }
         }
         use crate::decompile::{callees, profile};
-        let current = profile::current();
+        // The recorded-answers layer, under the shown-arity layer today.
+        let current = profile::before_shown_arity();
         let float_results = profile::before_recorded_answers();
         let mba_add = profile::without_aapcs64_float_results(float_results);
         for earlier in [float_results, mba_add] {
@@ -8938,6 +9016,66 @@ mod tests {
     }
 
     #[test]
+    fn callee_log_keeps_shown_arity_answers_in_version_14() -> Result<()> {
+        use crate::decompile::callee_reads::CalleeArity;
+        use crate::decompile::calls::CalleeSource;
+        use crate::ir::CallConvention;
+
+        const ARCHIVED: CalleeArity = CalleeArity {
+            reads: 0b111,
+            exact: false,
+            exact_extended: false,
+        };
+        const SHOWN: CalleeArity = CalleeArity {
+            reads: 0,
+            exact: true,
+            exact_extended: true,
+        };
+        struct Both;
+        impl CalleeSource for Both {
+            fn callee_arity(&self, _: u64, _: CallConvention) -> Option<CalleeArity> {
+                Some(ARCHIVED)
+            }
+            fn shown_arity(&self, _: u64, _: CallConvention) -> Option<CalleeArity> {
+                Some(SHOWN)
+            }
+        }
+
+        let recording = Recording::new(&Both);
+        let _ = recording.callee_arity(0x2000, CallConvention::SysvAmd64);
+        let _ = recording.shown_arity(0x2000, CallConvention::SysvAmd64);
+        let _ = recording.shown_arity(0x3000, CallConvention::Aapcs64);
+        let log = recording.into_log();
+        let encoded = log.encode(ENTRY)?;
+        assert_eq!(encoded[0], 14);
+        let decoded = CalleeLog::decode(&encoded, ENTRY)?;
+        assert_eq!(decoded, log);
+        // Both answers for one callee and convention stay apart.
+        assert_eq!(
+            decoded.callee_arity(0x2000, CallConvention::SysvAmd64),
+            Some(ARCHIVED)
+        );
+        assert_eq!(
+            decoded.shown_arity(0x2000, CallConvention::SysvAmd64),
+            Some(SHOWN)
+        );
+        assert_eq!(
+            decoded.shown_arity(0x3000, CallConvention::Aapcs64),
+            Some(SHOWN)
+        );
+        assert_eq!(decoded.shown_arity(0x3000, CallConvention::SysvAmd64), None);
+        // One encoding per log: the same answers under version 12 are refused.
+        let mut late = encoded.clone();
+        late[0] = 12;
+        assert!(CalleeLog::decode(&late, ENTRY).is_err());
+        // A log without a shown-arity answer keeps its version.
+        let recording = Recording::new(&Both);
+        let _ = recording.callee_arity(0x2000, CallConvention::SysvAmd64);
+        assert_eq!(recording.into_log().encode(ENTRY)?[0], 6);
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_writes_publish_the_same_artifact() -> Result<()> {
         let root = TestStore::new()?;
         let (ir, ssa, result) = semantic_fixture();
@@ -9786,18 +9924,20 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_recorded_answers(profile::with_aapcs64_float_results(
-                profile::with_mba_add(profile::with_use_types(profile::with_extended_abi_arity(
-                    profile::with_var_storage(profile::with_merged_exits(
-                        profile::with_sliced_strings(profile::with_callee_arity(
-                            profile::with_field_types(profile::with_return_types(
-                                profile::with_names(profile::with_cast_types(
-                                    profile::with_array_types(probe)
+            profile::with_shown_arity(profile::with_recorded_answers(
+                profile::with_aapcs64_float_results(profile::with_mba_add(
+                    profile::with_use_types(profile::with_extended_abi_arity(
+                        profile::with_var_storage(profile::with_merged_exits(
+                            profile::with_sliced_strings(profile::with_callee_arity(
+                                profile::with_field_types(profile::with_return_types(
+                                    profile::with_names(profile::with_cast_types(
+                                        profile::with_array_types(probe)
+                                    ))
                                 ))
                             ))
                         ))
                     ))
-                )))
+                ))
             )),
             pipeline::run(&graph, &pipeline::Context::current()).profile
         );

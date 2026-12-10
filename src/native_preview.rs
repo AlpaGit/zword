@@ -650,6 +650,7 @@ fn analyze_image(
         let profile = decompile::profile::with_mba_add(profile);
         let profile = decompile::profile::with_aapcs64_float_results(profile);
         let profile = decompile::profile::with_recorded_answers(profile);
+        let profile = decompile::profile::with_shown_arity(profile);
         let context = decompile::pipeline::Context::for_profile(profile);
         decompile::pipeline::run_with(&graph, &context, callees)
     };

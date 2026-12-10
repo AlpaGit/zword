@@ -261,6 +261,15 @@ impl PassSet {
     /// Archived profiles keep their old text. Applied last, over
     /// `AAPCS64_FLOAT_RESULTS` (profile bit 46).
     pub const RECORDED_ANSWERS: Self = Self(1 << 39);
+    /// Shown arity: a callee's argument count is proved against what the
+    /// text shows (`callee_reads::StoredReads::shown_arity`). A call cycle
+    /// is read as its least fixpoint, an unresolved indirect call reads the
+    /// arguments its own call shows, and a variadic register save area is
+    /// no read of the registers it stores; an argument whose low bits the
+    /// caller wrote over the register's entry value is those bits. Archived
+    /// profiles keep their old text. Applied last, over `RECORDED_ANSWERS`
+    /// (profile bit 47).
+    pub const SHOWN_ARITY: Self = Self(1 << 40);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -608,6 +617,12 @@ impl SemanticProfile {
         self.passes.contains(PassSet::RECORDED_ANSWERS)
     }
 
+    /// Whether callee arity is proved against the text and the shown-arity
+    /// corrections apply: the twins at offset `1 << 47`.
+    pub(crate) const fn has_shown_arity(&self) -> bool {
+        self.passes.contains(PassSet::SHOWN_ARITY)
+    }
+
     /// Whether the library-types layer may type a pointer the text steps
     /// by a constant, with the emitter printing the step in the pointer's
     /// elements (or through `char*`) because C scales it: the use-types
@@ -868,6 +883,10 @@ const AAPCS64_FLOAT_RESULTS_PROFILE_OFFSET: ProfileId = 1 << 45;
 /// every row, for every format, applied last, over the AAPCS64
 /// floating-point results layer (bit 46).
 const RECORDED_ANSWERS_PROFILE_OFFSET: ProfileId = 1 << 46;
+/// The shown-arity layer (`PassSet::SHOWN_ARITY`), from the sweep semantic
+/// key after the recorded-answers key: a twin of every row, for every
+/// format, applied last, over the recorded-answers layer (bit 47).
+const SHOWN_ARITY_PROFILE_OFFSET: ProfileId = 1 << 47;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// (`1 << 46`, then `1 << 47`, ...) here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
@@ -884,7 +903,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | USE_TYPES_PROFILE_OFFSET
     | MBA_ADD_PROFILE_OFFSET
     | AAPCS64_FLOAT_RESULTS_PROFILE_OFFSET
-    | RECORDED_ANSWERS_PROFILE_OFFSET;
+    | RECORDED_ANSWERS_PROFILE_OFFSET
+    | SHOWN_ARITY_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1353,6 +1373,9 @@ fn lazy_twin_shared(
         if lazy & RECORDED_ANSWERS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::RECORDED_ANSWERS);
         }
+        if lazy & SHOWN_ARITY_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SHOWN_ARITY);
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -1741,6 +1764,16 @@ pub(crate) fn with_recorded_answers(base: &'static SemanticProfile) -> &'static 
 #[cfg(test)]
 pub(crate) fn without_recorded_answers(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, RECORDED_ANSWERS_PROFILE_OFFSET)
+}
+
+/// The shown-arity twin of a native profile; any other profile as it is.
+pub(crate) fn with_shown_arity(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, SHOWN_ARITY_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn without_shown_arity(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, SHOWN_ARITY_PROFILE_OFFSET)
 }
 
 /// The Objective-C message twin of a selection for a Mach-O graph, the
@@ -2225,6 +2258,12 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_shown_arity(before_shown_arity())
+}
+
+/// The dispatcher of `current()` before the shown-arity layer: the
+/// recorded-answers twin of the one before (Iteration 24B).
+pub(crate) fn before_shown_arity() -> &'static SemanticProfile {
     with_recorded_answers(before_recorded_answers())
 }
 
@@ -3313,7 +3352,7 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 47)), None);
+        assert_eq!(profile(current.id | (1 << 48)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -3329,6 +3368,7 @@ mod tests {
         assert_eq!(profile(1 << 44), None);
         assert_eq!(profile(1 << 45), None);
         assert_eq!(profile(1 << 46), None);
+        assert_eq!(profile(1 << 47), None);
     }
 
     #[test]
@@ -3590,13 +3630,27 @@ mod tests {
     #[test]
     fn the_recorded_answers_layer_is_bit_46_over_aapcs64_float_results() {
         let before = before_recorded_answers();
-        let now = current();
+        let now = before_shown_arity();
         assert_eq!(now, with_recorded_answers(before));
         assert_eq!(now.id, before.id | RECORDED_ANSWERS_PROFILE_OFFSET);
         assert_eq!(now.passes, before.passes.union(PassSet::RECORDED_ANSWERS));
         assert!(now.has_aapcs64_float_results() && now.has_recorded_answers());
         assert!(before.has_aapcs64_float_results() && !before.has_recorded_answers());
         assert_eq!(without_recorded_answers(now), before);
+        assert_eq!(profile(now.id), Some(now));
+        assert_eq!(base_profile_id(now.id), base_profile_id(before.id));
+    }
+
+    #[test]
+    fn the_shown_arity_layer_is_bit_47_over_recorded_answers() {
+        let before = before_shown_arity();
+        let now = current();
+        assert_eq!(now, with_shown_arity(before));
+        assert_eq!(now.id, before.id | SHOWN_ARITY_PROFILE_OFFSET);
+        assert_eq!(now.passes, before.passes.union(PassSet::SHOWN_ARITY));
+        assert!(now.has_recorded_answers() && now.has_shown_arity());
+        assert!(before.has_recorded_answers() && !before.has_shown_arity());
+        assert_eq!(without_shown_arity(now), before);
         assert_eq!(profile(now.id), Some(now));
         assert_eq!(base_profile_id(now.id), base_profile_id(before.id));
     }
@@ -3862,7 +3916,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b056);
         assert_eq!(
             current().id,
-            RECORDED_ANSWERS_PROFILE_OFFSET
+            SHOWN_ARITY_PROFILE_OFFSET
+                + RECORDED_ANSWERS_PROFILE_OFFSET
                 + AAPCS64_FLOAT_RESULTS_PROFILE_OFFSET
                 + MBA_ADD_PROFILE_OFFSET
                 + USE_TYPES_PROFILE_OFFSET
@@ -4363,6 +4418,7 @@ mod tests {
             MBA_ADD_PROFILE_OFFSET,
             AAPCS64_FLOAT_RESULTS_PROFILE_OFFSET,
             RECORDED_ANSWERS_PROFILE_OFFSET,
+            SHOWN_ARITY_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -4492,6 +4548,10 @@ mod tests {
                     twin.has_recorded_answers(),
                     lazy & RECORDED_ANSWERS_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_shown_arity(),
+                    lazy & SHOWN_ARITY_PROFILE_OFFSET != 0
+                );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
@@ -4562,7 +4622,8 @@ mod tests {
         assert_eq!(before_mba_add().id, 0xfff_ffff_b056);
         assert_eq!(before_aapcs64_float_results().id, 0x1fff_ffff_b056);
         assert_eq!(before_recorded_answers().id, 0x3fff_ffff_b056);
-        assert_eq!(current().id, 0x7fff_ffff_b056);
+        assert_eq!(before_shown_arity().id, 0x7fff_ffff_b056);
+        assert_eq!(current().id, 0xffff_ffff_b056);
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -4643,9 +4704,10 @@ mod tests {
             before_aapcs64_float_results()
         );
         assert_eq!(
-            without_recorded_answers(current()),
+            without_recorded_answers(before_shown_arity()),
             before_recorded_answers()
         );
+        assert_eq!(without_shown_arity(current()), before_shown_arity());
     }
 
     #[test]

@@ -1507,15 +1507,15 @@ fn recorded_answers_on_float_results_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(recorded_answers_on_float_results_semantic_key(key))
 }
 
-/// New plans print the recorded-answers layer over the AAPCS64
-/// floating-point results layer (profile bit 46): their callee sources take
-/// the recorded-answers digest (`callees::source_digest_for_profile`), a
-/// recorded run keeps every answer it uses (the use-types layer's import
-/// pointers and read-only values, void results, local PLT targets, strings
-/// and data names), so a sweep prints what the direct decompile prints, and
-/// the review's three text corrections apply. Plans made under an earlier
-/// key keep it and their bytes.
-fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+/// Plans made under the recorded-answers layer over the AAPCS64
+/// floating-point results layer (profile bit 46), Iteration 24B: their
+/// callee sources take the recorded-answers digest
+/// (`callees::source_digest_for_profile`), a recorded run keeps every answer
+/// it uses (the use-types layer's import pointers and read-only values, void
+/// results, local PLT targets, strings and data names), so a sweep prints
+/// what the direct decompile prints, and the review's three text corrections
+/// apply. Such plans keep the key and their bytes.
+fn recorded_answers_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = aapcs64_float_results_v1_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_recorded_answers(semantic);
@@ -1525,9 +1525,33 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// The key of a v125 plan of [`recorded_answers_semantic_key`]: with the
+/// v125 discovery marker.
+fn recorded_answers_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(recorded_answers_semantic_key(key))
+}
+
+/// New plans print the shown-arity layer over the recorded-answers layer
+/// (profile bit 47): a callee's argument count is proved against what the
+/// text shows, and their callee sources take the shown-arity digest
+/// (`callees::source_digest_for_profile`), whose recorded runs keep the
+/// shown-arity answers. Plans made under an earlier key keep it and their
+/// bytes.
+fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = recorded_answers_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_shown_arity(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let recorded = recorded_answers_semantic_key(key.clone());
+    let recorded_marked = recorded_answers_newest_key(key.clone());
     let recorded_v1 = recorded_answers_on_float_results_semantic_key(key.clone());
     let recorded_v1_marked = recorded_answers_on_float_results_newest_key(key.clone());
     let float_results_v1 = aapcs64_float_results_v1_semantic_key(key.clone());
@@ -1583,7 +1607,11 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let prior = with_aarch64_signed_add(explicit.clone());
     [
         (newest != latest).then_some(newest),
-        (latest != recorded_v1).then_some(latest),
+        (latest != recorded).then_some(latest),
+        // A v125 plan of the recorded-answers layer made before the shown
+        // arity: its key with the discovery marker.
+        (recorded_marked != recorded).then_some(recorded_marked),
+        (recorded != recorded_v1).then_some(recorded),
         // A v125 plan of Iteration 23D, which kept the recorded answers under
         // bit 45: its key with the discovery marker.
         (recorded_v1_marked != recorded_v1).then_some(recorded_v1_marked),
@@ -6443,6 +6471,8 @@ mod tests {
                                 )
                             || detached
                                 == super::recorded_answers_on_float_results_newest_key(key.clone())
+                            || detached == super::recorded_answers_semantic_key(key.clone())
+                            || detached == super::recorded_answers_newest_key(key.clone())
                     );
                     continue;
                 }
@@ -9535,7 +9565,7 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[3..6],
+                keys[4..7],
                 [mba_add.clone(), use_types.clone(), extended.clone()]
             );
             let ids: Vec<_> = [&mba_add, &use_types, &extended]
@@ -9546,13 +9576,13 @@ mod tests {
         }
     }
 
-    /// New plans print the recorded-answers layer (bit 46) over the AAPCS64
-    /// floating-point results layer, whatever the architecture. The plans of
-    /// Iteration 23D (bit 45 with the recorded-answers digest), of Iteration
-    /// 23C (bit 45 with the use-types digest) and of the mixed
-    /// Boolean-arithmetic layer stay findable, each with its own sweep id; a
-    /// 23D plan resumes under the recorded-answers twin, a 23C plan under its
-    /// own profile (audit B1 of 016cc11).
+    /// The recorded-answers layer (bit 46) over the AAPCS64 floating-point
+    /// results layer, whatever the architecture, under the shown-arity layer
+    /// today. The plans of Iteration 23D (bit 45 with the recorded-answers
+    /// digest), of Iteration 23C (bit 45 with the use-types digest) and of
+    /// the mixed Boolean-arithmetic layer stay findable, each with its own
+    /// sweep id; a 23D plan resumes under the recorded-answers twin, a 23C
+    /// plan under its own profile (audit B1 of 016cc11).
     #[test]
     fn new_plans_print_recorded_answers_and_the_23c_and_23d_keys_stay_findable() {
         for name in [
@@ -9561,7 +9591,8 @@ mod tests {
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
             PE_AARCH64_SWEEP_PROFILE,
         ] {
-            let latest = latest_semantic_key(profile(name));
+            let shown = latest_semantic_key(profile(name));
+            let latest = recorded_answers_semantic_key(profile(name));
             let recorded_v1 = recorded_answers_on_float_results_semantic_key(profile(name));
             let float_results = aapcs64_float_results_v1_semantic_key(profile(name));
             let mba_add = mba_add_semantic_key(profile(name));
@@ -9588,8 +9619,9 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[..4],
+                keys[..5],
                 [
+                    shown.clone(),
                     latest.clone(),
                     recorded_v1.clone(),
                     float_results.clone(),
@@ -9597,11 +9629,49 @@ mod tests {
                 ]
             );
             let ids: std::collections::BTreeSet<_> =
-                [&latest, &recorded_v1, &float_results, &mba_add]
+                [&shown, &latest, &recorded_v1, &float_results, &mba_add]
                     .into_iter()
                     .map(|key| profile_id_for(DiscoveryLimits::default(), key).unwrap())
                     .collect();
-            assert_eq!(ids.len(), 4);
+            assert_eq!(ids.len(), 5);
+        }
+    }
+
+    /// New plans print the shown-arity layer (bit 47) over the recorded
+    /// answers, with a callee digest of their own; the recorded-answers
+    /// plans of Iteration 24B stay findable and render under their own
+    /// profile.
+    #[test]
+    fn new_plans_print_the_shown_arity_and_the_24b_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = latest_semantic_key(profile(name));
+            let recorded = recorded_answers_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(recorded.semantic_profile).unwrap();
+            assert!(semantic.has_shown_arity() && semantic.has_recorded_answers());
+            assert!(!below.has_shown_arity() && below.has_recorded_answers());
+            assert_eq!(semantic_profiles::without_shown_arity(semantic), below);
+            assert_ne!(latest.callee_sources, recorded.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&recorded)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            // A plan with the discovery marker comes first where the
+            // profile takes it.
+            let marked = recorded_answers_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != recorded {
+                listed.next(&marked);
+            }
+            listed.next(&recorded);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &recorded).unwrap()
+            );
         }
     }
 

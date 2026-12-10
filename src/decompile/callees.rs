@@ -119,10 +119,34 @@ fn arc_contract_source_digest() -> &'static str {
 /// bump the suffix when either changes.
 pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_literal_answers(profile);
-    if !super::profile::profile(profile).is_some_and(records_every_answer) {
+    let Some(semantic) =
+        super::profile::profile(profile).filter(|semantic| records_every_answer(semantic))
+    else {
+        return digest;
+    };
+    let digest = recorded_answers_digest(digest);
+    if !semantic.has_shown_arity() {
         return digest;
     }
-    recorded_answers_digest(digest)
+    shown_arity_digest(digest)
+}
+
+/// The digest of a profile whose recorded runs also keep the shown-arity
+/// answers (`CalleeSource::shown_arity`), which a log written before holds
+/// none of, so it is never read for them.
+fn shown_arity_digest(base: &'static str) -> &'static str {
+    static SHOWN_ARITY_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = SHOWN_ARITY_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(base).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(base.as_bytes());
+        hasher.update(b"\0shown-arity/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
 }
 
 /// The digest of a profile whose recorded runs also keep in their callee
@@ -1888,6 +1912,14 @@ impl CalleeSource for CalleeNames {
         convention: crate::ir::CallConvention,
     ) -> Option<super::callee_reads::CalleeArity> {
         self.reads.as_ref()?.callee_arity(address, convention, self)
+    }
+
+    fn shown_arity(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.reads.as_ref()?.shown_arity(address, convention, self)
     }
 
     fn local_plt_target(&self, address: u64) -> Option<u64> {

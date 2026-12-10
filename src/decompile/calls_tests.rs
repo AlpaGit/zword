@@ -3308,6 +3308,7 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
         true,
         true,
         None,
+        false,
     );
     assert_eq!(source, Source::Prototype);
     assert_eq!(args.len(), 2, "expected (xmm0, rdi) for ldexp");
@@ -3334,6 +3335,7 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
         true,
         true,
         None,
+        false,
     );
     assert_eq!(ldexpl_source, Source::Prototype);
     assert!(

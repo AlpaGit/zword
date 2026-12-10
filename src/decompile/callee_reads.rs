@@ -118,6 +118,21 @@ pub struct BodyArity {
     /// True when the body's own CFG is closed and the only reason standalone
     /// `exact_extended` was cleared is an unverified callee in `checked_callees`.
     pub closed_if_callees_exact: bool,
+    /// The shown-arity layer's direct reads (`PassSet::SHOWN_ARITY`): those of
+    /// `reads.direct` that are not only the stores of a variadic register
+    /// save area, and the entry values an unresolved indirect call is shown
+    /// to take.
+    pub shown_direct: u32,
+    /// The shown-arity layer's forwards: `reads.forwarded` with arguments
+    /// narrowed over their own entry value.
+    pub shown_forwarded: Vec<(u64, u32)>,
+    /// `exact_extended` under the shown-arity layer: an unresolved indirect
+    /// call that shows its arguments reads only those, and a body with a
+    /// variadic register save area is never closed (its callers pass what
+    /// they set).
+    pub shown_closed: bool,
+    /// `closed_if_callees_exact` under the same rules.
+    pub shown_closed_if_callees_exact: bool,
 }
 
 fn is_positional_c_abi(convention: CallConvention) -> bool {
@@ -195,7 +210,161 @@ pub fn body_reads(
     scan_reads(function, convention, tail_jumps, false, &|_| None, &|_| {
         false
     })
-    .0
+    .reads
+}
+
+/// What [`scan_reads`] finds in one body.
+struct Scan {
+    reads: BodyReads,
+    /// Values something reads, by id.
+    used: Vec<bool>,
+    /// A System V body that reads AL at entry.
+    variadic: bool,
+    /// A bounded walk of what an argument holds could not finish.
+    overflow: bool,
+    /// The shown-arity layer's direct reads: `reads.direct` without the
+    /// stores of a variadic register save area ([`variadic_save_area`]).
+    shown_direct: u32,
+    /// The registers of that save area.
+    save_area: u32,
+    /// The shown-arity layer's forwards: `reads.forwarded`, where an
+    /// argument whose low bits the body wrote over the register's own entry
+    /// value hands on those bits only ([`narrowed_over_entry`]).
+    shown_forwarded: Vec<(u64, u32)>,
+}
+
+/// The value a call argument in register `var` shows when the shown-arity
+/// layer narrows it: the low bits the function wrote over the register's
+/// own entry value (`setne cl` over the incoming RCX). A caller that writes
+/// only those bits passes only them, since the convention leaves the rest
+/// of the register undefined for a narrow parameter; the entry value is no
+/// part of the argument. Any other value is itself.
+pub(super) fn narrowed_over_entry(function: &Function, var: usize, value: ValueId) -> ValueId {
+    match function.values.get(value as usize).map(|node| &node.op) {
+        Some(Op::Insert { lo: 0, into, v, .. })
+            if matches!(
+                function.values.get(*into as usize).map(|node| &node.op),
+                Some(Op::LiveIn(entry)) if usize::from(*entry) == var
+            ) && function
+                .values
+                .get(*v as usize)
+                .is_some_and(|node| node.class == super::hir::Class::Int) =>
+        {
+            *v
+        }
+        _ => value,
+    }
+}
+
+/// The argument registers whose entry values a variadic prologue stores in
+/// its register save area, as a mask over [`argument_registers`]; 0 when the
+/// body has none. Only these two conventions are read here: System V marks
+/// a variadic body by its read of AL (`scan_reads`).
+///
+/// - AAPCS64: the stores, in stack slots, of the trailing run `x_k..x7`,
+///   with those of a trailing run of `v_m..v7`: a body that stores the entry
+///   values of the floating-point argument registers it was not given is
+///   saving them for `va_arg`.
+/// - Microsoft x64: the spills of the trailing run `..r9` to their own home
+///   slots, when the body takes the address of the first of them, as
+///   `va_start` does.
+///
+/// `stores` are the `(address, value)` pairs of the body's stores.
+fn variadic_save_area(
+    function: &Function,
+    convention: CallConvention,
+    stores: &[(ValueId, ValueId)],
+    sp_var: Option<usize>,
+) -> u32 {
+    let Some(sp) = sp_var else {
+        return 0;
+    };
+    // Whether the body stores the entry value of `root` to the stack slot at
+    // entry-relative `offset`.
+    let saved_at = |root: &str, offset: i64| {
+        stores.iter().any(|&(addr, value)| {
+            let Some(Op::LiveIn(var)) = function.values.get(value as usize).map(|node| &node.op)
+            else {
+                return false;
+            };
+            let named = matches!(
+                function.vars.get(usize::from(*var)).map(|info| &info.variable),
+                Some(Variable::Register { root: name }) if name == root
+            );
+            named && entry_sp_offset(function, addr, sp, 0) == Some(offset)
+        })
+    };
+    // The entry-relative offsets of the stack stores of the entry value of
+    // `root`.
+    let offsets = |root: &str| -> Vec<i64> {
+        stores
+            .iter()
+            .filter(|&&(_, value)| {
+                matches!(
+                    function.values.get(value as usize).map(|node| &node.op),
+                    Some(Op::LiveIn(var)) if matches!(
+                        function.vars.get(usize::from(*var)).map(|info| &info.variable),
+                        Some(Variable::Register { root: name }) if name == root
+                    )
+                )
+            })
+            .filter_map(|&(addr, _)| entry_sp_offset(function, addr, sp, 0))
+            .collect()
+    };
+    // The first index of the longest run of `roots` ending at the last one
+    // whose saves are one contiguous area, `width` bytes each in register
+    // order; `None` when the last root has no save.
+    let run_start = |roots: &[&str], width: i64| -> Option<usize> {
+        let last = roots.len().checked_sub(1)?;
+        offsets(roots[last])
+            .into_iter()
+            .map(|top| {
+                let mut start = last;
+                while start > 0
+                    && saved_at(roots[start - 1], top - width * (last - start + 1) as i64)
+                {
+                    start -= 1;
+                }
+                start
+            })
+            .min()
+    };
+    let registers = argument_registers(convention);
+    let mask_from = |start: usize| -> u32 {
+        (start..registers.len().min(32)).fold(0, |mask, index| mask | (1 << index))
+    };
+    match convention {
+        CallConvention::Aapcs64 => {
+            const VECTORS: [&str; 8] = ["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"];
+            match (run_start(registers, 8), run_start(&VECTORS, 16)) {
+                (Some(start), Some(_)) => mask_from(start),
+                _ => 0,
+            }
+        }
+        CallConvention::MicrosoftX64 => {
+            // Each spill is to its own home slot: entry + 8 for RCX up to
+            // entry + 0x20 for R9.
+            let home = |index: usize| 8 + 8 * index as i64;
+            let mut start = registers.len();
+            while start > 0 && saved_at(registers[start - 1], home(start - 1)) {
+                start -= 1;
+            }
+            if start == registers.len() {
+                return 0;
+            }
+            // `va_start`: the address of the first saved slot is a value the
+            // body stores or hands to a call.
+            let first = home(start);
+            let at_first = |value: ValueId| entry_sp_offset(function, value, sp, 0) == Some(first);
+            let taken = stores.iter().any(|&(_, value)| at_first(value))
+                || function.values.iter().any(|node| {
+                    matches!(&node.op, Op::Call(site)
+                        if site.args.iter().any(|arg| at_first(arg.value)))
+                });
+            if taken { mask_from(start) } else { 0 }
+        }
+        _ => 0,
+    }
 }
 
 fn scan_reads(
@@ -205,7 +374,7 @@ fn scan_reads(
     lazy_extract: bool,
     resolve_slot: &dyn Fn(u64) -> Option<u64>,
     skip_call_forward: &dyn Fn(ValueId) -> bool,
-) -> (BodyReads, Vec<bool>, bool, bool) {
+) -> Scan {
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
         function.vars.iter().position(
@@ -244,6 +413,7 @@ fn scan_reads(
         }
     };
     let mut forwarded: Vec<(u64, u32)> = Vec::new();
+    let mut shown_forwarded: Vec<(u64, u32)> = Vec::new();
     let forward = |destination: u64, bit: u32, forwarded: &mut Vec<(u64, u32)>| {
         if bit == 0 {
             return;
@@ -271,8 +441,9 @@ fn scan_reads(
         src_bits & bit
     };
     let mut operands: Vec<ValueId> = Vec::new();
-    // Values the body only stores, decided below.
-    let mut stored: Vec<ValueId> = Vec::new();
+    // The stores of the body, `(address, value)`: their values are read or
+    // not as decided below.
+    let mut stored: Vec<(ValueId, ValueId)> = Vec::new();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
             let Some(value) = function.values.get(id as usize) else {
@@ -296,10 +467,17 @@ fn scan_reads(
                     {
                         for arg in &site.args {
                             let ArgLoc::Register(var) = arg.loc;
+                            let var = usize::from(var);
                             forward(
                                 address,
-                                forwarded_bit(usize::from(var), arg.value, &mut reachable_overflow),
+                                forwarded_bit(var, arg.value, &mut reachable_overflow),
                                 &mut forwarded,
+                            );
+                            let narrowed = narrowed_over_entry(function, var, arg.value);
+                            forward(
+                                address,
+                                forwarded_bit(var, narrowed, &mut reachable_overflow),
+                                &mut shown_forwarded,
                             );
                         }
                     }
@@ -327,7 +505,7 @@ fn scan_reads(
                 Op::Store { mem_in, addr, v } => {
                     operands.push(*mem_in);
                     operands.push(*addr);
-                    stored.push(*v);
+                    stored.push((*addr, *v));
                 }
                 op => op.for_each_operand(|operand| operands.push(operand)),
             }
@@ -352,13 +530,13 @@ fn scan_reads(
                 {
                     if !super::calls::unnamed_may_change(function, index) {
                         forward(destination, unnamed, &mut forwarded);
+                        forward(destination, unnamed, &mut shown_forwarded);
                     }
                     for &(loc, value) in values {
-                        forward(
-                            destination,
-                            forwarded_bit(usize::from(loc.var()), value, &mut reachable_overflow),
-                            &mut forwarded,
-                        );
+                        let bit =
+                            forwarded_bit(usize::from(loc.var()), value, &mut reachable_overflow);
+                        forward(destination, bit, &mut forwarded);
+                        forward(destination, bit, &mut shown_forwarded);
                     }
                 }
             }
@@ -378,13 +556,12 @@ fn scan_reads(
                 // instruction on the way may have changed it.
                 if !super::calls::unnamed_may_change(function, index) {
                     forward(*destination, unnamed, &mut forwarded);
+                    forward(*destination, unnamed, &mut shown_forwarded);
                 }
                 for &(loc, value) in values {
-                    forward(
-                        *destination,
-                        forwarded_bit(usize::from(loc.var()), value, &mut reachable_overflow),
-                        &mut forwarded,
-                    );
+                    let bit = forwarded_bit(usize::from(loc.var()), value, &mut reachable_overflow);
+                    forward(*destination, bit, &mut forwarded);
+                    forward(*destination, bit, &mut shown_forwarded);
                 }
             }
             // A return's observed state and the return address are not
@@ -426,20 +603,52 @@ fn scan_reads(
                 matches!(value.op, Op::LiveIn(var) if usize::from(var) == rax) && used[id]
             })
         });
+    // The shown-arity layer reads the stores of a variadic register save
+    // area as no read of the registers they save. They are marked last, so
+    // the reads without them are known first; `used` ends as it always did.
+    let sp_var = stack_pointer(convention).and_then(var_of);
+    let save_area = if variadic {
+        0
+    } else {
+        variadic_save_area(function, convention, &stored, sp_var)
+    };
+    let in_save_area = |value: ValueId| entry_bit(value) & save_area != 0;
     if !variadic {
-        for &value in &stored {
-            mark(value, &mut used, &mut work);
+        for &(_, value) in &stored {
+            if !in_save_area(value) {
+                mark(value, &mut used, &mut work);
+            }
         }
     }
     drain_work(&mut used, &mut work);
-    for (id, used) in used.iter().enumerate() {
-        if *used {
-            result.direct |= entry_bit(id as ValueId);
+    let read_mask = |used: &[bool]| {
+        used.iter()
+            .enumerate()
+            .filter(|(_, used)| **used)
+            .fold(0, |mask, (id, _)| mask | entry_bit(id as ValueId))
+    };
+    let shown_direct = read_mask(&used);
+    if save_area != 0 {
+        for &(_, value) in &stored {
+            if in_save_area(value) {
+                mark(value, &mut used, &mut work);
+            }
         }
+        drain_work(&mut used, &mut work);
     }
+    result.direct = read_mask(&used);
     forwarded.sort_unstable();
     result.forwarded = forwarded;
-    (result, used, variadic, reachable_overflow)
+    shown_forwarded.sort_unstable();
+    Scan {
+        reads: result,
+        used,
+        variadic,
+        overflow: reachable_overflow,
+        shown_direct,
+        save_area,
+        shown_forwarded,
+    }
 }
 
 /// Whether two values are the same bits of one value: the same value, or
@@ -1136,7 +1345,15 @@ fn body_arity_full(
             }
         }
     }
-    let (mut reads, used, variadic, reachable_overflow) = scan_reads(
+    let Scan {
+        mut reads,
+        used,
+        variadic,
+        overflow: reachable_overflow,
+        shown_direct: scan_shown_direct,
+        save_area,
+        shown_forwarded,
+    } = scan_reads(
         function,
         convention,
         tail_jumps,
@@ -1144,6 +1361,22 @@ fn body_arity_full(
         resolve_slot,
         &|id| resolved_call_protos.contains_key(&id),
     );
+    // Reads found after the scan, which the shown-arity layer keeps too,
+    // and those it alone finds (what an unresolved indirect call is shown
+    // to take).
+    let mut later_reads = 0u32;
+    let mut shown_reads = 0u32;
+    let mut has_unshown_first_wave_indirect = false;
+    // Entry values an unresolved indirect call is shown to take unchanged
+    // in their own register: the body is closed only if it reads each of
+    // them itself.
+    let mut forwarded_unknown = 0u32;
+    // An unresolved indirect tail jump was seen: the archived answers read
+    // it as no proof (`exact_extended` cleared after the walk).
+    let mut unresolved_tail_jump = false;
+    // The instructions of the body's calls, for the arguments an indirect
+    // call shows (`calls::shown_arguments`), built on first use.
+    let mut calls_at: Option<std::collections::BTreeSet<super::origin::InsnIx>> = None;
     let registers = argument_registers(convention);
     let var_of = |root: &str| {
         function.vars.iter().position(
@@ -1266,9 +1499,11 @@ fn body_arity_full(
                         // Moving an entry argument into a different argument
                         // register for a call proves the source argument is read.
                         reads.direct |= src_bits & !target_bit;
+                        later_reads |= src_bits & !target_bit;
                         if let Some(import_mask) = resolved_import_mask {
                             if (target_bit & import_mask) != 0 {
                                 reads.direct |= src_bits;
+                                later_reads |= src_bits;
                             }
                         } else if resolved_slot.is_none() {
                             indirect_unread_entry_bits |= src_bits;
@@ -1306,10 +1541,43 @@ fn body_arity_full(
                                         blocks_reachable_without_call(function, convention)
                                     });
                                     let post_call = seen_clobbering_call || !reach[block_idx];
-                                    if !post_call
-                                        || (indirect_unread_entry_bits & !reads.direct) != 0
-                                    {
+                                    let unresolved = !post_call
+                                        || (indirect_unread_entry_bits & !reads.direct) != 0;
+                                    if unresolved {
                                         has_unresolved_first_wave_indirect = true;
+                                        // The shown-arity layer: the call reads
+                                        // the arguments its own text shows, as
+                                        // the body's signature does; one shown
+                                        // as `(?)` leaves the body open.
+                                        let calls_at = calls_at.get_or_insert_with(|| {
+                                            super::calls::call_instructions(function)
+                                        });
+                                        match super::calls::shown_arguments(
+                                            function, site, calls_at,
+                                        ) {
+                                            Some(shown) => {
+                                                for (var, value) in shown {
+                                                    let (bits, over) = reachable_entry_bits(
+                                                        function, value, &bit_of,
+                                                    );
+                                                    if over {
+                                                        has_unshown_first_wave_indirect = true;
+                                                    }
+                                                    // A register's own entry value
+                                                    // handed on unchanged is read
+                                                    // only if the body reads it
+                                                    // itself; any other entry
+                                                    // value it holds is read.
+                                                    let own = bit_of
+                                                        .get(&usize::from(var))
+                                                        .copied()
+                                                        .unwrap_or(0);
+                                                    shown_reads |= bits & !own;
+                                                    forwarded_unknown |= bits & own;
+                                                }
+                                            }
+                                            None => has_unshown_first_wave_indirect = true,
+                                        }
                                     }
                                 } else {
                                     exact_extended = false;
@@ -1364,10 +1632,12 @@ fn body_arity_full(
                             has_non_call_inexact = true;
                         }
                         reads.direct |= src_bits & !target_bit;
+                        later_reads |= src_bits & !target_bit;
                     }
                 } else if let Some(import_mask) = slot_addr.and_then(resolve_slot_proto) {
                     if !super::calls::unnamed_may_change(function, block_idx) {
                         reads.direct |= unnamed & import_mask;
+                        later_reads |= unnamed & import_mask;
                     }
                     for &(loc, value) in values {
                         let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
@@ -1379,11 +1649,33 @@ fn body_arity_full(
                                 has_non_call_inexact = true;
                             }
                             reads.direct |= src_bits;
+                            later_reads |= src_bits;
                         }
                     }
                 } else {
-                    exact_extended = false;
+                    // An unresolved tail jump: `exact_extended` is cleared
+                    // after the walk. The shown-arity layer reads it as the
+                    // tail call its text shows, as for an unresolved call.
+                    unresolved_tail_jump = true;
                     has_non_call_inexact = true;
+                    let calls_at =
+                        calls_at.get_or_insert_with(|| super::calls::call_instructions(function));
+                    match super::calls::shown_tail_arguments(
+                        function, *target, values, convention, calls_at,
+                    ) {
+                        Some(shown) => {
+                            for (var, value) in shown {
+                                let (bits, over) = reachable_entry_bits(function, value, &bit_of);
+                                if over {
+                                    has_unshown_first_wave_indirect = true;
+                                }
+                                let own = bit_of.get(&usize::from(var)).copied().unwrap_or(0);
+                                shown_reads |= bits & !own;
+                                forwarded_unknown |= bits & own;
+                            }
+                        }
+                        None => has_unshown_first_wave_indirect = true,
+                    }
                 }
             }
             Terminator::Unrecovered {
@@ -1407,6 +1699,7 @@ fn body_arity_full(
                     reads.forwarded.retain(|&(addr, _)| addr != *destination);
                     if !super::calls::unnamed_may_change(function, block_idx) {
                         reads.direct |= unnamed & import_mask;
+                        later_reads |= unnamed & import_mask;
                     }
                     for &(loc, value) in values {
                         let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
@@ -1418,6 +1711,7 @@ fn body_arity_full(
                                 has_non_call_inexact = true;
                             }
                             reads.direct |= src_bits;
+                            later_reads |= src_bits;
                         }
                     }
                 } else {
@@ -1438,6 +1732,7 @@ fn body_arity_full(
                             has_non_call_inexact = true;
                         }
                         reads.direct |= src_bits & !target_bit;
+                        later_reads |= src_bits & !target_bit;
                     }
                 }
             }
@@ -1447,6 +1742,12 @@ fn body_arity_full(
                 has_non_call_inexact = true;
             }
         }
+    }
+    // The shown-arity layer's `exact_extended`, which an unresolved tail
+    // jump does not clear by itself.
+    let shown_extended = exact_extended && !used_float_live_in;
+    if unresolved_tail_jump {
+        exact_extended = false;
     }
     if used_float_live_in {
         exact = false;
@@ -1497,6 +1798,20 @@ fn body_arity_full(
         && !has_unresolved_first_wave_indirect
         && (has_unforwarded_tail_jump || has_unforwarded_float_risk_call)
         && !checked_callees.is_empty();
+    // The shown-arity layer: what an unresolved indirect call shows stands
+    // for what it reads, and a variadic register save area keeps the body
+    // open, since its callers pass what they set.
+    let shown_direct = scan_shown_direct | later_reads | shown_reads;
+    let shown_open =
+        has_unshown_first_wave_indirect || forwarded_unknown & !shown_direct != 0 || save_area != 0;
+    let shown_closed_if_callees_exact = shown_extended
+        && !shown_open
+        && (has_unforwarded_tail_jump || has_unforwarded_float_risk_call)
+        && !checked_callees.is_empty();
+    let shown_closed = shown_extended
+        && !shown_open
+        && !has_unforwarded_tail_jump
+        && !has_unforwarded_float_risk_call;
     if has_unresolved_first_wave_indirect
         || has_unforwarded_tail_jump
         || has_unforwarded_float_risk_call
@@ -1514,6 +1829,10 @@ fn body_arity_full(
         killed_args,
         checked_callees,
         closed_if_callees_exact,
+        shown_direct,
+        shown_forwarded,
+        shown_closed,
+        shown_closed_if_callees_exact,
     }
 }
 
@@ -1558,6 +1877,10 @@ fn prototype_integer_arity(
         killed_args: u32::from(direct == 0),
         checked_callees: Vec::new(),
         closed_if_callees_exact: false,
+        shown_direct: direct,
+        shown_forwarded: Vec::new(),
+        shown_closed: true,
+        shown_closed_if_callees_exact: false,
     })
 }
 
@@ -1765,6 +2088,151 @@ fn resolve_arity_arc(
         .map(|(arity, _)| arity)
 }
 
+/// Whether the shown-arity layer has its own answer under `convention`:
+/// the positional C conventions its rules are written for. Another
+/// convention's callers read `callee_arity`.
+pub fn has_shown_arity(convention: CallConvention) -> bool {
+    is_positional_c_abi(convention)
+}
+
+/// One body's resolved answer in [`resolve_shown_arity`]: the registers
+/// read, whether no other argument is, and the registers that may still be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    reads: u32,
+    exact: bool,
+    uncertain: u32,
+}
+
+/// The shown-arity layer's answer (`PassSet::SHOWN_ARITY`): [`BodyArity`]'s
+/// shown facts resolved across forwarded calls and checked callees, up to
+/// [`MAX_ARITY_DEPTH`] functions and [`MAX_BODIES`] bodies. A call back into
+/// the chain (recursion, a cycle of wrappers) adds nothing the chain does
+/// not read itself: what a cycle reads is the least fixpoint of what its
+/// members read and hand on, so such a call leaves the answer exact. Both
+/// `exact` and `exact_extended` of the result carry that exactness.
+pub fn resolve_shown_arity(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<BodyArity>,
+) -> Option<CalleeArity> {
+    resolve_shown_arity_arc(entry, |address| body(address).map(Arc::new))
+}
+
+fn resolve_shown_arity_arc(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<Arc<BodyArity>>,
+) -> Option<CalleeArity> {
+    let mut budget = MAX_BODIES;
+    let mut limited = |address: u64| {
+        budget = budget.checked_sub(1)?;
+        body(address)
+    };
+    type Memo = FastHashMap<(u64, usize), Option<Shown>>;
+    fn visit(
+        entry: u64,
+        chain: &mut Vec<u64>,
+        body: &mut dyn FnMut(u64) -> Option<Arc<BodyArity>>,
+        memo: &mut Memo,
+    ) -> (Option<Shown>, bool) {
+        let depth = chain.len();
+        if let Some(known) = memo.get(&(entry, depth)) {
+            return (*known, false);
+        }
+        let Some(info) = body(entry) else {
+            memo.insert((entry, depth), None);
+            return (None, false);
+        };
+        let killed = info.killed_args | u32::from(info.arg0_killed);
+        let closed = info.shown_closed || info.shown_closed_if_callees_exact;
+        let mut reads = info.shown_direct;
+        if depth >= MAX_ARITY_DEPTH {
+            // Past the depth nothing is followed: the body stands alone.
+            let exact = closed
+                && info.checked_callees.is_empty()
+                && info
+                    .shown_forwarded
+                    .iter()
+                    .all(|&(_, handed)| handed & !reads == 0);
+            let uncertain = if exact { 0 } else { !reads & !killed };
+            let result = Some(Shown {
+                reads,
+                exact,
+                uncertain,
+            });
+            memo.insert((entry, depth), result);
+            return (result, false);
+        }
+        let mut uncertain = 0u32;
+        let mut callees_exact = true;
+        let mut cycle = false;
+        let mut checked_visited: Vec<u64> = Vec::new();
+        chain.push(entry);
+        for &(destination, handed) in &info.shown_forwarded {
+            let checked = info.checked_callees.binary_search(&destination).is_ok();
+            if handed & !reads == 0 && !checked {
+                continue;
+            }
+            if chain.contains(&destination) {
+                cycle = true;
+                continue;
+            }
+            let (child, child_cycle) = visit(destination, chain, body, memo);
+            cycle |= child_cycle;
+            match child {
+                Some(child) => {
+                    reads |= handed & child.reads;
+                    uncertain |= handed & child.uncertain;
+                    if checked {
+                        checked_visited.push(destination);
+                        callees_exact &= child.exact;
+                    }
+                }
+                None => {
+                    uncertain |= handed;
+                    callees_exact &= !checked;
+                }
+            }
+        }
+        for &destination in &info.checked_callees {
+            if checked_visited.contains(&destination) {
+                continue;
+            }
+            if chain.contains(&destination) {
+                cycle = true;
+                continue;
+            }
+            let (child, child_cycle) = visit(destination, chain, body, memo);
+            cycle |= child_cycle;
+            callees_exact &= child.is_some_and(|child| child.exact);
+        }
+        chain.pop();
+        uncertain &= !reads;
+        let exact = closed && callees_exact && uncertain == 0;
+        if !exact {
+            uncertain |= !reads & !killed;
+        }
+        let result = Some(Shown {
+            reads,
+            exact,
+            uncertain,
+        });
+        // An answer that leaned on a call back into the chain holds for
+        // this chain only.
+        if !cycle {
+            memo.insert((entry, depth), result);
+        }
+        (result, cycle)
+    }
+    let mut memo = FastHashMap::default();
+    visit(entry, &mut Vec::new(), &mut limited, &mut memo)
+        .0
+        .map(|shown| CalleeArity {
+            reads: shown.reads,
+            exact: shown.exact,
+            exact_extended: shown.exact,
+        })
+}
+
 struct CacheShard<K, V> {
     full: AtomicBool,
     map: RwLock<FastHashMap<K, V>>,
@@ -1889,6 +2357,8 @@ pub struct StoredReads {
     /// Resolved transitive `CalleeArity` answers (flat `Copy` values), by entry
     /// and convention, avoiding repeated `resolve_arity` graph walks.
     resolved_arities: ShardedCache<BodyKey, Option<CalleeArity>>,
+    /// The shown-arity layer's resolved answers, by entry and convention.
+    shown_arities: ShardedCache<BodyKey, Option<CalleeArity>>,
     /// Callee signatures (the callee-types layer), by entry and profile.
     signatures: ShardedCache<(u64, ProfileId), Option<Arc<BodySignature>>>,
     /// The image's caller index (the return-types layer), built on first
@@ -1916,6 +2386,7 @@ impl StoredReads {
             bodies: ShardedCache::new(MAX_CACHED),
             arities: ShardedCache::new(MAX_CACHED),
             resolved_arities: ShardedCache::new(MAX_CACHED),
+            shown_arities: ShardedCache::new(MAX_CACHED),
             signatures: ShardedCache::new(MAX_CACHED),
             callers: Mutex::new(None),
             unread: ShardedCache::new(MAX_CACHED),
@@ -2089,6 +2560,49 @@ impl StoredReads {
             || super::cancel::requested();
         if !tainted {
             self.resolved_arities.insert(target, key, found);
+        }
+        found
+    }
+
+    /// The shown-arity layer's answer for the function at `entry` under
+    /// `convention` (see [`resolve_shown_arity`]), read once per process. A
+    /// convention without its own answer ([`has_shown_arity`]) gets
+    /// [`Self::callee_arity`]'s.
+    pub fn shown_arity(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        callees: &dyn CalleeSource,
+    ) -> Option<CalleeArity> {
+        if !has_shown_arity(convention) {
+            return self.callee_arity(entry, convention, callees);
+        }
+        let target = callees.local_plt_target(entry).unwrap_or(entry);
+        if let Some(proto) = prototype_integer_arity(callees, target, convention) {
+            return Some(CalleeArity {
+                reads: proto.reads.direct,
+                exact: true,
+                exact_extended: true,
+            });
+        }
+        let key = (target, convention_key(convention));
+        if let Some(known) = self.shown_arities.get(target, &key) {
+            return known;
+        }
+        let found = resolve_shown_arity_arc(target, |address| {
+            let resolved = callees.local_plt_target(address).unwrap_or(address);
+            prototype_integer_arity(callees, resolved, convention)
+                .map(Arc::new)
+                .or_else(|| self.arity_body(resolved, convention, callees))
+        });
+        let tainted = self
+            .image
+            .get()
+            .and_then(Option::as_deref)
+            .is_some_and(|image| image.capture_failure().is_some())
+            || super::cancel::requested();
+        if !tainted {
+            self.shown_arities.insert(target, key, found);
         }
         found
     }

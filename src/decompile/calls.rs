@@ -420,6 +420,19 @@ pub trait CalleeSource {
     /// as an executable function in the same image (for example `-rdynamic`,
     /// or a shared library's call to a definition nothing can interpose),
     /// return that local function's entry address.
+    /// The shown-arity layer's answer to `callee_arity`
+    /// (`PassSet::SHOWN_ARITY`, `callee_reads::StoredReads::shown_arity`):
+    /// `exact_extended` says the count is proved against what the callee's
+    /// text shows. A source without answers of its own gives
+    /// `callee_arity`'s.
+    fn shown_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.callee_arity(address, convention)
+    }
+
     fn local_plt_target(&self, _address: u64) -> Option<u64> {
         None
     }
@@ -3283,6 +3296,104 @@ fn narrow_argument(function: &Function, value: ValueId, calls_at: &BTreeSet<Insn
     }
 }
 
+/// The value an argument shows: under the shown-arity layer, the low bits
+/// the function wrote over the register's own entry value
+/// (`callee_reads::narrowed_over_entry`), then as [`narrow_argument`].
+fn shown_narrow(
+    function: &Function,
+    arg: &Arg,
+    calls_at: &BTreeSet<InsnIx>,
+    shown_arity: bool,
+) -> ValueId {
+    let ArgLoc::Register(var) = arg.loc;
+    let value = if shown_arity {
+        super::callee_reads::narrowed_over_entry(function, usize::from(var), arg.value)
+    } else {
+        arg.value
+    };
+    narrow_argument(function, value, calls_at)
+}
+
+/// The instructions of the calls of `function` that return (not its tail
+/// calls): what an unknown caused there is a register the call clobbered.
+pub(super) fn call_instructions(function: &Function) -> BTreeSet<InsnIx> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| block.body.iter())
+        .filter_map(|&id| {
+            let value = function.value(id);
+            matches!(value.op, Op::Call(_))
+                .then(|| function.origins.members(value.origin).first().copied())
+                .flatten()
+        })
+        .collect()
+}
+
+/// The values a call with nothing known of its callee shows as its
+/// arguments under the shown-arity layer, as the caller's own text shows
+/// them: `None` when the text shows `(?)`. `calls_at` as for
+/// [`narrow_argument`].
+pub(super) fn shown_arguments(
+    function: &Function,
+    site: &CallSite,
+    calls_at: &BTreeSet<InsnIx>,
+) -> Option<Vec<(VarId, ValueId)>> {
+    let (args, source) = arguments(
+        function, site, None, None, &NoCallees, false, 0, calls_at, false, false, None, true,
+    );
+    let unknown = matches!(source, Source::Unknown | Source::AbiDefault)
+        || (source == Source::Heuristic && args.is_empty());
+    (!unknown).then(|| {
+        args.into_iter()
+            .filter_map(|arg| match arg.place {
+                ArgPlace::Register(var) => Some((var, arg.value)),
+                ArgPlace::Stack { .. } => None,
+            })
+            .collect()
+    })
+}
+
+/// [`shown_arguments`] for an indirect jump in tail position whose target
+/// is unresolved, from the registers it leaves (`values`): the tail call
+/// its text shows. `None` when that shows `(?)` or the jump leaves no
+/// memory state.
+pub(super) fn shown_tail_arguments(
+    function: &Function,
+    target: ValueId,
+    values: &[(RetLoc, ValueId)],
+    convention: CallConvention,
+    calls_at: &BTreeSet<InsnIx>,
+) -> Option<Vec<(VarId, ValueId)>> {
+    let &(_, mem) = values
+        .iter()
+        .find(|(loc, _)| matches!(loc, RetLoc::Memory(_)))?;
+    let args = argument_registers(convention)
+        .iter()
+        .filter_map(|root| {
+            let var = register(function, root)?;
+            let &(_, value) = values.iter().find(|(loc, _)| loc.var() == var)?;
+            Some(Arg {
+                loc: ArgLoc::Register(var),
+                value,
+                // As at a tail call `prepare` makes: a register that still
+                // holds its entry value was never written or was restored.
+                written: !matches!(function.value(value).op, Op::LiveIn(same) if same == var),
+                spare: false,
+            })
+        })
+        .collect();
+    let site = CallSite {
+        target: Target::Indirect { value: target },
+        convention: Some(convention),
+        args,
+        mem,
+        link_address: None,
+        assumption: None,
+    };
+    shown_arguments(function, &site, calls_at)
+}
+
 /// Whether a convention is Go's register convention (`ABIInternal`).
 fn is_go_register_convention(convention: CallConvention) -> bool {
     matches!(
@@ -3416,7 +3527,7 @@ fn passed_through<'a>(
     // The earlier call's own argument list, as recovered without further
     // results, must reach the register.
     let (handed, _) = arguments(
-        function, earlier, None, None, callees, false, 0, calls_at, false, false, None,
+        function, earlier, None, None, callees, false, 0, calls_at, false, false, None, false,
     );
     handed
         .iter()
@@ -3700,6 +3811,7 @@ fn arguments(
     callee_arity: bool,
     extended_abi_arity: bool,
     resolved_address: Option<u64>,
+    shown_arity: bool,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
         return (Vec::new(), Source::Unknown);
@@ -3780,7 +3892,11 @@ fn arguments(
             Target::Indirect { .. } => resolved_address,
         }
         && reads_are_asked(convention)
-        && let Some(arity) = callees.callee_arity(address, convention)
+        && let Some(arity) = if shown_arity && super::callee_reads::has_shown_arity(convention) {
+            callees.shown_arity(address, convention)
+        } else {
+            callees.callee_arity(address, convention)
+        }
     {
         callee_arity_checked = true;
         let is_exact = if extended_abi_arity {
@@ -3827,7 +3943,7 @@ fn arguments(
                 out.push(RecoveredArg {
                     place: ArgPlace::Register(var),
                     float: None,
-                    value: narrow_argument(function, arg.value, calls_at),
+                    value: shown_narrow(function, arg, calls_at, shown_arity),
                     confidence: if arity.reads & (1 << index) != 0 {
                         Confidence::Medium
                     } else {
@@ -3924,7 +4040,7 @@ fn arguments(
         args.push(RecoveredArg {
             place: ArgPlace::Register(var),
             float: None,
-            value: narrow_argument(function, arg.value, calls_at),
+            value: shown_narrow(function, arg, calls_at, shown_arity),
             confidence: match source {
                 Source::Prototype => Confidence::High,
                 _ => Confidence::Medium,
@@ -3951,7 +4067,7 @@ fn arguments(
             args.push(RecoveredArg {
                 place: ArgPlace::Register(var),
                 float: None,
-                value: narrow_argument(function, arg.value, calls_at),
+                value: shown_narrow(function, arg, calls_at, shown_arity),
                 confidence: Confidence::Low,
             });
         }
@@ -4131,6 +4247,7 @@ fn describe(
     guard_dispatch: bool,
     callee_arity: bool,
     extended_abi_arity: bool,
+    shown_arity: bool,
     declared_format: Option<&str>,
 ) -> RecoveredCall {
     let import = function
@@ -4460,6 +4577,7 @@ fn describe(
             callee_arity,
             extended_abi_arity,
             resolved_address,
+            shown_arity,
         )
     };
     // Keep the candidate ABI inputs for use analysis and the recovered
@@ -4858,6 +4976,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        false,
         None,
     )
 }
@@ -4882,6 +5001,7 @@ pub(super) fn recover_with_objc_arc(
     guard_dispatch: bool,
     callee_arity: bool,
     extended_abi_arity: bool,
+    shown_arity: bool,
     declared_format: Option<&str>,
 ) -> CallTable {
     let mut table = CallTable::default();
@@ -4954,6 +5074,7 @@ pub(super) fn recover_with_objc_arc(
             guard_dispatch,
             callee_arity,
             extended_abi_arity,
+            shown_arity,
             declared_format,
         );
         let index = table.calls.len() as u32;

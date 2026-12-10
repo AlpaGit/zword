@@ -2455,3 +2455,220 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         "DAG memoization should visit each node at most once per depth, got {visits}"
     );
 }
+
+/// The arity facts of one built body, with what `body_arity` sees.
+fn arity_of(ir: &FunctionIr, convention: CallConvention) -> BodyArity {
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    let build = ssa_build::build(ir, &options).expect("builds");
+    body_arity(&build.function, convention, &[], true)
+}
+
+#[test]
+fn shown_arity_reads_a_call_cycle_as_its_least_fixpoint() {
+    // 0x1000 reads RDI and hands RSI to 0x2000, which hands it back: a
+    // cycle of two closed bodies. RSI is read only if a member reads it.
+    let cycle = |second_reads: u32| {
+        move |address: u64| match address {
+            0x1000 => Some(BodyArity {
+                reads: BodyReads {
+                    direct: 0b01,
+                    forwarded: vec![(0x2000, 0b10)],
+                },
+                exact_extended: true,
+                shown_direct: 0b01,
+                shown_forwarded: vec![(0x2000, 0b10)],
+                shown_closed: true,
+                ..BodyArity::default()
+            }),
+            0x2000 => Some(BodyArity {
+                reads: BodyReads {
+                    direct: second_reads,
+                    forwarded: vec![(0x1000, 0b10)],
+                },
+                exact_extended: true,
+                shown_direct: second_reads,
+                shown_forwarded: vec![(0x1000, 0b10)],
+                shown_closed: true,
+                ..BodyArity::default()
+            }),
+            _ => None,
+        }
+    };
+    let shown = resolve_shown_arity(0x1000, cycle(0)).expect("answers");
+    assert_eq!(shown.reads, 0b01);
+    assert!(shown.exact_extended);
+    // The archived answer leaves what goes around the cycle uncertain.
+    let archived = resolve_arity(0x1000, cycle(0)).expect("answers");
+    assert!(!archived.exact_extended);
+    // A member that reads RSI makes the cycle read it.
+    let shown = resolve_shown_arity(0x1000, cycle(0b10)).expect("answers");
+    assert_eq!(shown.reads, 0b11);
+    assert!(shown.exact_extended);
+}
+
+#[test]
+fn an_aapcs64_variadic_save_area_is_no_read_of_the_registers_it_saves() {
+    // `printf_like(p, fmt, ...)`: x2..x7 and v0..v7 saved for `va_arg`,
+    // x0 and x1 used.
+    let body = |vectors: bool| {
+        let mut effects = vec![compare(read("x0"), constant(0)), write("x19", read("x1"))];
+        for index in 2..8 {
+            effects.push(store(
+                based("sp", 0xe0 + 8 * index),
+                read(&format!("x{index}")),
+            ));
+        }
+        if vectors {
+            for index in 0..8 {
+                effects.push(Effect::Write {
+                    destination: crate::decompile::ssa_build::tests::memory(
+                        based("sp", 0x60 + 16 * index),
+                        128,
+                    ),
+                    value: crate::decompile::ssa_build::tests::read_bits(&format!("v{index}"), 128),
+                    zero_extend_upper: false,
+                });
+            }
+        }
+        effects.push(store(based("sp", 0x10), read("x19")));
+        effects.push(ret());
+        program(effects)
+    };
+    let arity = arity_of(&body(true), CallConvention::Aapcs64);
+    assert_eq!(arity.reads.direct, 0xff);
+    assert_eq!(arity.shown_direct, 0b11);
+    assert!(!arity.shown_closed);
+    // Without the vector saves the stores are spills like any other.
+    let arity = arity_of(&body(false), CallConvention::Aapcs64);
+    assert_eq!(arity.shown_direct, 0xff);
+    assert!(arity.shown_closed);
+}
+
+#[test]
+fn a_microsoft_x64_variadic_home_save_is_no_read_when_its_address_is_taken() {
+    // `mprintf(fmt, ...)`: RDX, R8 and R9 spilled to their home slots and
+    // `va_start` taking the address of the first, RCX used.
+    let mut effects = vec![
+        store(based("rsp", 0x10), read("rdx")),
+        store(based("rsp", 0x18), read("r8")),
+        store(based("rsp", 0x20), read("r9")),
+        compare(read("rcx"), constant(0)),
+        store(based("rsp", -8), add(read("rsp"), constant(0x10))),
+        ret(),
+    ];
+    let arity = arity_of(&program(effects.clone()), CallConvention::MicrosoftX64);
+    assert_eq!(arity.reads.direct, 0b1111);
+    assert_eq!(arity.shown_direct, 0b0001);
+    assert!(!arity.shown_closed);
+    // Spills alone are a function keeping its parameters.
+    effects.remove(4);
+    let arity = arity_of(&program(effects), CallConvention::MicrosoftX64);
+    assert_eq!(arity.shown_direct, 0b1111);
+    assert!(arity.shown_closed);
+}
+
+#[test]
+fn an_unresolved_first_wave_indirect_call_reads_the_arguments_it_shows() {
+    let indirect_call = Effect::AbiCall {
+        target: crate::ir::ControlTarget::Indirect {
+            value: load(crate::decompile::ssa_build::tests::absolute(0x7000)),
+        },
+        convention: CallConvention::SysvAmd64,
+        link_address: None,
+        go_evidence: None,
+    };
+    // `handler(size_from_table)`: RDI set for the call, RSI..R9 untouched.
+    let arity = arity_of(
+        &program(vec![
+            write(
+                "rdi",
+                load(crate::decompile::ssa_build::tests::absolute(0x8000)),
+            ),
+            indirect_call.clone(),
+            ret(),
+        ]),
+        CallConvention::SysvAmd64,
+    );
+    assert!(!arity.exact_extended);
+    assert!(arity.shown_closed);
+    assert_eq!(arity.shown_direct, 0);
+    // An entry value moved into a shown argument is read.
+    let arity = arity_of(
+        &program(vec![
+            write("rdi", read("rsi")),
+            indirect_call.clone(),
+            ret(),
+        ]),
+        CallConvention::SysvAmd64,
+    );
+    assert!(arity.shown_closed);
+    assert_eq!(arity.shown_direct, 0b10);
+    // A call shown as `(?)` leaves the body open.
+    let arity = arity_of(
+        &program(vec![indirect_call, ret()]),
+        CallConvention::SysvAmd64,
+    );
+    assert!(!arity.shown_closed);
+}
+
+#[test]
+fn an_argument_written_over_its_own_entry_value_hands_on_only_those_bits() {
+    // `setne cl; call f`: RCX's low byte over its entry value.
+    let ir = program(vec![
+        write("rdi", constant(1)),
+        compare(read("rdx"), constant(0)),
+        Effect::Write {
+            destination: crate::decompile::ssa_build::tests::location("rcx", 0, 8),
+            value: crate::ir::Value::Constant { value: 1, bits: 8 },
+            zero_extend_upper: false,
+        },
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let arity = arity_of(&ir, CallConvention::SysvAmd64);
+    let handed = |forwarded: &[(u64, u32)]| {
+        forwarded
+            .iter()
+            .find(|&&(address, _)| address == 0x9000)
+            .map_or(0, |&(_, mask)| mask)
+    };
+    assert_ne!(handed(&arity.reads.forwarded) & 0b1000, 0);
+    assert_eq!(handed(&arity.shown_forwarded) & 0b1000, 0);
+}
+
+#[test]
+fn an_unresolved_indirect_tail_jump_reads_the_arguments_it_shows() {
+    use crate::ir::ControlTarget;
+    // `free(p) { if (p) hook->release(p); }` ending in `jmp *[hook]`: RDI
+    // read and handed on, RSI..R9 untouched.
+    let jump = |effects: Vec<Effect>| {
+        let mut effects = effects;
+        effects.push(Effect::Branch {
+            target: ControlTarget::Indirect {
+                value: load(crate::decompile::ssa_build::tests::absolute(0x6000)),
+            },
+            condition: None,
+        });
+        function(vec![block(0, &[], effects)])
+    };
+    let arity = arity_of(
+        &jump(vec![compare(read("rdi"), constant(0))]),
+        CallConvention::SysvAmd64,
+    );
+    assert!(!arity.exact_extended);
+    // Nothing is set for the jump: its text shows `(?)`.
+    assert!(!arity.shown_closed);
+    let arity = arity_of(
+        &jump(vec![write(
+            "rdi",
+            load(crate::decompile::ssa_build::tests::absolute(0x8000)),
+        )]),
+        CallConvention::SysvAmd64,
+    );
+    assert!(!arity.exact_extended);
+    assert!(arity.shown_closed);
+    assert_eq!(arity.shown_direct, 0);
+}
