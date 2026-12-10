@@ -823,3 +823,34 @@ fn aarch64_v2_consumes_bounded_opaque_handles_partial_trap_and_propagates_tail_j
     drop(image2);
     let _ = std::fs::remove_file(&path2);
 }
+
+#[test]
+fn aarch64_trap_checked_summarizes_a_partial_graph_only_through_traps_that_never_return() {
+    // 0x1000: cbz x0, 0x1008  (0xb400_0040)
+    // 0x1004: ret             (0xd65f_03c0)
+    // 0x1008: the trap, where the graph stops
+    // 0x100c: mov x9, #1      (0xd280_0029), reached if the trap returns
+    // 0x1010: ret             (0xd65f_03c0)
+    // `hlt #0xf000` is the AArch64 semihosting call: the debugger serves it
+    // and execution resumes at the next instruction, which writes x9.
+    for (trap, never_returns) in [
+        (0xd420_0020_u32, true), // brk #1
+        (0x0000_0000, true),     // udf #0
+        (0xd45e_0000, false),    // hlt #0xf000
+    ] {
+        let words = [0xb400_0040, 0xd65f_03c0, trap, 0xd280_0029, 0xd65f_03c0];
+        let (path, image) = aarch64_elf_image(&words);
+        let key = image_key(&image);
+        // v133 as it was published: every trap ends its path.
+        let v133 = summarize_with_mode(&image, key, 0x1000, SummaryMode::Current);
+        assert!(v133.kept.contains(&"x9"), "{trap:#x}: {v133:?}");
+        let v136 = summarize_with_mode(&image, key, 0x1000, SummaryMode::TrapChecked);
+        assert_eq!(
+            v136.kept.contains(&"x9"),
+            never_returns,
+            "{trap:#x}: {v136:?}"
+        );
+        drop(image);
+        let _ = std::fs::remove_file(&path);
+    }
+}

@@ -91,7 +91,25 @@ pub(crate) const MAX_SUMMARIZED_CALLEES_V2: usize = 256;
 pub(crate) enum SummaryMode {
     Legacy,
     BoundedV1,
+    /// The ELF AArch64 summaries of sweep `v133` (`AnalysisProfile::PreTrapNoReturn`).
     Current,
+    /// `Current` with a partial graph summarized only when every trap that
+    /// ends one of its paths never returns (`partial_graph_traps_never_return`):
+    /// ELF AArch64 under `AnalysisProfile::Current` (sweep `v136`).
+    TrapChecked,
+}
+
+impl SummaryMode {
+    /// The v2 rules (`v133` and later): `x18`, bounded opaque register
+    /// sets, partial graphs, direct tail jumps and the raised caps.
+    pub(crate) const fn is_v2(self) -> bool {
+        matches!(self, Self::Current | Self::TrapChecked)
+    }
+
+    /// The extended AArch64 analysis (`v130` and later).
+    pub(crate) const fn is_extended(self) -> bool {
+        matches!(self, Self::BoundedV1 | Self::Current | Self::TrapChecked)
+    }
 }
 
 /// The registers a summary is computed for: the general-purpose registers
@@ -106,7 +124,11 @@ fn candidates_for(architecture: &str, format: &str, mode: SummaryMode) -> &'stat
     match (format, architecture, mode) {
         ("pe", "x86_64", _) => &["rcx", "rdx", "r8", "r9", "r10", "r11"],
         ("elf" | "macho", "x86_64", _) => &["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
-        ("elf", "aarch64", SummaryMode::BoundedV1 | SummaryMode::Current) => &[
+        (
+            "elf",
+            "aarch64",
+            SummaryMode::BoundedV1 | SummaryMode::Current | SummaryMode::TrapChecked,
+        ) => &[
             "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
             "x14", "x15", "x18",
         ],
@@ -301,7 +323,7 @@ pub(crate) fn summarize_with_mode(
     target: u64,
     mode: SummaryMode,
 ) -> Summary {
-    let depth = if mode == SummaryMode::Current
+    let depth = if mode.is_v2()
         && image.info.format == "elf"
         && crate::aarch64::is_aarch64(&image.info.architecture)
     {
@@ -385,6 +407,27 @@ fn summarize_at(
     (summary, fingerprint)
 }
 
+/// Whether every trap that ends a path of a partial AArch64 graph never
+/// returns (`brk`, `udf`; `SummaryMode::TrapChecked`). Any other exception
+/// (a system call `svc`, `hvc` or `smc`, which returns to the next
+/// instruction) leaves the graph unsummarized: the summary would miss what
+/// the function does after it.
+fn partial_graph_traps_never_return(graph: &crate::analysis::FunctionGraph) -> bool {
+    graph.warnings.iter().all(|warning| {
+        warning
+            .strip_prefix("interrupt or exception at 0x")
+            .is_none_or(|hex| {
+                u64::from_str_radix(hex, 16).is_ok_and(|address| {
+                    crate::analysis::is_noreturn_trap_at(
+                        graph,
+                        crate::analysis::InstructionSet::Aarch64,
+                        address,
+                    )
+                })
+            })
+    })
+}
+
 /// The summary of `target` and, when it may be cached, the bytes it was
 /// computed from. A summary that also rests on bytes other than the
 /// callee's instructions (a jump table's entries), or on an analysis that
@@ -409,10 +452,11 @@ fn summarize_uncached_at(
     if candidates.is_empty() {
         return (Summary::default(), Some(Vec::new()));
     }
-    let aarch64_extended = matches!(mode, SummaryMode::BoundedV1 | SummaryMode::Current)
-        && crate::aarch64::is_aarch64(&image.info.architecture);
-    let aarch64_v2 =
-        mode == SummaryMode::Current && crate::aarch64::is_aarch64(&image.info.architecture);
+    let aarch64_extended =
+        mode.is_extended() && crate::aarch64::is_aarch64(&image.info.architecture);
+    let aarch64_v2 = mode.is_v2() && crate::aarch64::is_aarch64(&image.info.architecture);
+    let trap_checked =
+        mode == SummaryMode::TrapChecked && crate::aarch64::is_aarch64(&image.info.architecture);
     let limits = if aarch64_v2 {
         SUMMARY_LIMITS_V2
     } else {
@@ -450,7 +494,9 @@ fn summarize_uncached_at(
     // outside the executable range, an overlap or a decoding failure is
     // still summarized: its `Unrecovered` exits (a trap or a system call)
     // then give the default summary below, as `v133` was published.
-    // TEMP: accept only `brk`/`udf` trap warnings (a positive check) under the next ELF AArch64 analysis version, not under `v133`, whose graphs must keep their bytes (waits for: rank 3's ELF analysis profile and sweep version)
+    // Under `SummaryMode::TrapChecked` (`v136`) a trap warning is accepted
+    // only for a trap that never returns, `brk` or `udf`
+    // (`partial_graph_traps_never_return`).
     if graph.status != AnalysisStatus::Complete {
         let partial_safe_candidate = aarch64_v2
             && !graph.warnings.iter().any(|warning| {
@@ -460,7 +506,8 @@ fn summarize_uncached_at(
                     || warning.contains("overlaps")
                     || warning.contains("decode")
                     || warning.contains("unreadable")
-            });
+            })
+            && (!trap_checked || partial_graph_traps_never_return(&graph));
         if !partial_safe_candidate {
             let summary = Summary {
                 preserved_writes: if check_preserved {
@@ -724,8 +771,8 @@ fn summarize_ir_with_context(
         observe_all_exits: true,
         ..BuildOptions::default()
     };
-    let extended = matches!(mode, SummaryMode::BoundedV1 | SummaryMode::Current);
-    let v2 = mode == SummaryMode::Current;
+    let extended = mode.is_extended();
+    let v2 = mode.is_v2();
     let mut bounded_clobbered: crate::fast_hash::FastHashSet<&str> =
         crate::fast_hash::FastHashSet::default();
     let (function, conventions) = if extended {

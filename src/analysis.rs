@@ -1389,8 +1389,13 @@ pub(crate) enum AnalysisProfile {
     /// direct tail-jump propagation, and v2 nesting/callee caps). Identical to
     /// `Current` on non-ELF-AArch64.
     PreAarch64CalleeEffectsV2,
-    /// From sweep v124 for PE32+ x64, v133 for ELF AArch64, and one-function
-    /// commands.
+    /// `Current` as sweeps up to v133 saved it for ELF x86-64 (v132 and
+    /// earlier) and ELF AArch64 (v133): noreturn proofs under
+    /// `NoReturnRules::Archived` and the `v133` AArch64 callee summaries.
+    /// Identical to `Current` for every other format and architecture.
+    PreTrapNoReturn,
+    /// From sweep v124 for PE32+ x64, v135 for ELF x86-64, v136 for ELF
+    /// AArch64, and one-function commands.
     Current,
     /// Sweep v120 for PE i386 inputs, and one-function commands on them
     /// (`Current`): the graphs of v70
@@ -1421,6 +1426,7 @@ impl AnalysisProfile {
                 | Self::PrePeUnwindInCode
                 | Self::PreAarch64CalleeEffects
                 | Self::PreAarch64CalleeEffectsV2
+                | Self::PreTrapNoReturn
                 | Self::Current
         )
     }
@@ -1444,6 +1450,7 @@ impl AnalysisProfile {
             | Self::PrePeUnwindInCode
             | Self::PreAarch64CalleeEffects
             | Self::PreAarch64CalleeEffectsV2
+            | Self::PreTrapNoReturn
             | Self::PrePeDispatchReentry => Self::Current,
             other => other,
         }
@@ -1741,7 +1748,9 @@ pub(crate) fn analyze_function_with_profile_scratch(
     // `store::analyzer_version` names such a graph as `I386Abi`'s.
     if matches!(
         profile,
-        AnalysisProfile::Current | AnalysisProfile::PrePeUnwindInCode
+        AnalysisProfile::Current
+            | AnalysisProfile::PrePeUnwindInCode
+            | AnalysisProfile::PreTrapNoReturn
     ) && image.info.format == "pe"
         && image.info.architecture == "i386"
     {
@@ -1757,18 +1766,34 @@ pub(crate) fn analyze_function_with_profile_scratch(
     let elf_aarch64 =
         image.info.format == "elf" && crate::aarch64::is_aarch64(&image.info.architecture);
     // Select the ELF AArch64 callee-effects summary mode matching
-    // `store::analyzer_version`: `Current` uses v2 (`v133`), `PreAarch64CalleeEffectsV2`
-    // keeps v1 (`v130`), and earlier profiles plus Mach-O/PE AArch64 keep `Legacy`.
+    // `store::analyzer_version`: `Current` uses v3 (`v136`), `PreTrapNoReturn`
+    // keeps v2 (`v133`), `PreAarch64CalleeEffectsV2` keeps v1 (`v130`), and
+    // earlier profiles plus Mach-O/PE AArch64 keep `Legacy`.
     let aarch64_callee_mode = if !elf_aarch64 {
         crate::callee_effects::SummaryMode::Legacy
     } else {
         match profile {
-            AnalysisProfile::Current => crate::callee_effects::SummaryMode::Current,
+            AnalysisProfile::Current => crate::callee_effects::SummaryMode::TrapChecked,
+            AnalysisProfile::PreTrapNoReturn => crate::callee_effects::SummaryMode::Current,
             AnalysisProfile::PreAarch64CalleeEffectsV2 => {
                 crate::callee_effects::SummaryMode::BoundedV1
             }
             _ => crate::callee_effects::SummaryMode::Legacy,
         }
+    };
+    // `Current` for ELF x86-64 images without Go functions (sweep v135,
+    // one-function commands) proves calls that end in a trap noreturn
+    // (`NoReturnRules::TrapAfterCall`); every earlier profile keeps the
+    // archived rules, `PreTrapNoReturn` among them. Only x86-64 ELF images
+    // read the unwind facts that ground such a proof.
+    let rules = if matches!(profile, AnalysisProfile::Current)
+        && image.info.format == "elf"
+        && image.info.architecture == "x86_64"
+        && image.go_call_index().is_none()
+    {
+        NoReturnRules::TrapAfterCall
+    } else {
+        NoReturnRules::Archived
     };
     // Stack-verified AArch64 tail-jump splitting was introduced for ELF AArch64
     // in sweep v128 (`PreAarch64CalleeEffects`) and kept in v130 (`PreAarch64CalleeEffectsV2`)
@@ -1777,6 +1802,7 @@ pub(crate) fn analyze_function_with_profile_scratch(
     let aarch64_tail_jumps = matches!(
         profile,
         AnalysisProfile::Current
+            | AnalysisProfile::PreTrapNoReturn
             | AnalysisProfile::PreAarch64CalleeEffectsV2
             | AnalysisProfile::PreAarch64CalleeEffects
     ) && elf_aarch64;
@@ -1786,13 +1812,15 @@ pub(crate) fn analyze_function_with_profile_scratch(
     let unwind_in_code = matches!(
         profile,
         AnalysisProfile::Current
+            | AnalysisProfile::PreTrapNoReturn
             | AnalysisProfile::PreAarch64CalleeEffectsV2
             | AnalysisProfile::PreAarch64CalleeEffects
     );
     let profile = match profile {
         AnalysisProfile::PrePeUnwindInCode
         | AnalysisProfile::PreAarch64CalleeEffects
-        | AnalysisProfile::PreAarch64CalleeEffectsV2 => AnalysisProfile::Current,
+        | AnalysisProfile::PreAarch64CalleeEffectsV2
+        | AnalysisProfile::PreTrapNoReturn => AnalysisProfile::Current,
         profile => profile,
     };
     // Earlier PE x64 sweeps reach this function as `PreXbeKernelImports` or
@@ -1813,6 +1841,7 @@ pub(crate) fn analyze_function_with_profile_scratch(
         unwind_in_code,
         aarch64_callee_mode,
         aarch64_tail_jumps,
+        rules,
         scratch,
     )
 }
@@ -1866,6 +1895,7 @@ pub(crate) fn analyze_for_callee_summary(
         false,
         None,
         image.info.format == "elf",
+        NoReturnRules::Archived,
         &mut scratch,
     )?;
     graph.format = image.info.format.clone();
@@ -1898,6 +1928,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         false,
         crate::callee_effects::SummaryMode::Legacy,
         false,
+        NoReturnRules::Archived,
         &mut scratch,
     )
 }
@@ -1914,6 +1945,7 @@ fn analyze_function_as(
     unwind_in_code: bool,
     aarch64_callee_mode: crate::callee_effects::SummaryMode,
     aarch64_tail_jumps: bool,
+    rules: NoReturnRules,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
     if matches!(profile, AnalysisProfile::I386Abi) {
@@ -1928,6 +1960,7 @@ fn analyze_function_as(
             unwind_in_code,
             crate::callee_effects::SummaryMode::Legacy,
             false,
+            NoReturnRules::Archived,
             scratch,
         )?;
         crate::x86_32_abi::annotate(image, &mut graph);
@@ -2147,6 +2180,7 @@ fn analyze_function_as(
                 defer_x86_text,
                 early_stack_failure,
                 aarch64_tail_jumps,
+                rules,
                 scratch,
             )
         };
@@ -2483,7 +2517,7 @@ fn annotate_callee_preserves(
     let mut kept = BTreeMap::new();
     let mut written = BTreeMap::new();
     let mut overwrites = BTreeMap::new();
-    let max_callees = if mode == crate::callee_effects::SummaryMode::Current {
+    let max_callees = if mode.is_v2() {
         crate::callee_effects::MAX_SUMMARIZED_CALLEES_V2
     } else {
         crate::callee_effects::MAX_SUMMARIZED_CALLEES
@@ -3056,6 +3090,7 @@ fn refine(
     defer_x86_text: bool,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
     aarch64_tail_jumps: bool,
+    rules: NoReturnRules,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
     let profile = analysis_profile.decoding();
@@ -3089,7 +3124,7 @@ fn refine(
     let mut proposals = TableProposals::default();
     for _ in 0..MAX_REFINEMENTS {
         let mut changed = false;
-        for (address, evidence) in noreturn_calls(image, &graph, isa, depth) {
+        for (address, evidence) in noreturn_calls(image, &graph, isa, depth, rules) {
             changed |= noreturn.insert(address, evidence).is_none();
         }
         if changed {
@@ -3877,8 +3912,9 @@ fn noreturn_calls(
     graph: &FunctionGraph,
     isa: InstructionSet,
     depth: u32,
+    rules: NoReturnRules,
 ) -> Vec<(u64, String)> {
-    noreturn_calls_with_strength(image, graph, isa, depth)
+    noreturn_calls_with_strength(image, graph, isa, depth, rules)
         .into_iter()
         .map(|(address, evidence, _)| (address, evidence))
         .collect()
@@ -3892,6 +3928,7 @@ fn noreturn_calls_with_strength(
     graph: &FunctionGraph,
     isa: InstructionSet,
     depth: u32,
+    rules: NoReturnRules,
 ) -> Vec<(u64, String, bool)> {
     let mut found = Vec::new();
     for block in &graph.blocks {
@@ -3911,7 +3948,7 @@ fn noreturn_calls_with_strength(
                             ));
                         }
                         if let Some((mut reason, needs_call_site)) =
-                            noreturn_target(image, target, isa, depth)
+                            noreturn_target(image, target, isa, depth, rules)
                         {
                             if needs_call_site {
                                 let next = address.checked_add(u64::from(record.size))?;
@@ -3924,7 +3961,7 @@ fn noreturn_calls_with_strength(
                             ));
                         }
                         let (mut reason, needs_call_site) =
-                            conditional_noreturn_call(image, block, index, target, isa, depth)?;
+                            conditional_noreturn_call(image, block, index, target, isa, depth, rules)?;
                         if needs_call_site {
                             let next = address.checked_add(u64::from(record.size))?;
                             reason =
@@ -3952,7 +3989,7 @@ fn noreturn_calls_with_strength(
                         .copied()
                         .or_else(|| image.local_plt_slot_target(slot.slot_address))?;
                     let (mut reason, needs_call_site) =
-                        noreturn_target(image, local_target, isa, depth)?;
+                        noreturn_target(image, local_target, isa, depth, rules)?;
                     if needs_call_site {
                         let next = address.checked_add(u64::from(record.size))?;
                         reason = format!("{reason}, and {}", dead_fallthrough(image, isa, next)?);
@@ -4012,6 +4049,7 @@ fn noreturn_target(
     target: u64,
     isa: InstructionSet,
     depth: u32,
+    rules: NoReturnRules,
 ) -> Option<(String, bool)> {
     if let Some(name) = image.noreturn_names().entries.get(&target) {
         return Some((format!("{name} does not return"), false));
@@ -4031,8 +4069,13 @@ fn noreturn_target(
     {
         return Some((format!("{name} does not return"), false));
     }
-    proves_no_return(image, resolved, isa, depth - 1).map(|proof| {
-        let reason = if !proof.call_free && proof.grounded {
+    proves_no_return(image, resolved, isa, depth - 1, rules).map(|proof| {
+        let reason = if !proof.call_free && proof.grounded && proof.trap_after_call {
+            format!(
+                "every path of the {} instructions reachable from it ends in a call that does not return or that a trap follows",
+                proof.instructions
+            )
+        } else if !proof.call_free && proof.grounded {
             format!(
                 "every path of the {} instructions reachable from it ends in a call that does not return",
                 proof.instructions
@@ -4078,6 +4121,30 @@ pub(crate) struct NoReturnProof {
     /// function that itself never returns (GNU `xalloc_die`: `error`,
     /// then `abort`).
     pub grounded: bool,
+    /// Under [`NoReturnRules::TrapAfterCall`], a path the proof grounds ends
+    /// in a trap (or `int3` padding) right after a call.
+    pub trap_after_call: bool,
+}
+
+/// Which evidence a noreturn proof accepts, by analysis profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoReturnRules {
+    /// As archived profiles saved their graphs: a trap after a call
+    /// grounds nothing (Go's `BL runtime.newstack; UNDEF` returns to its
+    /// caller another way), and `int3` ends no path.
+    Archived,
+    /// `AnalysisProfile::Current` for ELF x86-64 images without Go
+    /// functions: a trap, or `int3` padding, right after a call ends that
+    /// path, and grounds the proof as a call that does not return does.
+    /// The compiler of the callee put it there because the call does not
+    /// return: LLVM emits nothing after a call that does not return, so the
+    /// bytes that follow are the next function's `int3` padding (Rust's
+    /// `core::panicking` helpers end in `call panic_fmt` then `int3`), and
+    /// C's `__builtin_trap` after such a call is a `ud2`. Go images keep the
+    /// archived rules: Go pads its functions with `int3` too, and its stack
+    /// growth path calls `runtime.newstack`, which resumes the goroutine
+    /// another way.
+    TrapAfterCall,
 }
 
 impl NoReturnProof {
@@ -4295,7 +4362,8 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
     Some(slot)
 }
 
-fn noreturn_proof_key(isa: InstructionSet, depth: u32) -> u32 {
+fn noreturn_proof_key(isa: InstructionSet, depth: u32, rules: NoReturnRules) -> u32 {
+    let depth = depth | u32::from(rules == NoReturnRules::TrapAfterCall) << 29;
     if hybrid_scope::active() {
         depth | 1 << 31 | u32::from(isa == InstructionSet::X86) << 30
     } else {
@@ -4813,6 +4881,21 @@ fn x86_pruned_reachability(
     (reachable, pruned_any, active_edges_closed)
 }
 
+/// Whether the instruction of `graph` at `address` is a trap that never
+/// returns ([`is_true_noreturn_trap`]): `brk` or `udf` on AArch64, `ud2` on
+/// x86-64.
+pub(crate) fn is_noreturn_trap_at(
+    graph: &FunctionGraph,
+    isa: InstructionSet,
+    address: u64,
+) -> bool {
+    graph
+        .all_blocks()
+        .flat_map(|block| block.instructions.iter())
+        .find(|record| record.address == address)
+        .is_some_and(|record| is_true_noreturn_trap(isa, record))
+}
+
 fn is_true_noreturn_trap(isa: InstructionSet, record: &InstructionRecord) -> bool {
     match isa {
         InstructionSet::X86 | InstructionSet::X86_32 => {
@@ -4842,6 +4925,7 @@ fn conditional_noreturn_call(
     target: u64,
     isa: InstructionSet,
     depth: u32,
+    rules: NoReturnRules,
 ) -> Option<(String, bool)> {
     if depth == 0 || isa != InstructionSet::X86 {
         return None;
@@ -4851,7 +4935,7 @@ fn conditional_noreturn_call(
         .filter(|&local| local != target)
         .unwrap_or(target);
     let sub_depth = depth - 1;
-    let key = noreturn_proof_key(isa, sub_depth);
+    let key = noreturn_proof_key(isa, sub_depth, rules);
     if !image.noreturn_conditional_candidate(resolved, key) {
         return None;
     }
@@ -4860,11 +4944,16 @@ fn conditional_noreturn_call(
         cached
     } else {
         let (computed, _) =
-            proves_no_return_inner(image, resolved, isa, sub_depth, Some(arg_state));
+            proves_no_return_inner(image, resolved, isa, sub_depth, Some(arg_state), rules);
         image.record_noreturn_arg_proof(resolved, key, arg_key, computed);
         computed
     }?;
-    let reason = if !proof.call_free && proof.grounded {
+    let reason = if !proof.call_free && proof.grounded && proof.trap_after_call {
+        format!(
+            "with constant argument(s), every reachable path of the {} instructions ends in a call that does not return or that a trap follows",
+            proof.instructions
+        )
+    } else if !proof.call_free && proof.grounded {
         format!(
             "with constant argument(s), every reachable path of the {} instructions ends in a call that does not return",
             proof.instructions
@@ -4891,12 +4980,14 @@ fn proves_no_return(
     target: u64,
     isa: InstructionSet,
     depth: u32,
+    rules: NoReturnRules,
 ) -> Option<NoReturnProof> {
-    let key = noreturn_proof_key(isa, depth);
+    let key = noreturn_proof_key(isa, depth, rules);
     if let Some(known) = image.noreturn_proof(target, key) {
         return known;
     }
-    let (proof, conditional_candidate) = proves_no_return_inner(image, target, isa, depth, None);
+    let (proof, conditional_candidate) =
+        proves_no_return_inner(image, target, isa, depth, None, rules);
     image.record_noreturn_proof_with_candidate(target, key, proof, conditional_candidate);
     proof
 }
@@ -4907,6 +4998,7 @@ fn proves_no_return_inner(
     isa: InstructionSet,
     depth: u32,
     initial_gprs: Option<[Option<u64>; 16]>,
+    rules: NoReturnRules,
 ) -> (Option<NoReturnProof>, bool) {
     let mut conditional_candidate = false;
     let proof = (|| {
@@ -4931,7 +5023,7 @@ fn proves_no_return_inner(
             .map(|(graph, _)| graph)
         };
         let mut graph = analyze(&BTreeMap::new()).ok()?;
-        let strengths = noreturn_calls_with_strength(image, &graph, isa, depth);
+        let strengths = noreturn_calls_with_strength(image, &graph, isa, depth, rules);
         let strong_calls: BTreeMap<u64, bool> = strengths
             .iter()
             .map(|&(address, _, strong)| (address, strong))
@@ -4983,6 +5075,25 @@ fn proves_no_return_inner(
         let mut reached_all_strong = true;
         let mut call_free = true;
         let mut has_trap = false;
+        // Under `NoReturnRules::TrapAfterCall`, a trap (or `int3` padding)
+        // right after a call: the compiler placed it there because the call
+        // does not return.
+        let mut trap_after_call = false;
+        // The ends of the calls, built once per proof (a few hundred
+        // instructions at most): a trap may start a block of its own, so the
+        // previous record in its block is not enough.
+        let call_ends: crate::fast_hash::FastHashSet<u64> = if rules == NoReturnRules::TrapAfterCall
+        {
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| block.instructions.iter())
+                .filter(|record| matches!(record.flow.as_str(), "call" | "indirect_call"))
+                .filter_map(|record| record.address.checked_add(u64::from(record.size)))
+                .collect()
+        } else {
+            crate::fast_hash::FastHashSet::default()
+        };
         let mut closed = active_edges_closed;
         for (block_idx, block) in graph.blocks.iter().enumerate() {
             if !reachable[block_idx] {
@@ -5014,6 +5125,9 @@ fn proves_no_return_inner(
                     "next" | "conditional_branch" | "branch" => {}
                     "call" | "indirect_call" => {
                         call_free = false;
+                    }
+                    "trap" if call_ends.contains(&record.address) => {
+                        trap_after_call = true;
                     }
                     "trap" if is_true_noreturn_trap(isa, record) => {
                         has_trap = true;
@@ -5047,8 +5161,17 @@ fn proves_no_return_inner(
         {
             conditional_candidate = true;
         }
-        let grounded = reached_all_strong
-            && reached_noreturn_count > 0
+        // A nested call whose callee raises something a handler may catch
+        // (`raises_catchable`: a Rust panic, a C++ throw) is weak evidence
+        // because a handler in `target` may catch it and return. Under
+        // `NoReturnRules::TrapAfterCall` it grounds the proof as well: the
+        // proof also requires that no handler covers `target`
+        // (`without_handlers` below), so nothing raised below it is caught
+        // in it. Without this, a named `core::panicking::panic_fmt` would
+        // leave `core::result::unwrap_failed` unproved in a binary with
+        // symbols, which its stripped twin proves.
+        let grounded = (reached_all_strong || rules == NoReturnRules::TrapAfterCall)
+            && (reached_noreturn_count > 0 || trap_after_call)
             && !has_trap
             && image.go_call_index().is_none()
             && image.unwind_facts().without_handlers.contains(&target);
@@ -5056,6 +5179,7 @@ fn proves_no_return_inner(
             instructions: reached_instructions,
             call_free,
             grounded,
+            trap_after_call,
         })
     })();
     (proof, conditional_candidate)
@@ -8926,6 +9050,285 @@ mod table_proposal_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// An ELF x86-64 image of `code` at 0x1000 with an `.eh_frame_hdr` index
+    /// and one FDE without a language-specific data area for each of
+    /// `functions` (start, length), as GCC, Clang and rustc write them, and a
+    /// `.symtab` naming `symbols` (name, start, length) when there are any.
+    fn elf64_with_unwind(
+        code: &[u8],
+        functions: &[(u64, u32)],
+        symbols: &[(&str, u64, u64)],
+    ) -> Vec<u8> {
+        const CODE: u64 = 0x1000;
+        let header = CODE + code.len() as u64;
+        let header_len = 12 + 8 * functions.len();
+        let frame = header + header_len as u64;
+        // CIE: version 1, "zR", code alignment 1, data alignment -8, return
+        // column 16, pcrel|sdata4; def_cfa rsp+8, offset r16 at cfa-8.
+        let cie_body = [
+            0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1, 0, 0,
+        ];
+        let mut tables = vec![1, 0x1b, 0x03, 0x3b];
+        tables.extend(((frame - (header + 4)) as i32).to_le_bytes());
+        tables.extend((functions.len() as u32).to_le_bytes());
+        let mut frames = (cie_body.len() as u32).to_le_bytes().to_vec();
+        frames.extend(cie_body);
+        let mut rows = Vec::new();
+        for &(start, length) in functions {
+            let fde = frame + frames.len() as u64;
+            rows.extend(((start as i64 - header as i64) as i32).to_le_bytes());
+            rows.extend(((fde - header) as i32).to_le_bytes());
+            let mut body = ((fde + 4 - frame) as u32).to_le_bytes().to_vec();
+            body.extend(((start as i64 - (fde + 8) as i64) as i32).to_le_bytes());
+            body.extend(length.to_le_bytes());
+            body.extend([0, 0, 0, 0]); // no augmentation data, then nops
+            frames.extend((body.len() as u32).to_le_bytes());
+            frames.extend(body);
+        }
+        tables.extend(rows);
+        tables.extend(frames);
+        tables.extend([0, 0, 0, 0]);
+        let mut loaded = code.to_vec();
+        loaded.extend(&tables);
+        let mut b = vec![0_u8; 0x100];
+        b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        b[16..18].copy_from_slice(&2_u16.to_le_bytes());
+        b[18..20].copy_from_slice(&62_u16.to_le_bytes());
+        b[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        b[24..32].copy_from_slice(&CODE.to_le_bytes());
+        b[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        b[52..54].copy_from_slice(&64_u16.to_le_bytes());
+        b[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        b[56..58].copy_from_slice(&2_u16.to_le_bytes());
+        for (at, kind, flags, offset, address, size) in [
+            (64, 1_u32, 5_u32, 0x100_u64, CODE, loaded.len() as u64),
+            (
+                120,
+                0x6474_e550,
+                4,
+                0x100 + code.len() as u64,
+                header,
+                header_len as u64,
+            ),
+        ] {
+            b[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+            b[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+            b[at + 16..at + 24].copy_from_slice(&address.to_le_bytes());
+            b[at + 24..at + 32].copy_from_slice(&address.to_le_bytes());
+            b[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+            b[at + 40..at + 48].copy_from_slice(&size.to_le_bytes());
+            b[at + 48..at + 56].copy_from_slice(&0x1000_u64.to_le_bytes());
+        }
+        b.extend(loaded);
+        if symbols.is_empty() {
+            return b;
+        }
+        let mut names = vec![0_u8];
+        let mut table = vec![0_u8; 24];
+        for &(name, start, length) in symbols {
+            table.extend((names.len() as u32).to_le_bytes());
+            table.extend([0x12, 0]); // STB_GLOBAL | STT_FUNC, STV_DEFAULT
+            table.extend(1_u16.to_le_bytes()); // .text
+            table.extend(start.to_le_bytes());
+            table.extend(length.to_le_bytes());
+            names.extend(name.as_bytes());
+            names.push(0);
+        }
+        let section_names = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        let (symtab, strtab, shstrtab) = (
+            b.len(),
+            b.len() + table.len(),
+            b.len() + table.len() + names.len(),
+        );
+        let headers = shstrtab + section_names.len();
+        b.extend(&table);
+        b.extend(&names);
+        b.extend(section_names);
+        b[40..48].copy_from_slice(&(headers as u64).to_le_bytes());
+        b[58..60].copy_from_slice(&64_u16.to_le_bytes());
+        b[60..62].copy_from_slice(&5_u16.to_le_bytes());
+        b[62..64].copy_from_slice(&4_u16.to_le_bytes());
+        b.extend([0_u8; 64]);
+        // (name, type, flags, address, offset, size, link, info, entry size)
+        for (name, kind, flags, address, offset, size, link, info, entry) in [
+            (
+                1_u32,
+                1_u32,
+                6_u64,
+                CODE,
+                0x100_u64,
+                code.len() as u64,
+                0_u32,
+                0_u32,
+                0_u64,
+            ),
+            (7, 2, 0, 0, symtab as u64, table.len() as u64, 3, 1, 24),
+            (15, 3, 0, 0, strtab as u64, names.len() as u64, 0, 0, 0),
+            (
+                23,
+                3,
+                0,
+                0,
+                shstrtab as u64,
+                section_names.len() as u64,
+                0,
+                0,
+                0,
+            ),
+        ] {
+            b.extend(name.to_le_bytes());
+            b.extend(kind.to_le_bytes());
+            b.extend(flags.to_le_bytes());
+            b.extend(address.to_le_bytes());
+            b.extend(offset.to_le_bytes());
+            b.extend(size.to_le_bytes());
+            b.extend(link.to_le_bytes());
+            b.extend(info.to_le_bytes());
+            b.extend(1_u64.to_le_bytes());
+            b.extend(entry.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn a_call_that_int3_padding_or_ud2_follows_does_not_return_under_current_only() -> Result<()> {
+        // 0x1000 panic_helper: call rax; int3 padding (as rustc's
+        //                      `core::panicking` helpers end, a call to the
+        //                      panic hook that the linker pads with int3)
+        // 0x1010 abort_helper: call rax; ud2 (C after a noreturn call)
+        // 0x1020 caller:       test edi, edi; jne 0x102f; call 0x1000;
+        //                      mov eax, 1; ret; 0x102f: xor eax, eax; ret
+        // 0x1040 caller2:      the same shape around a call of 0x1010.
+        let mut code = vec![0xcc_u8; 0x60];
+        code[0x00..0x02].copy_from_slice(&[0xff, 0xd0]);
+        code[0x10..0x14].copy_from_slice(&[0xff, 0xd0, 0x0f, 0x0b]);
+        let caller = |target: u64, at: u64| {
+            let rel = (target as i64 - (at + 9) as i64) as i32;
+            let mut bytes = vec![0x85, 0xff, 0x75, 0x0b, 0xe8];
+            bytes.extend(rel.to_le_bytes());
+            bytes.extend([0xb8, 1, 0, 0, 0, 0xc3, 0x31, 0xc0, 0xc3]);
+            bytes
+        };
+        code[0x20..0x32].copy_from_slice(&caller(0x1000, 0x1020));
+        code[0x40..0x52].copy_from_slice(&caller(0x1010, 0x1040));
+        let functions = [
+            (0x1000, 0x10),
+            (0x1010, 0x10),
+            (0x1020, 0x12),
+            (0x1040, 0x12),
+        ];
+        let bytes = elf64_with_unwind(&code, &functions, &[]);
+        let limits = Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        for (entry, call, after) in [(0x1020, 0x1024, 0x1029), (0x1040, 0x1044, 0x1049)] {
+            let reaches = |graph: &FunctionGraph, address: u64| {
+                graph
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.instructions)
+                    .any(|record| record.address == address)
+            };
+            let noreturn_at = |graph: &FunctionGraph| {
+                graph.warnings.iter().any(|warning| {
+                    warning.starts_with(NORETURN_WARNING_PREFIX)
+                        && warning.contains(&format!("0x{call:x}"))
+                        && warning.contains("that a trap follows")
+                })
+            };
+            // A fresh image per profile: proofs are remembered per image.
+            let image = Image::open_snapshot_bytes(
+                std::path::Path::new("trap.elf"),
+                std::sync::Arc::from(bytes.clone()),
+            )?;
+            let current = analyze_function_with_profile(
+                &image,
+                entry,
+                limits,
+                AnalysisProfile::Current,
+                None,
+            )?;
+            assert!(noreturn_at(&current), "{:?}", current.warnings);
+            assert!(!reaches(&current, after), "{entry:x}: {:?}", current.blocks);
+            let image = Image::open_snapshot_bytes(
+                std::path::Path::new("trap.elf"),
+                std::sync::Arc::from(bytes.clone()),
+            )?;
+            let archived = analyze_function_with_profile(
+                &image,
+                entry,
+                limits,
+                AnalysisProfile::PreTrapNoReturn,
+                None,
+            )?;
+            assert!(!noreturn_at(&archived), "{:?}", archived.warnings);
+            assert!(
+                reaches(&archived, after),
+                "{entry:x}: {:?}",
+                archived.blocks
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_panic_grounds_the_helper_that_calls_it_under_current_only() -> Result<()> {
+        // With symbols, as rustc leaves them unless stripped:
+        // 0x1000 core::panicking::panic_fmt: call rax; int3 padding. Its
+        //        name says it does not return, and that it raises a panic
+        //        a handler may catch.
+        // 0x1010 core::result::unwrap_failed (a name not known to be
+        //        noreturn): call 0x1000; int3 padding
+        // 0x1020 caller: test edi, edi; jne 0x102f; call 0x1010;
+        //        mov eax, 1; ret; 0x102f: xor eax, eax; ret
+        let mut code = vec![0xcc_u8; 0x40];
+        code[0x00..0x02].copy_from_slice(&[0xff, 0xd0]);
+        code[0x10..0x15].copy_from_slice(&[0xe8, 0xeb, 0xff, 0xff, 0xff]);
+        code[0x20..0x32].copy_from_slice(&[
+            0x85, 0xff, 0x75, 0x0b, 0xe8, 0xe7, 0xff, 0xff, 0xff, 0xb8, 1, 0, 0, 0, 0xc3, 0x31,
+            0xc0, 0xc3,
+        ]);
+        let bytes = elf64_with_unwind(
+            &code,
+            &[(0x1000, 0x10), (0x1010, 0x10), (0x1020, 0x12)],
+            &[
+                (
+                    "_ZN4core9panicking9panic_fmt17h0123456789abcdefE",
+                    0x1000,
+                    0x10,
+                ),
+                (
+                    "_ZN4core6result13unwrap_failed17h0123456789abcdefE",
+                    0x1010,
+                    0x10,
+                ),
+                ("caller", 0x1020, 0x12),
+            ],
+        );
+        let limits = Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        let reaches_fallthrough = |profile: AnalysisProfile| -> Result<bool> {
+            let image = Image::open_snapshot_bytes(
+                std::path::Path::new("named.elf"),
+                std::sync::Arc::from(bytes.clone()),
+            )?;
+            assert!(image.noreturn_names().entries.contains_key(&0x1000));
+            let graph = analyze_function_with_profile(&image, 0x1020, limits, profile, None)?;
+            Ok(graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .any(|record| record.address == 0x1029))
+        };
+        assert!(!reaches_fallthrough(AnalysisProfile::Current)?);
+        assert!(reaches_fallthrough(AnalysisProfile::PreTrapNoReturn)?);
         Ok(())
     }
 }

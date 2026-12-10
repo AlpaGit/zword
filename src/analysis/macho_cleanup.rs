@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -432,10 +433,15 @@ pub(super) fn append(
             };
             match decode(&BTreeMap::new()) {
                 Ok(initial) => {
-                    let stops: BTreeMap<_, _> =
-                        noreturn_calls(image, &initial, InstructionSet::Aarch64, 1)
-                            .into_iter()
-                            .collect();
+                    let stops: BTreeMap<_, _> = noreturn_calls(
+                        image,
+                        &initial,
+                        InstructionSet::Aarch64,
+                        1,
+                        super::NoReturnRules::Archived,
+                    )
+                    .into_iter()
+                    .collect();
                     let detached = if stops.is_empty() {
                         initial
                     } else {

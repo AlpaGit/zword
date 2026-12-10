@@ -270,9 +270,15 @@ pub(super) fn append(
             };
             match decode(&BTreeMap::new()) {
                 Ok(initial) => {
-                    let stops = noreturn_calls(image, &initial, InstructionSet::X86, 1)
-                        .into_iter()
-                        .collect::<BTreeMap<_, _>>();
+                    let stops = noreturn_calls(
+                        image,
+                        &initial,
+                        InstructionSet::X86,
+                        1,
+                        super::NoReturnRules::Archived,
+                    )
+                    .into_iter()
+                    .collect::<BTreeMap<_, _>>();
                     let mut detached = if stops.is_empty() {
                         initial
                     } else {
@@ -592,9 +598,15 @@ pub(super) fn append_by_kind(
                 };
                 match decode(&BTreeMap::new()) {
                     Ok(initial) => {
-                        let stops = noreturn_calls(image, &initial, InstructionSet::X86, 1)
-                            .into_iter()
-                            .collect::<BTreeMap<_, _>>();
+                        let stops = noreturn_calls(
+                            image,
+                            &initial,
+                            InstructionSet::X86,
+                            1,
+                            super::NoReturnRules::Archived,
+                        )
+                        .into_iter()
+                        .collect::<BTreeMap<_, _>>();
                         let mut detached = if stops.is_empty() {
                             initial
                         } else {

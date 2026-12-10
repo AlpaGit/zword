@@ -402,6 +402,26 @@ const ELF_X64_AVX512_X87_SWEEP_PROFILE: &str =
 /// v130 sweeps arrive as `PreAarch64CalleeEffectsV2` and keep theirs.
 const ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE: &str =
     concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v133");
+/// From v135: new sweeps of little-endian x86-64 ELF inputs (v132 before),
+/// with v132's IR schema and semantic profile over graphs made under
+/// `AnalysisProfile::Current`, which proves that a call does not return
+/// when every path of its callee ends in such a call or in a call that a
+/// trap or `int3` padding follows (`analysis::NoReturnRules::TrapAfterCall`,
+/// images without Go functions; analyzer
+/// `+reachable-disassembly-elf-x64-trap-noreturn-v1`). v132 and earlier
+/// sweeps arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
+const ELF_X64_TRAP_NORETURN_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v135");
+/// From v136: new sweeps of little-endian AArch64 ELF inputs (v133 before),
+/// with v133's IR schema and semantic profile over graphs made under
+/// `AnalysisProfile::Current`: v3 callee summaries, which summarize a
+/// `Partial` graph only when every trap that ends one of its paths never
+/// returns, a `brk` or `udf` (`callee_effects::SummaryMode::TrapChecked`;
+/// analyzer
+/// `+reachable-disassembly-elf-aarch64-callee-effects-v3`). v133 sweeps
+/// arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
+const ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v136");
 /// Little-endian RISC-V ELF images (RV64 and RV32), whose sweeps under
 /// v70 were sealed `unsupported`. A separate profile keeps those plans and
 /// their sweep ids as they were.
@@ -455,6 +475,8 @@ fn is_sealed_profile(name: &str) -> bool {
             | PE_X64_AVX512_X87_SWEEP_PROFILE
             | ELF_X64_AVX512_X87_SWEEP_PROFILE
             | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+            | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+            | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE
             | READABLE_SWEEP_PROFILE
             | MACHO_READABLE_SWEEP_PROFILE
             | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -736,6 +758,8 @@ impl Manifest {
                     | PE_X64_AVX512_X87_SWEEP_PROFILE
                     | ELF_X64_AVX512_X87_SWEEP_PROFILE
                     | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+                    | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+                    | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE
                     | READABLE_SWEEP_PROFILE
                     | MACHO_READABLE_SWEEP_PROFILE
                     | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -945,6 +969,7 @@ fn with_stub_padding_discovery(mut key: ProfileKey) -> ProfileKey {
             | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
             | PE_X64_AVX512_X87_SWEEP_PROFILE
             | ELF_X64_AVX512_X87_SWEEP_PROFILE
+            | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
     ) {
         key.discovery = Some(STUB_PADDING_DISCOVERY.to_owned());
     }
@@ -975,6 +1000,7 @@ fn with_aarch64_signed_add(mut key: ProfileKey) -> ProfileKey {
             | ELF_AARCH64_NEON_SWEEP_PROFILE
             | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
             | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+            | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE
             | PE_AARCH64_SWEEP_PROFILE
     ) {
         let semantic = semantic_profile_of(Some(&key));
@@ -1746,13 +1772,15 @@ fn profile(name: &str) -> ProfileKey {
         PE_X64_SIMD_SWEEP_PROFILE
         | ELF_X64_SIMD_SWEEP_PROFILE
         | ELF_X64_JUMP_TABLE_SWEEP_PROFILE => crate::ir::X86_SIMD_IR_SCHEMA_VERSION,
-        PE_X64_AVX512_X87_SWEEP_PROFILE | ELF_X64_AVX512_X87_SWEEP_PROFILE => {
-            crate::ir::X86_AVX512_X87_IR_SCHEMA_VERSION
-        }
+        PE_X64_AVX512_X87_SWEEP_PROFILE
+        | ELF_X64_AVX512_X87_SWEEP_PROFILE
+        | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE => crate::ir::X86_AVX512_X87_IR_SCHEMA_VERSION,
         PE_AARCH64_SWEEP_PROFILE | ELF_AARCH64_NEON_SWEEP_PROFILE => {
             crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
         }
-        ELF_AARCH64_BOUNDED_SWEEP_PROFILE | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE => {
+        ELF_AARCH64_BOUNDED_SWEEP_PROFILE
+        | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+        | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE => {
             crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
         }
         PE_I386_ABI_SWEEP_PROFILE | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE => {
@@ -1870,7 +1898,9 @@ fn profile(name: &str) -> ProfileKey {
         PE_AARCH64_SWEEP_PROFILE | ELF_AARCH64_NEON_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::aarch64_pe_gaps())
         }
-        ELF_AARCH64_BOUNDED_SWEEP_PROFILE | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE => {
+        ELF_AARCH64_BOUNDED_SWEEP_PROFILE
+        | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+        | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::aarch64_bounded_opaque())
         }
         PE_I386_ABI_SWEEP_PROFILE => {
@@ -1890,7 +1920,9 @@ fn profile(name: &str) -> ProfileKey {
         | ELF_X64_JUMP_TABLE_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::x86_simd())
         }
-        PE_X64_AVX512_X87_SWEEP_PROFILE | ELF_X64_AVX512_X87_SWEEP_PROFILE => {
+        PE_X64_AVX512_X87_SWEEP_PROFILE
+        | ELF_X64_AVX512_X87_SWEEP_PROFILE
+        | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::x86_avx512_x87())
         }
         MACHO_READABLE_SWEEP_PROFILE => {
@@ -1999,6 +2031,8 @@ fn profile(name: &str) -> ProfileKey {
                 | PE_X64_AVX512_X87_SWEEP_PROFILE
                 | ELF_X64_AVX512_X87_SWEEP_PROFILE
                 | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+                | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+                | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE
                 | READABLE_SWEEP_PROFILE
                 | MACHO_READABLE_SWEEP_PROFILE
                 | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
@@ -2440,6 +2474,8 @@ fn prepare_earlier_sweep_without_snapshot(
 ) -> Result<SweepProgress> {
     for existing_profile in [
         // Prefer the newest plan in stores that hold more than one version.
+        profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE),
+        profile(ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE),
         profile(PE_X64_SIMD_SWEEP_PROFILE),
         profile(ELF_X64_SIMD_SWEEP_PROFILE),
         profile(ELF_AARCH64_NEON_SWEEP_PROFILE),
@@ -2767,7 +2803,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (XTENSA_SWEEP_PROFILE, false);
         }
         match (header[4], header[5], header[6], &header[18..20]) {
-            (2, 1, 1, [183, 0]) => return (ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE, false),
+            (2, 1, 1, [183, 0]) => return (ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE, false),
             (2, 2, 1, [0, 183]) => return (AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE, false),
             _ => {}
         }
@@ -2778,7 +2814,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (ORBIS_SWEEP_PROFILE, false);
         }
         if header[4..7] == [2, 1, 1] && header[18..20] == [62, 0] {
-            return (ELF_X64_AVX512_X87_SWEEP_PROFILE, false);
+            return (ELF_X64_TRAP_NORETURN_SWEEP_PROFILE, false);
         }
     }
     let thin_intel_executable = header[..4] == MH_MAGIC_64.to_le_bytes()
@@ -3914,6 +3950,8 @@ impl SweepRunner {
                 == Some(&profile(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_AVX512_X87_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_AVX512_X87_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_RESOURCE_CALLS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_GUARD_DISPATCH_SWEEP_PROFILE))
@@ -4111,11 +4149,18 @@ impl SweepRunner {
                 | LEGACY_V71_SWEEP_PROFILE
                 | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
                 | PE_X64_SIMD_SWEEP_PROFILE
-                | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
                 | PE_X64_AVX512_X87_SWEEP_PROFILE
+                | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+                | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE,
+            ) => AnalysisProfile::Current,
+            // `Current` before ELF x86-64 noreturn proofs accepted a trap
+            // after a call (v135) and ELF AArch64 callee summaries checked
+            // their traps (v136).
+            Some(
+                ELF_X64_JUMP_TABLE_SWEEP_PROFILE
                 | ELF_X64_AVX512_X87_SWEEP_PROFILE
                 | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE,
-            ) => AnalysisProfile::Current,
+            ) => AnalysisProfile::PreTrapNoReturn,
             // `Current` before PE x64 unwind records were read from
             // read-only code (v124). v121 is here for the x64 ranges of an
             // ARM64X image, saved as PE x86-64 graphs; its ARM64 graphs
@@ -7914,9 +7959,10 @@ mod tests {
             default.sweep_id,
             profile_id_for(
                 limits,
-                &latest_semantic_key(profile(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE))
+                &latest_semantic_key(profile(ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE))
             )?
         );
+        assert!(ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE.ends_with("+image-sweep-v136"));
         assert!(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE.ends_with("+image-sweep-v133"));
         assert!(ELF_AARCH64_BOUNDED_SWEEP_PROFILE.ends_with("+image-sweep-v130"));
         assert!(ELF_AARCH64_NEON_SWEEP_PROFILE.ends_with("+image-sweep-v128"));
@@ -7940,11 +7986,24 @@ mod tests {
             crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION
         );
         // v128 keeps v98's graph artifact ID (`PreAarch64CalleeEffects`), while
-        // v130 (`default`) uses the extended AArch64 callee-effects analyzer and
-        // schema 61 lift.
+        // v136 (`default`) uses the trap-checked AArch64 callee-effects
+        // analyzer and schema 61 lift. A v133 plan opens under
+        // `PreTrapNoReturn` and keeps its own graph artifact ID.
         let v98 = fixture.prepare_profile(READABLE_SWEEP_PROFILE);
         let v128_plan = fixture.prepare_profile(ELF_AARCH64_NEON_SWEEP_PROFILE);
-        for id in [&v98.sweep_id, &v128_plan.sweep_id, &default.sweep_id] {
+        let v133_plan = fixture.prepare_profile(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE);
+        assert!(matches!(
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v133_plan.sweep_id)?
+                .context
+                .analysis_profile,
+            AnalysisProfile::PreTrapNoReturn
+        ));
+        for id in [
+            &v98.sweep_id,
+            &v128_plan.sweep_id,
+            &v133_plan.sweep_id,
+            &default.sweep_id,
+        ] {
             assert_eq!(
                 run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
                 0
@@ -7958,13 +8017,16 @@ mod tests {
                 .and_then(|row| row.result)
                 .context("missing stored AArch64 entry")
         };
-        let (old, prev, new) = (
+        let (old, prev, v133, new) = (
             row(&v98.sweep_id)?,
             row(&v128_plan.sweep_id)?,
+            row(&v133_plan.sweep_id)?,
             row(&default.sweep_id)?,
         );
         assert_eq!(old.graph_artifact_id, prev.graph_artifact_id);
         assert_ne!(old.graph_artifact_id, new.graph_artifact_id);
+        assert_ne!(v133.graph_artifact_id, new.graph_artifact_id);
+        assert_eq!(v133.status, new.status);
         assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
         Ok(())
     }
@@ -9856,21 +9918,29 @@ mod tests {
         let fixture = Fixture::build(62);
         let limits = DiscoveryLimits::default();
         let default = fixture.prepare();
-        // New plans carry the v125 discovery marker over v132's latest key
-        // (IR schema 51, EVEX AVX-512 integer + x87, Current unguarded jump
-        // tables); v98 and v129 keep their keys.
+        // New plans carry the v125 discovery marker over v135's latest key
+        // (IR schema 51, EVEX AVX-512 integer + x87, Current noreturn proofs
+        // through a trap after a call); v98, v129 and v132 keep their keys.
         assert_eq!(
             default.sweep_id,
             profile_id_for(
                 limits,
-                &newest_key(profile(ELF_X64_AVX512_X87_SWEEP_PROFILE))
+                &newest_key(profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE))
+            )?
+        );
+        assert!(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE.ends_with("+image-sweep-v135"));
+        assert_ne!(
+            default.sweep_id,
+            profile_id_for(
+                limits,
+                &latest_semantic_key(profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE))
             )?
         );
         assert_ne!(
             default.sweep_id,
             profile_id_for(
                 limits,
-                &latest_semantic_key(profile(ELF_X64_AVX512_X87_SWEEP_PROFILE))
+                &newest_key(profile(ELF_X64_AVX512_X87_SWEEP_PROFILE))
             )?
         );
         assert_ne!(
@@ -9899,16 +9969,23 @@ mod tests {
         expected.name = v98.name.clone();
         expected.semantic_profile = v98.semantic_profile;
         assert_eq!(v98, expected);
-        // The graphs are v70's; the pseudocode is the readable twin's.
+        // v132's graphs are v70's; the pseudocode is the readable twin's.
+        // v135 names its graphs with its own analyzer; a v132 plan opens
+        // under `PreTrapNoReturn` and keeps v70's.
         let old = fixture.prepare_profile(SWEEP_PROFILE);
-        assert_eq!(
-            run_sweep_slice(&fixture.root, &fixture.binary_id, &old.sweep_id, 8)?.pending,
-            0
-        );
-        assert_eq!(
-            run_sweep_slice(&fixture.root, &fixture.binary_id, &default.sweep_id, 8)?.pending,
-            0
-        );
+        let v132 = fixture.prepare_profile(ELF_X64_AVX512_X87_SWEEP_PROFILE);
+        assert!(matches!(
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v132.sweep_id)?
+                .context
+                .analysis_profile,
+            AnalysisProfile::PreTrapNoReturn
+        ));
+        for id in [&old.sweep_id, &v132.sweep_id, &default.sweep_id] {
+            assert_eq!(
+                run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
+                0
+            );
+        }
         let rows = |id: &str| -> Result<Vec<SweepResult>> {
             Ok(
                 read_sweep_page(&fixture.root, &fixture.binary_id, id, 0, 8)?
@@ -9918,11 +9995,17 @@ mod tests {
                     .collect(),
             )
         };
-        let (old_rows, new_rows) = (rows(&old.sweep_id)?, rows(&default.sweep_id)?);
+        let (old_rows, v132_rows, new_rows) = (
+            rows(&old.sweep_id)?,
+            rows(&v132.sweep_id)?,
+            rows(&default.sweep_id)?,
+        );
         assert_eq!(old_rows.len(), new_rows.len());
-        for (old, new) in old_rows.iter().zip(&new_rows) {
+        assert_eq!(v132_rows.len(), new_rows.len());
+        for ((old, v132), new) in old_rows.iter().zip(&v132_rows).zip(&new_rows) {
             assert_eq!(old.status, new.status);
-            assert_eq!(old.graph_artifact_id, new.graph_artifact_id);
+            assert_eq!(old.graph_artifact_id, v132.graph_artifact_id);
+            assert_ne!(old.graph_artifact_id, new.graph_artifact_id);
             assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
         }
         Ok(())
@@ -9970,7 +10053,10 @@ mod tests {
         };
         let before = read(&archived.sweep_id)?;
         let after = read(&current.sweep_id)?;
-        assert_eq!(before.0, after.0);
+        // v135 names its graphs with its own analyzer; v132 keeps v98's.
+        let v132 = fixture.prepare_profile(ELF_X64_AVX512_X87_SWEEP_PROFILE);
+        assert_eq!(before.0, read(&v132.sweep_id)?.0);
+        assert_ne!(before.0, after.0);
         assert_ne!(before.1, after.1);
         assert!(before.2.contains("sub_1007()"), "{}", before.2);
         // Under the current profile (`CALLEE_ARITY`), closed 0-argument

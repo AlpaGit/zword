@@ -396,6 +396,7 @@ fn noreturn_arg_proof_cache_uses_exact_keys_and_per_target_cap() {
         instructions: 4,
         call_free: true,
         grounded: true,
+        trap_after_call: false,
     });
     let key_a: crate::image::ConstArgKey = [Some(0), Some(1), None, None, None, None];
     let key_b: crate::image::ConstArgKey = [Some(0), Some(2), None, None, None, None];

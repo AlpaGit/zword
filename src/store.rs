@@ -179,6 +179,27 @@ const ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-aarch64-callee-effects-v2"
 );
 
+/// ELF x86-64 under `AnalysisProfile::Current` (sweep v135 and one-function
+/// commands) for an image without Go functions: a call whose callee ends
+/// every path in a call followed by a trap (or `int3` padding) does not
+/// return (`analysis::NoReturnRules::TrapAfterCall`). v132 and earlier
+/// sweeps arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
+const ELF_X64_TRAP_NORETURN_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-elf-x64-trap-noreturn-v1"
+);
+
+/// ELF AArch64 under `AnalysisProfile::Current` (sweep v136 and
+/// one-function commands): v3 callee summaries
+/// (`callee_effects::SummaryMode::TrapChecked`), which summarize a partial
+/// graph only when every trap that ends one of its paths never returns
+/// (`brk`, `udf`). v133 sweeps arrive as `AnalysisProfile::PreTrapNoReturn`
+/// and keep `ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER`.
+const ELF_AARCH64_TRAP_NORETURN_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-elf-aarch64-callee-effects-v3"
+);
+
 fn analyzer_version(
     profile: AnalysisProfile,
     format: &str,
@@ -191,7 +212,9 @@ fn analyzer_version(
     if matches!(profile, AnalysisProfile::I386Abi)
         || (matches!(
             profile,
-            AnalysisProfile::Current | AnalysisProfile::PrePeUnwindInCode
+            AnalysisProfile::Current
+                | AnalysisProfile::PrePeUnwindInCode
+                | AnalysisProfile::PreTrapNoReturn
         ) && format == "pe"
             && architecture == "i386")
     {
@@ -201,18 +224,23 @@ fn analyzer_version(
     let elf_aarch64 = format == "elf" && crate::aarch64::is_aarch64(architecture);
     if elf_aarch64 {
         match profile {
-            AnalysisProfile::Current => return ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER,
+            AnalysisProfile::Current => return ELF_AARCH64_TRAP_NORETURN_ANALYZER,
+            AnalysisProfile::PreTrapNoReturn => return ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER,
             AnalysisProfile::PreAarch64CalleeEffectsV2 => {
                 return ELF_AARCH64_CALLEE_EFFECTS_ANALYZER;
             }
             _ => {}
         }
     }
+    if matches!(profile, AnalysisProfile::Current) && format == "elf" && architecture == "x86_64" {
+        return ELF_X64_TRAP_NORETURN_ANALYZER;
+    }
     let profile = match profile {
         AnalysisProfile::PrePeUnwindInCode if pe_x64 => return PE_FH4_RETHROW_ANALYZER,
         AnalysisProfile::PrePeUnwindInCode
         | AnalysisProfile::PreAarch64CalleeEffects
-        | AnalysisProfile::PreAarch64CalleeEffectsV2 => AnalysisProfile::Current,
+        | AnalysisProfile::PreAarch64CalleeEffectsV2
+        | AnalysisProfile::PreTrapNoReturn => AnalysisProfile::Current,
         profile => profile,
     };
     if matches!(profile, AnalysisProfile::MachoEarlyStackFailure)
@@ -3273,6 +3301,8 @@ fn current_manifest(
                     | PE_AARCH64_ANALYZER
                     | PE_I386_ABI_ANALYZER
                     | PE_UNWIND_IN_CODE_ANALYZER
+                    | ELF_X64_TRAP_NORETURN_ANALYZER
+                    | ELF_AARCH64_TRAP_NORETURN_ANALYZER
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
                     | PE_DISPATCH_REENTRY_ANALYZER
@@ -3390,6 +3420,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PrePeUnwindInCode
             | AnalysisProfile::PreAarch64CalleeEffects
             | AnalysisProfile::PreAarch64CalleeEffectsV2
+            | AnalysisProfile::PreTrapNoReturn
             | AnalysisProfile::Current,
         ) => MACHO_CLEANUP_ANALYZER,
         None => concat!(
@@ -5195,12 +5226,15 @@ mod derived {
                 | PE_UNWIND_IN_CODE_ANALYZER
                 | ELF_AARCH64_CALLEE_EFFECTS_ANALYZER
                 | ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER
+                | ELF_X64_TRAP_NORETURN_ANALYZER
+                | ELF_AARCH64_TRAP_NORETURN_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
                 | PE_DISPATCH_REENTRY_ANALYZER
                 // `Current` names a PE i386 graph with the i386 ABI analyzer;
                 // a v70 graph of it keeps the function-bounds name.
                 | PE_I386_ABI_ANALYZER => &[
+                    AnalysisProfile::PreTrapNoReturn,
                     AnalysisProfile::PreAarch64CalleeEffectsV2,
                     AnalysisProfile::PreAarch64CalleeEffects,
                     AnalysisProfile::PrePeUnwindInCode,
@@ -6421,7 +6455,7 @@ mod tests {
                     architecture,
                     None
                 ),
-                analyzer_version(AnalysisProfile::Current, format, architecture, None),
+                analyzer_version(AnalysisProfile::PreTrapNoReturn, format, architecture, None),
                 "{format} {architecture}"
             );
         }
@@ -6814,9 +6848,10 @@ mod tests {
                 ELF_AARCH64_CALLEE_EFFECTS_ANALYZER,
             ),
             (
-                AnalysisProfile::Current,
+                AnalysisProfile::PreTrapNoReturn,
                 ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER,
             ),
+            (AnalysisProfile::Current, ELF_AARCH64_TRAP_NORETURN_ANALYZER),
         ] {
             let (pin, staged) = stage_function_batch(&scratch.0, &id, &graph, profile)?;
             let mut writer = batch_pack::BatchWriter::new(&scratch.0, &id)?;
