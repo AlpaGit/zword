@@ -1486,24 +1486,52 @@ fn aapcs64_float_results_v1_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(aapcs64_float_results_v1_semantic_key(key))
 }
 
-/// New plans print the AAPCS64 floating-point results layer over mixed
-/// Boolean-arithmetic (profile bit 45): an AArch64 return shows the `float`
-/// or `double` the function leaves in V0. Their callee sources take the
-/// recorded-answers digest (`callees::source_digest_for_profile`): a recorded
-/// run keeps every answer it uses (the use-types layer's import pointers and
-/// read-only values, void results, local PLT targets, strings and data
-/// names), so a sweep prints what the direct decompile prints. Plans made
-/// under an earlier key keep it and their bytes.
+/// Plans Iteration 23D (`c2cda87`) made: the AAPCS64 floating-point results
+/// profile (bit 45) with the recorded-answers callee digest that build gave
+/// it (`callees::recorded_answers_digest_on_float_results`). Such plans keep
+/// the key and resume under that build's rules, which the recorded-answers
+/// twin (bit 46) holds (`rendering_profile_of`).
+fn recorded_answers_on_float_results_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = aapcs64_float_results_v1_semantic_key(key);
+    if let Some(digest) =
+        crate::decompile::callees::recorded_answers_digest_on_float_results(semantic_profile_of(
+            Some(&key),
+        ))
+    {
+        key.callee_sources = Some(digest.to_owned());
+    }
+    key
+}
+
+/// The key of a v125 plan of [`recorded_answers_on_float_results_semantic_key`]:
+/// with the v125 discovery marker.
+fn recorded_answers_on_float_results_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(recorded_answers_on_float_results_semantic_key(key))
+}
+
+/// New plans print the recorded-answers layer over the AAPCS64
+/// floating-point results layer (profile bit 46): their callee sources take
+/// the recorded-answers digest (`callees::source_digest_for_profile`), a
+/// recorded run keeps every answer it uses (the use-types layer's import
+/// pointers and read-only values, void results, local PLT targets, strings
+/// and data names), so a sweep prints what the direct decompile prints, and
+/// the review's three text corrections apply. Plans made under an earlier
+/// key keep it and their bytes.
 fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = aapcs64_float_results_v1_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_recorded_answers(semantic);
+    key.semantic_profile = semantic.id;
     key.callee_sources =
-        Some(crate::decompile::callees::source_digest_for_profile(key.semantic_profile).to_owned());
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
     key
 }
 
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let recorded_v1 = recorded_answers_on_float_results_semantic_key(key.clone());
+    let recorded_v1_marked = recorded_answers_on_float_results_newest_key(key.clone());
     let float_results_v1 = aapcs64_float_results_v1_semantic_key(key.clone());
     let float_results_v1_marked = aapcs64_float_results_v1_newest_key(key.clone());
     let mba_add = mba_add_semantic_key(key.clone());
@@ -1557,7 +1585,11 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let prior = with_aarch64_signed_add(explicit.clone());
     [
         (newest != latest).then_some(newest),
-        (latest != float_results_v1).then_some(latest),
+        (latest != recorded_v1).then_some(latest),
+        // A v125 plan of Iteration 23D, which kept the recorded answers under
+        // bit 45: its key with the discovery marker.
+        (recorded_v1_marked != recorded_v1).then_some(recorded_v1_marked),
+        (recorded_v1 != float_results_v1).then_some(recorded_v1),
         // A v125 plan of the AAPCS64 floating-point results layer made before
         // the recorded answers: its key with the discovery marker.
         (float_results_v1_marked != float_results_v1).then_some(float_results_v1_marked),
@@ -1985,6 +2017,17 @@ fn profile(name: &str) -> ProfileKey {
             .then(|| crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned()),
         discovery: None,
     }
+}
+
+/// The semantic profile that renders the functions of a plan: the one its
+/// key pins, or for a plan of Iteration 23D under bit 45 with the
+/// recorded-answers digest, the recorded-answers twin that keeps that
+/// build's rules (`callees::rendering_profile`).
+fn rendering_profile_of(profile: Option<&ProfileKey>) -> &'static SemanticProfile {
+    crate::decompile::callees::rendering_profile(
+        semantic_profile_of(profile),
+        profile.and_then(|profile| profile.callee_sources.as_deref()),
+    )
 }
 
 /// The semantic profile a stored sweep profile pins. Only a native profile
@@ -4151,7 +4194,7 @@ impl SweepRunner {
             Some(LEGACY_V14_SWEEP_PROFILE) => AnalysisProfile::X86Tables,
             _ => AnalysisProfile::Direct,
         };
-        let semantic_profile = semantic_profile_of(manifest.profile.as_ref());
+        let semantic_profile = rendering_profile_of(manifest.profile.as_ref());
         let no_published_candidates = crate::capsule::skip_draft_candidate_cache(root)
             && batched
             && addresses.windows(2).all(|pair| pair[0].0 < pair[1].0)
@@ -6394,6 +6437,12 @@ mod tests {
                             || detached
                                 == super::aapcs64_float_results_v1_semantic_key(key.clone())
                             || detached == super::aapcs64_float_results_v1_newest_key(key.clone())
+                            || detached
+                                == super::recorded_answers_on_float_results_semantic_key(
+                                    key.clone()
+                                )
+                            || detached
+                                == super::recorded_answers_on_float_results_newest_key(key.clone())
                     );
                     continue;
                 }
@@ -6489,6 +6538,29 @@ mod tests {
 
     use super::*;
     use crate::store::snapshot_input;
+
+    /// Walks a key list in order: each key `next` expects is listed after
+    /// the one before it, whatever keys sit between them, so a layer that
+    /// adds its keys shifts none of these checks.
+    struct Listed<'a> {
+        keys: &'a [ProfileKey],
+        at: usize,
+    }
+
+    impl<'a> Listed<'a> {
+        fn new(keys: &'a [ProfileKey]) -> Self {
+            Self { keys, at: 0 }
+        }
+
+        #[track_caller]
+        fn next(&mut self, key: &ProfileKey) {
+            let found = self.keys[self.at..]
+                .iter()
+                .position(|listed| listed == key)
+                .unwrap_or_else(|| panic!("{key:?} is not listed from position {}", self.at));
+            self.at += found + 1;
+        }
+    }
 
     struct Fixture {
         root: PathBuf,
@@ -8395,52 +8467,52 @@ mod tests {
             );
             assert_ne!(latest.callee_sources, literal.callee_sources);
             assert_ne!(literal.callee_sources, qualified.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             // v98 plans from v125 on carry the discovery marker first, over
             // the named-types key, and the readable-declarations,
             // readable-structure, inferred-types, readable-text and typed
             // keys' v125 plans follow theirs.
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(18), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(19), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(20), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(21), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(22), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(23), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[4], extended_abi_arity_semantic_key(profile(name)));
-            assert_eq!(keys[15], propagated_semantic_key(profile(name)));
-            assert_eq!(keys[16], structs_semantic_key(profile(name)));
-            assert_eq!(keys[17], casts_semantic_key(profile(name)));
-            assert_eq!(keys[18], named_semantic_key(profile(name)));
-            assert_eq!(keys[19], declarations_semantic_key(profile(name)));
-            assert_eq!(keys[20], structure_semantic_key(profile(name)));
-            assert_eq!(keys[21], inferred_semantic_key(profile(name)));
-            assert_eq!(keys[22], readable_semantic_key(profile(name)));
-            assert_eq!(keys[23], latest);
-            assert_eq!(keys[24], literal);
-            assert_eq!(keys[25], qualified);
+            let mut listed = Listed::new(&keys);
+            listed.next(&extended_abi_arity_semantic_key(profile(name)));
+            listed.next(&propagated_semantic_key(profile(name)));
+            listed.next(&structs_semantic_key(profile(name)));
+            listed.next(&casts_semantic_key(profile(name)));
+            listed.next(&named_semantic_key(profile(name)));
+            listed.next(&declarations_semantic_key(profile(name)));
+            listed.next(&structure_semantic_key(profile(name)));
+            listed.next(&inferred_semantic_key(profile(name)));
+            listed.next(&readable_semantic_key(profile(name)));
+            listed.next(&latest);
+            listed.next(&literal);
+            listed.next(&qualified);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &qualified).unwrap()
@@ -8470,41 +8542,41 @@ mod tests {
                 typed.semantic_profile
             );
             assert_eq!(latest.callee_sources, typed.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             // The v125 discovery-marked keys (ELF x86-64 v98 here) come
             // first and after the named-types, readable-declarations,
             // readable-structure, inferred-types and readable-text keys.
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(18), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(19), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(20), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(21), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(22), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(23), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[22], latest);
-            assert_eq!(keys[23], typed);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&typed);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &typed).unwrap()
@@ -8534,38 +8606,38 @@ mod tests {
                 readable.semantic_profile
             );
             assert_eq!(latest.callee_sources, readable.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(18), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(19), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(20), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(21), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(22), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(23), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[21], latest);
-            assert_eq!(keys[22], readable);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&readable);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &readable).unwrap()
@@ -8596,38 +8668,38 @@ mod tests {
                 inferred.semantic_profile
             );
             assert_ne!(latest.callee_sources, inferred.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(18), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(19), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(20), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(21), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(22), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(23), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[20], latest);
-            assert_eq!(keys[21], inferred);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&inferred);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &inferred).unwrap()
@@ -8658,38 +8730,38 @@ mod tests {
                 structure.semantic_profile
             );
             assert_eq!(latest.callee_sources, structure.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(18), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(19), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(20), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(21), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(22), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(23), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[19], latest);
-            assert_eq!(keys[20], structure);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&structure);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &structure).unwrap()
@@ -8720,38 +8792,38 @@ mod tests {
                 declarations.semantic_profile
             );
             assert_eq!(latest.callee_sources, declarations.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(18), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(19), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(20), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(21), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(22), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(23), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[18], latest);
-            assert_eq!(keys[19], declarations);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&declarations);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &declarations).unwrap()
@@ -8782,38 +8854,38 @@ mod tests {
                 named.semantic_profile
             );
             assert_eq!(latest.callee_sources, named.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(18), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(19), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(20), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(21), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(22), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(23), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[17], latest);
-            assert_eq!(keys[18], named);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&named);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &named).unwrap()
@@ -8844,38 +8916,38 @@ mod tests {
                 casts.semantic_profile
             );
             assert_eq!(latest.callee_sources, casts.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(18), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(19), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(20), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(21), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(22), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(23), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[16], latest);
-            assert_eq!(keys[17], casts);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&casts);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &casts).unwrap()
@@ -8906,38 +8978,38 @@ mod tests {
                 structs.semantic_profile
             );
             assert_eq!(latest.callee_sources, structs.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(16), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(17), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(18), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(19), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(20), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(21), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(22), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(23), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[15], latest);
-            assert_eq!(keys[16], structs);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&structs);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &structs).unwrap()
@@ -8970,30 +9042,30 @@ mod tests {
                 propagated.semantic_profile
             );
             assert_ne!(callee.callee_sources, propagated.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(15), propagated_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
             }
-            assert_eq!(keys[14], callee);
-            assert_eq!(keys[15], propagated);
+            let mut listed = Listed::new(&keys);
+            listed.next(&callee);
+            listed.next(&propagated);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &callee).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &propagated).unwrap()
@@ -9024,29 +9096,29 @@ mod tests {
                 callee.semantic_profile
             );
             assert_eq!(latest.callee_sources, callee.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), callee_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
             }
-            assert_eq!(keys[13], latest);
-            assert_eq!(keys[14], callee);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&callee);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &callee).unwrap()
@@ -9076,28 +9148,28 @@ mod tests {
                 array.semantic_profile
             );
             assert_eq!(latest.callee_sources, array.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), array_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
             }
-            assert_eq!(keys[12], latest);
-            assert_eq!(keys[13], array);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&array);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &array).unwrap()
@@ -9126,27 +9198,27 @@ mod tests {
                 cast_types.semantic_profile
             );
             assert_ne!(latest.callee_sources, cast_types.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), cast_types_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
             }
-            assert_eq!(keys[11], latest);
-            assert_eq!(keys[12], cast_types);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&cast_types);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &cast_types).unwrap()
@@ -9175,26 +9247,26 @@ mod tests {
                 names.semantic_profile
             );
             assert_ne!(returns.callee_sources, names.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), names_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
             }
-            assert_eq!(keys[10], returns);
-            assert_eq!(keys[11], names);
+            let mut listed = Listed::new(&keys);
+            listed.next(&returns);
+            listed.next(&names);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &returns).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &names).unwrap()
@@ -9224,25 +9296,25 @@ mod tests {
                 returns.semantic_profile
             );
             assert_eq!(fields.callee_sources, returns.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), return_types_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
             }
-            assert_eq!(keys[9], fields);
-            assert_eq!(keys[10], returns);
+            let mut listed = Listed::new(&keys);
+            listed.next(&fields);
+            listed.next(&returns);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &fields).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &returns).unwrap()
@@ -9272,24 +9344,24 @@ mod tests {
                 fields.semantic_profile
             );
             assert_ne!(arity.callee_sources, fields.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), field_types_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
             }
-            assert_eq!(keys[8], arity);
-            assert_eq!(keys[9], fields);
+            let mut listed = Listed::new(&keys);
+            listed.next(&arity);
+            listed.next(&fields);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &arity).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &fields).unwrap()
@@ -9319,23 +9391,23 @@ mod tests {
                 arity.semantic_profile
             );
             assert_eq!(sliced.callee_sources, arity.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), callee_arity_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
             }
-            assert_eq!(keys[7], sliced);
-            assert_eq!(keys[8], arity);
+            let mut listed = Listed::new(&keys);
+            listed.next(&sliced);
+            listed.next(&arity);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &sliced).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &arity).unwrap()
@@ -9363,23 +9435,23 @@ mod tests {
                 sliced.semantic_profile
             );
             assert_eq!(merged.callee_sources, sliced.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), sliced_strings_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
             }
-            assert_eq!(keys[4], extended_abi_arity_semantic_key(profile(name)));
-            assert_eq!(keys[6], merged);
-            assert_eq!(keys[7], sliced);
+            let mut listed = Listed::new(&keys);
+            listed.next(&extended_abi_arity_semantic_key(profile(name)));
+            listed.next(&merged);
+            listed.next(&sliced);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &merged).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &sliced).unwrap()
@@ -9414,22 +9486,22 @@ mod tests {
                 storage.semantic_profile
             );
             assert_eq!(latest.callee_sources, storage.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(
-                    keys.remove(1),
-                    aapcs64_float_results_v1_newest_key(profile(name))
-                );
-                assert_eq!(keys.remove(2), mba_add_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), extended_abi_arity_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), var_storage_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), merged_exits_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
             }
-            assert_eq!(keys[4], latest);
-            assert_eq!(keys[5], storage);
-            assert_eq!(keys[6], merged);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&storage);
+            listed.next(&merged);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &storage).unwrap()
@@ -9463,7 +9535,7 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[2..5],
+                keys[3..6],
                 [mba_add.clone(), use_types.clone(), extended.clone()]
             );
             let ids: Vec<_> = [&mba_add, &use_types, &extended]
@@ -9474,12 +9546,15 @@ mod tests {
         }
     }
 
-    /// New plans print the AAPCS64 floating-point results layer over mixed
-    /// Boolean-arithmetic, whatever the architecture, with the recorded-answers
-    /// callee digest; the 23C plans of the layer and the mixed
-    /// Boolean-arithmetic plans stay findable, each with its own sweep id.
+    /// New plans print the recorded-answers layer (bit 46) over the AAPCS64
+    /// floating-point results layer, whatever the architecture. The plans of
+    /// Iteration 23D (bit 45 with the recorded-answers digest), of Iteration
+    /// 23C (bit 45 with the use-types digest) and of the mixed
+    /// Boolean-arithmetic layer stay findable, each with its own sweep id; a
+    /// 23D plan resumes under the recorded-answers twin, a 23C plan under its
+    /// own profile (audit B1 of 016cc11).
     #[test]
-    fn new_plans_print_aapcs64_float_results_and_the_mba_add_key_stays_findable() {
+    fn new_plans_print_recorded_answers_and_the_23c_and_23d_keys_stay_findable() {
         for name in [
             READABLE_SWEEP_PROFILE,
             ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE,
@@ -9487,30 +9562,45 @@ mod tests {
             PE_AARCH64_SWEEP_PROFILE,
         ] {
             let latest = latest_semantic_key(profile(name));
+            let recorded_v1 = recorded_answers_on_float_results_semantic_key(profile(name));
             let float_results = aapcs64_float_results_v1_semantic_key(profile(name));
             let mba_add = mba_add_semantic_key(profile(name));
             let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
-            assert!(semantic.has_aapcs64_float_results() && semantic.has_mba_add());
-            assert_eq!(latest.semantic_profile, float_results.semantic_profile);
+            assert!(semantic.has_recorded_answers() && semantic.has_aapcs64_float_results());
             assert_eq!(
-                semantic_profiles::without_aapcs64_float_results(semantic).id,
+                semantic_profiles::without_recorded_answers(semantic).id,
+                float_results.semantic_profile
+            );
+            let below = semantic_profiles::profile(float_results.semantic_profile).unwrap();
+            assert_eq!(
+                semantic_profiles::without_aapcs64_float_results(below).id,
                 mba_add.semantic_profile
             );
-            // Only the callee digest tells the two layer keys apart.
-            assert_ne!(latest.callee_sources, float_results.callee_sources);
+            // The 23D key is the 23C profile with the digest the new key has.
+            assert_eq!(recorded_v1.semantic_profile, float_results.semantic_profile);
+            assert_eq!(recorded_v1.callee_sources, latest.callee_sources);
+            assert_ne!(recorded_v1.callee_sources, float_results.callee_sources);
             assert_eq!(float_results.callee_sources, mba_add.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&recorded_v1)), semantic);
+            assert_eq!(rendering_profile_of(Some(&float_results)), below);
             let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name))
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[..3],
-                [latest.clone(), float_results.clone(), mba_add.clone()]
+                keys[..4],
+                [
+                    latest.clone(),
+                    recorded_v1.clone(),
+                    float_results.clone(),
+                    mba_add.clone()
+                ]
             );
-            let ids: Vec<_> = [&latest, &float_results, &mba_add]
+            let ids: std::collections::BTreeSet<_> = [&latest, &recorded_v1, &float_results, &mba_add]
                 .into_iter()
                 .map(|key| profile_id_for(DiscoveryLimits::default(), key).unwrap())
                 .collect();
-            assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+            assert_eq!(ids.len(), 4);
         }
     }
 
@@ -9533,8 +9623,9 @@ mod tests {
             );
             // Earlier plans stay findable after the marked key.
             let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
-            assert_eq!(keys[0], newest);
-            assert_eq!(keys[1], latest);
+            let mut listed = Listed::new(&keys);
+            listed.next(&newest);
+            listed.next(&latest);
             // A v125 plan of the AAPCS64 floating-point results layer made
             // before the recorded answers: its key with the marker.
             let float_results = aapcs64_float_results_v1_newest_key(profile(name));
@@ -9542,59 +9633,56 @@ mod tests {
                 float_results.discovery.as_deref(),
                 Some(STUB_PADDING_DISCOVERY)
             );
-            assert_eq!(keys[2], float_results);
-            assert_eq!(
-                keys[3],
-                aapcs64_float_results_v1_semantic_key(profile(name))
-            );
+            listed.next(&float_results);
+            listed.next(&aapcs64_float_results_v1_semantic_key(profile(name)));
             // A v125 plan made before the AAPCS64 floating-point results
             // layer: the mixed Boolean-arithmetic key with the marker.
             let mba_add = mba_add_newest_key(profile(name));
             assert_eq!(mba_add.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[4], mba_add);
-            assert_eq!(keys[5], mba_add_semantic_key(profile(name)));
+            listed.next(&mba_add);
+            listed.next(&mba_add_semantic_key(profile(name)));
             // A v125 plan made before the extended Go ABI and noreturn
             // callee-arity layer: the variable-storage key with the marker.
             let storage = var_storage_newest_key(profile(name));
             assert_eq!(storage.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[10], storage);
-            assert_eq!(keys[11], var_storage_semantic_key(profile(name)));
+            listed.next(&storage);
+            listed.next(&var_storage_semantic_key(profile(name)));
             // A v125 plan made before the variable-storage layer: the
             // merged-exits key with the marker.
             let merged = merged_exits_newest_key(profile(name));
             assert_eq!(merged.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[12], merged);
-            assert_eq!(keys[13], merged_exits_semantic_key(profile(name)));
+            listed.next(&merged);
+            listed.next(&merged_exits_semantic_key(profile(name)));
             // A v125 plan made before the merged-exits layer: the
             // sliced-strings key with the marker.
             let sliced = sliced_strings_newest_key(profile(name));
             assert_eq!(sliced.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[14], sliced);
-            assert_eq!(keys[15], sliced_strings_semantic_key(profile(name)));
+            listed.next(&sliced);
+            listed.next(&sliced_strings_semantic_key(profile(name)));
             // A v125 plan made before the sliced-strings layer: the
             // callee-arity key with the marker.
             let arity = callee_arity_newest_key(profile(name));
             assert_eq!(arity.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[16], arity);
-            assert_eq!(keys[17], callee_arity_semantic_key(profile(name)));
+            listed.next(&arity);
+            listed.next(&callee_arity_semantic_key(profile(name)));
             // A v125 plan made before the callee-arity layer: the
             // field-types key with the marker.
             let fields = field_types_newest_key(profile(name));
             assert_eq!(fields.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[18], fields);
-            assert_eq!(keys[19], field_types_semantic_key(profile(name)));
+            listed.next(&fields);
+            listed.next(&field_types_semantic_key(profile(name)));
             // A v125 plan made before the field-types layer: the
             // return-types key with the marker.
             let returns = return_types_newest_key(profile(name));
             assert_eq!(returns.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[20], returns);
-            assert_eq!(keys[21], return_types_semantic_key(profile(name)));
+            listed.next(&returns);
+            listed.next(&return_types_semantic_key(profile(name)));
             // A v125 plan made before the return-types layer: the names
             // key with the marker.
             let names = names_newest_key(profile(name));
             assert_eq!(names.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[22], names);
-            assert_eq!(keys[23], names_semantic_key(profile(name)));
+            listed.next(&names);
+            listed.next(&names_semantic_key(profile(name)));
             // A v125 plan made before the names layer: the cast-types
             // key with the marker.
             let cast_types = cast_types_newest_key(profile(name));
@@ -9602,20 +9690,20 @@ mod tests {
                 cast_types.discovery.as_deref(),
                 Some(STUB_PADDING_DISCOVERY)
             );
-            assert_eq!(keys[24], cast_types);
-            assert_eq!(keys[25], cast_types_semantic_key(profile(name)));
+            listed.next(&cast_types);
+            listed.next(&cast_types_semantic_key(profile(name)));
             // A v125 plan made before the cast-types layer: the array-types
             // key with the marker.
             let array = array_newest_key(profile(name));
             assert_eq!(array.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[26], array);
-            assert_eq!(keys[27], array_semantic_key(profile(name)));
+            listed.next(&array);
+            listed.next(&array_semantic_key(profile(name)));
             // A v125 plan made before the array-types layer: the
             // callee-types key with the marker.
             let callee = callee_newest_key(profile(name));
             assert_eq!(callee.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[28], callee);
-            assert_eq!(keys[29], callee_semantic_key(profile(name)));
+            listed.next(&callee);
+            listed.next(&callee_semantic_key(profile(name)));
             // A v125 plan made before the callee-types layer: the
             // propagated-types key with the marker; then earlier layers
             // with the marker; every other key after them is unmarked.
@@ -9624,54 +9712,49 @@ mod tests {
                 propagated.discovery.as_deref(),
                 Some(STUB_PADDING_DISCOVERY)
             );
-            assert_eq!(keys[30], propagated);
-            assert_eq!(keys[31], propagated_semantic_key(profile(name)));
+            listed.next(&propagated);
+            listed.next(&propagated_semantic_key(profile(name)));
             let structs = structs_newest_key(profile(name));
             assert_eq!(structs.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[32], structs);
-            assert_eq!(keys[33], structs_semantic_key(profile(name)));
+            listed.next(&structs);
+            listed.next(&structs_semantic_key(profile(name)));
             let casts = casts_newest_key(profile(name));
             assert_eq!(casts.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[34], casts);
-            assert_eq!(keys[35], casts_semantic_key(profile(name)));
+            listed.next(&casts);
+            listed.next(&casts_semantic_key(profile(name)));
             let named = named_newest_key(profile(name));
             assert_eq!(named.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[36], named);
-            assert_eq!(keys[37], named_semantic_key(profile(name)));
+            listed.next(&named);
+            listed.next(&named_semantic_key(profile(name)));
             let declarations = declarations_newest_key(profile(name));
             assert_eq!(
                 declarations.discovery.as_deref(),
                 Some(STUB_PADDING_DISCOVERY)
             );
-            assert_eq!(keys[38], declarations);
-            assert_eq!(keys[39], declarations_semantic_key(profile(name)));
+            listed.next(&declarations);
+            listed.next(&declarations_semantic_key(profile(name)));
             let structure = structure_newest_key(profile(name));
             assert_eq!(structure.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[40], structure);
-            assert_eq!(keys[41], structure_semantic_key(profile(name)));
+            listed.next(&structure);
+            listed.next(&structure_semantic_key(profile(name)));
             let inferred = inferred_newest_key(profile(name));
             assert_eq!(inferred.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[42], inferred);
-            assert_eq!(keys[43], inferred_semantic_key(profile(name)));
+            listed.next(&inferred);
+            listed.next(&inferred_semantic_key(profile(name)));
             let readable = readable_newest_key(profile(name));
             assert_eq!(readable.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[44], readable);
-            assert_eq!(keys[45], readable_semantic_key(profile(name)));
+            listed.next(&readable);
+            listed.next(&readable_semantic_key(profile(name)));
             let typed = typed_newest_key(profile(name));
             assert_eq!(typed.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[46], typed);
-            assert_eq!(keys[47], typed_semantic_key(profile(name)));
-            assert!(
-                [
-                    &keys[1], &keys[3], &keys[5], &keys[7], &keys[9], &keys[11], &keys[13],
-                    &keys[15], &keys[17], &keys[19], &keys[21], &keys[23], &keys[25], &keys[27],
-                    &keys[29], &keys[31], &keys[33], &keys[35], &keys[37], &keys[39], &keys[41],
-                    &keys[43], &keys[45], &keys[47]
-                ]
-                .into_iter()
-                .chain(&keys[47..])
-                .all(|key| key.discovery.is_none())
-            );
+            listed.next(&typed);
+            listed.next(&typed_semantic_key(profile(name)));
+            // Marked and unmarked keys alternate, each layer's marked key
+            // first, down to the typed layer's; every earlier key is unmarked.
+            let marked = keys.iter().filter(|key| key.discovery.is_some()).count();
+            assert!(keys.iter().enumerate().all(|(at, key)| {
+                key.discovery.is_some() == (at < 2 * marked && at % 2 == 0)
+            }));
             // The key round-trips through a sealed plan's JSON.
             let stored: ProfileKey = serde_json::from_slice(&serde_json::to_vec(&newest)?)?;
             assert_eq!(stored, newest);

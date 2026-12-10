@@ -445,19 +445,22 @@ fn summarize_uncached_at(
         fingerprint(&graph, keep_fp)
     };
     let check_preserved = image.info.format == "macho" && image.info.architecture == "aarch64";
-    // Under `SummaryMode::Current` (`v133`), a `Partial` AArch64 graph whose
-    // only gaps are traps that never return (`brk`, `udf`) can still be
-    // summarized soundly: they lift to `Aarch64Trap`, a `NoReturn` block.
-    // Every other reason (a limit, an unresolved branch, and a `svc`, `hvc`,
-    // `smc` or `hlt`, which return to the next instruction) could reach a
-    // return the graph does not hold, so the graph is rejected.
+    // Under `SummaryMode::Current` (`v133`), a `Partial` AArch64 graph none
+    // of whose warnings names a limit, an unresolved indirect branch, code
+    // outside the executable range, an overlap or a decoding failure is
+    // still summarized: its `Unrecovered` exits (a trap or a system call)
+    // then give the default summary below, as `v133` was published.
+    // TEMP: accept only `brk`/`udf` trap warnings (a positive check) under the next ELF AArch64 analysis version, not under `v133`, whose graphs must keep their bytes (waits for: rank 3's ELF analysis profile and sweep version)
     if graph.status != AnalysisStatus::Complete {
         let partial_safe_candidate = aarch64_v2
-            && !graph.warnings.is_empty()
-            && graph
-                .warnings
-                .iter()
-                .all(|warning| noreturn_trap_warning(&graph, warning));
+            && !graph.warnings.iter().any(|warning| {
+                warning.contains("limit")
+                    || warning.starts_with("unresolved indirect branch")
+                    || warning.contains("outside executable")
+                    || warning.contains("overlaps")
+                    || warning.contains("decode")
+                    || warning.contains("unreadable")
+            });
         if !partial_safe_candidate {
             let summary = Summary {
                 preserved_writes: if check_preserved {
@@ -1337,30 +1340,6 @@ pub(crate) fn keep_registers_across(
     changed
 }
 
-
-/// Whether a graph warning names a trap that never returns: the analysis
-/// stops at `interrupt or exception at 0x...`, and the instruction there is
-/// a `brk` or a `udf` (a `svc`, `hvc`, `smc`, `hlt` or `dcps` returns, or
-/// may, to the next instruction).
-fn noreturn_trap_warning(graph: &crate::analysis::FunctionGraph, warning: &str) -> bool {
-    let Some(address) = warning
-        .strip_prefix("interrupt or exception at 0x")
-        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-    else {
-        return false;
-    };
-    graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instructions)
-        .find(|record| record.address == address)
-        .and_then(|record| {
-            let mut word = [0_u8; 4];
-            (crate::ir::decode_hex_into(&record.bytes, &mut word)? == 4)
-                .then(|| u32::from_le_bytes(word))
-        })
-        .is_some_and(|word| word & 0xffe0_001f == 0xd420_0000 || word >> 16 == 0)
-}
 
 #[cfg(test)]
 #[path = "callee_effects_tests.rs"]

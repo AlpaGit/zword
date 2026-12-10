@@ -187,6 +187,9 @@ pub struct InferOptions<'a> {
     /// The use-types layer: signed parameters, 128-bit elements, data
     /// names as pointers, frame objects and data symbols as globals.
     pub uses: bool,
+    /// The recorded-answers layer: an escaped stack region whose inside the
+    /// function compares as an address is no stack structure.
+    pub regions_compared: bool,
 }
 
 /// What the layer infers for one function's tree.
@@ -507,6 +510,7 @@ pub fn infer(
         casts,
         fields,
         uses,
+        regions_compared,
     } = options;
     let mut pass = Pass {
         function,
@@ -694,7 +698,16 @@ pub fn infer(
         pass.typed_pointer_fields(&typed, &mut inferred);
     }
     if pointers {
-        pass.named_memory(calls, sp, frame.as_ref(), exact, uses, structs, &mut inferred);
+        pass.named_memory(
+            calls,
+            sp,
+            frame.as_ref(),
+            exact,
+            uses,
+            regions_compared,
+            structs,
+            &mut inferred,
+        );
         pass.symbol_names(calls, &mut inferred);
     }
     // The propagated-types layer, over what the rules above decided.

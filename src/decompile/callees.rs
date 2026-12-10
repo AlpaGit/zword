@@ -122,33 +122,66 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     if !super::profile::profile(profile).is_some_and(records_every_answer) {
         return digest;
     }
-    // From the AAPCS64 floating-point results profile on, a recorded run
-    // also keeps in its callee log the answers it used to lose: the
-    // use-types layer's import pointers and read-only values
-    // (`LiteralSource::import_pointer`, `read_only_value`), documented void
-    // results, local PLT targets, strings and data names at call arguments
-    // (`CalleeSource::returns_void`, `local_plt_target`, `string_at`,
-    // `data_name`), as the direct decompile reads them. A log written before
-    // holds none of them, so it is never read for them.
+    recorded_answers_digest(digest)
+}
+
+/// The digest of a profile whose recorded runs also keep in their callee
+/// log the answers they used to lose: the use-types layer's import pointers
+/// and read-only values (`LiteralSource::import_pointer`, `read_only_value`),
+/// documented void results, local PLT targets, strings and data names at
+/// call arguments (`CalleeSource::returns_void`, `local_plt_target`,
+/// `string_at`, `data_name`), as the direct decompile reads them. A log
+/// written before holds none of them, so it is never read for them.
+fn recorded_answers_digest(base: &'static str) -> &'static str {
     static LITERAL_ANSWER_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
         OnceLock::new();
     let mut digests = LITERAL_ANSWER_DIGESTS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    digests.entry(digest).or_insert_with(|| {
+    digests.entry(base).or_insert_with(|| {
         let mut hasher = Sha256::new();
-        hasher.update(digest.as_bytes());
+        hasher.update(base.as_bytes());
         hasher.update(b"\0recorded-answers/v1");
         Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
     })
 }
 
 /// Whether a recorded run under `profile` gives and keeps every answer the
-/// direct decompile reads, as the `recorded-answers/v1` digest says. An
-/// earlier profile's runs leave those answers unasked, as they always did.
+/// direct decompile reads, as the `recorded-answers/v1` digest says: the
+/// recorded-answers layer (profile bit 46). An earlier profile's runs leave
+/// those answers unasked, as they always did.
 pub(crate) fn records_every_answer(profile: &super::profile::SemanticProfile) -> bool {
-    profile.has_aapcs64_float_results()
+    profile.has_recorded_answers()
+}
+
+/// The callee digest Iteration 23D (`c2cda87`) gave a profile of the AAPCS64
+/// floating-point results layer (bit 45) without the recorded-answers layer
+/// (bit 46), when it kept the recorded answers and the review's corrections
+/// under bit 45 itself: the digest of that profile's recorded-answers twin.
+/// `None` for any other profile.
+pub(crate) fn recorded_answers_digest_on_float_results(
+    profile: &super::profile::SemanticProfile,
+) -> Option<&'static str> {
+    (profile.has_aapcs64_float_results() && !profile.has_recorded_answers())
+        .then(|| recorded_answers_digest(source_digest_before_literal_answers(profile.id)))
+}
+
+/// The profile whose rules rendered the output of a sweep plan or a stored
+/// artifact of `profile` with callee digest `callee_sources`: the
+/// recorded-answers twin for a bit-45 profile with the digest Iteration 23D
+/// gave it (`recorded_answers_digest_on_float_results`), so what that build
+/// wrote reads and resumes as it was written; `profile` itself otherwise.
+pub(crate) fn rendering_profile(
+    profile: &'static super::profile::SemanticProfile,
+    callee_sources: Option<&str>,
+) -> &'static super::profile::SemanticProfile {
+    match recorded_answers_digest_on_float_results(profile) {
+        Some(digest) if callee_sources == Some(digest) => {
+            super::profile::with_recorded_answers(profile)
+        }
+        _ => profile,
+    }
 }
 
 /// The digest before recorded runs kept every answer they use: the

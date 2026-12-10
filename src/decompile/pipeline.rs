@@ -866,6 +866,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_use_types)
         .map(profile::with_mba_add)
         .map(profile::with_aapcs64_float_results)
+        .map(profile::with_recorded_answers)
     })
 }
 
@@ -1175,11 +1176,17 @@ fn native_with_scratch(
             matches!(side.format.as_str(), "elf" | "macho") && side.architecture == "x86_64"
         });
     // AArch64: the AAPCS64 floating-point results layer observes V0 at the
-    // returns it reaches with a value nothing else shows.
+    // returns it reaches with a value nothing else shows. The recorded-answers
+    // layer also covers AArch64 ILP32; the layer alone keeps the 64-bit ABI.
     let renders_aapcs64_results = profile.has_aapcs64_float_results()
-        && side
-            .as_ref()
-            .is_some_and(|side| crate::aarch64::is_aarch64(&side.architecture));
+        && side.as_ref().is_some_and(|side| {
+            if profile.has_recorded_answers() {
+                crate::aarch64::is_aarch64(&side.architecture)
+            } else {
+                side.architecture == "aarch64"
+            }
+        });
+    let follows_intrinsics = profile.has_recorded_answers();
     let float_sites = |ir: &FunctionIr, side: Option<&GraphSideInfo>| {
         if renders_xmm_values {
             super::xmm_results::sites(ir)
@@ -1190,7 +1197,7 @@ fn native_with_scratch(
         } else if renders_aapcs64_results
             && calls::function_convention(ir, side) == Some(CallConvention::Aapcs64)
         {
-            super::xmm_results::sites_for(ir, CallConvention::Aapcs64)
+            super::xmm_results::aapcs64_sites(ir, follows_intrinsics)
         } else {
             super::xmm_results::Sites::default()
         }

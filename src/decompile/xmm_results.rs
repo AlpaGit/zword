@@ -98,6 +98,12 @@ struct FloatAbi {
     /// the text shows no register of the bank at a call (AAPCS64), so only
     /// returns are.
     argument_sites: bool,
+    /// Whether a lane operation the SSA reads no operand of
+    /// (`Value::Aarch64Intrinsic`) is followed as reading every V register
+    /// (`aarch64_intrinsic_write`): the recorded-answers layer. Without it,
+    /// such an operation ends what the pass knows, as the AAPCS64
+    /// floating-point results layer first printed.
+    follows_intrinsics: bool,
 }
 
 impl FloatAbi {
@@ -106,12 +112,14 @@ impl FloatAbi {
         arguments: MICROSOFT_ARGUMENTS,
         volatile: MICROSOFT_VOLATILE,
         argument_sites: true,
+        follows_intrinsics: false,
     };
     const SYSV: Self = Self {
         bank: Bank::Xmm,
         arguments: SYSV_ARGUMENTS,
         volatile: SYSV_VOLATILE,
         argument_sites: true,
+        follows_intrinsics: false,
     };
     /// V0, the return register, is the only one followed forward.
     const AAPCS64: Self = Self {
@@ -119,6 +127,7 @@ impl FloatAbi {
         arguments: 1,
         volatile: AAPCS64_VOLATILE,
         argument_sites: false,
+        follows_intrinsics: false,
     };
 
     fn for_convention(convention: CallConvention) -> Option<Self> {
@@ -186,7 +195,13 @@ impl Bank {
     }
 }
 
-fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites, bank: Bank) -> Step {
+fn step(
+    instruction: &InstructionIr,
+    schema_version: u32,
+    rendered: &Sites,
+    bank: Bank,
+    follows_intrinsics: bool,
+) -> Step {
     let (mut reads, mut writes, mut shown) = (0, 0, false);
     for effect in &instruction.effects {
         match effect {
@@ -231,7 +246,9 @@ fn step(instruction: &InstructionIr, schema_version: u32, rendered: &Sites, bank
                 );
                 match fast {
                     Some(true) => {}
-                    Some(false) => match aarch64_intrinsic_write(effect, bank) {
+                    Some(false) => match aarch64_intrinsic_write(effect, bank)
+                        .filter(|_| follows_intrinsics)
+                    {
                         Some((read, written, shows)) => {
                             reads |= read;
                             writes |= written;
@@ -384,9 +401,25 @@ pub(crate) fn sites(ir: &FunctionIr) -> Sites {
 /// [`hidden`] by place for `convention`: Microsoft x64, System V AMD64, or
 /// AAPCS64, where only returns are places.
 pub(crate) fn sites_for(ir: &FunctionIr, convention: CallConvention) -> Sites {
-    let Some(abi) = FloatAbi::for_convention(convention) else {
-        return Sites::default();
-    };
+    match FloatAbi::for_convention(convention) {
+        Some(abi) => sites_with_abi(ir, abi),
+        None => Sites::default(),
+    }
+}
+
+/// [`sites_for`] AAPCS64, where the recorded-answers layer also follows V0
+/// through a lane operation the SSA reads no operand of (`follows_intrinsics`).
+pub(crate) fn aapcs64_sites(ir: &FunctionIr, follows_intrinsics: bool) -> Sites {
+    sites_with_abi(
+        ir,
+        FloatAbi {
+            follows_intrinsics,
+            ..FloatAbi::AAPCS64
+        },
+    )
+}
+
+fn sites_with_abi(ir: &FunctionIr, abi: FloatAbi) -> Sites {
     let mut sites = Sites::default();
     // Without a return, a convention whose only places are returns has none.
     if !abi.argument_sites
@@ -563,7 +596,15 @@ fn hidden_with_abi(ir: &FunctionIr, rendered: &Sites, abi: FloatAbi) -> Vec<Hidd
             block
                 .instructions
                 .iter()
-                .map(|instruction| step(instruction, ir.schema_version, rendered, abi.bank))
+                .map(|instruction| {
+                    step(
+                        instruction,
+                        ir.schema_version,
+                        rendered,
+                        abi.bank,
+                        abi.follows_intrinsics,
+                    )
+                })
                 .collect()
         })
         .collect();
@@ -1013,7 +1054,7 @@ mod tests {
     #[test]
     fn aapcs64_sites_are_the_returns_v0_reaches_with_a_value_nothing_shows() {
         let returns = |words: &[u32]| {
-            let found = sites_for(&lifted_aarch64(words), CallConvention::Aapcs64);
+            let found = aapcs64_sites(&lifted_aarch64(words), true);
             // AArch64 call places are not listed: the text names no V
             // register at a call.
             assert!(found.arguments.is_empty() && found.spare.is_empty());
@@ -1037,8 +1078,12 @@ mod tests {
         assert_eq!(returns(&[0x1e62_0001, RET64]), [0_u64; 0]);
         // scvtf d0, w0; cnt v2.8b, v3.8b; ret: a lane operation the SSA
         // reads no operand of (`Aarch64Intrinsic`), on other registers, does
-        // not lose the value in D0 (audit I7).
+        // not lose the value in D0 (audit I7), under the recorded-answers
+        // layer; the AAPCS64 floating-point results layer alone keeps the
+        // text it first printed, which loses it.
         assert_eq!(returns(&[0x1e62_0000, 0x0e20_5862, RET64]), [0x1008]);
+        let alone = aapcs64_sites(&lifted_aarch64(&[0x1e62_0000, 0x0e20_5862, RET64]), false);
+        assert!(alone.returns.is_empty());
         // The x86-64 conventions read no V register, nor AAPCS64 an XMM one.
         assert!(
             sites_for(

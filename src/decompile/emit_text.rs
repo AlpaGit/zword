@@ -7217,6 +7217,7 @@ fn emit_with(
                 uses: profile.has_exact_casts()
                     && profile.has_cast_types()
                     && profile.has_use_types(),
+                regions_compared: profile.has_recorded_answers(),
             },
         )
     } else {

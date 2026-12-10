@@ -622,6 +622,19 @@ impl PublishedDecompilation {
     }
 }
 
+/// The native profile whose rules wrote a manifest's output: the profile it
+/// claims, or for a bit-45 artifact of Iteration 23D the recorded-answers
+/// twin that keeps that build's rules (`callees::rendering_profile`).
+fn stored_profile(manifest: &Manifest) -> Option<&'static SemanticProfile> {
+    let callee_sources = manifest
+        .dependencies
+        .as_ref()
+        .and_then(|dependencies| dependencies.get(CALLEE_SOURCES))
+        .map(String::as_str);
+    profile::profile(manifest.semantic_profile)
+        .map(|profile| crate::decompile::callees::rendering_profile(profile, callee_sources))
+}
+
 /// The profile a manifest claims. A legacy manifest is matched through its
 /// IR schema, exactly as before the profile table existed.
 fn manifest_profile(manifest: &Manifest) -> &'static SemanticProfile {
@@ -2560,7 +2573,7 @@ pub(crate) fn read_provenance_for_evidence(
     max_bytes: u64,
 ) -> Result<Option<crate::decompile::provenance::Provenance>> {
     let (mut storage, manifest) = read_manifest(root, binary_id, address, artifact_id)?;
-    let Some(profile) = profile::profile(manifest.semantic_profile) else {
+    let Some(profile) = stored_profile(&manifest) else {
         return Ok(None);
     };
     if !profile.passes.contains(profile::PassSet::EMIT)
@@ -2748,7 +2761,7 @@ fn replay_v2_verified(
     storage: &mut BlobStorage,
     manifest: &Manifest,
 ) -> Result<Output> {
-    let profile = profile::profile(manifest.semantic_profile)
+    let profile = stored_profile(manifest)
         .filter(|profile| !profile.is_legacy())
         .context("a derived document needs the native profile that recorded it")?;
     let (graph, _) = crate::store::load_function_graph(
@@ -2928,7 +2941,7 @@ fn derive_document(
         docs
     } else {
         let digest = cache_key;
-        let profile = profile::profile(manifest.semantic_profile)
+        let profile = stored_profile(manifest)
             .filter(|profile| !profile.is_legacy())
             .context("a derived document needs the native profile that recorded it")?;
         let (graph, _) = crate::store::load_function_graph(
@@ -4132,7 +4145,7 @@ mod compact_manifest {
             "compact semantic manifest has trailing bytes"
         );
 
-        let manifest = Manifest {
+        let mut manifest = Manifest {
             store_version,
             analyzer_version,
             semantic_profile,
@@ -4169,7 +4182,21 @@ mod compact_manifest {
             library_types,
             diagnostics_omitted_from_payload: flags & FLAG_DIAGNOSTICS_OMITTED != 0,
         };
-        let actual = encode_sha256_hex(&hash_manifest(&manifest)?);
+        let mut actual = encode_sha256_hex(&hash_manifest(&manifest)?);
+        // Iteration 23D (`c2cda87`) wrote its bit-45 artifacts under another
+        // callee digest than the profile has now: the one its recorded
+        // answers took (`callees::recorded_answers_digest_on_float_results`).
+        // Such an artifact proves that digest by its identifier.
+        if actual != artifact_id
+            && let Some(digest) = crate::decompile::profile::profile(semantic_profile)
+                .and_then(crate::decompile::callees::recorded_answers_digest_on_float_results)
+        {
+            manifest.dependencies = Some(std::collections::BTreeMap::from([(
+                super::CALLEE_SOURCES.to_owned(),
+                digest.to_owned(),
+            )]));
+            actual = encode_sha256_hex(&hash_manifest(&manifest)?);
+        }
         ensure!(
             actual == artifact_id,
             "SHA-256 verification failed for semantic manifest {artifact_id}"
@@ -7041,9 +7068,6 @@ pub(crate) fn artifact_contents(
 
 #[cfg(test)]
 mod callee_log_tests {
-    /// Row 86's PE32 import thunk answers replay from the log, after the
-    /// run-time routines, written empty when none were asked; a log with
-    /// only run-time routines keeps its bytes.
     /// The void results, local PLT targets, strings and data names a run
     /// asks for are recorded and replayed, so a sweep prints what the direct
     /// decompile prints (audit I1 of 071bebb); they take version 12.
@@ -7105,9 +7129,12 @@ mod callee_log_tests {
         Ok(())
     }
 
-    /// A sweep under a profile before the `recorded-answers/v1` digest
-    /// neither gives nor keeps those answers, so it prints what it printed
-    /// under its key; a run under the current profile gives and keeps them.
+    /// A sweep under a profile before the recorded-answers layer (bit 46),
+    /// the 23C one (bit 45) among them, neither gives nor keeps those
+    /// answers, so it prints what it printed under its key; a run under the
+    /// current profile, or under a plan Iteration 23D made with bit 45 and
+    /// the recorded-answers digest (`callees::rendering_profile`), gives and
+    /// keeps them.
     #[test]
     fn only_runs_under_the_recorded_answers_digest_give_the_late_answers() -> anyhow::Result<()> {
         struct Source;
@@ -7125,23 +7152,45 @@ mod callee_log_tests {
                 Some("g_table".to_owned())
             }
         }
-        let current = crate::decompile::profile::current();
-        let earlier = crate::decompile::profile::without_aapcs64_float_results(current);
-        let recording = Recording::for_profile(&Source, earlier);
-        assert!(!recording.returns_void(&Callee::Address(0x401100)));
-        assert_eq!(recording.local_plt_target(0x400f00), None);
-        assert_eq!(recording.string_at(0x402000), None);
-        assert_eq!(recording.data_name(0x404000), None);
-        assert_ne!(recording.into_log().encode_v2(0x401000)?[0], 12);
-        let recording = Recording::for_profile(&Source, current);
-        assert!(recording.returns_void(&Callee::Address(0x401100)));
-        assert_eq!(recording.local_plt_target(0x400f00), Some(0x401200));
-        assert_eq!(recording.string_at(0x402000), Source.string_at(0x402000));
-        assert_eq!(recording.data_name(0x404000), Source.data_name(0x404000));
-        assert_eq!(recording.into_log().encode_v2(0x401000)?[0], 12);
+        use crate::decompile::{callees, profile};
+        let current = profile::current();
+        let float_results = profile::before_recorded_answers();
+        let mba_add = profile::without_aapcs64_float_results(float_results);
+        for earlier in [float_results, mba_add] {
+            // A 23C plan, or an earlier one, renders under its own profile.
+            let rendering = callees::rendering_profile(
+                earlier,
+                Some(callees::source_digest_for_profile(earlier.id)),
+            );
+            assert_eq!(rendering, earlier);
+            let recording = Recording::for_profile(&Source, rendering);
+            assert!(!recording.returns_void(&Callee::Address(0x401100)));
+            assert_eq!(recording.local_plt_target(0x400f00), None);
+            assert_eq!(recording.string_at(0x402000), None);
+            assert_eq!(recording.data_name(0x404000), None);
+            assert_ne!(recording.into_log().encode_v2(0x401000)?[0], 12);
+        }
+        // A 23D plan: bit 45 with the digest that build gave it.
+        let digest = callees::recorded_answers_digest_on_float_results(float_results)
+            .context("bit 45 has the 23D digest")?;
+        assert_eq!(digest, callees::source_digest_for_profile(current.id));
+        let resumed = callees::rendering_profile(float_results, Some(digest));
+        assert_eq!(resumed, current);
+        for profile in [current, resumed] {
+            let recording = Recording::for_profile(&Source, profile);
+            assert!(recording.returns_void(&Callee::Address(0x401100)));
+            assert_eq!(recording.local_plt_target(0x400f00), Some(0x401200));
+            assert_eq!(recording.string_at(0x402000), Source.string_at(0x402000));
+            assert_eq!(recording.data_name(0x404000), Source.data_name(0x404000));
+            assert_eq!(recording.into_log().encode_v2(0x401000)?[0], 12);
+        }
         Ok(())
     }
 
+    /// Row 86's PE32 import thunk answers replay from the log, after the
+    /// run-time routines, written empty when none were asked; a log with
+    /// either section takes version 12, which a reader of an older version
+    /// refuses instead of misreading.
     #[test]
     fn pe32_thunk_answers_round_trip_after_the_run_time_routines() -> anyhow::Result<()> {
         use crate::decompile::calls::{MsvcX64Helper, Pe32ImportThunk};
@@ -9706,7 +9755,7 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_aapcs64_float_results(profile::with_mba_add(profile::with_use_types(
+            profile::with_recorded_answers(profile::with_aapcs64_float_results(profile::with_mba_add(profile::with_use_types(
                 profile::with_extended_abi_arity(profile::with_var_storage(
                     profile::with_merged_exits(profile::with_sliced_strings(
                         profile::with_callee_arity(profile::with_field_types(
@@ -9716,7 +9765,7 @@ mod tests {
                         ))
                     ))
                 ))
-            ))),
+            )))),
             pipeline::run(&graph, &pipeline::Context::current()).profile
         );
         let mut wide = pipeline::run(&graph, &pipeline::Context::for_profile(probe));
@@ -10646,6 +10695,70 @@ mod tests {
             100,
         )?;
         assert_eq!(page.lines.len(), output.decompilation.lines.len());
+        Ok(())
+    }
+
+    /// A compact artifact of the AAPCS64 floating-point results profile
+    /// (bit 45) reads back whichever build wrote it: Iteration 23C with the
+    /// use-types callee digest, the profile's digest again, or Iteration 23D
+    /// with the recorded-answers digest it gave bit 45, whose output the
+    /// recorded-answers twin (bit 46) renders and replays. Any other digest
+    /// is refused (audit B1 of 016cc11).
+    #[test]
+    fn bit_45_artifacts_of_iterations_23c_and_23d_read_back() -> Result<()> {
+        use crate::decompile::{callees, pipeline};
+
+        let graph = compact_manifest_test_graph();
+        let requested = profile::before_recorded_answers();
+        let output = pipeline::run(&graph, &pipeline::Context::for_profile(requested));
+        // The graph's row of the 23C profile.
+        let float_results = output.profile;
+        assert!(float_results.has_aapcs64_float_results() && !float_results.has_recorded_answers());
+        let log = CalleeLog::default();
+        let mut sink = batch_pack::EntryEncoder::new();
+        let encoded = with_output_parts(&output, true, Some(&log), |parts| match parts {
+            OutputParts::Legacy(parts) => {
+                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false, false)
+            }
+            OutputParts::Provenance(parts) => {
+                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false, false)
+            }
+            OutputParts::Pruned(parts) => {
+                encode_decompilation(&mut sink, BINARY_ID, GRAPH_ID, parts, false, false)
+            }
+        })?;
+        assert_eq!(encoded.manifest.semantic_profile, float_results.id);
+        let recipe = compact_manifest::encode(&encoded.manifest)
+            .context("expected native manifest to encode compactly")?;
+        // 23C: bit 45's digest is again the use-types one it was written with.
+        assert_eq!(
+            callees::source_digest_for_profile(float_results.id),
+            callees::source_digest_before_literal_answers(float_results.id)
+        );
+        let read = compact_manifest::decode(&recipe, BINARY_ID, graph.entry, &encoded.artifact_id)?;
+        assert_eq!(stored_profile(&read), Some(float_results));
+        // 23D: the same recipe under the identifier that build's digest gave.
+        let digest = callees::recorded_answers_digest_on_float_results(float_results)
+            .context("bit 45 has the 23D digest")?;
+        let mut written = encoded.manifest;
+        written.dependencies = Some(std::collections::BTreeMap::from([(
+            CALLEE_SOURCES.to_owned(),
+            digest.to_owned(),
+        )]));
+        let id_23d = encode_sha256_hex(&hash_manifest(&written)?);
+        let read = compact_manifest::decode(&recipe, BINARY_ID, graph.entry, &id_23d)?;
+        assert_eq!(read.dependencies, written.dependencies);
+        assert_eq!(
+            stored_profile(&read),
+            Some(profile::with_recorded_answers(float_results))
+        );
+        // Any other digest proves nothing.
+        written.dependencies = Some(std::collections::BTreeMap::from([(
+            CALLEE_SOURCES.to_owned(),
+            "sha256:00".to_owned(),
+        )]));
+        let other = encode_sha256_hex(&hash_manifest(&written)?);
+        assert!(compact_manifest::decode(&recipe, BINARY_ID, graph.entry, &other).is_err());
         Ok(())
     }
 

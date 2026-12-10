@@ -429,6 +429,7 @@ impl Pass<'_> {
         frame: Option<&FrameInputs<'_>>,
         exact: bool,
         use_types: bool,
+        regions_compared: bool,
         structs: Option<u64>,
         inferred: &mut Inferred,
     ) {
@@ -910,11 +911,12 @@ impl Pass<'_> {
                     let hits_object = objects
                         .iter()
                         .any(|object| cand_offset < object.end && object.offset < end);
-                    // Nor a region whose inside the function compares as an
-                    // address (as `frame_object` refuses): a comparison of
-                    // `rsp - 0x10` with a field's address would not be one.
-                    let hits_compared =
-                        compared.iter().any(|&(at, _)| at > cand_offset && at < end);
+                    // Nor, under the recorded-answers layer, a region whose
+                    // inside the function compares as an address (as
+                    // `frame_object` refuses): a comparison of `rsp - 0x10`
+                    // with a field's address would not be one.
+                    let hits_compared = regions_compared
+                        && compared.iter().any(|&(at, _)| at > cand_offset && at < end);
                     if hits_buffer || hits_taken || hits_object || hits_compared {
                         continue;
                     }

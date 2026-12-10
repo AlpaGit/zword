@@ -394,7 +394,9 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     assert_eq!(v86.profile.id, 60);
     assert!(unknown_at(&v86, "x12", call_pc));
     let unverified = pipeline::run_with(&saved_x12, &current, &NoCallees);
-    let below_float_results = profile::without_aapcs64_float_results(unverified.profile);
+    let below_float_results = profile::without_aapcs64_float_results(
+        profile::without_recorded_answers(unverified.profile),
+    );
     assert_eq!(
         profile::without_extended_abi_arity(profile::without_var_storage(
             profile::without_merged_exits(profile::without_sliced_strings(
