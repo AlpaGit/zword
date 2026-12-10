@@ -540,8 +540,28 @@ impl ImportRootAnchor {
         &self,
         requested: &Path,
         store_root: &Path,
-        mut after_missing_resolution: F,
+        after_missing_resolution: F,
     ) -> Result<(PathBuf, File)> {
+        self.resolve_file_outside_store_hooked(
+            requested,
+            store_root,
+            after_missing_resolution,
+            || {},
+        )
+    }
+
+    /// [`Self::resolve_file_outside_store_with`], with `after_missed_open`
+    /// run where an open of the store root has just failed (tests use it to
+    /// create the store there, as a concurrent request does).
+    fn resolve_file_outside_store_hooked<F: FnMut(), G: FnMut()>(
+        &self,
+        requested: &Path,
+        store_root: &Path,
+        mut after_missing_resolution: F,
+        mut after_missed_open: G,
+    ) -> Result<(PathBuf, File)> {
+        #[cfg(target_os = "macos")]
+        let _ = &mut after_missed_open;
         #[cfg(target_os = "macos")]
         {
             use crate::macos_path_trust::{self, ObjectKind};
@@ -636,27 +656,40 @@ impl ImportRootAnchor {
                     );
                     return Ok(resolved);
                 }
-                Err(error) => match fs::symlink_metadata(store_root) {
-                    Err(missing) if missing.kind() == ErrorKind::NotFound => {
-                        ensure!(retry == 0, "snapshot store disappeared during import retry");
-                        let resolved = self.resolve(requested, false, true, None)?;
-                        after_missing_resolution();
-                        match fs::symlink_metadata(store_root) {
-                            Err(error) if error.kind() == ErrorKind::NotFound => {
-                                return Ok(resolved);
-                            }
-                            Ok(_) => {
-                                drop(resolved);
-                                continue;
-                            }
-                            Err(error) => {
-                                return Err(error)
-                                    .context("rechecking the store root after import resolution");
+                Err(error) => {
+                    after_missed_open();
+                    // The open found no store, and the store is there now: a
+                    // concurrent request created it in between. Look again,
+                    // through the store this time.
+                    let missed = error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == ErrorKind::NotFound)
+                    });
+                    match fs::symlink_metadata(store_root) {
+                        Err(missing) if missing.kind() == ErrorKind::NotFound => {
+                            ensure!(retry == 0, "snapshot store disappeared during import retry");
+                            let resolved = self.resolve(requested, false, true, None)?;
+                            after_missing_resolution();
+                            match fs::symlink_metadata(store_root) {
+                                Err(error) if error.kind() == ErrorKind::NotFound => {
+                                    return Ok(resolved);
+                                }
+                                Ok(_) => {
+                                    drop(resolved);
+                                    continue;
+                                }
+                                Err(error) => {
+                                    return Err(error).context(
+                                        "rechecking the store root after import resolution",
+                                    );
+                                }
                             }
                         }
+                        Ok(_) if missed && retry == 0 => continue,
+                        _ => return Err(error.context("opening the store root to exclude it")),
                     }
-                    _ => return Err(error.context("opening the store root to exclude it")),
-                },
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -7529,6 +7562,50 @@ mod tests {
         assert!(
             format!("{refusal:#}").contains("snapshot store"),
             "{refusal:#}"
+        );
+        drop(anchor);
+        fs::remove_dir_all(scratch)?;
+        Ok(())
+    }
+
+    /// The store is created right after an open of it missed (a concurrent
+    /// request creating it): the import looks again and excludes it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_store_created_after_a_missed_open_is_reopened_for_exclusion() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = trust::tests::scratch("import-store-missed-open");
+        fs::create_dir(&scratch)?;
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700))?;
+        let scratch = scratch.canonicalize()?;
+        let imports = scratch.join("imports");
+        fs::create_dir(&imports)?;
+        let source = imports.join("sample.bin");
+        fs::write(&source, b"input")?;
+        let store = imports.join("store");
+        let anchor = ImportRootAnchor::new(&imports)?;
+        let mut missed = 0;
+        let (resolved, _) = anchor.resolve_file_outside_store_hooked(
+            &source,
+            &store,
+            || {},
+            || {
+                missed += 1;
+                if !store.exists() {
+                    fs::create_dir(&store).expect("create the store after the missed open");
+                    fs::set_permissions(&store, fs::Permissions::from_mode(0o700))
+                        .expect("make the store private");
+                }
+            },
+        )?;
+        assert_eq!(missed, 1);
+        assert_eq!(resolved, source);
+        fs::write(store.join("private.bin"), b"stored")?;
+        assert!(
+            anchor
+                .resolve_file_outside_store(&store.join("private.bin"), &store)
+                .is_err()
         );
         drop(anchor);
         fs::remove_dir_all(scratch)?;
