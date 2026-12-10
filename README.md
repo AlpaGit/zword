@@ -127,6 +127,8 @@ zword-mcp setup
 
 Then ask your agent: *"What does the function that calls `CreateFileW` in app.exe do?"*
 
+**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive; for a source build, run `git pull` and the same `cargo install` command. Your store carries over: imports are kept, and a sweep started with an earlier release is prepared again ([Upgrading from an earlier release](docs/install.md#upgrading-from-an-earlier-release)).
+
 Not sure what a file is? [Start with an unfamiliar file](docs/quickstart.md#start-with-an-unfamiliar-file) shows how to inspect it before choosing an analysis tool.
 
 ## Use it from your agent
