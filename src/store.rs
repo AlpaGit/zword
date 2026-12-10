@@ -7858,7 +7858,8 @@ mod tests {
         let ref_pack =
             export_function_pack(&root, &binary_id, 0x9000, &ref_saved.artifact_id, 1 << 24)?;
         let batch_root = scratch.join("batch-v5");
-        fs::create_dir_all(&batch_root)?;
+        // A store root private to the user, as macOS requires of one.
+        private_directory_builder(true).create(&batch_root)?;
         let mut snap_copy = vec![0u8; 64];
         snap_copy[..4].copy_from_slice(b"\x7fELF");
         let (staged_id, staged) =
