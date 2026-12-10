@@ -363,8 +363,8 @@ fn seed_pre_guard_addresses(before: &[InstructionRecord], registers: &mut [Value
         // ADRP Xd, #page.
         if instruction & 0x9f00_0000 == 0x9000_0000 {
             if let Some(dst) = register(instruction) {
-                let page = (record.address & !0xfff)
-                    .checked_add_signed(adr_immediate(instruction) * 4096);
+                let page =
+                    (record.address & !0xfff).checked_add_signed(adr_immediate(instruction) * 4096);
                 registers[dst] = page.map_or(Value::Unknown, Value::AdrpPage);
             }
             continue;
@@ -372,8 +372,8 @@ fn seed_pre_guard_addresses(before: &[InstructionRecord], registers: &mut [Value
         // ADR Xd, #offset.
         if instruction & 0x9f00_0000 == 0x1000_0000 {
             if let Some(dst) = register(instruction) {
-                registers[dst] = adr(instruction, record.address)
-                    .map_or(Value::Unknown, Value::Address);
+                registers[dst] =
+                    adr(instruction, record.address).map_or(Value::Unknown, Value::Address);
             }
             continue;
         }
@@ -381,7 +381,9 @@ fn seed_pre_guard_addresses(before: &[InstructionRecord], registers: &mut [Value
         if instruction & 0xffc0_0000 == 0x9100_0000 {
             if let Some(dst) = register(instruction) {
                 let resolved = register(instruction >> 5).and_then(|src| match registers[src] {
-                    Value::AdrpPage(page) => page.checked_add(u64::from((instruction >> 10) & 0xfff)),
+                    Value::AdrpPage(page) => {
+                        page.checked_add(u64::from((instruction >> 10) & 0xfff))
+                    }
                     _ => None,
                 });
                 registers[dst] = resolved.map_or(Value::Unknown, Value::Address);
@@ -463,10 +465,10 @@ fn infer_general(
     }
     let cond = branch & 0xf;
     let (count, branch_to_dispatch, inclusive_limit) = match cond {
-        0x8 => (limit + 1, false, true),  // B.HI default (0..=limit)
-        0x9 => (limit + 1, true, true),   // B.LS dispatch (0..=limit)
+        0x8 => (limit + 1, false, true), // B.HI default (0..=limit)
+        0x9 => (limit + 1, true, true),  // B.LS dispatch (0..=limit)
         0x2 if limit > 0 => (limit, false, false), // B.HS default (0..limit)
-        0x3 if limit > 0 => (limit, true, false),  // B.LO dispatch (0..limit)
+        0x3 if limit > 0 => (limit, true, false), // B.LO dispatch (0..limit)
         _ => return None,
     };
     if count > MAX_GENERAL_ENTRIES {
@@ -602,12 +604,12 @@ fn infer_general(
             0x78a0_7800 => Some((GeneralLoad::SignedHalf64, false)), // LDRSH Xt, [Xn, Xm, LSL #1]
             0x78e0_5800 => Some((GeneralLoad::SignedHalf32, true)), // LDRSH Wt, [Xn, Wm, UXTW #1]
             0x78e0_7800 => Some((GeneralLoad::SignedHalf32, false)), // LDRSH Wt, [Xn, Xm, LSL #1]
-            0xb860_5800 => Some((GeneralLoad::Word32, true)), // LDR Wt, [Xn, Wm, UXTW #2]
-            0xb860_7800 => Some((GeneralLoad::Word32, false)), // LDR Wt, [Xn, Xm, LSL #2]
+            0xb860_5800 => Some((GeneralLoad::Word32, true)),       // LDR Wt, [Xn, Wm, UXTW #2]
+            0xb860_7800 => Some((GeneralLoad::Word32, false)),      // LDR Wt, [Xn, Xm, LSL #2]
             0xb8a0_5800 => Some((GeneralLoad::SignedWord64, true)), // LDRSW Xt, [Xn, Wm, UXTW #2]
             0xb8a0_7800 => Some((GeneralLoad::SignedWord64, false)), // LDRSW Xt, [Xn, Xm, LSL #2]
-            0xf860_5800 => Some((GeneralLoad::Absolute, true)), // LDR Xt, [Xn, Wm, UXTW #3]
-            0xf860_7800 => Some((GeneralLoad::Absolute, false)), // LDR Xt, [Xn, Xm, LSL #3]
+            0xf860_5800 => Some((GeneralLoad::Absolute, true)),     // LDR Xt, [Xn, Wm, UXTW #3]
+            0xf860_7800 => Some((GeneralLoad::Absolute, false)),    // LDR Xt, [Xn, Xm, LSL #3]
             _ => None,
         };
         if let Some((row, uses_w)) = load {

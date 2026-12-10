@@ -1180,9 +1180,7 @@ impl SweepRunner {
                         contiguous_drain_capacity(ready.keys().copied(), container_rows)
                     }
                 } else if !ready.is_empty()
-                    && (idle
-                        || stop.is_some()
-                        || last_flush.elapsed() >= options.progress_interval)
+                    && (idle || stop.is_some() || last_flush.elapsed() >= options.progress_interval)
                 {
                     container_rows.min(ready.len())
                 } else if ready_bytes >= group_staged_bytes()

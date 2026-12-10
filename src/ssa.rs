@@ -12,13 +12,13 @@ use crate::analysis::{AnalysisStatus, BoundaryConfidence};
 use crate::ir::{
     AARCH64_ARITHMETIC_IR_SCHEMA_VERSION, AARCH64_PACKED_FP_IR_SCHEMA_VERSION,
     AARCH64_PE_GAPS_IR_SCHEMA_VERSION, AARCH64_ROUNDING_IR_SCHEMA_VERSION,
-    AARCH64_SCALAR_FP_IR_SCHEMA_VERSION,
-    AARCH64_VECTOR_IR_SCHEMA_VERSION, ARM32_TRANSFERS_IR_SCHEMA_VERSION,
-    ARM32_WIDE_IR_SCHEMA_VERSION, Aarch64Condition, Aarch64FloatOp, Aarch64RoundingMode,
-    Aarch64VectorFloatOp, Arm32Condition, BinaryOp, CallConvention, ControlTarget, Effect,
-    EffectiveAddress, FlagRule, FunctionIr, LEGACY_IR_SCHEMA_VERSION, LiftStatus, Location,
-    RegisterSlice, SelectCondition, Value, X86_CORE_IR_SCHEMA_VERSION, X86Flag, X86Repeat,
-    X86StringOp, X86SystemOp, aarch64_vector_index, r5900_gpr_slice, supports_schema,
+    AARCH64_SCALAR_FP_IR_SCHEMA_VERSION, AARCH64_VECTOR_IR_SCHEMA_VERSION,
+    ARM32_TRANSFERS_IR_SCHEMA_VERSION, ARM32_WIDE_IR_SCHEMA_VERSION, Aarch64Condition,
+    Aarch64FloatOp, Aarch64RoundingMode, Aarch64VectorFloatOp, Arm32Condition, BinaryOp,
+    CallConvention, ControlTarget, Effect, EffectiveAddress, FlagRule, FunctionIr,
+    LEGACY_IR_SCHEMA_VERSION, LiftStatus, Location, RegisterSlice, SelectCondition, Value,
+    X86_CORE_IR_SCHEMA_VERSION, X86Flag, X86Repeat, X86StringOp, X86SystemOp, aarch64_vector_index,
+    r5900_gpr_slice, supports_schema,
 };
 
 pub const SSA_SCHEMA_VERSION: u32 = 8;
@@ -1442,11 +1442,9 @@ fn x86_core_access(
         }
         Effect::X86CompareExchange16B { address } => {
             address_reads(address, &mut access.reads);
-            access.reads.extend(
-                ["rax", "rdx", "rbx", "rcx"]
-                    .into_iter()
-                    .map(register),
-            );
+            access
+                .reads
+                .extend(["rax", "rdx", "rbx", "rcx"].into_iter().map(register));
             access.reads.insert(Variable::Flags);
             access.reads.insert(Variable::Memory);
             access.writes = Writes::Many(Box::new([

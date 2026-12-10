@@ -110,8 +110,7 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     // so vector instructions lift as named Intel intrinsics rather than
     // expanded bit-vector expressions.
     if schema_version >= super::X86_SIMD_IR_SCHEMA_VERSION
-        && let Some(effects) =
-            super::x86_simd_vector::lift_for_schema(instruction, schema_version)
+        && let Some(effects) = super::x86_simd_vector::lift_for_schema(instruction, schema_version)
     {
         return exact(effects);
     }
@@ -210,13 +209,11 @@ fn lift_core(instruction: &Instruction, schema_version: u32) -> Option<Vec<Effec
         // These hints and fences change no register, flag or memory state.
         Pause | Lfence | Sfence | Mfence | Prefetch | Prefetchnta | Prefetcht0 | Prefetcht1
         | Prefetcht2 | Prefetchw => Some(vec![Effect::Nop]),
-        Bts | Btr | Btc if instruction.has_lock_prefix() => {
-            x86_integer_bits::lift_with_any_prefix(
-                instruction,
-                schema_version >= super::X86_SIMD_IR_SCHEMA_VERSION,
-            )
-            .map(|(_, effects)| effects)
-        }
+        Bts | Btr | Btc if instruction.has_lock_prefix() => x86_integer_bits::lift_with_any_prefix(
+            instruction,
+            schema_version >= super::X86_SIMD_IR_SCHEMA_VERSION,
+        )
+        .map(|(_, effects)| effects),
         _ => None,
     }
 }
@@ -2188,8 +2185,11 @@ mod tests {
         // Standard Castagnoli CRC-32C check value for ASCII "123456789" is 0xe3069283.
         let mut acc: u128 = 0xffff_ffff;
         for &b in b"123456789" {
-            acc = evaluate(X86IntrinsicOp::Crc32 { data_bits: 8 }, &[acc, u128::from(b)])
-                .expect("crc32 u8");
+            acc = evaluate(
+                X86IntrinsicOp::Crc32 { data_bits: 8 },
+                &[acc, u128::from(b)],
+            )
+            .expect("crc32 u8");
         }
         assert_eq!((acc as u32) ^ 0xffff_ffff, 0xe306_9283);
 
@@ -2201,7 +2201,10 @@ mod tests {
         assert_eq!(pcmp.status, LiftStatus::Exact);
         assert!(matches!(
             pcmp.effects.as_slice(),
-            [Effect::X86PackedStringIndex { immediate: 0x08, .. }]
+            [Effect::X86PackedStringIndex {
+                immediate: 0x08,
+                ..
+            }]
         ));
         let pack = |s: &[u8]| -> u128 {
             let mut buf = [0u8; 16];

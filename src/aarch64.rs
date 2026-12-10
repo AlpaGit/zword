@@ -61,11 +61,7 @@ pub(crate) fn flow(instruction: &Instruction) -> Option<FlowControl> {
 pub(crate) fn direct_target(address: u64, instruction: &Instruction) -> Option<u64> {
     if !matches!(
         flow(instruction),
-        Some(
-            FlowControl::Call
-                | FlowControl::UnconditionalBranch
-                | FlowControl::ConditionalBranch
-        )
+        Some(FlowControl::Call | FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch)
     ) {
         return None;
     }

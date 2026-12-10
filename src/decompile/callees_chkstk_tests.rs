@@ -400,9 +400,9 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     assert_eq!(
         profile::without_extended_abi_arity(profile::without_var_storage(
             profile::without_merged_exits(profile::without_sliced_strings(
-                profile::without_callee_arity(profile::without_field_types(profile::without_use_types(
-                    profile::without_mba_add(below_float_results),
-                )))
+                profile::without_callee_arity(profile::without_field_types(
+                    profile::without_use_types(profile::without_mba_add(below_float_results),)
+                ))
             ))
         )),
         // A Mach-O graph: the Objective-C message, constant-literal,
@@ -428,12 +428,12 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
                                                 ),
                                             )
                                         ),
-                                    )),
-                                ))
+                                    )
+                                ),)
                             ))
                         ))
                     ))
-                ))
+                )))
             )))
         )))
     );

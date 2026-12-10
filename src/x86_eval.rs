@@ -422,9 +422,10 @@ impl Machine {
                     let new_hi = self.register("rcx");
                     for (offset, val) in [(0u64, new_lo), (8u64, new_hi)] {
                         for byte in 0..8u64 {
-                            after
-                                .memory
-                                .insert(at.wrapping_add(offset + byte), ((val >> (byte * 8)) & 0xff) as u8);
+                            after.memory.insert(
+                                at.wrapping_add(offset + byte),
+                                ((val >> (byte * 8)) & 0xff) as u8,
+                            );
                         }
                     }
                 } else {

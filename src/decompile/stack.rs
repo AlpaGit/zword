@@ -504,8 +504,10 @@ fn constant(value: &Value) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decompile::ssa_build::tests::{based, constant as c64, instruction, read, straight_line};
-    use crate::ir::{LiftStatus, Location, X86BitUpdate, X86_SIMD_IR_SCHEMA_VERSION};
+    use crate::decompile::ssa_build::tests::{
+        based, constant as c64, instruction, read, straight_line,
+    };
+    use crate::ir::{LiftStatus, Location, X86_SIMD_IR_SCHEMA_VERSION, X86BitUpdate};
 
     #[test]
     fn x86_bit_test_records_fixed_stack_access_only_for_constant_index() {

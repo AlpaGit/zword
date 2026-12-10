@@ -628,7 +628,10 @@ fn an_escaped_region_no_frame_object_claims_keeps_its_stack_struct() {
         0xc3, // ret
     ];
     let graph = graph_with("pe", &[(ENTRY, code, &[])], &[0x1_4000_2000]);
-    let before = text(&graph, profile::without_use_types(profile::before_mba_add()));
+    let before = text(
+        &graph,
+        profile::without_use_types(profile::before_mba_add()),
+    );
     let after = text(&graph, profile::current());
     let declared = |text: &str| {
         text.lines()
@@ -639,7 +642,11 @@ fn an_escaped_region_no_frame_object_claims_keeps_its_stack_struct() {
     // field-types layer's structure stays, declared once.
     let kept = declared(&before).expect("the field-types structure");
     assert_eq!(declared(&after).as_deref(), Some(kept.as_str()), "{after}");
-    assert_eq!(after.matches("struct s_140001000_1 local_").count(), 1, "{after}");
+    assert_eq!(
+        after.matches("struct s_140001000_1 local_").count(),
+        1,
+        "{after}"
+    );
     assert!(!after.contains("*(uint8_t*)(rsp"), "{after}");
 }
 

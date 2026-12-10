@@ -169,17 +169,18 @@ fn rdynamic_elf64_with_local_plt_noreturn() -> Vec<u8> {
     put16(&mut bytes, 60, 7); // e_shnum
     put16(&mut bytes, 62, 6); // e_shstrndx
 
-    let write_phdr = |b: &mut [u8], idx: usize, ptype: u32, flags: u32, off: u64, va: u64, sz: u64| {
-        let base = 64 + idx * 56;
-        put32(b, base, ptype);
-        put32(b, base + 4, flags);
-        put64(b, base + 8, off);
-        put64(b, base + 16, va);
-        put64(b, base + 24, va);
-        put64(b, base + 32, sz);
-        put64(b, base + 40, sz);
-        put64(b, base + 48, 0x1000);
-    };
+    let write_phdr =
+        |b: &mut [u8], idx: usize, ptype: u32, flags: u32, off: u64, va: u64, sz: u64| {
+            let base = 64 + idx * 56;
+            put32(b, base, ptype);
+            put32(b, base + 4, flags);
+            put64(b, base + 8, off);
+            put64(b, base + 16, va);
+            put64(b, base + 24, va);
+            put64(b, base + 32, sz);
+            put64(b, base + 40, sz);
+            put64(b, base + 48, 0x1000);
+        };
     write_phdr(&mut bytes, 0, 1, 5, 0x1000, 0x4000, 0x1000); // R-X (.plt + .text)
     write_phdr(&mut bytes, 1, 1, 4, 0x2000, 0x5000, 0x1000); // R-- (dynamic tables)
     write_phdr(&mut bytes, 2, 1, 6, 0x3000, 0x6000, 0x0400); // RW- (.got.plt)

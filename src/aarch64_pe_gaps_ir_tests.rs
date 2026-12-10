@@ -177,14 +177,49 @@ fn lifts_pairwise_extrema_advsimd_fp_converts_and_extra_fmov() {
 
     // AdvSIMD scalar and vector SCVTF / UCVTF / FCVTZS / FCVTZU.
     for (word, expected_op, expected_bits, expected_lane) in [
-        (0x5e61_d820_u32, Aarch64VectorFloatOp::ConvertFromSigned, 64u16, 64u16), // scvtf d0, d1
-        (0x7e21_d820, Aarch64VectorFloatOp::ConvertFromUnsigned, 32, 32),         // ucvtf s0, s1
-        (0x4e61_d820, Aarch64VectorFloatOp::ConvertFromSigned, 128, 64),          // scvtf v0.2d, v1.2d
-        (0x0e21_d820, Aarch64VectorFloatOp::ConvertFromSigned, 64, 32),           // scvtf v0.2s, v1.2s
-        (0x5ee1_b820, Aarch64VectorFloatOp::ConvertToSignedTowardZero, 64, 64),   // fcvtzs d0, d1
-        (0x7ea1_b820, Aarch64VectorFloatOp::ConvertToUnsignedTowardZero, 32, 32), // fcvtzu s0, s1
-        (0x4ee1_b820, Aarch64VectorFloatOp::ConvertToSignedTowardZero, 128, 64),  // fcvtzs v0.2d, v1.2d
-        (0x2ea1_b820, Aarch64VectorFloatOp::ConvertToUnsignedTowardZero, 64, 32), // fcvtzu v0.2s, v1.2s
+        (
+            0x5e61_d820_u32,
+            Aarch64VectorFloatOp::ConvertFromSigned,
+            64u16,
+            64u16,
+        ), // scvtf d0, d1
+        (
+            0x7e21_d820,
+            Aarch64VectorFloatOp::ConvertFromUnsigned,
+            32,
+            32,
+        ), // ucvtf s0, s1
+        (
+            0x4e61_d820,
+            Aarch64VectorFloatOp::ConvertFromSigned,
+            128,
+            64,
+        ), // scvtf v0.2d, v1.2d
+        (0x0e21_d820, Aarch64VectorFloatOp::ConvertFromSigned, 64, 32), // scvtf v0.2s, v1.2s
+        (
+            0x5ee1_b820,
+            Aarch64VectorFloatOp::ConvertToSignedTowardZero,
+            64,
+            64,
+        ), // fcvtzs d0, d1
+        (
+            0x7ea1_b820,
+            Aarch64VectorFloatOp::ConvertToUnsignedTowardZero,
+            32,
+            32,
+        ), // fcvtzu s0, s1
+        (
+            0x4ee1_b820,
+            Aarch64VectorFloatOp::ConvertToSignedTowardZero,
+            128,
+            64,
+        ), // fcvtzs v0.2d, v1.2d
+        (
+            0x2ea1_b820,
+            Aarch64VectorFloatOp::ConvertToUnsignedTowardZero,
+            64,
+            32,
+        ), // fcvtzu v0.2s, v1.2s
     ] {
         assert!(candidate(word), "{word:08x}");
         let (status, effects) = lift(word).expect("advsimd fp convert");
@@ -265,14 +300,22 @@ fn lifts_pairwise_extrema_advsimd_fp_converts_and_extra_fmov() {
         graph.blocks[0].instructions[0].bytes = bytes.to_owned();
         let rec = &graph.blocks[0].instructions[0];
         assert_eq!(
-            crate::ir::lift_aarch64_record(&graph, rec, crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION)
-                .status,
+            crate::ir::lift_aarch64_record(
+                &graph,
+                rec,
+                crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION
+            )
+            .status,
             LiftStatus::Opaque,
             "schema 47 must keep {bytes} opaque"
         );
         assert_eq!(
-            crate::ir::lift_aarch64_record(&graph, rec, crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION)
-                .status,
+            crate::ir::lift_aarch64_record(
+                &graph,
+                rec,
+                crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+            )
+            .status,
             LiftStatus::Exact,
             "schema 60 must lift {bytes}"
         );
@@ -281,7 +324,9 @@ fn lifts_pairwise_extrema_advsimd_fp_converts_and_extra_fmov() {
 
 #[test]
 fn schema_61_bounds_pure_compute_and_models_fp_status_without_clobbering_sp() {
-    use crate::analysis::{AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, InstructionRecord, Limits};
+    use crate::analysis::{
+        AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, InstructionRecord, Limits,
+    };
     use crate::decompile::{pipeline, profile};
     use crate::ir::{
         AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION, AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
@@ -345,7 +390,8 @@ fn schema_61_bounds_pure_compute_and_models_fp_status_without_clobbering_sp() {
         LiftStatus::Opaque,
         "schema 60 must stay bit-identical (Opaque)"
     );
-    let lifted_frecpe = lift_aarch64_record(&g_frecpe, rec, AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION);
+    let lifted_frecpe =
+        lift_aarch64_record(&g_frecpe, rec, AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION);
     assert_eq!(lifted_frecpe.status, LiftStatus::Partial);
     assert!(matches!(
         lifted_frecpe.effects.as_slice(),
@@ -388,7 +434,11 @@ fn schema_61_bounds_pure_compute_and_models_fp_status_without_clobbering_sp() {
             &g.blocks[0].instructions[0],
             AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION,
         );
-        assert_eq!(lifted.status, LiftStatus::Opaque, "{label} must stay Opaque");
+        assert_eq!(
+            lifted.status,
+            LiftStatus::Opaque,
+            "{label} must stay Opaque"
+        );
         assert!(
             matches!(lifted.effects.as_slice(), [Effect::Opaque { .. }]),
             "{label}: {:?}",
@@ -416,10 +466,22 @@ fn schema_61_bounds_pure_compute_and_models_fp_status_without_clobbering_sp() {
     );
     let out_live = pipeline::run(&g_live, &pipeline::Context::current());
     let text_live = out_live.decompilation.text();
-    assert!(!text_live.contains("unknown_sp"), "sp must stay live:\n{text_live}");
-    assert!(!text_live.contains("unknown_x10"), "x10 must stay live:\n{text_live}");
-    assert!(text_live.contains("__mrs_fpcr"), "mrs fpcr must render:\n{text_live}");
-    assert!(text_live.contains("__msr_fpcr"), "msr fpcr must render:\n{text_live}");
+    assert!(
+        !text_live.contains("unknown_sp"),
+        "sp must stay live:\n{text_live}"
+    );
+    assert!(
+        !text_live.contains("unknown_x10"),
+        "x10 must stay live:\n{text_live}"
+    );
+    assert!(
+        text_live.contains("__mrs_fpcr"),
+        "mrs fpcr must render:\n{text_live}"
+    );
+    assert!(
+        text_live.contains("__msr_fpcr"),
+        "msr fpcr must render:\n{text_live}"
+    );
 
     // Reading the clobbered destination (v0) after frecpe must still produce an unknown.
     let g_clobber = mk_graph(&[
@@ -428,7 +490,10 @@ fn schema_61_bounds_pure_compute_and_models_fp_status_without_clobbering_sp() {
         (0xd65f_03c0, "return"), // ret
     ]);
     let ir_clobber = lift_function_for_schema(&g_clobber, AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION);
-    assert_eq!(ir_clobber.blocks[0].instructions[0].status, LiftStatus::Partial);
+    assert_eq!(
+        ir_clobber.blocks[0].instructions[0].status,
+        LiftStatus::Partial
+    );
     let out_clobber = pipeline::run(&g_clobber, &pipeline::Context::current());
     let text_clobber = out_clobber.decompilation.text();
     assert!(

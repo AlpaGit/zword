@@ -356,10 +356,7 @@ impl X86IntrinsicOp {
             Self::MoveMask { .. } | Self::Crc32 { .. } | Self::X87ToF32 => 32,
             Self::X87Store80 => 80,
             Self::X87ToInt { bits, .. } => u16::from(bits),
-            Self::X87Load80
-            | Self::X87FromF32
-            | Self::X87FromInt
-            | Self::X87Arith { .. } => 64,
+            Self::X87Load80 | Self::X87FromF32 | Self::X87FromInt | Self::X87Arith { .. } => 64,
             Self::Float { status: true, .. }
             | Self::FloatCompare { status: true, .. }
             | Self::FusedMultiply { status: true, .. }
@@ -807,9 +804,10 @@ impl X86IntrinsicOp {
                     ["", "_mm_srl_epi16", "_mm_srl_epi32", "_mm_srl_epi64"],
                     lane,
                 ),
-                X86Shift::RightArithmetic => {
-                    by_lane(["", "_mm_sra_epi16", "_mm_sra_epi32", "_mm_sra_epi64"], lane)
-                }
+                X86Shift::RightArithmetic => by_lane(
+                    ["", "_mm_sra_epi16", "_mm_sra_epi32", "_mm_sra_epi64"],
+                    lane,
+                ),
             },
             Self::ShiftImmediate { shift, lane } => match shift {
                 X86Shift::Left => by_lane(
@@ -1579,8 +1577,12 @@ pub(crate) fn evaluate(op: X86IntrinsicOp, operands: &[u128]) -> Option<u128> {
             let (lo, hi) = f64_to_f80_parts(operands[0] as u64);
             u128::from(lo) | (u128::from(hi) << 64)
         }
-        X86IntrinsicOp::X87FromF32 => u128::from(f64::from(f32::from_bits(operands[0] as u32)).to_bits()),
-        X86IntrinsicOp::X87ToF32 => u128::from((f64::from_bits(operands[0] as u64) as f32).to_bits()),
+        X86IntrinsicOp::X87FromF32 => {
+            u128::from(f64::from(f32::from_bits(operands[0] as u32)).to_bits())
+        }
+        X86IntrinsicOp::X87ToF32 => {
+            u128::from((f64::from_bits(operands[0] as u64) as f32).to_bits())
+        }
         X86IntrinsicOp::X87FromInt => u128::from((operands[0] as i64 as f64).to_bits()),
         X86IntrinsicOp::X87ToInt { truncate, bits } => {
             let v = f64::from_bits(operands[0] as u64);
@@ -1597,7 +1599,11 @@ pub(crate) fn evaluate(op: X86IntrinsicOp, operands: &[u128]) -> Option<u128> {
             let (min, max_excl, width_mask) = match bits {
                 16 => (i16::MIN as f64, 32_768.0_f64, 0xffff_u128),
                 32 => (i32::MIN as f64, 2_147_483_648.0_f64, 0xffff_ffff_u128),
-                _ => (i64::MIN as f64, 9_223_372_036_854_775_808.0_f64, u128::from(u64::MAX)),
+                _ => (
+                    i64::MIN as f64,
+                    9_223_372_036_854_775_808.0_f64,
+                    u128::from(u64::MAX),
+                ),
             };
             if !rounded.is_finite() || rounded < min || rounded >= max_excl {
                 1_u128 << (u32::from(bits) - 1)
@@ -2329,7 +2335,11 @@ fn fused_lanes(
 
 /// Evaluate SSE4.2 PCMPISTRI / VPCMPISTRI per Intel SDM Vol. 2.
 /// Returns `(ecx, cf, zf, sf, of)`.
-pub(crate) fn evaluate_pcmpistri(left: u128, right: u128, imm8: u8) -> (u32, bool, bool, bool, bool) {
+pub(crate) fn evaluate_pcmpistri(
+    left: u128,
+    right: u128,
+    imm8: u8,
+) -> (u32, bool, bool, bool, bool) {
     let words = imm8 & 1 != 0;
     let is_signed = imm8 & 2 != 0;
     let agg = (imm8 >> 2) & 3;
@@ -2346,9 +2356,7 @@ pub(crate) fn evaluate_pcmpistri(left: u128, right: u128, imm8: u8) -> (u32, boo
             i32::from(raw as u8 as i8)
         }
     };
-    let len_of = |v: u128| -> u32 {
-        (0..count).find(|&i| lane_val(v, i) == 0).unwrap_or(count)
-    };
+    let len_of = |v: u128| -> u32 { (0..count).find(|&i| lane_val(v, i) == 0).unwrap_or(count) };
     let len_a = len_of(left);
     let len_b = len_of(right);
 
@@ -2426,11 +2434,7 @@ pub(crate) fn evaluate_pcmpistri(left: u128, right: u128, imm8: u8) -> (u32, boo
     let res2 = match polarity {
         1 => (!res1) & full_mask,
         3 => {
-            let valid_b = if len_b == 0 {
-                0
-            } else {
-                (1u32 << len_b) - 1
-            };
+            let valid_b = if len_b == 0 { 0 } else { (1u32 << len_b) - 1 };
             (res1 & !valid_b) | ((!res1) & valid_b)
         }
         _ => res1 & full_mask,

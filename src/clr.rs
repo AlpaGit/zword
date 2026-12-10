@@ -3278,7 +3278,9 @@ mod tests {
         assert_eq!(v4.status, "complete", "{:?}", v4.diagnostics);
         let texts: Vec<&str> = v4.lines.iter().map(|line| line.text.as_str()).collect();
         assert!(
-            texts.iter().any(|t| t.ends_with("s0 = &App.Boxed.ToString")),
+            texts
+                .iter()
+                .any(|t| t.ends_with("s0 = &App.Boxed.ToString")),
             "{texts:?}"
         );
         assert!(

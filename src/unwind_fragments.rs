@@ -217,7 +217,12 @@ fn pointer_size_for(encoding: u8, ptr_bytes: usize) -> Option<usize> {
     }
 }
 
-fn parse_fde_range(bytes: &[u8], address: u64, encoding: u8, ptr_bytes: usize) -> Option<(u64, u64)> {
+fn parse_fde_range(
+    bytes: &[u8],
+    address: u64,
+    encoding: u8,
+    ptr_bytes: usize,
+) -> Option<(u64, u64)> {
     // Reject indirect pointer encodings (DW_EH_PE_indirect = 0x80).
     if encoding & 0x80 != 0 {
         return None;
@@ -611,14 +616,14 @@ mod leb_tests {
         // buffer must return None without panicking (B2).
         let hostile_cie = [
             0x20, 0, 0, 0, // declared length = 32
-            0, 0, 0, 0,    // CIE ID = 0
-            1,             // version = 1
-            b'z', b'R', 0, // augmentation "zR"
-            1,             // code_align = 1
-            0x78,          // data_align = -8
-            16,            // return_column = 16
-            0x7f,          // augmentation data length = 127 (> remaining bytes)
-            0x1b,          // R encoding
+            0, 0, 0, 0, // CIE ID = 0
+            1, // version = 1
+            b'z', b'R', 0,    // augmentation "zR"
+            1,    // code_align = 1
+            0x78, // data_align = -8
+            16,   // return_column = 16
+            0x7f, // augmentation data length = 127 (> remaining bytes)
+            0x1b, // R encoding
         ];
         assert_eq!(super::parse_cie_range_encoding(&hostile_cie, 8), None);
     }
@@ -732,11 +737,7 @@ mod tests {
         );
         assert_eq!(
             ranges,
-            vec![
-                (0x4000, Some(0x84)),
-                (0x4084, Some(0x3c)),
-                (0x5000, None),
-            ]
+            vec![(0x4000, Some(0x84)), (0x4084, Some(0x3c)), (0x5000, None),]
         );
     }
 

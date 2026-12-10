@@ -652,7 +652,10 @@ fn aarch64_current_preserves_x18_and_filters_noreturn_stack_canary_paths() {
     assert!(current.kept.contains(&"x9"), "{current:?}");
     assert!(current.kept.contains(&"x15"), "{current:?}");
     assert!(current.kept.contains(&"x18"), "{current:?}");
-    assert!(!current.kept.contains(&"x8"), "x8 was written by mrs: {current:?}");
+    assert!(
+        !current.kept.contains(&"x8"),
+        "x8 was written by mrs: {current:?}"
+    );
 
     // Pure noreturn function (no Return block) returns empty Summary.
     let noreturn_only = summarize_with_mode(&image, key, 0x1040, SummaryMode::Current);
@@ -673,7 +676,8 @@ fn aarch64_current_preserves_x18_and_filters_noreturn_stack_canary_paths() {
         None,
     )
     .unwrap();
-    let out = crate::decompile::pipeline::run(&graph, &crate::decompile::pipeline::Context::current());
+    let out =
+        crate::decompile::pipeline::run(&graph, &crate::decompile::pipeline::Context::current());
     let rendered = out.decompilation.text();
     assert!(!rendered.contains("unknown_x9"), "{rendered}");
     assert!(!rendered.contains("unknown_x18"), "{rendered}");
@@ -754,8 +758,14 @@ fn aarch64_v2_consumes_bounded_opaque_handles_partial_trap_and_propagates_tail_j
         "BoundedV1 (v130) must reject BoundedOpaque / Partial trap graph: {v1:?}"
     );
     let v2 = summarize_with_mode(&image1, key1, 0x1000, SummaryMode::Current);
-    assert!(v2.kept.contains(&"x9"), "v2 must keep x9 across v0 BoundedOpaque + brk trap: {v2:?}");
-    assert!(v2.kept.contains(&"x18"), "v2 must keep x18 across v0 BoundedOpaque + brk trap: {v2:?}");
+    assert!(
+        v2.kept.contains(&"x9"),
+        "v2 must keep x9 across v0 BoundedOpaque + brk trap: {v2:?}"
+    );
+    assert!(
+        v2.kept.contains(&"x18"),
+        "v2 must keep x18 across v0 BoundedOpaque + brk trap: {v2:?}"
+    );
     drop(image1);
     let _ = std::fs::remove_file(&path1);
 
@@ -798,9 +808,18 @@ fn aarch64_v2_consumes_bounded_opaque_handles_partial_trap_and_propagates_tail_j
         "BoundedV1 (v130) must not propagate across tail jump: {v1_tail:?}"
     );
     let v2_tail = summarize_with_mode(&image2, key2, 0x1008, SummaryMode::Current);
-    assert!(v2_tail.kept.contains(&"x9"), "v2 tail jump keeps x9: {v2_tail:?}");
-    assert!(v2_tail.kept.contains(&"x18"), "v2 tail jump keeps x18: {v2_tail:?}");
-    assert!(!v2_tail.kept.contains(&"x2"), "tail callee writes x2: {v2_tail:?}");
+    assert!(
+        v2_tail.kept.contains(&"x9"),
+        "v2 tail jump keeps x9: {v2_tail:?}"
+    );
+    assert!(
+        v2_tail.kept.contains(&"x18"),
+        "v2 tail jump keeps x18: {v2_tail:?}"
+    );
+    assert!(
+        !v2_tail.kept.contains(&"x2"),
+        "tail callee writes x2: {v2_tail:?}"
+    );
     drop(image2);
     let _ = std::fs::remove_file(&path2);
 }

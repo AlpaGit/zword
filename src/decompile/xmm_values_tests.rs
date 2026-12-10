@@ -1294,7 +1294,10 @@ fn win64_variadic_float_duplicate_and_tail_call_xmm_forward_discharge_cleanly() 
         crate::analysis::TAIL_JUMP_WARNING_PREFIX,
         tail_addr + 5 + 0x2000
     ));
-    let tail = run_with(&tail_graph, profile::for_graph(profile::current(), &tail_graph));
+    let tail = run_with(
+        &tail_graph,
+        profile::for_graph(profile::current(), &tail_graph),
+    );
     assert_eq!(
         tail.status(),
         DecompilationStatus::Complete,
@@ -1324,7 +1327,7 @@ fn sysv_amd64_renders_floating_point_call_arguments_and_xmm0_return() {
         &[0xf2, 0x0f, 0x2a, 0xce],       // cvtsi2sd xmm1, esi
         &[0xbf, 0x07, 0x00, 0x00, 0x00], // mov edi, 7
         CALL,
-        &[0xf2, 0x0f, 0x58, 0xc0],       // addsd xmm0, xmm0
+        &[0xf2, 0x0f, 0x58, 0xc0], // addsd xmm0, xmm0
         RET,
     ]);
     sysv_graph.format = "elf".to_owned();
@@ -1360,9 +1363,9 @@ fn sysv_variadic_prologue_does_not_fabricate_xmm_parameters() {
         &[0x74, 0x31],                               // je block 2 (+49 bytes = b1 size)
     ];
     let b1: &[&[u8]] = &[
-        &[0x0f, 0x29, 0x44, 0x24, 0x50],                   // movaps [rsp+0x50], xmm0 (5)
-        &[0x0f, 0x29, 0x4c, 0x24, 0x60],                   // movaps [rsp+0x60], xmm1 (5)
-        &[0x0f, 0x29, 0x54, 0x24, 0x70],                   // movaps [rsp+0x70], xmm2 (5)
+        &[0x0f, 0x29, 0x44, 0x24, 0x50], // movaps [rsp+0x50], xmm0 (5)
+        &[0x0f, 0x29, 0x4c, 0x24, 0x60], // movaps [rsp+0x60], xmm1 (5)
+        &[0x0f, 0x29, 0x54, 0x24, 0x70], // movaps [rsp+0x70], xmm2 (5)
         &[0x0f, 0x29, 0x9c, 0x24, 0x80, 0x00, 0x00, 0x00], // movaps [rsp+0x80], xmm3 (8)
         &[0x0f, 0x29, 0xa4, 0x24, 0x90, 0x00, 0x00, 0x00], // movaps [rsp+0x90], xmm4 (8)
         &[0x0f, 0x29, 0xac, 0x24, 0xa0, 0x00, 0x00, 0x00], // movaps [rsp+0xa0], xmm5 (8)
@@ -1381,7 +1384,9 @@ fn sysv_variadic_prologue_does_not_fabricate_xmm_parameters() {
     let res = run_with(&g, profile::current());
     let txt = res.text();
     let sig = txt.lines().find(|l| l.contains("sub_")).unwrap_or("");
-    for reg in ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"] {
+    for reg in [
+        "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+    ] {
         assert!(
             !sig.contains(reg),
             "SysV variadic prologue fabricated phantom {reg} parameter in signature:\n{txt}"

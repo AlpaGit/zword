@@ -37,7 +37,9 @@ use std::collections::BTreeMap;
 use crate::fast_hash::FastHashMap;
 
 use super::calls::{Callee, CalleeSource, NoCallees, ObjcArcRegister, argument_registers};
-use super::hir::{ArgLoc, AssumptionKind, Function, Op, RetLoc, Target, Terminator, ValueId, VarId};
+use super::hir::{
+    ArgLoc, AssumptionKind, Function, Op, RetLoc, Target, Terminator, ValueId, VarId,
+};
 use super::origin::{Basis, InsnIx};
 use super::pipeline::GraphSideInfo;
 use crate::ir::CallConvention;
@@ -120,7 +122,12 @@ pub(super) fn name_extra_results_with_objc_arc(
     // By call instruction: the call, its block, its convention's static extra
     // result registers, and any leaf-callee written outputs (zero per-call heap
     // allocation).
-    type CallEntry<'a> = (ValueId, usize, &'static [&'static str], Option<&'a [String]>);
+    type CallEntry<'a> = (
+        ValueId,
+        usize,
+        &'static [&'static str],
+        Option<&'a [String]>,
+    );
     let mut calls: FastHashMap<InsnIx, CallEntry<'_>> = FastHashMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
@@ -289,9 +296,7 @@ fn really_read(function: &Function, callees: &dyn CalleeSource) -> Vec<bool> {
             if !arg_regs.is_empty() {
                 let known_mask = callees
                     .prototype(&Callee::Address(address))
-                    .and_then(|proto| {
-                        super::calls::prototype_integer_arg_mask(proto, convention)
-                    })
+                    .and_then(|proto| super::calls::prototype_integer_arg_mask(proto, convention))
                     .or_else(|| {
                         callees
                             .callee_arity(address, convention)

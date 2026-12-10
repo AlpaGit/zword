@@ -726,7 +726,14 @@ fn publish(
     match fs::hard_link(&staged_id, lookup) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            verify_existing_lookup(root, directory, &metadata.binary_id, metadata.token, profile, lookup)?;
+            verify_existing_lookup(
+                root,
+                directory,
+                &metadata.binary_id,
+                metadata.token,
+                profile,
+                lookup,
+            )?;
         }
         Err(error) => return Err(error).context("publishing CIL pseudocode lookup"),
     }
@@ -1561,7 +1568,8 @@ fn publish_shared_pack_with_limit(
     for (token, artifact_id, uncompressed) in packable {
         if block_count > 0
             && (block_count == PACK_BLOCK_METHODS
-                || (block_offset as u64).saturating_add(uncompressed.len() as u64) > max_block_bytes)
+                || (block_offset as u64).saturating_add(uncompressed.len() as u64)
+                    > max_block_bytes)
         {
             let finished = std::mem::replace(
                 &mut encoder,
@@ -1822,7 +1830,8 @@ mod tests {
 
     #[test]
     fn shared_pack_splits_blocks_by_byte_budget_and_falls_back_oversized_records() -> Result<()> {
-        let scratch = Materialization::new(&crate::store::trust::tests::scratch("cil-pack-budget"))?;
+        let scratch =
+            Materialization::new(&crate::store::trust::tests::scratch("cil-pack-budget"))?;
         let root = scratch.directory();
         let source = root.join("source.dll");
         fs::write(&source, b"synthetic")?;
@@ -1950,7 +1959,8 @@ mod tests {
 
     #[test]
     fn shared_pack_rejects_forged_64mib_uncompressed_len_without_prealloc() -> Result<()> {
-        let scratch = Materialization::new(&crate::store::trust::tests::scratch("cil-pack-forged"))?;
+        let scratch =
+            Materialization::new(&crate::store::trust::tests::scratch("cil-pack-forged"))?;
         let root = scratch.directory();
         let source = root.join("source.dll");
         fs::write(&source, b"synthetic")?;
@@ -2003,8 +2013,9 @@ mod tests {
 
     #[test]
     fn shared_pack_rejects_oversized_compressed_len_before_allocation() -> Result<()> {
-        let scratch =
-            Materialization::new(&crate::store::trust::tests::scratch("cil-pack-oversized-comp"))?;
+        let scratch = Materialization::new(&crate::store::trust::tests::scratch(
+            "cil-pack-oversized-comp",
+        ))?;
         let root = scratch.directory();
         let source = root.join("source.dll");
         fs::write(&source, b"synthetic")?;
@@ -2062,8 +2073,9 @@ mod tests {
 
     #[test]
     fn publish_standalone_record_rejects_corrupt_existing_lookup_id() -> Result<()> {
-        let scratch =
-            Materialization::new(&crate::store::trust::tests::scratch("cil-standalone-lookup"))?;
+        let scratch = Materialization::new(&crate::store::trust::tests::scratch(
+            "cil-standalone-lookup",
+        ))?;
         let root = scratch.directory();
         let source = root.join("source.dll");
         fs::write(&source, b"synthetic")?;

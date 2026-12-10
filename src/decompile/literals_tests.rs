@@ -721,7 +721,11 @@ fn use_types_texts(graph: &FunctionGraph, image: &Image) -> (String, String) {
         &Context::for_profile(profile::before_use_types_alone()),
         image,
     );
-    let after = pipeline::run_with(graph, &Context::for_profile(profile::current_alone()), image);
+    let after = pipeline::run_with(
+        graph,
+        &Context::for_profile(profile::current_alone()),
+        image,
+    );
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
     assert_eq!(after.decompilation.status, before.decompilation.status);

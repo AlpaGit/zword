@@ -248,7 +248,9 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
             let direct = position == next_direct;
             if direct {
                 // `contained` is a file word: saturate on a 32-bit host.
-                next_direct = position.saturating_add(1).saturating_add(contained as usize);
+                next_direct = position
+                    .saturating_add(1)
+                    .saturating_add(contained as usize);
             }
             let base_class = class_of(model, base_descriptor, None);
             let Some(base_class) = base_class else {

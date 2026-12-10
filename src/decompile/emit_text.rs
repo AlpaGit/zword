@@ -47,9 +47,7 @@ use super::limits::Budget;
 use super::listing::issue_reason;
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx, OriginId};
 use super::profile::SemanticProfile;
-use super::scratch::{
-    MAX_SCRATCH_BLOCKS, MAX_SCRATCH_VALUES, clear_vec_capped, reset_vec_filled,
-};
+use super::scratch::{MAX_SCRATCH_BLOCKS, MAX_SCRATCH_VALUES, clear_vec_capped, reset_vec_filled};
 use super::ssa_build::integer_return_register;
 use super::summary::{FunctionSummary, ParamPlace, Returns};
 use super::switch;
@@ -7784,10 +7782,9 @@ fn emit_with(
     for block in &function.blocks {
         if block.insn_count > 0
             && matches!(block.term, Terminator::Jump(_) | Terminator::Branch { .. })
-            && let Some(slot) =
-                scratch
-                    .ends_block
-                    .get_mut((block.first_insn + block.insn_count - 1) as usize)
+            && let Some(slot) = scratch
+                .ends_block
+                .get_mut((block.first_insn + block.insn_count - 1) as usize)
         {
             *slot = true;
         }

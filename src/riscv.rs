@@ -41,7 +41,6 @@ impl Xlen {
         }
     }
 
-
     pub(crate) const fn architecture(self) -> &'static str {
         match self {
             Self::Rv32 => RV32_ARCHITECTURE,

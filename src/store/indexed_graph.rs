@@ -338,8 +338,7 @@ fn decode_manifest_v5(
     };
     let analyzer_version = cursor.str(256)?;
     let loader_profile = cursor.str(256)?;
-    let max_instructions =
-        usize::try_from(cursor.varint()?).context("v5 max_instructions")?;
+    let max_instructions = usize::try_from(cursor.varint()?).context("v5 max_instructions")?;
     let max_blocks = usize::try_from(cursor.varint()?).context("v5 max_blocks")?;
     let format = cursor.str(64)?;
     let architecture = cursor.str(64)?;
@@ -370,10 +369,8 @@ fn decode_manifest_v5(
         7 => serde_json::Value::String("unknown".to_owned()),
         _ => bail!("invalid indexed graph v5 boundary_confidence tag"),
     };
-    let instruction_count =
-        usize::try_from(cursor.varint()?).context("v5 instruction_count")?;
-    let call_target_count =
-        usize::try_from(cursor.varint()?).context("v5 call_target_count")?;
+    let instruction_count = usize::try_from(cursor.varint()?).context("v5 instruction_count")?;
+    let call_target_count = usize::try_from(cursor.varint()?).context("v5 call_target_count")?;
     ensure!(
         call_target_count <= MAX_CALL_TARGETS && call_target_count <= cursor.0.len(),
         "indexed graph v5 call target count exceeds bounds"
@@ -519,7 +516,8 @@ pub(super) fn stage(
     let layout = Layout {
         version: VERSION,
         model: index.model,
-        metadata_bytes: u32::try_from(metadata.len()).context("indexed graph metadata too large")?,
+        metadata_bytes: u32::try_from(metadata.len())
+            .context("indexed graph metadata too large")?,
         block_count: blocks.len() as u32,
         stream_lengths: trimmed.map(|stream| stream.len() as u32),
     };
@@ -1002,7 +1000,10 @@ mod tests {
             encoded.len()
         );
         let decoded = decode_manifest_v5(&encoded, &binary_id, manifest.entry, 300)?;
-        assert_eq!(serde_json::to_vec(&decoded)?, serde_json::to_vec(&manifest)?);
+        assert_eq!(
+            serde_json::to_vec(&decoded)?,
+            serde_json::to_vec(&manifest)?
+        );
 
         // Trailing bytes rejected.
         let mut trailing = encoded.clone();

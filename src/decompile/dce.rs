@@ -14,9 +14,7 @@
 
 use super::hir::{Elimination, Fate, Function, Op, ValueId};
 use super::origin::InsnIx;
-use super::scratch::{
-    MAX_SCRATCH_BLOCKS, MAX_SCRATCH_VALUES, clear_vec_capped, reset_vec_filled,
-};
+use super::scratch::{MAX_SCRATCH_BLOCKS, MAX_SCRATCH_VALUES, clear_vec_capped, reset_vec_filled};
 use super::simplify::Records;
 
 /// Reused scratch buffers for [`run_with_scratch`].

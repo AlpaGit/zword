@@ -836,7 +836,8 @@ fn read_pack_index(root: &Path, pack: &SharedPackRef) -> Result<(File, SharedPac
     );
     let mut file = File::open(&pack.path)?;
     trust::admit_local_cached_file(root, &pack.path, &file)?;
-    let (data_bytes, encoded_index) = semantic_pack::read_manifest(&mut file, MAX_PACK_INDEX_BYTES)?;
+    let (data_bytes, encoded_index) =
+        semantic_pack::read_manifest(&mut file, MAX_PACK_INDEX_BYTES)?;
     ensure!(
         digest(&encoded_index) == pack.index_id,
         "WebAssembly shared-pack index digest mismatch"
@@ -1155,7 +1156,8 @@ fn publish_shared_pack_with_limit(
     for (index, artifact_id, uncompressed) in packable {
         if block_count > 0
             && (block_count == PACK_BLOCK_FUNCTIONS
-                || (block_offset as u64).saturating_add(uncompressed.len() as u64) > max_block_bytes)
+                || (block_offset as u64).saturating_add(uncompressed.len() as u64)
+                    > max_block_bytes)
         {
             let finished = std::mem::replace(
                 &mut encoder,
@@ -1428,29 +1430,28 @@ mod tests {
         let directory = object_directory(root, binary_id, false)?;
 
         let make_record = |index: u32, text_len: usize| -> Result<(u32, String, Vec<u8>)> {
-            let (artifact, record) =
-                encode_pseudocode_record(binary_id, 16, index, |emit| {
-                    emit(WasmPseudocodeLine {
-                        operator_index: 0,
-                        source: wasm::WasmSpan {
-                            byte_offset: 0,
-                            byte_size: 1,
-                        },
-                        bytes: Some("01".into()),
-                        indent: 0,
-                        text: "x".repeat(text_len),
-                        modeled: true,
-                    })?;
-                    Ok(wasm::WasmPseudocodeSummary {
-                        status: WasmStatus::Complete,
-                        diagnostic: None,
-                        function_body_validated: true,
-                        function: None,
-                        total_local_groups: 0,
-                        local_groups_preview: Vec::new(),
-                        unmodeled_operator_count: 0,
-                    })
+            let (artifact, record) = encode_pseudocode_record(binary_id, 16, index, |emit| {
+                emit(WasmPseudocodeLine {
+                    operator_index: 0,
+                    source: wasm::WasmSpan {
+                        byte_offset: 0,
+                        byte_size: 1,
+                    },
+                    bytes: Some("01".into()),
+                    indent: 0,
+                    text: "x".repeat(text_len),
+                    modeled: true,
                 })?;
+                Ok(wasm::WasmPseudocodeSummary {
+                    status: WasmStatus::Complete,
+                    diagnostic: None,
+                    function_body_validated: true,
+                    function: None,
+                    total_local_groups: 0,
+                    local_groups_preview: Vec::new(),
+                    unmodeled_operator_count: 0,
+                })
+            })?;
             Ok((index, artifact.artifact_id, record))
         };
 
@@ -1481,7 +1482,9 @@ mod tests {
                 .iter()
                 .all(|b| b.uncompressed_len <= block_budget)
         );
-        assert!(artifact_path(&directory, records[5].0, &records[5].1, PSEUDOCODE_FORMAT).is_file());
+        assert!(
+            artifact_path(&directory, records[5].0, &records[5].1, PSEUDOCODE_FORMAT).is_file()
+        );
 
         for (index, artifact_id, _) in &records {
             let p = pseudocode_page(root, binary_id, *index, artifact_id, 0, 4)?;
@@ -1495,9 +1498,14 @@ mod tests {
         let mut pack_bytes = fs::read(&packs[0].path)?;
         pack_bytes[0] ^= 0xff;
         fs::write(&packs[0].path, pack_bytes)?;
-        let err =
-            publish_shared_pack_with_limit(root, &directory, binary_id, &records[..5], block_budget)
-                .unwrap_err();
+        let err = publish_shared_pack_with_limit(
+            root,
+            &directory,
+            binary_id,
+            &records[..5],
+            block_budget,
+        )
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains("block digest mismatch"),
             "{err:#}"

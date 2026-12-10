@@ -659,4 +659,3 @@ pub fn fold_read_only(function: &mut Function, read: &dyn Fn(u64, u16) -> Option
     }
     folded
 }
-

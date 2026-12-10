@@ -1702,10 +1702,7 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
 ///
 /// Each entry is the register's argument record, the value shown, its
 /// lane, and whether it is uncertain.
-fn win64_prototype_slot_bank(
-    prototype: Option<Prototype>,
-    index: usize,
-) -> Option<ProtoParamBank> {
+fn win64_prototype_slot_bank(prototype: Option<Prototype>, index: usize) -> Option<ProtoParamBank> {
     let proto = prototype?;
     let row = super::protos::by_row_id(super::protos::RowId(proto.row))?;
     if row.is_unprototyped() || !prototype_return_avoids_sret(row) {
@@ -2748,8 +2745,7 @@ fn sp_entry_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64
                 }
                 Op::Phi { inputs, .. } if branch_depth < 4 && !inputs.is_empty() => {
                     let here_offset = path_offset.checked_add(offset)?;
-                    if let Some(&(_, prior_offset)) =
-                        visiting.iter().find(|&&(id, _)| id == value)
+                    if let Some(&(_, prior_offset)) = visiting.iter().find(|&&(id, _)| id == value)
                     {
                         // A back-edge to an active Phi is sound only when the
                         // cycle's net stack adjustment is strictly zero (B7).
@@ -2762,14 +2758,8 @@ fn sp_entry_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64
                         if input == value {
                             continue;
                         }
-                        match resolve(
-                            function,
-                            input,
-                            sp,
-                            branch_depth + 1,
-                            here_offset,
-                            visiting,
-                        ) {
+                        match resolve(function, input, sp, branch_depth + 1, here_offset, visiting)
+                        {
                             Some(SpStep::ZeroDriftCycle) => {}
                             Some(SpStep::Exact(branch_offset)) => {
                                 if let Some(prev) = agreed {
@@ -3807,8 +3797,8 @@ fn arguments(
         } else {
             0
         };
-        let allow_with_floats =
-            floats.iter().all(Option::is_none) || (extended_abi_arity && convention == CallConvention::MicrosoftX64);
+        let allow_with_floats = floats.iter().all(Option::is_none)
+            || (extended_abi_arity && convention == CallConvention::MicrosoftX64);
         let unified_count = mask_count.max(float_max);
         let build_unified_args = |limit: usize| -> Option<Vec<RecoveredArg>> {
             let mut out = Vec::with_capacity(limit);
@@ -5615,7 +5605,9 @@ mod objc_arc_tests {
         let emitted = out.emitted.as_ref().expect("emitted");
         let call = &emitted.calls.calls[0];
         assert!(
-            call.args.iter().any(|arg| arg.float == Some(FloatLane::Double)),
+            call.args
+                .iter()
+                .any(|arg| arg.float == Some(FloatLane::Double)),
             "vaddsd(vcvtsi2sd(ecx)) passed in xmm0 must render as a double call arg: {call:?}"
         );
         assert!(

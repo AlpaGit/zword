@@ -384,8 +384,7 @@ pub(crate) struct Uses {
 /// A later layer's rule for a constant no rule here prints (the names
 /// layer, `super::names`): the constant, its address and width, how it is
 /// used, and the names the text already gives a meaning.
-pub(crate) type Hook<'a> =
-    &'a dyn Fn(ValueId, u64, u16, Uses, &ReservedNames) -> Option<Shown>;
+pub(crate) type Hook<'a> = &'a dyn Fn(ValueId, u64, u16, Uses, &ReservedNames) -> Option<Shown>;
 
 /// A later layer's rule for length-sliced strings (`PassSet::SLICED_STRINGS`),
 /// tried when NUL-terminated string detection fails or truncates a packed pool.

@@ -2266,8 +2266,6 @@ fn pe32_thunk_jump(image: &Image, address: u64) -> Option<(u64, crate::image::Ma
     .then_some((u64::from(jump.memory_displacement32()), byte_evidence))
 }
 
-
-
 fn row_address(row: &Value, key: &str) -> Option<u64> {
     let digits = row.get(key)?.as_str()?.strip_prefix("0x")?;
     u64::from_str_radix(digits, 16).ok()

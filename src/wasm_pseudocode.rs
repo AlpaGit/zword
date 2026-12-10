@@ -683,7 +683,8 @@ impl Control {
             Call { function_index } | ReturnCall { function_index } => {
                 let ty = function_type(resources, *function_index)?;
                 let args = self.pop_args(ty.params().len());
-                let arg_list = format_bounded_list(&args, MAX_INLINE_LIST_ITEMS, MAX_INLINE_LIST_BYTES);
+                let arg_list =
+                    format_bounded_list(&args, MAX_INLINE_LIST_ITEMS, MAX_INLINE_LIST_BYTES);
                 let call = format!("f_{function_index}({arg_list})");
                 if matches!(op, ReturnCall { .. }) {
                     self.mark_current_unreachable();
@@ -1078,8 +1079,7 @@ impl Control {
             }
             n => {
                 let vals = self.peek_top_exprs(n);
-                let list =
-                    format_bounded_list(&vals, MAX_INLINE_LIST_ITEMS, MAX_INLINE_LIST_BYTES);
+                let list = format_bounded_list(&vals, MAX_INLINE_LIST_ITEMS, MAX_INLINE_LIST_BYTES);
                 format!("return ({list});")
             }
         }
@@ -1094,8 +1094,7 @@ impl Control {
             }
             n => {
                 let vals = self.pop_args(n);
-                let list =
-                    format_bounded_list(&vals, MAX_INLINE_LIST_ITEMS, MAX_INLINE_LIST_BYTES);
+                let list = format_bounded_list(&vals, MAX_INLINE_LIST_ITEMS, MAX_INLINE_LIST_BYTES);
                 format!("return ({list});")
             }
         }
@@ -1411,9 +1410,7 @@ fn append_bounded_assignments(
     let mut shown = 0usize;
     for (var, val) in vars.iter().zip(vals.iter()) {
         let entry_len = var.len() + 3 + val.len() + 2;
-        if shown >= max_items
-            || (shown > 0 && out.len() - start_len + entry_len > max_bytes)
-        {
+        if shown >= max_items || (shown > 0 && out.len() - start_len + entry_len > max_bytes) {
             let omitted = total - shown;
             let _ = write!(out, "/* ... {omitted} more */ ");
             return shown;
@@ -1606,9 +1603,9 @@ mod tests {
             0, // 0 locals
             0x20, 0, // local.get 0
             0x04, 0x7f, // if (result i32)
-            0x41, 10, // i32.const 10
+            0x41, 10,   // i32.const 10
             0x05, // else
-            0x41, 20, // i32.const 20
+            0x41, 20,   // i32.const 20
             0x0b, // end if
             0x0b, // end fn
         ];
@@ -1631,10 +1628,10 @@ mod tests {
             0x02, 0x7f, // block (result i32)
             0x41, 10, // i32.const 10
             0x20, 0, // local.get 0
-            0x0d, 0, // br_if 0
+            0x0d, 0,    // br_if 0
             0x1a, // drop
             0x41, 20, // i32.const 20
-            0x0c, 0, // br 0
+            0x0c, 0,    // br 0
             0x0b, // end block
             0x0b, // end fn
         ];
@@ -1665,10 +1662,10 @@ mod tests {
             0x20, 0, // param
             0x20, 1, // cond
             0x04, 1, // if (type 1: (i32) -> i32)
-            0x41, 1, // i32.const 1
+            0x41, 1,    // i32.const 1
             0x6a, // i32.add
             0x05, // else
-            0x41, 2, // i32.const 2
+            0x41, 2,    // i32.const 2
             0x6a, // i32.add
             0x0b, // end if
             0x0b, // end fn
@@ -1684,7 +1681,9 @@ mod tests {
             .map(|l| l.text)
             .collect();
         assert!(
-            texts.iter().any(|t| t == "v0 = local[0]; if (local[1]) { // L2"),
+            texts
+                .iter()
+                .any(|t| t == "v0 = local[0]; if (local[1]) { // L2"),
             "{texts:?}"
         );
         assert!(
@@ -1695,9 +1694,7 @@ mod tests {
         assert!(texts.iter().any(|t| t == "return v1;"), "{texts:?}");
 
         // Also test `if (param i32) (result i32)` without `else`:
-        let body_no_else = [
-            0, 0x20, 0, 0x20, 1, 0x04, 1, 0x41, 1, 0x6a, 0x0b, 0x0b,
-        ];
+        let body_no_else = [0, 0x20, 0, 0x20, 1, 0x04, 1, 0x41, 1, 0x6a, 0x0b, 0x0b];
         let module_no_else = build_single_func_module(
             &[(&[0x7f, 0x7f], &[0x7f]), (&[0x7f], &[0x7f])],
             &[],
@@ -1746,9 +1743,9 @@ mod tests {
             0, 0x20, 0, // local.get 0
             0x02, 0x40, // block (empty)
             0x41, 42, // i32.const 42
-            0x21, 0, // local.set 0
+            0x21, 0,    // local.set 0
             0x0b, // end block
-            0x20, 0, // local.get 0
+            0x20, 0,    // local.get 0
             0x6a, // i32.add
             0x0b, // end fn
         ];
@@ -1795,12 +1792,19 @@ mod tests {
         let store_root = staging.directory();
         let path = store_root.join("deep.wasm");
         std::fs::write(&path, &module).unwrap();
-        let snap =
-            crate::store::snapshot_input(&path, store_root, crate::store::default_max_input_bytes())
-                .unwrap();
-        let artifact =
-            crate::wasm_store::build_pseudocode_with_snapshot(store_root, &snap.binary_id, 0, &snap.path)
-                .unwrap();
+        let snap = crate::store::snapshot_input(
+            &path,
+            store_root,
+            crate::store::default_max_input_bytes(),
+        )
+        .unwrap();
+        let artifact = crate::wasm_store::build_pseudocode_with_snapshot(
+            store_root,
+            &snap.binary_id,
+            0,
+            &snap.path,
+        )
+        .unwrap();
         assert_eq!(artifact.metadata.status, crate::wasm::WasmStatus::Complete);
         assert_eq!(artifact.metadata.operator_count, depth * 2 + 3);
     }
@@ -1812,15 +1816,15 @@ mod tests {
         // Multi-param loop branch must assign via fresh temporaries before
         // updating loop param vars (v0, v1) so parallel updates cannot clobber.
         let swap_body = [
-            0,       // 0 locals
+            0, // 0 locals
             0x20, 0, // local.get 0
             0x20, 1, // local.get 1
             0x03, 1, // loop (type 1: (i32, i32) -> (i32))
-            0x41, 1, // i32.const 1
-            0x6a,    // i32.add -> [v0, (v1 + 1)]
-            0x0c, 0, // br 0 -> parallel temp update of (v0, v1)
-            0x0b,    // end loop
-            0x0b,    // end fn
+            0x41, 1,    // i32.const 1
+            0x6a, // i32.add -> [v0, (v1 + 1)]
+            0x0c, 0,    // br 0 -> parallel temp update of (v0, v1)
+            0x0b, // end loop
+            0x0b, // end fn
         ];
         let module = build_single_func_module(
             &[(&[0x7f, 0x7f], &[0x7f]), (&[0x7f, 0x7f], &[0x7f])],
@@ -1837,19 +1841,21 @@ mod tests {
             .find(|t| t.contains("continue_at(L"))
             .unwrap_or_else(|| panic!("expected continue_at in {texts:?}"));
         assert!(
-            br_line.contains("v3 = ") && br_line.contains("v4 = ") && br_line.contains("v0 = v3; v1 = v4;"),
+            br_line.contains("v3 = ")
+                && br_line.contains("v4 = ")
+                && br_line.contains("v0 = v3; v1 = v4;"),
             "expected parallel temporary assignment on multi-param loop branch, got: {br_line}"
         );
 
         // BrTable exiting a block (result i32) must bind the block's result var.
         let br_table_body = [
-            0,          // 0 locals
+            0, // 0 locals
             0x02, 0x7f, // block (result i32) -> result_vars = [v0]
-            0x41, 42,   // i32.const 42 (block result)
-            0x20, 0,    // local.get 0 (selector)
-            0x0e, 1, 0, 0, // br_table [0], default 0
-            0x0b,       // end block
-            0x0b,       // end fn
+            0x41, 42, // i32.const 42 (block result)
+            0x20, 0, // local.get 0 (selector)
+            0x0e, 1, 0, 0,    // br_table [0], default 0
+            0x0b, // end block
+            0x0b, // end fn
         ];
         let br_table_mod =
             build_single_func_module(&[(&[0x7f], &[0x7f])], &[], &[0], &[&br_table_body]);
@@ -1867,14 +1873,14 @@ mod tests {
         // folded_return_peek inside an unreachable inner block must NOT steal
         // outer-frame expressions (must emit `top(0)` instead).
         let peek_body = [
-            0,          // 0 locals
-            0x41, 55,   // i32.const 55 (pushed on outer function stack)
+            0, // 0 locals
+            0x41, 55, // i32.const 55 (pushed on outer function stack)
             0x02, 0x40, // block (empty, base_depth = 1)
-            0x00,       // unreachable (polymorphic stack, inner depth = 0)
+            0x00, // unreachable (polymorphic stack, inner depth = 0)
             0x0d, 1,    // br_if 1 (targets Function with 1 result -> folded_return_peek)
-            0x1a,       // drop the i32 left on stack by br_if 1
-            0x0b,       // end block
-            0x0b,       // end fn (returns 55)
+            0x1a, // drop the i32 left on stack by br_if 1
+            0x0b, // end block
+            0x0b, // end fn (returns 55)
         ];
         let peek_mod = build_single_func_module(&[(&[], &[0x7f])], &[], &[0], &[&peek_body]);
         let peek_texts: Vec<String> = collect_v4_lines(&peek_mod, 0)
@@ -1926,7 +1932,9 @@ mod tests {
             "high-arity call exceeded line cap: {max_len} bytes"
         );
         assert!(
-            call_lines.iter().any(|l| l.text.contains("/* ... 32 more */")),
+            call_lines
+                .iter()
+                .any(|l| l.text.contains("/* ... 32 more */")),
             "expected truncation comment on 64-arg call"
         );
     }
@@ -1943,19 +1951,22 @@ mod tests {
         //     br_table 0 1 (targets loop L0 and function return)
         //   end; end
         let br_table_body = vec![
-            0,          // 0 local groups
-            0x20, 0,    // local.get 0
-            0x20, 1,    // local.get 1
+            0, // 0 local groups
+            0x20, 0, // local.get 0
+            0x20, 1, // local.get 1
             0x03, 0x01, // loop (type 1: (i32, i32) -> (i32, i32))
-            0x20, 1,    // local.get 1
-            0x20, 0,    // local.get 0
-            0x20, 2,    // selector = local.get 2
+            0x20, 1, // local.get 1
+            0x20, 0, // local.get 0
+            0x20, 2, // selector = local.get 2
             0x0e, 0x01, 0x00, 0x01, // br_table [0], default 1
-            0x0b,       // end loop
-            0x0b,       // end fn
+            0x0b, // end loop
+            0x0b, // end fn
         ];
         let br_mod = build_single_func_module(
-            &[(&[0x7f, 0x7f, 0x7f], &[0x7f, 0x7f]), (&[0x7f, 0x7f], &[0x7f, 0x7f])],
+            &[
+                (&[0x7f, 0x7f, 0x7f], &[0x7f, 0x7f]),
+                (&[0x7f, 0x7f], &[0x7f, 0x7f]),
+            ],
             &[],
             &[0],
             &[&br_table_body],
@@ -1991,7 +2002,10 @@ mod tests {
             super::MAX_INLINE_LIST_ITEMS,
             super::MAX_INLINE_LIST_BYTES / 2,
         );
-        assert!(shown > 0 && shown < temps.len(), "expected byte cutoff: {shown}");
+        assert!(
+            shown > 0 && shown < temps.len(),
+            "expected byte cutoff: {shown}"
+        );
         let shown2 = super::append_bounded_assignments(
             &mut parallel,
             &vars[..shown],

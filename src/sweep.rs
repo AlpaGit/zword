@@ -1493,11 +1493,9 @@ fn aapcs64_float_results_v1_newest_key(key: ProfileKey) -> ProfileKey {
 /// twin (bit 46) holds (`rendering_profile_of`).
 fn recorded_answers_on_float_results_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = aapcs64_float_results_v1_semantic_key(key);
-    if let Some(digest) =
-        crate::decompile::callees::recorded_answers_digest_on_float_results(semantic_profile_of(
-            Some(&key),
-        ))
-    {
+    if let Some(digest) = crate::decompile::callees::recorded_answers_digest_on_float_results(
+        semantic_profile_of(Some(&key)),
+    ) {
         key.callee_sources = Some(digest.to_owned());
     }
     key
@@ -4989,23 +4987,23 @@ impl SweepRunner {
                 None,
                 None,
             ) {
-                    CandidateOutcome::Row(row) => row,
-                    CandidateOutcome::Panicked(row) => {
-                        // The panic may have poisoned a lock owned by the image.
-                        image = None;
-                        row
+                CandidateOutcome::Row(row) => row,
+                CandidateOutcome::Panicked(row) => {
+                    // The panic may have poisoned a lock owned by the image.
+                    image = None;
+                    row
+                }
+                CandidateOutcome::Transient(error) => {
+                    let attempts = sweep_results::record_transient_attempt(&claim);
+                    match self.context.transient_row(attempts, candidate.0, &error) {
+                        Some(row) => row,
+                        None => continue,
                     }
-                    CandidateOutcome::Transient(error) => {
-                        let attempts = sweep_results::record_transient_attempt(&claim);
-                        match self.context.transient_row(attempts, candidate.0, &error) {
-                            Some(row) => row,
-                            None => continue,
-                        }
-                    }
-                    CandidateOutcome::InputFailed(cause) => {
-                        return Err(SweepInputFailed { cause }.into());
-                    }
-                };
+                }
+                CandidateOutcome::InputFailed(cause) => {
+                    return Err(SweepInputFailed { cause }.into());
+                }
+            };
             if result.graph_artifact_id.is_some() {
                 self.sync_function_paths(result.address)?;
             }
@@ -5381,7 +5379,9 @@ fn analyze_candidate_with_scratch(
                         scratch.analysis.reset_capped();
                         graph
                     }
-                    None => analyze_function_with_profile(image, address, limits, profile, arm_mode)?,
+                    None => {
+                        analyze_function_with_profile(image, address, limits, profile, arm_mode)?
+                    }
                 };
                 result.graph_status = Some(graph.status);
                 if let Some(packs) = staging.as_deref_mut() {
@@ -9596,10 +9596,11 @@ mod tests {
                     mba_add.clone()
                 ]
             );
-            let ids: std::collections::BTreeSet<_> = [&latest, &recorded_v1, &float_results, &mba_add]
-                .into_iter()
-                .map(|key| profile_id_for(DiscoveryLimits::default(), key).unwrap())
-                .collect();
+            let ids: std::collections::BTreeSet<_> =
+                [&latest, &recorded_v1, &float_results, &mba_add]
+                    .into_iter()
+                    .map(|key| profile_id_for(DiscoveryLimits::default(), key).unwrap())
+                    .collect();
             assert_eq!(ids.len(), 4);
         }
     }
@@ -9752,9 +9753,11 @@ mod tests {
             // Marked and unmarked keys alternate, each layer's marked key
             // first, down to the typed layer's; every earlier key is unmarked.
             let marked = keys.iter().filter(|key| key.discovery.is_some()).count();
-            assert!(keys.iter().enumerate().all(|(at, key)| {
-                key.discovery.is_some() == (at < 2 * marked && at % 2 == 0)
-            }));
+            assert!(
+                keys.iter().enumerate().all(|(at, key)| {
+                    key.discovery.is_some() == (at < 2 * marked && at % 2 == 0)
+                })
+            );
             // The key round-trips through a sealed plan's JSON.
             let stored: ProfileKey = serde_json::from_slice(&serde_json::to_vec(&newest)?)?;
             assert_eq!(stored, newest);

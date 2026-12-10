@@ -568,13 +568,7 @@ fn summarize_uncached_at(
         }
     }
     (
-        summarize_ir_with_context(
-            &ir,
-            candidates,
-            check_preserved,
-            mode,
-            &tail_summaries,
-        ),
+        summarize_ir_with_context(&ir, candidates, check_preserved, mode, &tail_summaries),
         fingerprint,
     )
 }
@@ -716,13 +710,7 @@ pub(crate) fn summarize_ir_with_mode(
     check_preserved: bool,
     mode: SummaryMode,
 ) -> Summary {
-    summarize_ir_with_context(
-        ir,
-        candidates,
-        check_preserved,
-        mode,
-        &BTreeMap::new(),
-    )
+    summarize_ir_with_context(ir, candidates, check_preserved, mode, &BTreeMap::new())
 }
 
 fn summarize_ir_with_context(
@@ -1339,7 +1327,6 @@ pub(crate) fn keep_registers_across(
     }
     changed
 }
-
 
 #[cfg(test)]
 #[path = "callee_effects_tests.rs"]

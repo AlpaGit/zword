@@ -167,8 +167,9 @@ mod tests {
         // followed by a small leaf function reusing the same scratch after reset_capped().
         let mut large_bytes = Vec::new();
         // push rbp; mov rbp, rsp; xor eax, eax; test rdi, rdi; jz +9
-        large_bytes
-            .extend_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x48, 0x85, 0xff, 0x74, 0x09]);
+        large_bytes.extend_from_slice(&[
+            0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x48, 0x85, 0xff, 0x74, 0x09,
+        ]);
         // add rax, rdi; sub rdi, 1; jne -8 (back to add)
         large_bytes.extend_from_slice(&[0x48, 0x01, 0xf8, 0x48, 0x83, 0xef, 0x01, 0x75, 0xf7]);
         // Chain of 32 additions + shifts to exercise SSA values, SCCP, DCE, and emit buffers.

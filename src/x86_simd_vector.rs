@@ -2250,7 +2250,10 @@ fn lift_crc32(instruction: &Instruction) -> Option<Vec<Effect>> {
             if !matches!(src_slice.bits, 8 | 16 | 32 | 64) {
                 return None;
             }
-            (src_slice.bits, read(Location::Register { slice: src_slice }))
+            (
+                src_slice.bits,
+                read(Location::Register { slice: src_slice }),
+            )
         }
         OpKind::Memory => {
             let bytes = instruction.memory_size().size();
@@ -2264,7 +2267,12 @@ fn lift_crc32(instruction: &Instruction) -> Option<Vec<Effect>> {
     };
     let value = intrinsic(
         X86IntrinsicOp::Crc32 { data_bits },
-        vec![read(Location::Register { slice: acc_slice.clone() }), src],
+        vec![
+            read(Location::Register {
+                slice: acc_slice.clone(),
+            }),
+            src,
+        ],
     );
     // Intel SDM: CRC32 writes the 32-bit result zero-extended to 64 bits even
     // when the destination operand is a 64-bit register (REX.W).
@@ -2421,9 +2429,7 @@ fn lift_vpmaskmov(instruction: &Instruction, lane: u8) -> Option<Vec<Effect>> {
             let (mem_lo, mem_hi) = read_vec(instruction, 2, wide)?;
             let op = X86IntrinsicOp::MaskLoad { lane };
             let lo = intrinsic(op, vec![mask_lo, mem_lo]);
-            let hi = mask_hi
-                .zip(mem_hi)
-                .map(|(m, v)| intrinsic(op, vec![m, v]));
+            let hi = mask_hi.zip(mem_hi).map(|(m, v)| intrinsic(op, vec![m, v]));
             Some(finish_vec(dst, true, lo, hi))
         }
         (OpKind::Memory, OpKind::Register, OpKind::Register) => {
@@ -2627,11 +2633,7 @@ fn lift_vex_opmask(instruction: &Instruction) -> Option<Vec<Effect>> {
         let dst_k = k_reg(instruction, 0)?;
         let a = read_k_masked(k_reg(instruction, 1)?, bits);
         let b = read_k_masked(k_reg(instruction, 2)?, bits);
-        return Some(vec![write_loc(
-            k_loc(dst_k),
-            binary(op, a, b, 64),
-            false,
-        )]);
+        return Some(vec![write_loc(k_loc(dst_k), binary(op, a, b, 64), false)]);
     }
     None
 }
@@ -2866,9 +2868,7 @@ fn lift_evex_compress(instruction: &Instruction, lane: u8) -> Option<Vec<Effect>
         }
         _ => return None,
     };
-    let src_quarters: Vec<Value> = (0..lanes)
-        .map(|q| read_evex_quarter(src_idx, q))
-        .collect();
+    let src_quarters: Vec<Value> = (0..lanes).map(|q| read_evex_quarter(src_idx, q)).collect();
     let quarters = lanes as u8;
     match instruction.op0_kind() {
         OpKind::Register => {
@@ -3219,7 +3219,9 @@ fn lift_evex_schema51(instruction: &Instruction) -> Option<Vec<Effect>> {
     let has_mask = instruction.op_mask() != Register::None || instruction.zeroing_masking();
     let has_bcast = instruction.is_broadcast();
     match instruction.mnemonic() {
-        Vmovdqu8 | Vmovdqu16 | Vmovdqu32 | Vmovdqu64 | Vmovdqa32 | Vmovdqa64 if has_mask && !has_bcast => {
+        Vmovdqu8 | Vmovdqu16 | Vmovdqu32 | Vmovdqu64 | Vmovdqa32 | Vmovdqa64
+            if has_mask && !has_bcast =>
+        {
             let lane = match instruction.mnemonic() {
                 Vmovdqu8 => 8,
                 Vmovdqu16 => 16,
@@ -3232,21 +3234,105 @@ fn lift_evex_schema51(instruction: &Instruction) -> Option<Vec<Effect>> {
         Vpblendmw => lift_evex_blendm(instruction, 16),
         Vpblendmd => lift_evex_blendm(instruction, 32),
         Vpblendmq => lift_evex_blendm(instruction, 64),
-        Vpminsd => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Minimum, lane: 32 }, 32),
-        Vpminsq => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Minimum, lane: 64 }, 64),
-        Vpmaxsd => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Maximum, lane: 32 }, 32),
-        Vpmaxsq => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Maximum, lane: 64 }, 64),
-        Vpminud => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::MinimumUnsigned, lane: 32 }, 32),
-        Vpminuq => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::MinimumUnsigned, lane: 64 }, 64),
-        Vpmaxud => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::MaximumUnsigned, lane: 32 }, 32),
-        Vpmaxuq => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::MaximumUnsigned, lane: 64 }, 64),
+        Vpminsd => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::Minimum,
+                lane: 32,
+            },
+            32,
+        ),
+        Vpminsq => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::Minimum,
+                lane: 64,
+            },
+            64,
+        ),
+        Vpmaxsd => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::Maximum,
+                lane: 32,
+            },
+            32,
+        ),
+        Vpmaxsq => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::Maximum,
+                lane: 64,
+            },
+            64,
+        ),
+        Vpminud => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::MinimumUnsigned,
+                lane: 32,
+            },
+            32,
+        ),
+        Vpminuq => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::MinimumUnsigned,
+                lane: 64,
+            },
+            64,
+        ),
+        Vpmaxud => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::MaximumUnsigned,
+                lane: 32,
+            },
+            32,
+        ),
+        Vpmaxuq => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::MaximumUnsigned,
+                lane: 64,
+            },
+            64,
+        ),
         Vpshufd => lift_evex_pshufd(instruction),
         Vpmovsxdq if !has_bcast => lift_evex_extend_dq(instruction, true),
         Vpmovzxdq if !has_bcast => lift_evex_extend_dq(instruction, false),
-        Vpaddd if has_mask || has_bcast => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Add, lane: 32 }, 32),
-        Vpaddq if has_mask || has_bcast => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Add, lane: 64 }, 64),
-        Vpsubd if has_mask || has_bcast => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Subtract, lane: 32 }, 32),
-        Vpsubq if has_mask || has_bcast => lift_evex_binary_ext(instruction, X86IntrinsicOp::Lanes { lanes: X86LaneOp::Subtract, lane: 64 }, 64),
+        Vpaddd if has_mask || has_bcast => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::Add,
+                lane: 32,
+            },
+            32,
+        ),
+        Vpaddq if has_mask || has_bcast => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::Add,
+                lane: 64,
+            },
+            64,
+        ),
+        Vpsubd if has_mask || has_bcast => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::Subtract,
+                lane: 32,
+            },
+            32,
+        ),
+        Vpsubq if has_mask || has_bcast => lift_evex_binary_ext(
+            instruction,
+            X86IntrinsicOp::Lanes {
+                lanes: X86LaneOp::Subtract,
+                lane: 64,
+            },
+            64,
+        ),
         Vpandd if has_mask || has_bcast => lift_evex_logic_ext(instruction, BinaryOp::And, 32),
         Vpandq if has_mask || has_bcast => lift_evex_logic_ext(instruction, BinaryOp::And, 64),
         Vpord if has_mask || has_bcast => lift_evex_logic_ext(instruction, BinaryOp::Or, 32),
@@ -3387,11 +3473,7 @@ fn lift_evex_binary_ext(
     Some(finish_evex_vec(dst, masked))
 }
 
-fn lift_evex_logic_ext(
-    instruction: &Instruction,
-    op: BinaryOp,
-    lane: u8,
-) -> Option<Vec<Effect>> {
+fn lift_evex_logic_ext(instruction: &Instruction, op: BinaryOp, lane: u8) -> Option<Vec<Effect>> {
     if instruction.op_count() != 3 {
         return None;
     }

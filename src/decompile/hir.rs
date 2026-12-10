@@ -1219,10 +1219,8 @@ impl Function {
                 }
             }
         }
-        for (value, (&uses, &tainted)) in self
-            .values
-            .iter_mut()
-            .zip(uses.iter().zip(tainted.iter()))
+        for (value, (&uses, &tainted)) in
+            self.values.iter_mut().zip(uses.iter().zip(tainted.iter()))
         {
             value.uses = uses;
             value.tainted = tainted;

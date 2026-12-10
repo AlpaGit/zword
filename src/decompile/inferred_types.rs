@@ -51,8 +51,8 @@ use super::calls::CallTable;
 use super::emit::{self, Node, Tree, VarIx};
 use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
-use globals::MIN_GLOBAL;
 pub use frame::{FrameInputs, Named, Place};
+use globals::MIN_GLOBAL;
 pub use propagated::{
     CODE_POINTER_TYPE, PropagateInputs, STRING_TYPE, function_designator, is_string_constant,
     string_choice,
@@ -932,17 +932,16 @@ impl Pass<'_> {
                         function.value(reader).op,
                         Op::Bin(BinaryOp::Add | BinaryOp::Subtract, ..)
                     ) && self.tree.var(reader).is_none()
-                        && matches!(self.step_of(reader, member, node_of), Some(Stepped::Bytes(_)))
-                        && self
-                            .printed
-                            .of(reader)
-                            .iter()
-                            .any(|&next| {
-                                matches!(
-                                    next,
-                                    User::Value(access) if self.access_width(access, reader).is_some()
-                                )
-                            })
+                        && matches!(
+                            self.step_of(reader, member, node_of),
+                            Some(Stepped::Bytes(_))
+                        )
+                        && self.printed.of(reader).iter().any(|&next| {
+                            matches!(
+                                next,
+                                User::Value(access) if self.access_width(access, reader).is_some()
+                            )
+                        })
                     {
                         direct_ptr[index] = true;
                         break 'node;
@@ -1013,16 +1012,12 @@ impl Pass<'_> {
                     if (a == member) == (b == member) || self.tree.var(reader).is_some() {
                         continue;
                     }
-                    let derefed = self
-                        .printed
-                        .of(reader)
-                        .iter()
-                        .any(|&next| {
-                            matches!(
-                                next,
-                                User::Value(access) if self.access_width(access, reader).is_some()
-                            )
-                        });
+                    let derefed = self.printed.of(reader).iter().any(|&next| {
+                        matches!(
+                            next,
+                            User::Value(access) if self.access_width(access, reader).is_some()
+                        )
+                    });
                     if !derefed {
                         continue;
                     }

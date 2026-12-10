@@ -3374,11 +3374,7 @@ fn join_decompilation_pages_bounded(
     limit: usize,
     max_text_bytes: usize,
     max_reply_bytes: usize,
-    mut next_page: impl FnMut(
-        usize,
-        usize,
-        usize,
-    ) -> Result<Option<decomp_store::DecompilationPage>>,
+    mut next_page: impl FnMut(usize, usize, usize) -> Result<Option<decomp_store::DecompilationPage>>,
 ) -> Result<decomp_store::DecompilationPage> {
     let store_page = decomp_store::MAX_DECOMPILATION_PAGE_LINES;
     let mut text_bytes: usize = first.lines.iter().map(|line| line.text.len()).sum();
@@ -3390,8 +3386,11 @@ fn join_decompilation_pages_bounded(
         if remaining_reply == 0 {
             break;
         }
-        let Some(more) =
-            next_page(next, (limit - first.lines.len()).min(store_page), remaining_reply)?
+        let Some(more) = next_page(
+            next,
+            (limit - first.lines.len()).min(store_page),
+            remaining_reply,
+        )?
         else {
             break;
         };
@@ -3882,9 +3881,9 @@ impl RefAliases {
                     }
                     None => None,
                 };
-                let resolved_overhead = resolved
-                    .as_ref()
-                    .map_or((0, 0), |v| label_field_bytes_and_escapes("resolved_input", v));
+                let resolved_overhead = resolved.as_ref().map_or((0, 0), |v| {
+                    label_field_bytes_and_escapes("resolved_input", v)
+                });
                 let mut response = RESOLVED_INPUT_OVERHEAD
                     .scope(resolved_overhead, inner(call))
                     .await?;
@@ -9621,8 +9620,7 @@ impl Zword {
                     if page.tokens {
                         describe_line_tokens(&mut value);
                     }
-                    let extra_overhead =
-                        reply_extra_label_bytes(state.store_provenance.as_ref());
+                    let extra_overhead = reply_extra_label_bytes(state.store_provenance.as_ref());
                     fit_decompilation_reply_page_with_overhead(
                         value,
                         page.offset,
@@ -12366,24 +12364,32 @@ impl Zword {
                 let (sender, response) = watch::channel(None);
                 flights.insert(flight_key.clone(), response.clone());
                 let service = self.clone();
-                tokio::spawn(RESOLVED_INPUT_OVERHEAD.scope(resolved_overhead, async move {
-                    let result = match service.state.probe_cache(&key).await {
-                        Ok(Some(cached)) => cached,
-                        Ok(None) => {
-                            service
-                                .run_admitted(lane, request, key.function(), snapshot, operation)
-                                .await
-                        }
-                        Err(error) => failure(error),
-                    };
-                    let mut flights = service
-                        .state
-                        .flights
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner());
-                    sender.send_replace(Some(Arc::new(result)));
-                    flights.remove(&flight_key);
-                }));
+                tokio::spawn(
+                    RESOLVED_INPUT_OVERHEAD.scope(resolved_overhead, async move {
+                        let result = match service.state.probe_cache(&key).await {
+                            Ok(Some(cached)) => cached,
+                            Ok(None) => {
+                                service
+                                    .run_admitted(
+                                        lane,
+                                        request,
+                                        key.function(),
+                                        snapshot,
+                                        operation,
+                                    )
+                                    .await
+                            }
+                            Err(error) => failure(error),
+                        };
+                        let mut flights = service
+                            .state
+                            .flights
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner());
+                        sender.send_replace(Some(Arc::new(result)));
+                        flights.remove(&flight_key);
+                    }),
+                );
                 (response, None)
             }
         };
@@ -12454,10 +12460,9 @@ impl Zword {
                 state.acquire_yielding(&workers).await?
             };
             let resolved_overhead = RESOLVED_INPUT_OVERHEAD.try_with(|&v| v).unwrap_or((0, 0));
-            let provenance_overhead = state
-                .store_provenance
-                .as_ref()
-                .map_or((0, 0), |v| label_field_bytes_and_escapes("store_provenance", v));
+            let provenance_overhead = state.store_provenance.as_ref().map_or((0, 0), |v| {
+                label_field_bytes_and_escapes("store_provenance", v)
+            });
             let worker_label_overhead = (
                 resolved_overhead.0.saturating_add(provenance_overhead.0),
                 resolved_overhead.1.saturating_add(provenance_overhead.1),
@@ -14046,7 +14051,8 @@ fn first_line_exceeds_max_reply(
     } else {
         None
     };
-    let exceeds = !fits_decompilation_budget(value, effective_max, reserved_bytes, reserved_escapes);
+    let exceeds =
+        !fits_decompilation_budget(value, effective_max, reserved_bytes, reserved_escapes);
     if had_tail {
         if let Some(obj) = value.as_object_mut() {
             match prev_next {
@@ -14151,7 +14157,10 @@ fn truncate_oversized_decompilation_line(
     let original_bytes = original_text.len();
     if let Some(line) = value["lines"][0].as_object_mut() {
         line.insert("truncated".to_owned(), Value::from(true));
-        line.insert("original_text_bytes".to_owned(), Value::from(original_bytes));
+        line.insert(
+            "original_text_bytes".to_owned(),
+            Value::from(original_bytes),
+        );
     }
     let suffix = format!(
         " /* ... truncated for MCP reply budget (original: {original_bytes} bytes; use CLI for full line) */"
@@ -19066,9 +19075,13 @@ mod tests {
 
         // 2. Page ON the 2 MiB line returns an annotated truncated line instead of
         //    deadlocking in ReplyBudgetExceeded, both at MAX_REPLY_BYTES and default 16 KiB.
-        for budget in [page_budget::MAX_REPLY_BYTES, page_budget::DEFAULT_REPLY_BYTES] {
+        for budget in [
+            page_budget::MAX_REPLY_BYTES,
+            page_budget::DEFAULT_REPLY_BYTES,
+        ] {
             let on_page = chunk_page(3);
-            let on_reply = fit_decompilation_reply_page(serde_json::to_value(&on_page)?, 3, budget)?;
+            let on_reply =
+                fit_decompilation_reply_page(serde_json::to_value(&on_page)?, 3, budget)?;
             assert!(
                 serde_json::to_vec(&on_reply)?.len() <= budget,
                 "reply exceeded budget {budget}"
@@ -19111,7 +19124,9 @@ mod tests {
         assert!(retry.get("lines").is_none());
         assert_eq!(retry["error"], "reply_budget_too_small");
         assert_eq!(retry["retry_offset"], 0);
-        assert!(retry["required_bytes"].as_u64().unwrap() > page_budget::DEFAULT_REPLY_BYTES as u64);
+        assert!(
+            retry["required_bytes"].as_u64().unwrap() > page_budget::DEFAULT_REPLY_BYTES as u64
+        );
 
         // 5. With store_provenance + resolved_input attached (capsules, received
         //    stores, path aliases), a 2 MiB line still fits strictly within MAX_REPLY_BYTES
@@ -19251,8 +19266,7 @@ mod tests {
             "source": "saved_graph",
             "instructions": vec!["mov eax, 1".to_owned(); 200_000]
         });
-        let fitted_ev =
-            fit_decompilation_reply_page(obj_ev_page, 0, page_budget::MAX_REPLY_BYTES)?;
+        let fitted_ev = fit_decompilation_reply_page(obj_ev_page, 0, page_budget::MAX_REPLY_BYTES)?;
         assert_eq!(fitted_ev["instruction_evidence_omitted"], true);
         assert!(fitted_ev.get("instruction_evidence").is_none());
         assert!(

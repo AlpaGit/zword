@@ -341,28 +341,29 @@ pub(super) fn summarize_with_go_floats(
             // Mark every argument slot whose byte interval overlaps a stack
             // store `[relative, relative + bytes)` (including unaligned or wide
             // stores that straddle a slot boundary).
-            let mark_store_overlap =
-                |address: ValueId, value_id: ValueId, target: &mut [bool; MAX_STACK_PARAMETERS]|
-                 -> bool {
-                    let Some(offset) = entry_stack_offset(function, address, sp) else {
-                        return false;
-                    };
-                    let Some(relative) = offset.checked_sub(base) else {
-                        return true;
-                    };
-                    let bytes = i64::from(function.value(value_id).bits.max(8).div_ceil(8));
-                    let Some(end) = relative.checked_add(bytes) else {
-                        return true;
-                    };
-                    for (index, slot_flag) in target.iter_mut().enumerate() {
-                        let slot_start = word * index as i64;
-                        let slot_end = slot_start + word;
-                        if relative < slot_end && end > slot_start {
-                            *slot_flag = true;
-                        }
-                    }
-                    true
+            let mark_store_overlap = |address: ValueId,
+                                      value_id: ValueId,
+                                      target: &mut [bool; MAX_STACK_PARAMETERS]|
+             -> bool {
+                let Some(offset) = entry_stack_offset(function, address, sp) else {
+                    return false;
                 };
+                let Some(relative) = offset.checked_sub(base) else {
+                    return true;
+                };
+                let bytes = i64::from(function.value(value_id).bits.max(8).div_ceil(8));
+                let Some(end) = relative.checked_add(bytes) else {
+                    return true;
+                };
+                for (index, slot_flag) in target.iter_mut().enumerate() {
+                    let slot_start = word * index as i64;
+                    let slot_end = slot_start + word;
+                    if relative < slot_end && end > slot_start {
+                        *slot_flag = true;
+                    }
+                }
+                true
+            };
             if let Some(entry_block) = function.blocks.first() {
                 let mut stored_in_entry = [false; MAX_STACK_PARAMETERS];
                 for &id in &entry_block.body {
@@ -551,7 +552,9 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
 mod tests {
     use super::*;
     use crate::decompile::calls::CallTable;
-    use crate::decompile::ssa_build::tests::{based, block, constant, function, load, store, write};
+    use crate::decompile::ssa_build::tests::{
+        based, block, constant, function, load, store, write,
+    };
     use crate::decompile::ssa_build::{BuildOptions, build};
     use crate::ir::CallConvention;
 
@@ -571,7 +574,12 @@ mod tests {
         )]);
         let built = build(&ir, &BuildOptions::default()).expect("ssa");
         let calls = CallTable::default();
-        let summary = summarize(&built.function, &calls, Some(CallConvention::SysvAmd64), false);
+        let summary = summarize(
+            &built.function,
+            &calls,
+            Some(CallConvention::SysvAmd64),
+            false,
+        );
         assert!(
             !summary
                 .params

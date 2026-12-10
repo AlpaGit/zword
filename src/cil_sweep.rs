@@ -343,7 +343,8 @@ impl Runner {
                     if let Ok(mut slot) = first_error.lock()
                         && slot.is_none()
                     {
-                        *slot = Some(anyhow::Error::from(error).context("spawning CIL sweep worker"));
+                        *slot =
+                            Some(anyhow::Error::from(error).context("spawning CIL sweep worker"));
                     }
                     break;
                 }
@@ -829,9 +830,10 @@ mod tests {
                 .run_with_snapshot(2, || bail!("snapshot temporarily unavailable"))
                 .is_err()
         );
-        let locked =
-            claim_grouped_batch(&claims, 0, RUN_CHUNK_METHODS, 2, || runner.statuses(&results))
-                .unwrap();
+        let locked = claim_grouped_batch(&claims, 0, RUN_CHUNK_METHODS, 2, || {
+            runner.statuses(&results)
+        })
+        .unwrap();
         assert_eq!(locked.claims.len(), 2);
         let skipped = runner
             .run_with_snapshot(2, || panic!("all pending rows are locked"))

@@ -4417,7 +4417,10 @@ pub(crate) mod binary_codec {
             conflicts: cursor.usize()?,
         };
         let rounds = cursor.usize()?;
-        ensure!(cursor.0.is_empty(), "binary library types has trailing bytes");
+        ensure!(
+            cursor.0.is_empty(),
+            "binary library types has trailing bytes"
+        );
         Ok(LibraryTypes {
             basis,
             variables,

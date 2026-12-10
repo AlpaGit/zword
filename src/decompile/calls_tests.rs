@@ -3129,7 +3129,13 @@ fn sp_entry_offset_rejects_nested_phi_loop_drift_and_accepts_zero_drift() {
     let v1_m16 = push_val(&mut f, Op::Bin(BinaryOp::Subtract, v1, c16));
     // Drifting nested loop: v2 = Phi([v1, v3]), v5 = Phi([v2, v1_m16]), v3 = v5 + 16.
     // The cycle v2 -> v5 -> v3 -> v2 adds +16 per iteration and must return None (B7).
-    let v2 = push_val(&mut f, Op::Phi { var: sp, inputs: Box::new([]) });
+    let v2 = push_val(
+        &mut f,
+        Op::Phi {
+            var: sp,
+            inputs: Box::new([]),
+        },
+    );
     let v5 = push_val(
         &mut f,
         Op::Phi {
@@ -3150,7 +3156,13 @@ fn sp_entry_offset_rejects_nested_phi_loop_drift_and_accepts_zero_drift() {
 
     // Zero-drift loop at non-zero frame offset (-16):
     // z_phi = Phi([v1_m16, z_back]), z_sub = z_phi - 16, z_back = z_sub + 16.
-    let z_phi = push_val(&mut f, Op::Phi { var: sp, inputs: Box::new([]) });
+    let z_phi = push_val(
+        &mut f,
+        Op::Phi {
+            var: sp,
+            inputs: Box::new([]),
+        },
+    );
     let z_sub = push_val(&mut f, Op::Bin(BinaryOp::Subtract, z_phi, c16));
     let z_back = push_val(&mut f, Op::Bin(BinaryOp::Add, z_sub, c16));
     f.values[z_phi as usize].op = Op::Phi {
@@ -3208,7 +3220,10 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
     // 2. `long double` (`ldexpl`) passes on the stack on SysV AMD64 and must
     //    return None (never misclassified as an XMM float parameter).
     let ldexpl = proto_of("ldexpl");
-    assert_eq!(prototype_param_banks(ldexpl, CallConvention::SysvAmd64), None);
+    assert_eq!(
+        prototype_param_banks(ldexpl, CallConvention::SysvAmd64),
+        None
+    );
     assert_eq!(
         prototype_integer_arg_mask(ldexpl, CallConvention::SysvAmd64),
         None
@@ -3233,10 +3248,7 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
         prototype_param_banks(llabs, CallConvention::SysvAmd64),
         Some((1, 0))
     );
-    assert_eq!(
-        prototype_param_banks(llabs, CallConvention::MipsO32),
-        None
-    );
+    assert_eq!(prototype_param_banks(llabs, CallConvention::MipsO32), None);
 
     // 5. `append_sysv_float_arguments` interleaves `ldexp(double x, int exp)`
     //    in declared prototype parameter order `(xmm0, rdi)` rather than `(rdi, xmm0)`.
@@ -3299,8 +3311,14 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
     );
     assert_eq!(source, Source::Prototype);
     assert_eq!(args.len(), 2, "expected (xmm0, rdi) for ldexp");
-    assert!(args[0].float.is_some(), "param 0 of ldexp must be float (xmm0)");
-    assert!(args[1].float.is_none(), "param 1 of ldexp must be integer (rdi)");
+    assert!(
+        args[0].float.is_some(),
+        "param 0 of ldexp must be float (xmm0)"
+    );
+    assert!(
+        args[1].float.is_none(),
+        "param 1 of ldexp must be integer (rdi)"
+    );
 
     // 5b. `ldexpl(long double, int)` with `xmm0` live must NOT append a spurious
     //     `xmm0` argument via heuristic fallback.

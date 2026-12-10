@@ -308,7 +308,9 @@ pub(super) fn build_with_float_sites_scratch(
         builder.solve().map_err(BuildError::Limit)?;
         builder.place_phis(scratch).map_err(BuildError::Limit)?;
         builder.rename().map_err(stop_error)?;
-        builder.finish(&mut scratch.recount).map_err(BuildError::Limit)
+        builder
+            .finish(&mut scratch.recount)
+            .map_err(BuildError::Limit)
     })();
     builder.reclaim_into(scratch);
     result
@@ -2396,7 +2398,10 @@ impl<S: Sink> Lower<'_, S> {
         })?;
         let raw_position = self.value(index, 0)?;
         let adjusted_mem_addr = match target {
-            Location::Memory { address, bits: width } => {
+            Location::Memory {
+                address,
+                bits: width,
+            } => {
                 if *width != bits {
                     return Err(Stop::Malformed);
                 }
@@ -2419,7 +2424,9 @@ impl<S: Sink> Lower<'_, S> {
                     } else {
                         self.fit(raw_position, base.bits)?
                     };
-                    let shift = self.sink.constant(u128::from(bits.trailing_zeros()), base.bits)?;
+                    let shift = self
+                        .sink
+                        .constant(u128::from(bits.trailing_zeros()), base.bits)?;
                     let word_off =
                         self.binary(BinaryOp::ShiftArithmeticRight, signed_idx, shift)?;
                     let scale = self

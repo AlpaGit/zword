@@ -218,7 +218,12 @@ fn is_dynamic_vtable_slot(function: &Function, mut addr: ValueId) -> bool {
             Some(Op::Ext { v, .. }) => *v,
             _ => id,
         };
-        let is_const = |x: ValueId| matches!(function.values.get(x as usize).map(|v| &v.op), Some(Op::Const(_)));
+        let is_const = |x: ValueId| {
+            matches!(
+                function.values.get(x as usize).map(|v| &v.op),
+                Some(Op::Const(_))
+            )
+        };
         matches!(
             function.values.get(inner as usize).map(|v| &v.op),
             Some(Op::Bin(BinaryOp::Multiply | BinaryOp::ShiftLeft, x, y))

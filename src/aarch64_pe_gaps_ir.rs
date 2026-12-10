@@ -666,10 +666,7 @@ fn extra_fmov(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
                 bits: u16::from(dst_bits),
                 signed: false,
             };
-            return Some((
-                LiftStatus::Exact,
-                vec![write(rd, dst_bits, false, src)?],
-            ));
+            return Some((LiftStatus::Exact, vec![write(rd, dst_bits, false, src)?]));
         }
         // FMOV Hd, Wn/Xn
         0x1ee7_0000 | 0x9ee7_0000 => {

@@ -1085,10 +1085,7 @@ impl Pass<'_> {
             if self.tree.var(value).is_some() {
                 return None;
             }
-            if !matches!(
-                Some(self.printed.of(value)),
-                Some([User::Value(_)])
-            ) {
+            if !matches!(Some(self.printed.of(value)), Some([User::Value(_)])) {
                 return None;
             }
         }
@@ -1166,10 +1163,7 @@ impl Pass<'_> {
             let id = index as ValueId;
             if let Op::Const(constant) = value.op
                 && value.bits == 64
-                && !self
-                    .printed
-                    .of(id)
-                    .is_empty()
+                && !self.printed.of(id).is_empty()
             {
                 let constant = constant.get();
                 if constant >= MIN_GLOBAL && constant <= u128::from(u64::MAX) {
@@ -1890,8 +1884,7 @@ impl Pass<'_> {
                                     refused = true;
                                     break;
                                 };
-                                let readers =
-                                    self.printed.of(reader);
+                                let readers = self.printed.of(reader);
                                 if readers.is_empty() {
                                     refused = true;
                                     break;
@@ -2075,8 +2068,7 @@ impl Pass<'_> {
                                 }
                             }
                             None => {
-                                let readers =
-                                    self.printed.of(access_id);
+                                let readers = self.printed.of(access_id);
                                 if readers.is_empty() {
                                     ok = false;
                                     break;

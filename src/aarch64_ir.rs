@@ -10,13 +10,13 @@ use super::{
     AARCH64_AES_IR_SCHEMA_VERSION, AARCH64_ARITHMETIC_IR_SCHEMA_VERSION,
     AARCH64_MULTI_VECTOR_IR_SCHEMA_VERSION, AARCH64_PACKED_FP_IR_SCHEMA_VERSION,
     AARCH64_PE_GAPS_IR_SCHEMA_VERSION, AARCH64_ROUNDING_IR_SCHEMA_VERSION,
-    AARCH64_SCALAR_FP_IR_SCHEMA_VERSION,
-    AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION, AARCH64_VECTOR_IR_SCHEMA_VERSION,
-    Aarch64BtiTarget, Aarch64Condition, Aarch64PacKey, Aarch64PacOp, Aarch64TrapKind,
-    Aarch64VectorFloatOp, BITFIELD_IR_SCHEMA_VERSION, BinaryOp, ControlTarget, Effect,
-    EffectiveAddress, EffectiveAddressParts, FlagRule, InstructionIr, InstructionRecord,
-    LiftStatus, Location, NATIVE_COVERAGE_IR_SCHEMA_VERSION, PACKED_INTEGER_IR_SCHEMA_VERSION,
-    RegisterSlice, SelectCondition, Value, decode_hex_into, opaque, unsupported,
+    AARCH64_SCALAR_FP_IR_SCHEMA_VERSION, AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION,
+    AARCH64_VECTOR_IR_SCHEMA_VERSION, Aarch64BtiTarget, Aarch64Condition, Aarch64PacKey,
+    Aarch64PacOp, Aarch64TrapKind, Aarch64VectorFloatOp, BITFIELD_IR_SCHEMA_VERSION, BinaryOp,
+    ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule, InstructionIr,
+    InstructionRecord, LiftStatus, Location, NATIVE_COVERAGE_IR_SCHEMA_VERSION,
+    PACKED_INTEGER_IR_SCHEMA_VERSION, RegisterSlice, SelectCondition, Value, decode_hex_into,
+    opaque, unsupported,
 };
 
 #[path = "aarch64_fp_ir.rs"]
@@ -164,9 +164,8 @@ pub(super) fn lift_bounded_opaque(word: u32) -> Option<(LiftStatus, Vec<Effect>)
     let flags;
     if flag_only_compare {
         match insn.operands[0] {
-            Operand::Register(_, _)
-            | Operand::RegisterOrSP(_, _)
-            | Operand::SIMDRegister(_, _) => {}
+            Operand::Register(_, _) | Operand::RegisterOrSP(_, _) | Operand::SIMDRegister(_, _) => {
+            }
             _ => return None,
         }
         if pure_fp_simd {

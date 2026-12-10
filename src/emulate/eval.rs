@@ -975,7 +975,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 let raw_index = self.value(index)?;
                 let bit_index = (raw_index % u128::from(*bits)) as u32;
                 let adjusted_addr = match target {
-                    Location::Memory { address, .. } if !matches!(index, Value::Constant { .. }) => {
+                    Location::Memory { address, .. }
+                        if !matches!(index, Value::Constant { .. }) =>
+                    {
                         let base = self.address(address)?;
                         let shift = bits.trailing_zeros();
                         let sign_shift = 128 - u32::from(*bits);

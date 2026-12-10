@@ -1500,10 +1500,7 @@ fn decode_block_from(
     ))
 }
 
-pub(crate) fn encode_exception_cleanup(
-    evidence: &ExceptionCleanupEvidence,
-    out: &mut Vec<u8>,
-) {
+pub(crate) fn encode_exception_cleanup(evidence: &ExceptionCleanupEvidence, out: &mut Vec<u8>) {
     evidence_codec::encode_exception_cleanup(evidence, out);
 }
 
@@ -1524,7 +1521,10 @@ mod evidence_codec {
 
     use anyhow::{Context, Result, bail, ensure};
 
-    use super::{EXCEPTION_CLEANUP_BINARY_MAGIC, MAX_LIST, MAX_STRING_BYTES, Reader, delta, hex, push_varint, undelta};
+    use super::{
+        EXCEPTION_CLEANUP_BINARY_MAGIC, MAX_LIST, MAX_STRING_BYTES, Reader, delta, hex,
+        push_varint, undelta,
+    };
     use crate::analysis::{
         AnalysisStatus, ExceptionCallSite, ExceptionCleanupEvidence, GoAbiEvidence, GoCallEvidence,
         GoCallTargetEvidence, GoFunctionRow, GoPanicRecoveryEvidence, GoStackCallTargetEvidence,
@@ -1612,7 +1612,10 @@ mod evidence_codec {
         push_varint(out, *address);
         push_varint(out, *table_entry_file_offset);
         out.push(*function_id);
-        push_varint(out, delta(*function_id_file_offset, *table_entry_file_offset));
+        push_varint(
+            out,
+            delta(*function_id_file_offset, *table_entry_file_offset),
+        );
         out.push(*function_flags);
         push_varint(
             out,
@@ -1940,10 +1943,7 @@ mod evidence_codec {
         }
     }
 
-    pub(super) fn encode_exception_cleanup(
-        evidence: &ExceptionCleanupEvidence,
-        out: &mut Vec<u8>,
-    ) {
+    pub(super) fn encode_exception_cleanup(evidence: &ExceptionCleanupEvidence, out: &mut Vec<u8>) {
         let ExceptionCleanupEvidence {
             ordinary_block_count,
             code_end,
@@ -2138,7 +2138,10 @@ mod evidence_codec {
 
     fn read_str(r: &mut Reader<'_>) -> Result<String> {
         let len = r.usize()?;
-        ensure!(len <= MAX_STRING_BYTES, "binary graph evidence string too long");
+        ensure!(
+            len <= MAX_STRING_BYTES,
+            "binary graph evidence string too long"
+        );
         let raw = r.take(len)?;
         Ok(std::str::from_utf8(raw)
             .context("binary graph evidence string is not UTF-8")?
@@ -3402,9 +3405,7 @@ mod tests {
 
     #[test]
     fn binary_evidence_codecs_round_trip_keep_legacy_json_readable_and_reject_hostile() {
-        use crate::analysis::{
-            GoAbiEvidence, GoCallEvidence, GoCallTargetEvidence, GoFunctionRow,
-        };
+        use crate::analysis::{GoAbiEvidence, GoCallEvidence, GoCallTargetEvidence, GoFunctionRow};
         use crate::go_pclntab::GoPclnLayout;
         use crate::jump_table::{
             IndexRemapEvidence, JumpTableEntry, JumpTableEvidence, ReentryGuardEvidence,

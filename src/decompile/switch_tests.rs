@@ -734,7 +734,8 @@ fn exhaustive_unguarded_jump_table_without_default_recovers_complete_switch() {
     let dests: [u64; 3] = [0x10, 0x20, 0x20];
     let mut ev = evidence(&dests);
     ev.default_address = None;
-    ev.assumptions.push("no guard bounds the selector".to_owned());
+    ev.assumptions
+        .push("no guard bounds the selector".to_owned());
     let mut ir = defaulted_dispatch();
     // Replace block 0 with a direct unconditional jump into the dispatch block
     // (removing the guard comparison so there is no `default` branch).

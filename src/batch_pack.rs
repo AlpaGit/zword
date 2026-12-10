@@ -3451,7 +3451,9 @@ mod tests {
         let mut encoder = EntryEncoder::new();
         encoder.write_all(&text(100)).unwrap();
         encoder.write_all(&text(5000)).unwrap();
-        encoder.write_column(COLUMN_TEXT, &text(text_chunk)).unwrap();
+        encoder
+            .write_column(COLUMN_TEXT, &text(text_chunk))
+            .unwrap();
         encoder.write_all(&text(10)).unwrap();
         writer
             .append(

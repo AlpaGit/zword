@@ -192,7 +192,10 @@ pub fn body_reads(
     convention: CallConvention,
     tail_jumps: &[u64],
 ) -> BodyReads {
-    scan_reads(function, convention, tail_jumps, false, &|_| None, &|_| false).0
+    scan_reads(function, convention, tail_jumps, false, &|_| None, &|_| {
+        false
+    })
+    .0
 }
 
 fn scan_reads(
@@ -1028,9 +1031,10 @@ fn variadic_printf_integer_mask(
     let registers = argument_registers(convention);
     let max_regs = registers.len().min(32);
     let fmt_root = *registers.get(fmt_index)?;
-    let fmt_var = function.vars.iter().position(
-        |var| matches!(&var.variable, Variable::Register { root } if root == fmt_root),
-    )?;
+    let fmt_var = function
+        .vars
+        .iter()
+        .position(|var| matches!(&var.variable, Variable::Register { root } if root == fmt_root))?;
     let fmt_var = u16::try_from(fmt_var).ok()?;
     let fmt_arg = site
         .args
@@ -1418,7 +1422,11 @@ fn body_arity_full(
                     }
                 } else {
                     checked_callees.push(*destination);
-                    if !reads.forwarded.iter().any(|&(addr, _)| addr == *destination) {
+                    if !reads
+                        .forwarded
+                        .iter()
+                        .any(|&(addr, _)| addr == *destination)
+                    {
                         has_unforwarded_tail_jump = true;
                     }
                     for &(loc, value) in values {
@@ -1471,7 +1479,10 @@ fn body_arity_full(
                         .any(|value| matches!(value.op, Op::LiveIn(v) if usize::from(v) == var));
                 let zeroed = !no_live_in
                     && (reads.direct & bit) == 0
-                    && !reads.forwarded.iter().any(|&(_, handed)| (handed & bit) != 0)
+                    && !reads
+                        .forwarded
+                        .iter()
+                        .any(|&(_, handed)| (handed & bit) != 0)
                     && zeroed_in_entry(function, var, convention);
                 if no_live_in || zeroed {
                     killed_args |= bit;
@@ -1812,10 +1823,7 @@ impl<K: Eq + std::hash::Hash, V: Clone> ShardedCache<K, V> {
         if shard.full.load(Ordering::Relaxed) {
             return;
         }
-        let mut map = shard
-            .map
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut map = shard.map.write().unwrap_or_else(|error| error.into_inner());
         if map.len() >= self.per_shard_cap {
             shard.full.store(true, Ordering::Relaxed);
             return;
@@ -2032,9 +2040,8 @@ impl StoredReads {
             return known;
         }
         let image = self.image()?;
-        let resolve_slot_proto = |slot: u64| {
-            prototype_integer_mask(callees, &Callee::Slot(slot), convention)
-        };
+        let resolve_slot_proto =
+            |slot: u64| prototype_integer_mask(callees, &Callee::Slot(slot), convention);
         let found = analyze_arity_with_callees(
             image,
             entry,

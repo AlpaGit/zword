@@ -365,12 +365,16 @@ fn encode_call_sites_v4(
             zigzag(site.source.address.wrapping_sub(*previous_call_end)),
         );
         push_varint(extra, u64::from(site.source.size));
-        *previous_call_end = site.source.address.wrapping_add(u64::from(site.source.size));
+        *previous_call_end = site
+            .source
+            .address
+            .wrapping_add(u64::from(site.source.size));
         if hex {
             push_varint(
                 extra,
                 zigzag(
-                    ((site.source.bytes.len() / 2) as u64).wrapping_sub(u64::from(site.source.size)),
+                    ((site.source.bytes.len() / 2) as u64)
+                        .wrapping_sub(u64::from(site.source.size)),
                 ),
             );
             push_hex_bytes(bytes_stream, &site.source.bytes);
@@ -422,8 +426,7 @@ fn decode_call_sites_v4(
             let size = u32::try_from(extra.varint_minimal()?).context("call site size")?;
             *previous_call_end = address.wrapping_add(u64::from(size));
             let bytes = if head & CALL_TEXT_BYTES == 0 {
-                let raw_count =
-                    u64::from(size).wrapping_add(unzigzag(extra.varint_minimal()?));
+                let raw_count = u64::from(size).wrapping_add(unzigzag(extra.varint_minimal()?));
                 ensure!(
                     raw_count <= bytes_stream.0.len() as u64,
                     "call site bytes exceed their stream"
@@ -1560,7 +1563,18 @@ mod tests {
 
         // Hostile v5: HAS_TOKENS flag rejected, SOURCE_CONTIGUOUS without HAS_SOURCE rejected,
         // non-minimal varint rejected, trailing byte rejected.
-        let mut bad_flags = vec![DERIVED_TOKENS_VERSION, 1, 2, 1, 0, 0, 0, 1, HAS_TOKENS, b'x'];
+        let mut bad_flags = vec![
+            DERIVED_TOKENS_VERSION,
+            1,
+            2,
+            1,
+            0,
+            0,
+            0,
+            1,
+            HAS_TOKENS,
+            b'x',
+        ];
         assert!(decode_with_encoding(&bad_flags, LINE_ENCODING_DERIVED_TOKENS, 128).is_err());
         bad_flags[8] = SOURCE_CONTIGUOUS;
         assert!(decode_with_encoding(&bad_flags, LINE_ENCODING_DERIVED_TOKENS, 128).is_err());

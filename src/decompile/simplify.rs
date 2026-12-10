@@ -662,7 +662,10 @@ impl<'a> Cx<'a> {
         if depth >= 4 {
             return false;
         }
-        match (&self.function.values[a as usize].op, &self.function.values[b as usize].op) {
+        match (
+            &self.function.values[a as usize].op,
+            &self.function.values[b as usize].op,
+        ) {
             (Op::Extract { lo: l1, v: v1 }, Op::Extract { lo: l2, v: v2 }) if l1 == l2 => {
                 let (v1, v2) = (*v1, *v2);
                 self.same_depth(v1, v2, depth + 1)

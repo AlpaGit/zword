@@ -888,7 +888,8 @@ fn stage_parts<S: Serialize + ?Sized>(
     })?;
     let (temporary, file) = temporary_file(&directory)?;
     let mut pack = BufWriter::with_capacity(MAX_SEMANTIC_PAGE_BYTES, file);
-    let encoded = encode_decompilation(&mut pack, binary_id, graph_artifact_id, parts, true, false)?;
+    let encoded =
+        encode_decompilation(&mut pack, binary_id, graph_artifact_id, parts, true, false)?;
     // This process rendered the artifact, so its ID authenticates the pack.
     crate::store::trust::attest(&encoded.artifact_id);
     semantic_pack::append_manifest(&mut pack, encoded.payload_bytes, &encoded.manifest_bytes)?;
@@ -1267,7 +1268,11 @@ fn encode_decompilation<S: Serialize + ?Sized>(
     let callees_blob = match callee_bytes {
         Some(bytes) => {
             let length = bytes.len() as u64;
-            let sha256 = if v2 { sha256_hex(&bytes) } else { String::new() };
+            let sha256 = if v2 {
+                sha256_hex(&bytes)
+            } else {
+                String::new()
+            };
             pack.write_owned_column(batch_pack::COLUMN_EXTRA, bytes)?;
             Some(SemanticBlob {
                 sha256,
@@ -2529,11 +2534,7 @@ pub fn read_semantic_document_page(
             "semantic document offset is beyond the artifact"
         );
         let end = offset.saturating_add(limit as u64).min(total);
-        (
-            whole[offset as usize..end as usize].to_vec(),
-            digest,
-            total,
-        )
+        (whole[offset as usize..end as usize].to_vec(), digest, total)
     } else {
         ensure!(
             offset <= blob.bytes,
@@ -2685,7 +2686,9 @@ const MAX_CACHED_DERIVED_LINES_BYTES: usize = 32 * 1024 * 1024;
 /// Conservative heap-byte estimate for a cached `Vec<SourceLine>` so
 /// `DERIVED_LINES` stays bounded under `MAX_CACHED_DERIVED_LINES_BYTES`.
 fn estimate_source_lines_bytes(lines: &[SourceLine]) -> usize {
-    let mut total = lines.len().saturating_mul(std::mem::size_of::<SourceLine>());
+    let mut total = lines
+        .len()
+        .saturating_mul(std::mem::size_of::<SourceLine>());
     for line in lines {
         total = total.saturating_add(line.text.capacity());
         if let Some(src) = &line.source {
@@ -2856,9 +2859,9 @@ fn derive_decompilation_lines(
     artifact_id: &str,
 ) -> Result<Arc<Vec<SourceLine>>> {
     if let Ok(mut cache) = DERIVED_LINES.lock()
-        && let Some(pos) = cache
-            .iter()
-            .position(|(cached_root, cached_id, _, _)| cached_root == root && cached_id == artifact_id)
+        && let Some(pos) = cache.iter().position(|(cached_root, cached_id, _, _)| {
+            cached_root == root && cached_id == artifact_id
+        })
     {
         if let Some(entry) = cache.remove(pos) {
             let lines = Arc::clone(&entry.3);
@@ -3405,7 +3408,9 @@ impl ScratchSha256Writer {
         self.flush_buf();
         let next = self.flushed_bytes.saturating_add(bytes.len() as u64);
         if next > self.limit {
-            return Err(io::Error::other("serialized artifact exceeds storage limit"));
+            return Err(io::Error::other(
+                "serialized artifact exceeds storage limit",
+            ));
         }
         if bytes.len() >= DIGEST_BUFFER_BYTES {
             self.hash.update(bytes);
@@ -5911,7 +5916,10 @@ mod callee_log {
             jumps.push(address);
             previous = address;
         }
-        ensure!(input.0.is_empty(), "binary unread result has trailing bytes");
+        ensure!(
+            input.0.is_empty(),
+            "binary unread result has trailing bytes"
+        );
         Ok(UnreadResult {
             calls,
             jumps,
@@ -6241,8 +6249,7 @@ mod callee_log {
                 BINARY_SIG_VERSION | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
             ) {
                 ensure!(
-                    !extension.body_signatures.is_empty()
-                        || !extension.unread_results.is_empty(),
+                    !extension.body_signatures.is_empty() || !extension.unread_results.is_empty(),
                     "callee answers declare binary signature version with empty signature tables"
                 );
             }
@@ -6431,7 +6438,9 @@ mod callee_log {
         }
 
         fn constant_literals(&self) -> Option<&dyn LiteralSource> {
-            self.render.has_literal_source.then_some(self as &dyn LiteralSource)
+            self.render
+                .has_literal_source
+                .then_some(self as &dyn LiteralSource)
         }
 
         fn address_name(&self, address: u64) -> Option<AddressName> {
@@ -6517,7 +6526,10 @@ mod callee_log {
 
     impl LiteralSource for Recording<'_> {
         fn string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
-            let answer = self.inner.constant_literals()?.string_window(address, max)?;
+            let answer = self
+                .inner
+                .constant_literals()?
+                .string_window(address, max)?;
             let max_u32 = u32::try_from(max).unwrap_or(u32::MAX);
             self.log.borrow_mut().render.string_windows.insert(
                 (address, max_u32, false),
@@ -7472,7 +7484,11 @@ mod callee_log_tests {
 
         let rec_v7 = Recording::new(&Arities { darwin_check: true });
         assert!(rec_v7.darwin_stack_check_slot(0x2000));
-        assert!(rec_v7.callee_arity(0x3000, CallConvention::SysvAmd64).is_some());
+        assert!(
+            rec_v7
+                .callee_arity(0x3000, CallConvention::SysvAmd64)
+                .is_some()
+        );
         let log_v7 = rec_v7.into_log();
         let bytes_v7 = log_v7.encode(0x1000)?;
         assert_eq!(bytes_v7[0], 7);
@@ -9755,17 +9771,19 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_recorded_answers(profile::with_aapcs64_float_results(profile::with_mba_add(profile::with_use_types(
-                profile::with_extended_abi_arity(profile::with_var_storage(
-                    profile::with_merged_exits(profile::with_sliced_strings(
-                        profile::with_callee_arity(profile::with_field_types(
-                            profile::with_return_types(profile::with_names(
-                                profile::with_cast_types(profile::with_array_types(probe))
+            profile::with_recorded_answers(profile::with_aapcs64_float_results(
+                profile::with_mba_add(profile::with_use_types(profile::with_extended_abi_arity(
+                    profile::with_var_storage(profile::with_merged_exits(
+                        profile::with_sliced_strings(profile::with_callee_arity(
+                            profile::with_field_types(profile::with_return_types(
+                                profile::with_names(profile::with_cast_types(
+                                    profile::with_array_types(probe)
+                                ))
                             ))
                         ))
                     ))
-                ))
-            )))),
+                )))
+            )),
             pipeline::run(&graph, &pipeline::Context::current()).profile
         );
         let mut wide = pipeline::run(&graph, &pipeline::Context::for_profile(probe));
@@ -10581,8 +10599,12 @@ mod tests {
             "native semantic batch entry should use compact derived manifest"
         );
         let (recipe, _) = located[0].open(MAX_MANIFEST_BYTES as u64, false)?;
-        let (_, manifest) =
-            read_manifest(&containers.0, BINARY_ID, graph.entry, &saved_batch.artifact_id)?;
+        let (_, manifest) = read_manifest(
+            &containers.0,
+            BINARY_ID,
+            graph.entry,
+            &saved_batch.artifact_id,
+        )?;
         let json_bytes = serde_json::to_vec(&*manifest)?;
         assert!(
             recipe.len() * 3 < json_bytes.len(),
@@ -10856,17 +10878,20 @@ mod tests {
             compact_manifest::decode(&forged_recipe, BINARY_ID, graph.entry, &forged_id)
         };
         // 1. Overlapping / non-monotonic chunk offsets.
-        let mut bad_offset = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        let mut bad_offset =
+            serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
         if !bad_offset.chunks.is_empty() {
             bad_offset.chunks[0].offset = 1;
             assert!(encode_forged(&bad_offset).is_err());
         }
         // 2. Chunk line_count sum disagrees with manifest.line_count.
-        let mut bad_lines = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        let mut bad_lines =
+            serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
         bad_lines.line_count += 5;
         assert!(encode_forged(&bad_lines).is_err());
         // 3. Oversized multi-line chunk blob (> MAX_CHUNK_BYTES).
-        let mut bad_chunk_size = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        let mut bad_chunk_size =
+            serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
         if let Some(chunk) = bad_chunk_size.chunks.first_mut() {
             chunk.line_count = 2;
             bad_chunk_size.line_count = 2;
@@ -10874,19 +10899,23 @@ mod tests {
             assert!(encode_forged(&bad_chunk_size).is_err());
         }
         // 4. Derived document invariants for v1 and v2.
-        let mut bad_v1 = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        let mut bad_v1 =
+            serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
         bad_v1.store_version = STORE_VERSION;
         bad_v1.documents_sha256 = None;
         assert!(encode_forged(&bad_v1).is_err());
-        let mut bad_v2 = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        let mut bad_v2 =
+            serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
         bad_v2.documents_sha256 = Some("a".repeat(64));
         assert!(encode_forged(&bad_v2).is_err());
         // 5. Unsupported line_encoding.
-        let mut bad_encoding = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        let mut bad_encoding =
+            serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
         bad_encoding.line_encoding = Some(99);
         assert!(encode_forged(&bad_encoding).is_err());
         // 6. Unfrozen profiles fall back to JSON instead of compact_manifest (I7).
-        let mut unfrozen = serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
+        let mut unfrozen =
+            serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
         unfrozen.semantic_profile = UNFROZEN_PROFILES[0];
         unfrozen.dependencies = native_dependencies(unfrozen.semantic_profile);
         assert!(compact_manifest::encode(&unfrozen).is_none());
@@ -10941,7 +10970,11 @@ mod tests {
         };
         struct MultiI386(CalleeArity, CalleeArity, CalleeArity);
         impl CalleeSource for MultiI386 {
-            fn callee_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
+            fn callee_arity(
+                &self,
+                address: u64,
+                convention: CallConvention,
+            ) -> Option<CalleeArity> {
                 if address != 0x401000 {
                     return None;
                 }
@@ -11073,10 +11106,7 @@ mod tests {
             recording.body_signature(0x402000, current).as_deref(),
             Some(&sig)
         );
-        assert_eq!(
-            recording.unread_result(0x401000).as_deref(),
-            Some(&unread)
-        );
+        assert_eq!(recording.unread_result(0x401000).as_deref(), Some(&unread));
         let encoded = recording.into_log().encode(0x401000)?;
         assert_eq!(encoded[0], 8);
         let decoded = callee_log::CalleeLog::decode(&encoded, 0x401000)?;
@@ -11084,10 +11114,7 @@ mod tests {
             decoded.body_signature(0x402000, current).as_deref(),
             Some(&sig)
         );
-        assert_eq!(
-            decoded.unread_result(0x401000).as_deref(),
-            Some(&unread)
-        );
+        assert_eq!(decoded.unread_result(0x401000).as_deref(), Some(&unread));
         // Hostile: binary SharedType exceeding nesting depth limit is rejected.
         let mut deep = vec![0u8, 1, 1]; // empty name, 1 param, Some
         for _ in 0..40 {
@@ -11118,8 +11145,13 @@ mod tests {
         let mut writer = batch_pack::BatchWriter::new(&root.0, BINARY_ID)?;
         writer.append(staged)?;
         writer.commit()?;
-        let exported =
-            export_decompilation_pack(&root.0, BINARY_ID, graph.entry, &saved.artifact_id, 1 << 20)?;
+        let exported = export_decompilation_pack(
+            &root.0,
+            BINARY_ID,
+            graph.entry,
+            &saved.artifact_id,
+            1 << 20,
+        )?;
         let standalone = TestStore::new()?;
         let saved_standalone = save_output_for_sweep(
             &standalone.0,
@@ -11152,8 +11184,13 @@ mod tests {
         // Store only the semantic v2 batch artifact WITHOUT the graph: include_tokens = false
         // reads cleanly from the container alone with zero derivation.
         let no_graph = TestStore::new()?;
-        let (saved_no_graph, staged) =
-            stage_output_batch(&no_graph.0, BINARY_ID, GRAPH_ID, &output, Some(&CalleeLog::default()))?;
+        let (saved_no_graph, staged) = stage_output_batch(
+            &no_graph.0,
+            BINARY_ID,
+            GRAPH_ID,
+            &output,
+            Some(&CalleeLog::default()),
+        )?;
         let mut writer = batch_pack::BatchWriter::new(&no_graph.0, BINARY_ID)?;
         writer.append(staged.context("expected staged v2 entry")?)?;
         writer.commit()?;
@@ -11193,8 +11230,7 @@ mod tests {
             crate::analysis::AnalysisProfile::Current,
         )?
         .publish()?;
-        let full_saved =
-            save_output(&full_store.0, BINARY_ID, &saved_graph.artifact_id, &output)?;
+        let full_saved = save_output(&full_store.0, BINARY_ID, &saved_graph.artifact_id, &output)?;
         let (v2_saved, staged) = stage_output_batch(
             &full_store.0,
             BINARY_ID,
@@ -11342,7 +11378,10 @@ mod tests {
         let wide = lits
             .layer_string_window(0x405200, 256)
             .context("expected wide window")?;
-        assert_eq!(lits.data_symbol(0x406004), Some((0x406000, "g_table".to_owned())));
+        assert_eq!(
+            lits.data_symbol(0x406004),
+            Some((0x406000, "g_table".to_owned()))
+        );
 
         let log = recording.into_log();
         // Legacy encode() ignores render answers so v1 artifacts stay unchanged.

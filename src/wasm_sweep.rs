@@ -305,8 +305,14 @@ impl Runner {
                                 groups.get(idx)
                             }
                         } {
-                            match self.run_group(group, &claims_dir, &results, &shared, &path, profile)
-                            {
+                            match self.run_group(
+                                group,
+                                &claims_dir,
+                                &results,
+                                &shared,
+                                &path,
+                                profile,
+                            ) {
                                 Ok(count) => {
                                     total_processed.fetch_add(count, Ordering::Relaxed);
                                 }
@@ -358,9 +364,7 @@ impl Runner {
             return Ok(0);
         };
         let count = claimed.len();
-        let fn_indices: Vec<u32> = (0..count)
-            .map(|pos| claimed.index_at(pos) as u32)
-            .collect();
+        let fn_indices: Vec<u32> = (0..count).map(|pos| claimed.index_at(pos) as u32).collect();
         let artifacts = isolate_batch(&fn_indices, |batch| {
             shared.build_chunk(&self.root, &self.plan.binary_id, batch, path, profile)
         })?;
@@ -1020,7 +1024,9 @@ mod tests {
             write_leb_u32(&mut code_sec, body.len() as u32);
             code_sec.extend_from_slice(&body);
         }
-        let mut module = vec![0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f, 3];
+        let mut module = vec![
+            0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f, 3,
+        ];
         write_leb_u32(&mut module, func_sec.len() as u32);
         module.extend_from_slice(&func_sec);
         module.push(10);

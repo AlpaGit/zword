@@ -84,8 +84,8 @@ pub mod origin;
 pub mod pac;
 #[cfg(test)]
 mod partial_causes_tests;
-pub(crate) mod pe_catch;
 pub(crate) mod pe32_thunks;
+pub(crate) mod pe_catch;
 mod pe_stack_probe;
 #[cfg(test)]
 mod pe_stack_probe_tests;
@@ -979,7 +979,9 @@ fn render_instructions(
                         .iter()
                         .map(|operand| expression.value(operand))
                         .collect();
-                    if let crate::ir::Aarch64FloatOp::ConditionalCompare { code, fallback, .. } = op
+                    if let crate::ir::Aarch64FloatOp::ConditionalCompare {
+                        code, fallback, ..
+                    } = op
                     {
                         if *code < 14 {
                             args.push(format!("nzcv={}", expression.read(&Variable::Nzcv)));
@@ -1353,10 +1355,8 @@ fn render_instructions(
                 } => {
                     let left = expression.value(left);
                     let right = expression.value(right);
-                    expression.x86_outputs(
-                        2,
-                        format!("x86_pcmpistri({left}, {right}, {immediate:#x})"),
-                    )
+                    expression
+                        .x86_outputs(2, format!("x86_pcmpistri({left}, {right}, {immediate:#x})"))
                 }
                 Effect::X86CountBranch {
                     target,
@@ -1414,10 +1414,7 @@ fn render_instructions(
                     X86SystemOp::Rdtsc => expression.x86_outputs(2, "x86_rdtsc()".to_owned()),
                     X86SystemOp::Xgetbv => {
                         let xcr = expression.read(&Variable::Register { root: "rcx".into() });
-                        expression.x86_outputs(
-                            2,
-                            format!("x86_xgetbv(extract_bits({xcr}, 0, 32))"),
-                        )
+                        expression.x86_outputs(2, format!("x86_xgetbv(extract_bits({xcr}, 0, 32))"))
                     }
                     // IR schema 33 only, which the legacy renderer never reads.
                     X86SystemOp::FastFail

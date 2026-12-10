@@ -1973,8 +1973,8 @@ impl Traversal<'_> {
                         recent_zext[recent_len] = zext_mask;
                         recent_len += 1;
                     }
-                    let factory = x86_info_factory
-                        .get_or_insert_with(iced_x86::InstructionInfoFactory::new);
+                    let factory =
+                        x86_info_factory.get_or_insert_with(iced_x86::InstructionInfoFactory::new);
                     zext_mask = step_x86_zext_mask(zext_mask, x86, factory);
                 }
                 if let DecodedInstruction::X86(x86) = &instruction
@@ -2694,12 +2694,17 @@ impl Traversal<'_> {
                         | CandidateEvidence::ElfSymbol {
                             declared_size: Some(size),
                             ..
-                        } if *size > 0 => Some((candidate.address, candidate.address.checked_add(*size)?)),
+                        } if *size > 0 => {
+                            Some((candidate.address, candidate.address.checked_add(*size)?))
+                        }
                         CandidateEvidence::GoRuntimeFunction { declared_size, .. }
                         | CandidateEvidence::R5900Frame { declared_size, .. }
                             if *declared_size > 0 =>
                         {
-                            Some((candidate.address, candidate.address.checked_add(*declared_size)?))
+                            Some((
+                                candidate.address,
+                                candidate.address.checked_add(*declared_size)?,
+                            ))
                         }
                         _ => None,
                     })
@@ -3052,32 +3057,31 @@ impl Traversal<'_> {
                             // import address table row (`ff 25 <disp32>` or
                             // `48 ff 25 <disp32>`), after INT3/NOP padding, at
                             // gap start, or as an 8-byte MinGW `ff 25 ... 90 90` stub.
-                            let (iat_stub, iat_8byte_nop) =
-                                if suffix.len() >= 6 && suffix.starts_with(&[0xff, 0x25]) {
-                                    let target = address.checked_add(6).and_then(|next| {
-                                        next.checked_add_signed(i64::from(i32::from_le_bytes([
-                                            suffix[2], suffix[3], suffix[4], suffix[5],
-                                        ])))
-                                    });
-                                    let padded = address.is_multiple_of(8)
-                                        && suffix.len() >= 8
-                                        && suffix[6..8] == [0x90, 0x90];
-                                    (target, padded)
-                                } else if suffix.len() >= 7
-                                    && suffix.starts_with(&[0x48, 0xff, 0x25])
-                                {
-                                    let target = address.checked_add(7).and_then(|next| {
-                                        next.checked_add_signed(i64::from(i32::from_le_bytes([
-                                            suffix[3], suffix[4], suffix[5], suffix[6],
-                                        ])))
-                                    });
-                                    let padded = address.is_multiple_of(8)
-                                        && suffix.len() >= 8
-                                        && suffix[7] == 0x90;
-                                    (target, padded)
-                                } else {
-                                    (None, false)
-                                };
+                            let (iat_stub, iat_8byte_nop) = if suffix.len() >= 6
+                                && suffix.starts_with(&[0xff, 0x25])
+                            {
+                                let target = address.checked_add(6).and_then(|next| {
+                                    next.checked_add_signed(i64::from(i32::from_le_bytes([
+                                        suffix[2], suffix[3], suffix[4], suffix[5],
+                                    ])))
+                                });
+                                let padded = address.is_multiple_of(8)
+                                    && suffix.len() >= 8
+                                    && suffix[6..8] == [0x90, 0x90];
+                                (target, padded)
+                            } else if suffix.len() >= 7 && suffix.starts_with(&[0x48, 0xff, 0x25]) {
+                                let target = address.checked_add(7).and_then(|next| {
+                                    next.checked_add_signed(i64::from(i32::from_le_bytes([
+                                        suffix[3], suffix[4], suffix[5], suffix[6],
+                                    ])))
+                                });
+                                let padded = address.is_multiple_of(8)
+                                    && suffix.len() >= 8
+                                    && suffix[7] == 0x90;
+                                (target, padded)
+                            } else {
+                                (None, false)
+                            };
                             let iat_boundary = padding >= 1
                                 || nop_padding >= 1
                                 || address == gap.start
@@ -3134,10 +3138,7 @@ impl Traversal<'_> {
                             let thunk_hit = if address.is_multiple_of(4)
                                 && (address == gap.start || nop_padding >= 1 || padding >= 1)
                                 && suffix.len() >= 9
-                                && matches!(
-                                    &suffix[0..3],
-                                    [0x48, 0x83, 0xc7 | 0xef | 0xc1 | 0xe9]
-                                )
+                                && matches!(&suffix[0..3], [0x48, 0x83, 0xc7 | 0xef | 0xc1 | 0xe9])
                                 && suffix[4] == 0xe9
                                 && !inside_declared(address)
                             {
@@ -3306,7 +3307,9 @@ fn executable_ranges(image: &Image) -> Vec<ExecutableRange> {
         // fall back to PT_LOAD so entry code is never dropped.
         let entry_covered = image.native_entry().is_none_or(|entry| {
             !ranges.iter().any(|r| r.start <= entry && entry < r.end)
-                || intersected.iter().any(|r| r.start <= entry && entry < r.end)
+                || intersected
+                    .iter()
+                    .any(|r| r.start <= entry && entry < r.end)
         });
         if !intersected.is_empty() && entry_covered {
             intersected.sort_unstable_by_key(|range| range.start);
@@ -3724,10 +3727,7 @@ fn step_x86_zext_mask(
     for used in info.used_registers() {
         if matches!(
             used.access(),
-            OpAccess::Write
-                | OpAccess::CondWrite
-                | OpAccess::ReadWrite
-                | OpAccess::ReadCondWrite
+            OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
         ) && let Some(bit) = x86_gpr_bit(used.register())
         {
             mask &= !bit;
@@ -3798,9 +3798,9 @@ fn pe_switch_targets_for_with_zext(
         {
             let upper = match cmp.code() {
                 Code::Cmp_rm8_imm8 | Code::Cmp_AL_imm8 => u64::from(cmp.immediate(1) as u8),
-                Code::Cmp_rm16_imm8
-                | Code::Cmp_rm16_imm16
-                | Code::Cmp_AX_imm16 => u64::from(cmp.immediate(1) as u16),
+                Code::Cmp_rm16_imm8 | Code::Cmp_rm16_imm16 | Code::Cmp_AX_imm16 => {
+                    u64::from(cmp.immediate(1) as u16)
+                }
                 _ => u64::from(cmp.immediate(1) as u32),
             };
             let c = if is_ja {
@@ -3823,11 +3823,7 @@ fn pe_switch_targets_for_with_zext(
                             Register::AH | Register::BH | Register::CH | Register::DH
                         )
                     {
-                        guard = Some((
-                            c,
-                            GuardSource::Register { reg: cmp_reg, bits },
-                            i + 2,
-                        ));
+                        guard = Some((c, GuardSource::Register { reg: cmp_reg, bits }, i + 2));
                         break;
                     }
                 }
@@ -3862,274 +3858,277 @@ fn pe_switch_targets_for_with_zext(
     // width across `dispatch`, invalidating overwritten registers, memory
     // stores, and calls (I15).
     type GuardMem = (Register, Register, u32, u64, usize, Register);
-    let eval_prefix = |slice: &[iced_x86::Instruction]| -> ([(Register, u64); 4], [(Register, u8); 4]) {
-        let mut factory = InstructionInfoFactory::new();
-        let mut lea_bases = [(Register::None, 0u64); 4];
-        let mut index_regs = [(Register::None, 0u8); 4];
-        let mut zext64_mask: u16 = initial_zext;
-        let mut live_guard_mem: Option<GuardMem> = None;
-        let clear_reg = |reg: Register,
-                         bases: &mut [(Register, u64); 4],
-                         idxs: &mut [(Register, u8); 4]| {
-            for slot in bases.iter_mut() {
-                if slot.0 == reg {
-                    *slot = (Register::None, 0);
-                }
-            }
-            for slot in idxs.iter_mut() {
-                if slot.0 == reg {
-                    *slot = (Register::None, 0);
-                }
-            }
-        };
-        let lookup_base_inner = |bases: &[(Register, u64); 4], reg: Register| -> Option<u64> {
-            bases
-                .iter()
-                .find_map(|&(r, addr)| (r != Register::None && r == reg).then_some(addr))
-        };
-        let lookup_idx_bits = |idxs: &[(Register, u8); 4], reg: Register| -> u8 {
-            idxs.iter()
-                .find_map(|&(r, bits)| (r != Register::None && r == reg).then_some(bits))
-                .unwrap_or(0)
-        };
-        let step_insn = |insn: &iced_x86::Instruction,
-                         track_index: bool,
-                         factory: &mut InstructionInfoFactory,
-                         lea_bases: &mut [(Register, u64); 4],
-                         index_regs: &mut [(Register, u8); 4],
-                         zext64_mask: &mut u16,
-                         live_guard_mem: &mut Option<GuardMem>| {
-            if !track_index {
-                *zext64_mask = step_x86_zext_mask(*zext64_mask, insn, factory);
-            }
-            match insn.flow_control() {
-                FlowControl::Call | FlowControl::IndirectCall => {
-                    for vol in [
-                        Register::RAX,
-                        Register::RCX,
-                        Register::RDX,
-                        Register::R8,
-                        Register::R9,
-                        Register::R10,
-                        Register::R11,
-                    ] {
-                        clear_reg(vol, lea_bases, index_regs);
-                    }
-                    *live_guard_mem = None;
-                    return;
-                }
-                FlowControl::UnconditionalBranch
-                | FlowControl::IndirectBranch
-                | FlowControl::Return
-                | FlowControl::Exception => {
-                    *lea_bases = [(Register::None, 0); 4];
-                    *index_regs = [(Register::None, 0); 4];
-                    *live_guard_mem = None;
-                    return;
-                }
-                _ => {}
-            }
-            if insn.code() == Code::Lea_r64_m && insn.is_ip_rel_memory_operand() {
-                let dst = insn.op0_register().full_register();
-                clear_reg(dst, lea_bases, index_regs);
-                if let Some((b, idx, _, _, _, _)) = *live_guard_mem
-                    && (dst == b || dst == idx)
-                {
-                    *live_guard_mem = None;
-                }
-                if let Some(slot) = lea_bases.iter_mut().find(|s| s.0 == Register::None) {
-                    *slot = (dst, insn.ip_rel_memory_address());
-                }
-                return;
-            }
-            if track_index
-                && insn.code() == Code::Cdqe
-                && lookup_idx_bits(index_regs, Register::RAX) >= 32
-            {
-                // `count <= MAX_DISCOVERY_SWITCH_ENTRIES < 0x8000_0000`, so
-                // sign-extending a guarded 32-bit index in EAX keeps `0..count`
-                // across all 64 bits of RAX.
-                for slot in lea_bases.iter_mut() {
-                    if slot.0 == Register::RAX {
+    let eval_prefix =
+        |slice: &[iced_x86::Instruction]| -> ([(Register, u64); 4], [(Register, u8); 4]) {
+            let mut factory = InstructionInfoFactory::new();
+            let mut lea_bases = [(Register::None, 0u64); 4];
+            let mut index_regs = [(Register::None, 0u8); 4];
+            let mut zext64_mask: u16 = initial_zext;
+            let mut live_guard_mem: Option<GuardMem> = None;
+            let clear_reg = |reg: Register,
+                             bases: &mut [(Register, u64); 4],
+                             idxs: &mut [(Register, u8); 4]| {
+                for slot in bases.iter_mut() {
+                    if slot.0 == reg {
                         *slot = (Register::None, 0);
                     }
                 }
-                for slot in index_regs.iter_mut() {
-                    if slot.0 == Register::RAX {
-                        slot.1 = 64;
+                for slot in idxs.iter_mut() {
+                    if slot.0 == reg {
+                        *slot = (Register::None, 0);
                     }
                 }
-                if let Some((b, idx, _, _, _, _)) = *live_guard_mem
-                    && (Register::RAX == b || Register::RAX == idx)
-                {
-                    *live_guard_mem = None;
-                }
-                return;
-            }
-            let reg_copy_out_bits = if track_index
-                && insn.op0_kind() == OpKind::Register
-                && insn.op1_kind() == OpKind::Register
-                && !matches!(
-                    insn.op1_register(),
-                    Register::AH | Register::BH | Register::CH | Register::DH
-                ) {
-                let src_bits = lookup_idx_bits(index_regs, insn.op1_register().full_register());
-                match insn.code() {
-                    Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if src_bits >= 32 => Some(src_bits),
-                    Code::Mov_r32_rm32 | Code::Mov_rm32_r32 | Code::Movsxd_r64_rm32
-                        if src_bits >= 32 =>
-                    {
-                        Some(64u8)
-                    }
-                    Code::Movzx_r32_rm16 | Code::Movzx_r64_rm16 if src_bits >= 16 => Some(64u8),
-                    Code::Movzx_r32_rm8 | Code::Movzx_r64_rm8 if src_bits >= 8 => Some(64u8),
-                    _ => None,
-                }
-            } else {
-                None
             };
-            if let Some(out_bits) = reg_copy_out_bits {
-                let dst = insn.op0_register().full_register();
-                clear_reg(dst, lea_bases, index_regs);
-                if let Some((b, idx, _, _, _, _)) = *live_guard_mem
-                    && (dst == b || dst == idx)
+            let lookup_base_inner = |bases: &[(Register, u64); 4], reg: Register| -> Option<u64> {
+                bases
+                    .iter()
+                    .find_map(|&(r, addr)| (r != Register::None && r == reg).then_some(addr))
+            };
+            let lookup_idx_bits = |idxs: &[(Register, u8); 4], reg: Register| -> u8 {
+                idxs.iter()
+                    .find_map(|&(r, bits)| (r != Register::None && r == reg).then_some(bits))
+                    .unwrap_or(0)
+            };
+            let step_insn = |insn: &iced_x86::Instruction,
+                             track_index: bool,
+                             factory: &mut InstructionInfoFactory,
+                             lea_bases: &mut [(Register, u64); 4],
+                             index_regs: &mut [(Register, u8); 4],
+                             zext64_mask: &mut u16,
+                             live_guard_mem: &mut Option<GuardMem>| {
+                if !track_index {
+                    *zext64_mask = step_x86_zext_mask(*zext64_mask, insn, factory);
+                }
+                match insn.flow_control() {
+                    FlowControl::Call | FlowControl::IndirectCall => {
+                        for vol in [
+                            Register::RAX,
+                            Register::RCX,
+                            Register::RDX,
+                            Register::R8,
+                            Register::R9,
+                            Register::R10,
+                            Register::R11,
+                        ] {
+                            clear_reg(vol, lea_bases, index_regs);
+                        }
+                        *live_guard_mem = None;
+                        return;
+                    }
+                    FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch
+                    | FlowControl::Return
+                    | FlowControl::Exception => {
+                        *lea_bases = [(Register::None, 0); 4];
+                        *index_regs = [(Register::None, 0); 4];
+                        *live_guard_mem = None;
+                        return;
+                    }
+                    _ => {}
+                }
+                if insn.code() == Code::Lea_r64_m && insn.is_ip_rel_memory_operand() {
+                    let dst = insn.op0_register().full_register();
+                    clear_reg(dst, lea_bases, index_regs);
+                    if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                        && (dst == b || dst == idx)
+                    {
+                        *live_guard_mem = None;
+                    }
+                    if let Some(slot) = lea_bases.iter_mut().find(|s| s.0 == Register::None) {
+                        *slot = (dst, insn.ip_rel_memory_address());
+                    }
+                    return;
+                }
+                if track_index
+                    && insn.code() == Code::Cdqe
+                    && lookup_idx_bits(index_regs, Register::RAX) >= 32
+                {
+                    // `count <= MAX_DISCOVERY_SWITCH_ENTRIES < 0x8000_0000`, so
+                    // sign-extending a guarded 32-bit index in EAX keeps `0..count`
+                    // across all 64 bits of RAX.
+                    for slot in lea_bases.iter_mut() {
+                        if slot.0 == Register::RAX {
+                            *slot = (Register::None, 0);
+                        }
+                    }
+                    for slot in index_regs.iter_mut() {
+                        if slot.0 == Register::RAX {
+                            slot.1 = 64;
+                        }
+                    }
+                    if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                        && (Register::RAX == b || Register::RAX == idx)
+                    {
+                        *live_guard_mem = None;
+                    }
+                    return;
+                }
+                let reg_copy_out_bits = if track_index
+                    && insn.op0_kind() == OpKind::Register
+                    && insn.op1_kind() == OpKind::Register
+                    && !matches!(
+                        insn.op1_register(),
+                        Register::AH | Register::BH | Register::CH | Register::DH
+                    ) {
+                    let src_bits = lookup_idx_bits(index_regs, insn.op1_register().full_register());
+                    match insn.code() {
+                        Code::Mov_r64_rm64 | Code::Mov_rm64_r64 if src_bits >= 32 => Some(src_bits),
+                        Code::Mov_r32_rm32 | Code::Mov_rm32_r32 | Code::Movsxd_r64_rm32
+                            if src_bits >= 32 =>
+                        {
+                            Some(64u8)
+                        }
+                        Code::Movzx_r32_rm16 | Code::Movzx_r64_rm16 if src_bits >= 16 => Some(64u8),
+                        Code::Movzx_r32_rm8 | Code::Movzx_r64_rm8 if src_bits >= 8 => Some(64u8),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(out_bits) = reg_copy_out_bits {
+                    let dst = insn.op0_register().full_register();
+                    clear_reg(dst, lea_bases, index_regs);
+                    if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                        && (dst == b || dst == idx)
+                    {
+                        *live_guard_mem = None;
+                    }
+                    if let Some(slot) = index_regs.iter_mut().find(|s| s.0 == Register::None) {
+                        *slot = (dst, out_bits);
+                    }
+                    return;
+                }
+                let is_mem_index_reload = track_index
+                    && live_guard_mem.is_some_and(
+                        |(b, idx, scale, disp, guard_bytes, guard_seg)| {
+                            let width_ok = match insn.code() {
+                                Code::Mov_r64_rm64 => guard_bytes == 8,
+                                Code::Mov_r32_rm32 | Code::Movsxd_r64_rm32 => guard_bytes == 4,
+                                Code::Movzx_r32_rm16 | Code::Movzx_r64_rm16 => guard_bytes == 2,
+                                Code::Movzx_r32_rm8 | Code::Movzx_r64_rm8 => guard_bytes == 1,
+                                _ => false,
+                            };
+                            width_ok
+                                && insn.op0_kind() == OpKind::Register
+                                && insn.op1_kind() == OpKind::Memory
+                                && insn.memory_segment() == guard_seg
+                                && insn.memory_base().full_register() == b
+                                && insn.memory_index().full_register() == idx
+                                && insn.memory_index_scale() == scale
+                                && insn.memory_displacement64() == disp
+                        },
+                    );
+                if is_mem_index_reload {
+                    let dst = insn.op0_register().full_register();
+                    clear_reg(dst, lea_bases, index_regs);
+                    if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                        && (dst == b || dst == idx)
+                    {
+                        *live_guard_mem = None;
+                    }
+                    if let Some(slot) = index_regs.iter_mut().find(|s| s.0 == Register::None) {
+                        *slot = (dst, 64);
+                    }
+                    return;
+                }
+                if matches!(insn.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+                    && insn.op0_kind() == OpKind::Register
+                    && insn.op1_kind() == OpKind::Register
+                    && let Some(addr) =
+                        lookup_base_inner(lea_bases, insn.op1_register().full_register())
+                {
+                    let dst = insn.op0_register().full_register();
+                    clear_reg(dst, lea_bases, index_regs);
+                    if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                        && (dst == b || dst == idx)
+                    {
+                        *live_guard_mem = None;
+                    }
+                    if let Some(slot) = lea_bases.iter_mut().find(|s| s.0 == Register::None) {
+                        *slot = (dst, addr);
+                    }
+                    return;
+                }
+                let info = factory.info(insn);
+                if live_guard_mem.is_some()
+                    && info.used_memory().iter().any(|mem| {
+                        matches!(
+                            mem.access(),
+                            OpAccess::Write
+                                | OpAccess::CondWrite
+                                | OpAccess::ReadWrite
+                                | OpAccess::ReadCondWrite
+                        )
+                    })
                 {
                     *live_guard_mem = None;
                 }
-                if let Some(slot) = index_regs.iter_mut().find(|s| s.0 == Register::None) {
-                    *slot = (dst, out_bits);
-                }
-                return;
-            }
-            let is_mem_index_reload = track_index
-                && live_guard_mem.is_some_and(|(b, idx, scale, disp, guard_bytes, guard_seg)| {
-                    let width_ok = match insn.code() {
-                        Code::Mov_r64_rm64 => guard_bytes == 8,
-                        Code::Mov_r32_rm32 | Code::Movsxd_r64_rm32 => guard_bytes == 4,
-                        Code::Movzx_r32_rm16 | Code::Movzx_r64_rm16 => guard_bytes == 2,
-                        Code::Movzx_r32_rm8 | Code::Movzx_r64_rm8 => guard_bytes == 1,
-                        _ => false,
-                    };
-                    width_ok
-                        && insn.op0_kind() == OpKind::Register
-                        && insn.op1_kind() == OpKind::Memory
-                        && insn.memory_segment() == guard_seg
-                        && insn.memory_base().full_register() == b
-                        && insn.memory_index().full_register() == idx
-                        && insn.memory_index_scale() == scale
-                        && insn.memory_displacement64() == disp
-                });
-            if is_mem_index_reload {
-                let dst = insn.op0_register().full_register();
-                clear_reg(dst, lea_bases, index_regs);
-                if let Some((b, idx, _, _, _, _)) = *live_guard_mem
-                    && (dst == b || dst == idx)
-                {
-                    *live_guard_mem = None;
-                }
-                if let Some(slot) = index_regs.iter_mut().find(|s| s.0 == Register::None) {
-                    *slot = (dst, 64);
-                }
-                return;
-            }
-            if matches!(insn.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-                && insn.op0_kind() == OpKind::Register
-                && insn.op1_kind() == OpKind::Register
-                && let Some(addr) =
-                    lookup_base_inner(lea_bases, insn.op1_register().full_register())
-            {
-                let dst = insn.op0_register().full_register();
-                clear_reg(dst, lea_bases, index_regs);
-                if let Some((b, idx, _, _, _, _)) = *live_guard_mem
-                    && (dst == b || dst == idx)
-                {
-                    *live_guard_mem = None;
-                }
-                if let Some(slot) = lea_bases.iter_mut().find(|s| s.0 == Register::None) {
-                    *slot = (dst, addr);
-                }
-                return;
-            }
-            let info = factory.info(insn);
-            if live_guard_mem.is_some()
-                && info.used_memory().iter().any(|mem| {
-                    matches!(
-                        mem.access(),
+                for used in info.used_registers() {
+                    if matches!(
+                        used.access(),
                         OpAccess::Write
                             | OpAccess::CondWrite
                             | OpAccess::ReadWrite
                             | OpAccess::ReadCondWrite
-                    )
-                })
-            {
-                *live_guard_mem = None;
-            }
-            for used in info.used_registers() {
-                if matches!(
-                    used.access(),
-                    OpAccess::Write
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                ) {
-                    let written = used.register().full_register();
-                    if written != Register::None {
-                        clear_reg(written, lea_bases, index_regs);
-                        if let Some((b, idx, _, _, _, _)) = *live_guard_mem
-                            && (written == b || written == idx)
-                        {
-                            *live_guard_mem = None;
+                    ) {
+                        let written = used.register().full_register();
+                        if written != Register::None {
+                            clear_reg(written, lea_bases, index_regs);
+                            if let Some((b, idx, _, _, _, _)) = *live_guard_mem
+                                && (written == b || written == idx)
+                            {
+                                *live_guard_mem = None;
+                            }
                         }
                     }
                 }
+            };
+            for insn in &recent[..guard_end] {
+                step_insn(
+                    insn,
+                    false,
+                    &mut factory,
+                    &mut lea_bases,
+                    &mut index_regs,
+                    &mut zext64_mask,
+                    &mut live_guard_mem,
+                );
             }
+            match guard_source {
+                GuardSource::Register { reg, bits } => {
+                    let effective_bits = if bits == 32
+                        && x86_gpr_bit(reg).is_some_and(|bit| zext64_mask & bit != 0)
+                    {
+                        64
+                    } else {
+                        bits
+                    };
+                    index_regs[0] = (reg, effective_bits);
+                }
+                GuardSource::Memory {
+                    base,
+                    index,
+                    scale,
+                    disp,
+                    bytes,
+                    segment,
+                } => {
+                    live_guard_mem = Some((base, index, scale, disp, bytes, segment));
+                }
+            }
+            for insn in slice {
+                step_insn(
+                    insn,
+                    true,
+                    &mut factory,
+                    &mut lea_bases,
+                    &mut index_regs,
+                    &mut zext64_mask,
+                    &mut live_guard_mem,
+                );
+            }
+            (lea_bases, index_regs)
         };
-        for insn in &recent[..guard_end] {
-            step_insn(
-                insn,
-                false,
-                &mut factory,
-                &mut lea_bases,
-                &mut index_regs,
-                &mut zext64_mask,
-                &mut live_guard_mem,
-            );
-        }
-        match guard_source {
-            GuardSource::Register { reg, bits } => {
-                let effective_bits = if bits == 32
-                    && x86_gpr_bit(reg).is_some_and(|bit| zext64_mask & bit != 0)
-                {
-                    64
-                } else {
-                    bits
-                };
-                index_regs[0] = (reg, effective_bits);
-            }
-            GuardSource::Memory {
-                base,
-                index,
-                scale,
-                disp,
-                bytes,
-                segment,
-            } => {
-                live_guard_mem = Some((base, index, scale, disp, bytes, segment));
-            }
-        }
-        for insn in slice {
-            step_insn(
-                insn,
-                true,
-                &mut factory,
-                &mut lea_bases,
-                &mut index_regs,
-                &mut zext64_mask,
-                &mut live_guard_mem,
-            );
-        }
-        (lea_bases, index_regs)
-    };
     let lookup_base = |bases: &[(Register, u64); 4], reg: Register| -> Option<u64> {
         let full = reg.full_register();
         bases
@@ -5472,7 +5471,9 @@ mod tests {
         // Case A: cmp eax, 1; ja +0x10; xor eax, eax (overwrites index!); jmp [rax*8 + 0x1000]
         // `cmp eax, 1` (83 f8 01); `ja +0x10` (77 10); `xor eax, eax` (31 c0); `jmp [rax*8+0x1000]` (ff 24 c5 00 10 00 00)
         let overwritten_idx = decode_seq(
-            &[0x83, 0xf8, 0x01, 0x77, 0x10, 0x31, 0xc0, 0xff, 0x24, 0xc5, 0x00, 0x10, 0x00, 0x00],
+            &[
+                0x83, 0xf8, 0x01, 0x77, 0x10, 0x31, 0xc0, 0xff, 0x24, 0xc5, 0x00, 0x10, 0x00, 0x00,
+            ],
             0x1000,
         );
         assert!(
@@ -5482,7 +5483,9 @@ mod tests {
 
         // Case B: cmp ecx, 1; ja +0x10; jmp [rax*8 + 0x1000] (mismatched index register!)
         let mismatched_idx = decode_seq(
-            &[0x83, 0xf9, 0x01, 0x77, 0x10, 0xff, 0x24, 0xc5, 0x00, 0x10, 0x00, 0x00],
+            &[
+                0x83, 0xf9, 0x01, 0x77, 0x10, 0xff, 0x24, 0xc5, 0x00, 0x10, 0x00, 0x00,
+            ],
             0x1000,
         );
         assert!(

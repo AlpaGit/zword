@@ -332,18 +332,18 @@ fn lifts_vpmaskmov_vpcompress_knot_evex_shifts_and_schema50_mem_shift_cl() {
     // VPMASKMOVQ / VPMASKMOVD load and store (128-bit and 256-bit), KNOTB/W/D/Q,
     // VPCOMPRESSQ/D (reg {k}{z}, reg {k}, mem {k}), EVEX VPSLLQ/VPSRAQ, and SHL [rax], cl.
     let insns: &[(&[u8], &str)] = &[
-        (&[0xc4, 0xe2, 0xf5, 0x8c, 0x00], "next"),         // vpmaskmovq ymm0, ymm1, [rax]
-        (&[0xc4, 0xe2, 0xf5, 0x8e, 0x02], "next"),         // vpmaskmovq [rdx], ymm1, ymm0
-        (&[0xc4, 0xe2, 0x71, 0x8c, 0x00], "next"),         // vpmaskmovd xmm0, xmm1, [rax]
-        (&[0xc4, 0xe2, 0x71, 0x8e, 0x02], "next"),         // vpmaskmovd [rdx], xmm1, xmm0
-        (&[0xc5, 0xf9, 0x44, 0xc9], "next"),               // knotb k1, k1
-        (&[0xc5, 0xf8, 0x44, 0xd1], "next"),               // knotw k2, k1
-        (&[0x62, 0xf2, 0xfd, 0xca, 0x8b, 0xc8], "next"),   // vpcompressq zmm0 {k2}{z}, zmm1
-        (&[0x62, 0xf2, 0x7d, 0x29, 0x8b, 0x02], "next"),   // vpcompressd [rdx] {k1}, ymm0
+        (&[0xc4, 0xe2, 0xf5, 0x8c, 0x00], "next"), // vpmaskmovq ymm0, ymm1, [rax]
+        (&[0xc4, 0xe2, 0xf5, 0x8e, 0x02], "next"), // vpmaskmovq [rdx], ymm1, ymm0
+        (&[0xc4, 0xe2, 0x71, 0x8c, 0x00], "next"), // vpmaskmovd xmm0, xmm1, [rax]
+        (&[0xc4, 0xe2, 0x71, 0x8e, 0x02], "next"), // vpmaskmovd [rdx], xmm1, xmm0
+        (&[0xc5, 0xf9, 0x44, 0xc9], "next"),       // knotb k1, k1
+        (&[0xc5, 0xf8, 0x44, 0xd1], "next"),       // knotw k2, k1
+        (&[0x62, 0xf2, 0xfd, 0xca, 0x8b, 0xc8], "next"), // vpcompressq zmm0 {k2}{z}, zmm1
+        (&[0x62, 0xf2, 0x7d, 0x29, 0x8b, 0x02], "next"), // vpcompressd [rdx] {k1}, ymm0
         (&[0x62, 0xf1, 0xf5, 0x48, 0x73, 0xf1, 0x03], "next"), // vpsllq zmm1, zmm1, 3
         (&[0x62, 0xf1, 0xf5, 0x48, 0x72, 0xe1, 0x02], "next"), // vpsraq zmm1, zmm1, 2
-        (&[0x48, 0xd3, 0x20], "next"),                     // shl qword ptr [rax], cl
-        (&[0xc5, 0xf8, 0x77], "next"),                     // vzeroupper
+        (&[0x48, 0xd3, 0x20], "next"),             // shl qword ptr [rax], cl
+        (&[0xc5, 0xf8, 0x77], "next"),             // vzeroupper
         (&[0xc3], "return"),
     ];
     let graph = graph_from_insns("elf", insns);
@@ -369,7 +369,10 @@ fn lifts_vpmaskmov_vpcompress_knot_evex_shifts_and_schema50_mem_shift_cl() {
     let legacy = lift_function_for_schema(&shift_only, crate::ir::IR_SCHEMA_VERSION);
     assert_eq!(legacy.blocks[0].instructions[0].status, LiftStatus::Opaque);
     let current_ir = lift_function_for_schema(&shift_only, X86_SIMD_IR_SCHEMA_VERSION);
-    assert_eq!(current_ir.blocks[0].instructions[0].status, LiftStatus::Exact);
+    assert_eq!(
+        current_ir.blocks[0].instructions[0].status,
+        LiftStatus::Exact
+    );
 
     // I12: `graph_has_x86_simd` must select schema 50 for standalone
     // CMPXCHG16B, XGETBV, BT* [mem], reg, and SHL [mem], cl with 0x0f disp or 4 prefixes.
@@ -378,7 +381,10 @@ fn lifts_vpmaskmov_vpcompress_knot_evex_shifts_and_schema50_mem_shift_cl() {
         ("xgetbv", &[0x0f, 0x01, 0xd0][..]),
         ("bt [rdi], rax", &[0x48, 0x0f, 0xa3, 0x07][..]),
         ("shl qword ptr [rax+0xf], cl", &[0x48, 0xd3, 0x60, 0x0f][..]),
-        ("shl qword ptr fs:[eax], cl", &[0x64, 0x67, 0x48, 0xd3, 0x20][..]),
+        (
+            "shl qword ptr fs:[eax], cl",
+            &[0x64, 0x67, 0x48, 0xd3, 0x20][..],
+        ),
     ] {
         let g = graph_from_insns("elf", &[(insn_bytes, "next"), (&[0xc3], "return")]);
         assert!(
@@ -476,9 +482,15 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
     // 1. Six EVEX AVX-512 integer families: schema 50 returns None, schema 51 lifts Exact.
     let evex_cases: &[(&str, &[u8])] = &[
         // vmovdqu32 zmm0 {k1}{z}, [rdi]
-        ("vmovdqu32_zmm_maskz_load", &[0x62, 0xf1, 0x7e, 0xc9, 0x6f, 0x07]),
+        (
+            "vmovdqu32_zmm_maskz_load",
+            &[0x62, 0xf1, 0x7e, 0xc9, 0x6f, 0x07],
+        ),
         // vmovdqu64 [rdi] {k1}, zmm0
-        ("vmovdqu64_zmm_mask_store", &[0x62, 0xf1, 0xfe, 0x49, 0x7f, 0x07]),
+        (
+            "vmovdqu64_zmm_mask_store",
+            &[0x62, 0xf1, 0xfe, 0x49, 0x7f, 0x07],
+        ),
         // vpminsd zmm0, zmm1, zmm2
         ("vpminsd_zmm", &[0x62, 0xf2, 0x75, 0x48, 0x39, 0xc2]),
         // vpminsq zmm0, zmm1, zmm2
@@ -575,7 +587,15 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
     );
 
     // 2. x87 evaluator checks: 80-bit extended round-trip + arithmetic + int/f32 conversions.
-    for sample in [0.0_f64, -0.0, 1.0, -42.5, std::f64::consts::PI, 1e100, -1e-100] {
+    for sample in [
+        0.0_f64,
+        -0.0,
+        1.0,
+        -42.5,
+        std::f64::consts::PI,
+        1e100,
+        -1e-100,
+    ] {
         let bits = u128::from(sample.to_bits());
         let raw80 = evaluate(X86IntrinsicOp::X87Store80, &[bits]).unwrap();
         let back = evaluate(X86IntrinsicOp::X87Load80, &[raw80]).unwrap();
@@ -586,7 +606,10 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
             X86IntrinsicOp::X87Arith {
                 arith: X87ArithOp::Add
             },
-            &[u128::from(1.5_f64.to_bits()), u128::from(2.25_f64.to_bits())],
+            &[
+                u128::from(1.5_f64.to_bits()),
+                u128::from(2.25_f64.to_bits())
+            ],
         ),
         Some(u128::from(3.75_f64.to_bits()))
     );
@@ -647,7 +670,8 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
         Some(1)
     );
     // M3: f80_to_f64_bits RNE rounding (exact midpoint rounds to even) and pseudo-infinity -> NaN.
-    let one_plus_half_ulp: u128 = (u128::from(0x3fff_u16) << 64) | u128::from((1_u64 << 63) | 0x400);
+    let one_plus_half_ulp: u128 =
+        (u128::from(0x3fff_u16) << 64) | u128::from((1_u64 << 63) | 0x400);
     assert_eq!(
         evaluate(X86IntrinsicOp::X87Load80, &[one_plus_half_ulp]),
         Some(u128::from(1.0_f64.to_bits()))
@@ -659,8 +683,12 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
         Some(u128::from(1.0_f64.to_bits() + 2))
     );
     let pseudo_inf: u128 = u128::from(0x7fff_u16) << 64; // exp=0x7fff, explicit bit 63 == 0
-    let pseudo_out = f64::from_bits(evaluate(X86IntrinsicOp::X87Load80, &[pseudo_inf]).unwrap() as u64);
-    assert!(pseudo_out.is_nan(), "pseudo-infinity must decode as NaN, not Inf");
+    let pseudo_out =
+        f64::from_bits(evaluate(X86IntrinsicOp::X87Load80, &[pseudo_inf]).unwrap() as u64);
+    assert!(
+        pseudo_out.is_nan(),
+        "pseudo-infinity must decode as NaN, not Inf"
+    );
     // M4: x87_cw root width is 16 bits.
     assert_eq!(crate::ir::register_root_bits("x87_cw"), 16);
 
@@ -673,7 +701,9 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
     //   faddp st(1), st(0)    ; de c1
     //   fstp tbyte ptr [rsi]  ; db 3e
     //   ret                   ; c3
-    let x87_fn: &[u8] = &[0xdb, 0x2f, 0xd9, 0xe1, 0xd9, 0xee, 0xde, 0xc1, 0xdb, 0x3e, 0xc3];
+    let x87_fn: &[u8] = &[
+        0xdb, 0x2f, 0xd9, 0xe1, 0xd9, 0xee, 0xde, 0xc1, 0xdb, 0x3e, 0xc3,
+    ];
     let graph = crate::analysis::test_x64_graph(x87_fn, 0x401000, 0x401000);
     assert!(graph_has_x86_avx512_or_x87(&graph));
     let ir50 = lift_function_for_schema(&graph, X86_SIMD_IR_SCHEMA_VERSION);
@@ -695,11 +725,8 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
     );
     let selected = profile::for_graph(profile::current(), &graph);
     assert_eq!(selected.ir_schema, X86_AVX512_X87_IR_SCHEMA_VERSION);
-    let out = pipeline::run_owned_with(
-        graph,
-        &pipeline::Context::for_profile(selected),
-        &NoCallees,
-    );
+    let out =
+        pipeline::run_owned_with(graph, &pipeline::Context::for_profile(selected), &NoCallees);
     assert_eq!(
         out.decompilation.status,
         DecompilationStatus::Complete,
@@ -830,7 +857,10 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
             }
         )
     });
-    assert!(has_scalar_convert, "expected ScalarConvert::I32ToF64: {cvt_effects:?}");
+    assert!(
+        has_scalar_convert,
+        "expected ScalarConvert::I32ToF64: {cvt_effects:?}"
+    );
     let upper = 0x1122_3344_5566_7788_u128 << 64;
     let res = crate::ir::x86_intrinsic::evaluate(
         crate::ir::x86_intrinsic::X86IntrinsicOp::ScalarConvert {

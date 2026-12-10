@@ -2290,10 +2290,7 @@ struct NativeTreeTiming {
 /// Prototype for an ordinary native record tree published from this
 /// command's private tmpfs producer. An existing store is a collision.
 pub fn cold_native(source: &str, store: &Path, output: &Path) -> Result<NativeColdReceipt> {
-    ensure!(
-        cfg!(zword_linux),
-        "native tree experiment requires Linux"
-    );
+    ensure!(cfg!(zword_linux), "native tree experiment requires Linux");
     ensure!(
         !crate::onecall::is_binary_id(source),
         "native cold tree requires an input path"
@@ -2525,10 +2522,7 @@ fn cold_capsule_store_as(
     on_durable: &mut dyn FnMut(&crate::sweep::SweepRunUpdate),
     bootstrap_mode: bool,
 ) -> Result<ColdReceipt> {
-    ensure!(
-        cfg!(zword_linux),
-        "capsule store experiment requires Linux"
-    );
+    ensure!(cfg!(zword_linux), "capsule store experiment requires Linux");
     ensure!(
         !crate::onecall::is_binary_id(source),
         "capsule store requires an input path"

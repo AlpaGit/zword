@@ -1177,7 +1177,9 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
             .reads
             .forwarded
             .iter()
-            .any(|&(dst, handed)| dst == 0x2000 && (handed & 0b0100) != 0 && (handed & 0b0001) == 0),
+            .any(|&(dst, handed)| dst == 0x2000
+                && (handed & 0b0100) != 0
+                && (handed & 0b0001) == 0),
         "expected GOT slot call to forward rdx while overwriting rdi: {:?}",
         pb_with_slot.reads.forwarded
     );
@@ -1798,7 +1800,12 @@ fn b5_b6_i2_i8_soundness_phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
         ],
     )]);
     let partial_built = ssa_build::build(&partial_write_ir, &options).expect("builds");
-    let partial_arity = body_arity(&partial_built.function, CallConvention::SysvAmd64, &[], true);
+    let partial_arity = body_arity(
+        &partial_built.function,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+    );
     assert!(
         partial_arity
             .reads
@@ -1870,8 +1877,12 @@ fn b5_b6_i2_i8_soundness_phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
         ],
     )]);
     let aarch64_3op_built = ssa_build::build(&aarch64_3op_ir, &options).expect("builds");
-    let aarch64_3op_arity =
-        body_arity(&aarch64_3op_built.function, CallConvention::Aapcs64, &[], true);
+    let aarch64_3op_arity = body_arity(
+        &aarch64_3op_built.function,
+        CallConvention::Aapcs64,
+        &[],
+        true,
+    );
     assert!(
         !aarch64_3op_arity.arg0_killed,
         "AArch64 `eor x1, x0, x0` must not mark x0 killed"
@@ -1942,8 +1953,12 @@ fn b5_b6_i2_i8_soundness_phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
         ],
     )]);
     let sysv_6int_built = ssa_build::build(&sysv_6int_ir, &options).expect("builds");
-    let sysv_6int_arity =
-        body_arity(&sysv_6int_built.function, CallConvention::SysvAmd64, &[], true);
+    let sysv_6int_arity = body_arity(
+        &sysv_6int_built.function,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+    );
     assert!(!sysv_6int_arity.exact);
     assert!(!sysv_6int_arity.exact_extended);
     // Once `0x9000` is resolved as exact (no `xmm0` read), `resolve_arity` proves 0-arg exact.
@@ -2205,9 +2220,8 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
             &|_| None,
             Some(&LibcProtos),
         );
-        let bad_resolved = resolve_arity(0x1000, |addr| {
-            (addr == 0x1000).then(|| bad_arity.clone())
-        });
+        let bad_resolved =
+            resolve_arity(0x1000, |addr| (addr == 0x1000).then(|| bad_arity.clone()));
         assert!(
             !bad_resolved.unwrap().exact_extended,
             "format 0x{bad_fmt:x} must not prove exact_extended"
@@ -2293,11 +2307,12 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
     //   jz +3          ; 74 03
     //   call r12       ; 41 ff d4
     //   ret            ; c3
-    let cb_bytes: &[u8] = &[0x48, 0x8b, 0x33, 0x48, 0x85, 0xf6, 0x74, 0x03, 0x41, 0xff, 0xd4, 0xc3];
+    let cb_bytes: &[u8] = &[
+        0x48, 0x8b, 0x33, 0x48, 0x85, 0xf6, 0x74, 0x03, 0x41, 0xff, 0xd4, 0xc3,
+    ];
     let cb_graph = crate::analysis::test_x64_graph(cb_bytes, 0x401000, 0x401000);
-    let cb_ctx = crate::decompile::pipeline::Context::for_profile(
-        crate::decompile::profile::current(),
-    );
+    let cb_ctx =
+        crate::decompile::pipeline::Context::for_profile(crate::decompile::profile::current());
     let cb_out = crate::decompile::pipeline::run_owned_with(
         cb_graph,
         &cb_ctx,

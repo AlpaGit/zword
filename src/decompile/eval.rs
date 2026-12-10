@@ -2819,7 +2819,10 @@ impl Machine {
         let raw_bit = self.value(bit)?;
         let position = raw_bit.map(|position| position % u128::from(bits));
         let (at, value) = match target {
-            Location::Memory { address, bits: width } if !matches!(bit, Value::Constant { .. }) => {
+            Location::Memory {
+                address,
+                bits: width,
+            } if !matches!(bit, Value::Constant { .. }) => {
                 let base = self.address(address)?;
                 let adjusted = match (base, raw_bit) {
                     (Some(base), Some(raw)) => {
@@ -2832,7 +2835,10 @@ impl Machine {
                     }
                     _ => None,
                 };
-                (adjusted, adjusted.and_then(|addr| self.load(addr as u64, *width)))
+                (
+                    adjusted,
+                    adjusted.and_then(|addr| self.load(addr as u64, *width)),
+                )
             }
             _ => self.location_value(target)?,
         };

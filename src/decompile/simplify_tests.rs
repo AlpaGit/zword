@@ -1916,7 +1916,14 @@ fn xor_zero_idiom_folds_across_many_sibling_switch_arms() {
         let e1 = s.place(Op::Extract { lo: 0, v: r8 }, 32, Class::Int);
         let e2 = s.place(Op::Extract { lo: 0, v: r8 }, 32, Class::Int);
         let zero = s.bin(BinaryOp::Xor, e1, e2, 32);
-        let z64 = s.place(Op::Ext { signed: false, v: zero }, 64, Class::Int);
+        let z64 = s.place(
+            Op::Ext {
+                signed: false,
+                v: zero,
+            },
+            64,
+            Class::Int,
+        );
         let tag = s.k(i as u128, 64);
         let res = s.bin(BinaryOp::Add, z64, tag, 64);
         s.returns(arm, &[res]);

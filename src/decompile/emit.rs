@@ -397,8 +397,7 @@ fn push_intrinsic_operands(
     args: &[ValueId],
     out: &mut Vec<ValueId>,
 ) {
-    if let Some(IntrinsicDef::Effect { reads, writes, .. }) =
-        function.intrinsics.get(name as usize)
+    if let Some(IntrinsicDef::Effect { reads, writes, .. }) = function.intrinsics.get(name as usize)
         && reads.len() == args.len()
     {
         for (&var, &arg) in reads.iter().zip(args.iter()) {

@@ -1101,10 +1101,8 @@ static AARCH64_BOUNDED_OPAQUE: SemanticProfile = native_row(
     AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION,
 );
 
-static X86_AVX512_X87: SemanticProfile = native_row(
-    X86_AVX512_X87_PROFILE,
-    X86_AVX512_X87_IR_SCHEMA_VERSION,
-);
+static X86_AVX512_X87: SemanticProfile =
+    native_row(X86_AVX512_X87_PROFILE, X86_AVX512_X87_IR_SCHEMA_VERSION);
 
 static AARCH64_PE_GAPS: SemanticProfile =
     native_row(AARCH64_PE_GAPS_PROFILE, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
@@ -1741,9 +1739,7 @@ pub(crate) fn with_recorded_answers(base: &'static SemanticProfile) -> &'static 
 }
 
 #[cfg(test)]
-pub(crate) fn without_recorded_answers(
-    base: &'static SemanticProfile,
-) -> &'static SemanticProfile {
+pub(crate) fn without_recorded_answers(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, RECORDED_ANSWERS_PROFILE_OFFSET)
 }
 
@@ -2262,9 +2258,11 @@ pub(crate) fn before_use_types() -> &'static SemanticProfile {
 /// names, storage comments) would already change that text.
 #[cfg(test)]
 pub(crate) fn before_use_types_alone() -> &'static SemanticProfile {
-    without_extended_abi_arity(without_var_storage(without_merged_exits(without_sliced_strings(
-        without_callee_arity(without_field_types(before_use_types())),
-    ))))
+    without_extended_abi_arity(without_var_storage(without_merged_exits(
+        without_sliced_strings(without_callee_arity(
+            without_field_types(before_use_types()),
+        )),
+    )))
 }
 
 /// The use-types and mixed Boolean-arithmetic layers over
@@ -3504,7 +3502,10 @@ mod tests {
         let before = before_merged_exits();
         let now = with_merged_exits(before);
         assert_eq!(now, before_var_storage());
-        assert_eq!(before_use_types(), with_extended_abi_arity(with_var_storage(now)));
+        assert_eq!(
+            before_use_types(),
+            with_extended_abi_arity(with_var_storage(now))
+        );
         assert_eq!(now.id, before.id | MERGED_EXITS_PROFILE_OFFSET);
         assert_eq!(before.id, 0xff_ffff_b056);
         assert_eq!(now.id, 0x1ff_ffff_b056);
@@ -4641,7 +4642,10 @@ mod tests {
             without_aapcs64_float_results(before_recorded_answers()),
             before_aapcs64_float_results()
         );
-        assert_eq!(without_recorded_answers(current()), before_recorded_answers());
+        assert_eq!(
+            without_recorded_answers(current()),
+            before_recorded_answers()
+        );
     }
 
     #[test]

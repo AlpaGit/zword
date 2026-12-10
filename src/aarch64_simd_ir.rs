@@ -732,7 +732,12 @@ mod tests {
             );
             let (_, effects) = lift_scalar_shift_immediate(word).expect("lifts at schema 60");
             match effects.as_slice() {
-                [Effect::Write { value: Value::Aarch64Intrinsic { op, .. }, .. }] => *op,
+                [
+                    Effect::Write {
+                        value: Value::Aarch64Intrinsic { op, .. },
+                        ..
+                    },
+                ] => *op,
                 other => panic!("unexpected effects: {other:?}"),
             }
         };

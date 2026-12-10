@@ -788,9 +788,7 @@ impl Pass<'_> {
                             // The field-types layer, where the use-types
                             // layer's frame objects do not apply.
                             if self.fields
-                                && frame
-                                    .and_then(|frame| (frame.typed_slot)(offset))
-                                    .is_none()
+                                && frame.and_then(|frame| (frame.typed_slot)(offset)).is_none()
                                 && offset < 0
                                 && end > offset
                                 && end - offset <= structs::MAX_OFFSET
@@ -861,9 +859,7 @@ impl Pass<'_> {
                                 // region lays out as one (checked below,
                                 // apart from every frame object).
                                 if self.fields
-                                    && frame
-                                        .and_then(|frame| (frame.typed_slot)(offset))
-                                        .is_none()
+                                    && frame.and_then(|frame| (frame.typed_slot)(offset)).is_none()
                                     && offset < 0
                                     && end > offset
                                     && end - offset <= structs::MAX_OFFSET
@@ -1122,16 +1118,12 @@ impl Pass<'_> {
                     continue;
                 };
                 let interior = matches!(value.op, Op::Const(c) if c.get() != u128::from(start));
-                let stepped = self
-                    .printed
-                    .of(id)
-                    .iter()
-                    .any(|&user| {
-                        matches!(
-                            user,
-                            User::Value(reader) if matches!(function.value(reader).op, Op::Bin(..))
-                        )
-                    });
+                let stepped = self.printed.of(id).iter().any(|&user| {
+                    matches!(
+                        user,
+                        User::Value(reader) if matches!(function.value(reader).op, Op::Bin(..))
+                    )
+                });
                 if interior || stepped {
                     refused.push((i128::from(start), i128::from(start) + 1));
                 }

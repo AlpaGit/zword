@@ -3115,23 +3115,24 @@ fn refine(
                 break;
             }
             tables.push(dispatch);
-            let proposed = analyze(&tables, &noreturn)
-                .ok()
-                .and_then(|(candidate, candidate_omitted)| {
-                    let guards = tables
-                        .iter()
-                        .map(|table| {
-                            verified_dispatch(
-                                &candidate,
-                                table,
-                                true,
-                                candidate_omitted,
-                                reentry_image,
-                            )
-                        })
-                        .collect::<Option<Vec<_>>>()?;
-                    Some((candidate, candidate_omitted, guards))
-                });
+            let proposed =
+                analyze(&tables, &noreturn)
+                    .ok()
+                    .and_then(|(candidate, candidate_omitted)| {
+                        let guards = tables
+                            .iter()
+                            .map(|table| {
+                                verified_dispatch(
+                                    &candidate,
+                                    table,
+                                    true,
+                                    candidate_omitted,
+                                    reentry_image,
+                                )
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        Some((candidate, candidate_omitted, guards))
+                    });
             if let Some((candidate, candidate_omitted, guards)) = proposed {
                 for (table, guards) in tables.iter_mut().zip(guards) {
                     table.evidence.reentry_guards = guards;
@@ -4341,7 +4342,12 @@ fn x86_gpr_width_bits(reg: iced_x86::Register) -> Option<u8> {
         Some(32)
     } else if reg.is_gpr16() {
         Some(16)
-    } else if reg.is_gpr8() && !matches!(reg, Register::AH | Register::CH | Register::DH | Register::BH) {
+    } else if reg.is_gpr8()
+        && !matches!(
+            reg,
+            Register::AH | Register::CH | Register::DH | Register::BH
+        )
+    {
         Some(8)
     } else {
         None
@@ -4457,7 +4463,9 @@ fn x86_step_const_state(
                 return;
             }
         }
-        Mnemonic::Mov if instruction.op_count() == 2 && instruction.op0_kind() == OpKind::Register => {
+        Mnemonic::Mov
+            if instruction.op_count() == 2 && instruction.op0_kind() == OpKind::Register =>
+        {
             if let (Some(dst), Some(bits)) = (
                 x86_gpr_index(instruction.op0_register()),
                 x86_gpr_width_bits(instruction.op0_register()),
@@ -4473,11 +4481,7 @@ fn x86_step_const_state(
                     | OpKind::Immediate8to64
                     | OpKind::Immediate32to64 => {
                         let imm = instruction.immediate(1);
-                        state[dst] = Some(if bits == 32 {
-                            imm as u32 as u64
-                        } else {
-                            imm
-                        });
+                        state[dst] = Some(if bits == 32 { imm as u32 as u64 } else { imm });
                         return;
                     }
                     OpKind::Register => {
@@ -4519,18 +4523,21 @@ fn x86_step_const_state(
                 x86_gpr_width_bits(instruction.op0_register()),
             ) && matches!(dst_bits, 32 | 64)
             {
-                state[dst] = x86_read_gpr(state, instruction.op1_register()).map(|(v, src_bits)| {
-                    let ext = x86_sign_extend(v, src_bits);
-                    if dst_bits == 32 {
-                        ext as u32 as u64
-                    } else {
-                        ext
-                    }
-                });
+                state[dst] =
+                    x86_read_gpr(state, instruction.op1_register()).map(|(v, src_bits)| {
+                        let ext = x86_sign_extend(v, src_bits);
+                        if dst_bits == 32 {
+                            ext as u32 as u64
+                        } else {
+                            ext
+                        }
+                    });
                 return;
             }
         }
-        Mnemonic::Test if instruction.op_count() == 2 && instruction.op0_kind() == OpKind::Register => {
+        Mnemonic::Test
+            if instruction.op_count() == 2 && instruction.op0_kind() == OpKind::Register =>
+        {
             if let Some((a, bits)) = x86_read_gpr(state, instruction.op0_register()) {
                 let b = match instruction.op1_kind() {
                     OpKind::Register => x86_read_gpr(state, instruction.op1_register())
@@ -4561,7 +4568,9 @@ fn x86_step_const_state(
             *flags = None;
             return;
         }
-        Mnemonic::Cmp if instruction.op_count() == 2 && instruction.op0_kind() == OpKind::Register => {
+        Mnemonic::Cmp
+            if instruction.op_count() == 2 && instruction.op0_kind() == OpKind::Register =>
+        {
             if let Some((a, bits)) = x86_read_gpr(state, instruction.op0_register()) {
                 let b = match instruction.op1_kind() {
                     OpKind::Register => x86_read_gpr(state, instruction.op1_register())
@@ -4768,9 +4777,11 @@ fn x86_pruned_reachability(
                 windows_abi,
             );
         }
-        let succ_iter = block.successors.iter().copied().filter(|&succ| {
-            decided_successor.is_none_or(|chosen| chosen == succ)
-        });
+        let succ_iter = block
+            .successors
+            .iter()
+            .copied()
+            .filter(|&succ| decided_successor.is_none_or(|chosen| chosen == succ));
         for succ in succ_iter {
             let Ok(succ_idx) = graph.blocks.binary_search_by_key(&succ, |b| b.start) else {
                 active_edges_closed = false;
@@ -4807,9 +4818,7 @@ fn is_true_noreturn_trap(isa: InstructionSet, record: &InstructionRecord) -> boo
         InstructionSet::X86 | InstructionSet::X86_32 => {
             matches!(record.bytes.as_str(), "0f0b" | "cd29")
         }
-        InstructionSet::Aarch64 => {
-            record.bytes == "200020d4" || record.bytes.ends_with("0000")
-        }
+        InstructionSet::Aarch64 => record.bytes == "200020d4" || record.bytes.ends_with("0000"),
         InstructionSet::Arm32(_)
         | InstructionSet::MipsI
         | InstructionSet::R5900
@@ -5030,7 +5039,12 @@ fn proves_no_return_inner(
                 closed = false;
             }
         }
-        if !closed && initial_gprs.is_none() && isa == InstructionSet::X86 && has_cond_branch && has_noreturn_or_trap {
+        if !closed
+            && initial_gprs.is_none()
+            && isa == InstructionSet::X86
+            && has_cond_branch
+            && has_noreturn_or_trap
+        {
             conditional_candidate = true;
         }
         let grounded = reached_all_strong
@@ -5158,8 +5172,7 @@ fn verified_dispatch(
         || (relaxed
             && !omitted_non_relaxed
             && graph.warnings.iter().all(|warning| {
-                is_relaxed_warning(warning)
-                    || warning == "additional warnings omitted after limit"
+                is_relaxed_warning(warning) || warning == "additional warnings omitted after limit"
             }));
     if !acceptable {
         return None;
@@ -5969,13 +5982,7 @@ fn analyze_seeded_with_text_scratch<const RENDER_TEXT: bool, const DEFER_X86_TEX
                 if current <= highest_decoded_byte {
                     if decoded.contains_key(&current) {
                         if let Some(slot) = thumb_it.slot_at(current) {
-                            mark_thumb_it_conflict(
-                                decoded,
-                                calls,
-                                current,
-                                slot,
-                                &mut warnings,
-                            );
+                            mark_thumb_it_conflict(decoded, calls, current, slot, &mut warnings);
                             partial = true;
                         }
                         stop_path = true;
@@ -6017,13 +6024,7 @@ fn analyze_seeded_with_text_scratch<const RENDER_TEXT: bool, const DEFER_X86_TEX
                         .find(|&addr| decoded.slots.contains_key(&addr))
                 {
                     if let Some(slot) = thumb_it.slot_at(current) {
-                        mark_thumb_it_conflict(
-                            decoded,
-                            calls,
-                            owner,
-                            slot,
-                            &mut warnings,
-                        );
+                        mark_thumb_it_conflict(decoded, calls, owner, slot, &mut warnings);
                     }
                     partial = true;
                     push_warning(
@@ -6603,7 +6604,9 @@ fn finalize_tracked(
         // Push directly rather than through `push_warning` so the 128-warning
         // cap cannot silently evict the truncation sentinel that `store.rs`
         // inspects to record `call_targets_truncated: true` (store allows 256).
-        warnings.list.push(crate::store::CALL_TARGETS_TRUNCATED_WARNING.to_owned());
+        warnings
+            .list
+            .push(crate::store::CALL_TARGETS_TRUNCATED_WARNING.to_owned());
     }
     warnings.list.sort();
     warnings.list.dedup();
@@ -6917,7 +6920,9 @@ mod tests {
         );
 
         scratch.reset_capped();
-        assert!(scratch.decoded.records.capacity() <= crate::decompile::scratch::MAX_SCRATCH_VALUES);
+        assert!(
+            scratch.decoded.records.capacity() <= crate::decompile::scratch::MAX_SCRATCH_VALUES
+        );
         assert!(scratch.order.capacity() <= crate::decompile::scratch::MAX_SCRATCH_VALUES);
 
         let (small_reused, _) = analyze_seeded_with_text_scratch::<true, false>(
@@ -7527,14 +7532,9 @@ mod tests {
             max_instructions: 64,
             max_blocks: 16,
         };
-        let current = analyze_function_with_profile(
-            &image,
-            0x1008,
-            limits,
-            AnalysisProfile::Current,
-            None,
-        )
-        .unwrap();
+        let current =
+            analyze_function_with_profile(&image, 0x1008, limits, AnalysisProfile::Current, None)
+                .unwrap();
         assert!(
             current
                 .warnings
@@ -8830,7 +8830,10 @@ mod table_proposal_tests {
             },
         );
         assert_eq!(capped_many.status, AnalysisStatus::Partial);
-        assert_eq!(capped_many.call_targets.len(), crate::store::MAX_CALL_TARGETS);
+        assert_eq!(
+            capped_many.call_targets.len(),
+            crate::store::MAX_CALL_TARGETS
+        );
         assert!(
             capped_many
                 .warnings

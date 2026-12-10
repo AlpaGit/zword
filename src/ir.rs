@@ -201,10 +201,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
 
 /// Whether schema 61 lifts or bounds an A64 instruction of this graph that
 /// `earlier_schema` leaves opaque.
-pub(crate) fn graph_has_aarch64_bounded_opaque(
-    graph: &FunctionGraph,
-    earlier_schema: u32,
-) -> bool {
+pub(crate) fn graph_has_aarch64_bounded_opaque(graph: &FunctionGraph, earlier_schema: u32) -> bool {
     crate::aarch64::is_aarch64(&graph.architecture)
         && earlier_schema < AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
         && graph
@@ -2190,7 +2187,9 @@ pub enum Aarch64VectorFloatOp {
     Multiply,
     FusedMultiplyAdd,
     Negate,
-    NarrowConvert { upper: bool },
+    NarrowConvert {
+        upper: bool,
+    },
     ConvertToSignedNearestEven,
     ConvertFromSigned,
     ConvertFromUnsigned,
@@ -3985,9 +3984,7 @@ pub(crate) fn graph_has_x86_avx512_or_x87(graph: &FunctionGraph) -> bool {
                     let lo = lead[1].to_ascii_lowercase();
                     let is_prefix = matches!(
                         (hi, lo),
-                        (b'2', b'6' | b'e')
-                            | (b'3', b'6' | b'e')
-                            | (b'6', b'4' | b'5' | b'7')
+                        (b'2', b'6' | b'e') | (b'3', b'6' | b'e') | (b'6', b'4' | b'5' | b'7')
                     );
                     if is_prefix {
                         lead = &lead[2..];
@@ -3995,9 +3992,8 @@ pub(crate) fn graph_has_x86_avx512_or_x87(graph: &FunctionGraph) -> bool {
                         break;
                     }
                 }
-                let is_evex = record.size >= 4
-                    && lead.len() >= 8
-                    && lead[..2].eq_ignore_ascii_case(b"62");
+                let is_evex =
+                    record.size >= 4 && lead.len() >= 8 && lead[..2].eq_ignore_ascii_case(b"62");
                 let is_vex = record.size >= 4
                     && lead.len() >= 8
                     && (lead[..2].eq_ignore_ascii_case(b"c4")

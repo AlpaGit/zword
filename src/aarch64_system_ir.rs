@@ -664,14 +664,56 @@ mod tests {
     fn schema_61_lifts_fpcr_fpsr_and_nzcv_mrs_msr() {
         // mrs x0, nzcv / msr nzcv, x1 / mrs x2, fpcr / msr fpcr, x3 / mrs x4, fpsr / msr fpsr, x5
         let cases = [
-            (0xd53b_4200_u32, Aarch64SystemOp::ReadRegister, "nzcv", false, Some("x0")),
-            (0xd51b_4201, Aarch64SystemOp::WriteRegister, "nzcv", true, None),
-            (0xd53b_4402, Aarch64SystemOp::ReadRegister, "fpcr", false, Some("x2")),
-            (0xd51b_4403, Aarch64SystemOp::WriteRegister, "fpcr", true, None),
-            (0xd53b_4424, Aarch64SystemOp::ReadRegister, "fpsr", false, Some("x4")),
-            (0xd51b_4425, Aarch64SystemOp::WriteRegister, "fpsr", true, None),
+            (
+                0xd53b_4200_u32,
+                Aarch64SystemOp::ReadRegister,
+                "nzcv",
+                false,
+                Some("x0"),
+            ),
+            (
+                0xd51b_4201,
+                Aarch64SystemOp::WriteRegister,
+                "nzcv",
+                true,
+                None,
+            ),
+            (
+                0xd53b_4402,
+                Aarch64SystemOp::ReadRegister,
+                "fpcr",
+                false,
+                Some("x2"),
+            ),
+            (
+                0xd51b_4403,
+                Aarch64SystemOp::WriteRegister,
+                "fpcr",
+                true,
+                None,
+            ),
+            (
+                0xd53b_4424,
+                Aarch64SystemOp::ReadRegister,
+                "fpsr",
+                false,
+                Some("x4"),
+            ),
+            (
+                0xd51b_4425,
+                Aarch64SystemOp::WriteRegister,
+                "fpsr",
+                true,
+                None,
+            ),
             // mrs xzr, fpsr discards register destination.
-            (0xd53b_443f, Aarch64SystemOp::ReadRegister, "fpsr", false, None),
+            (
+                0xd53b_443f,
+                Aarch64SystemOp::ReadRegister,
+                "fpsr",
+                false,
+                None,
+            ),
         ];
         for (word, op, name, has_src, dst) in cases {
             // Schema 47 lifter must keep leaving these untouched.

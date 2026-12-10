@@ -163,8 +163,8 @@ pub(crate) fn render(
     let exception_free = !body.has_extra_sections
         && body.exception_regions_status == "absent"
         && body.exception_regions.is_empty();
-    let eh_supported = resolve_names
-        && matches!(body.exception_regions_status, "absent" | "complete");
+    let eh_supported =
+        resolve_names && matches!(body.exception_regions_status, "absent" | "complete");
     if !exception_free && !eh_supported {
         result.diagnose("partial", || {
             "extra method sections or exception handling are unsupported".into()
@@ -312,14 +312,10 @@ pub(crate) fn render(
                 });
                 break;
             };
-            if handler_idx > 0
-                && nodes[handler_idx - 1].instruction.mnemonic.ends_with('.')
-            {
+            if handler_idx > 0 && nodes[handler_idx - 1].instruction.mnemonic.ends_with('.') {
                 eh_valid = false;
                 result.diagnose("failed", || {
-                    format!(
-                        "exception handler at IL_{handler_start:04x} enters a prefix sequence"
-                    )
+                    format!("exception handler at IL_{handler_start:04x} enters a prefix sequence")
                 });
                 break;
             }
@@ -328,9 +324,7 @@ pub(crate) fn render(
                     if max_stack == 0 {
                         eh_valid = false;
                         result.diagnose("failed", || {
-                            format!(
-                                "IL_{handler_start:04x}: catch handler requires MaxStack >= 1"
-                            )
+                            format!("IL_{handler_start:04x}: catch handler requires MaxStack >= 1")
                         });
                         break;
                     }
@@ -357,9 +351,7 @@ pub(crate) fn render(
                         });
                         break;
                     };
-                    if filter_idx > 0
-                        && nodes[filter_idx - 1].instruction.mnemonic.ends_with('.')
-                    {
+                    if filter_idx > 0 && nodes[filter_idx - 1].instruction.mnemonic.ends_with('.') {
                         eh_valid = false;
                         result.diagnose("failed", || {
                             format!(
@@ -371,9 +363,7 @@ pub(crate) fn render(
                     if max_stack == 0 {
                         eh_valid = false;
                         result.diagnose("failed", || {
-                            format!(
-                                "IL_{filter_start:04x}: filter handler requires MaxStack >= 1"
-                            )
+                            format!("IL_{filter_start:04x}: filter handler requires MaxStack >= 1")
                         });
                         break;
                     }
@@ -1410,7 +1400,10 @@ mod tests {
                 successors: Vec::new(),
                 constrained_type: None,
             };
-            assert_eq!(render_effect(&node, &bytes, before, after, false, None), expected);
+            assert_eq!(
+                render_effect(&node, &bytes, before, after, false, None),
+                expected
+            );
         }
     }
 
@@ -1553,8 +1546,16 @@ mod tests {
         let v4 = render(&code, &body, sig, None, true, true);
         assert_eq!(v4.status, "complete", "{:?}", v4.diagnostics);
         assert!(v4.diagnostics.is_empty(), "{:?}", v4.diagnostics);
-        assert!(v4.lines[0].text.contains("/* try { */"), "{}", v4.lines[0].text);
-        assert!(v4.lines[1].text.ends_with("leave IL_0008"), "{}", v4.lines[1].text);
+        assert!(
+            v4.lines[0].text.contains("/* try { */"),
+            "{}",
+            v4.lines[0].text
+        );
+        assert!(
+            v4.lines[1].text.ends_with("leave IL_0008"),
+            "{}",
+            v4.lines[1].text
+        );
         assert_eq!(v4.lines[1].stack_after, Some(0));
         assert!(
             v4.lines[2].text.contains("/* catch (0x01000001) { */"),
@@ -1563,10 +1564,22 @@ mod tests {
         );
         assert_eq!(v4.lines[2].stack_before, Some(1));
         assert_eq!(v4.lines[2].stack_after, Some(0));
-        assert!(v4.lines[3].text.ends_with("rethrow"), "{}", v4.lines[3].text);
-        assert!(v4.lines[4].text.contains("/* finally { */"), "{}", v4.lines[4].text);
+        assert!(
+            v4.lines[3].text.ends_with("rethrow"),
+            "{}",
+            v4.lines[3].text
+        );
+        assert!(
+            v4.lines[4].text.contains("/* finally { */"),
+            "{}",
+            v4.lines[4].text
+        );
         assert_eq!(v4.lines[4].stack_before, Some(0));
-        assert!(v4.lines[5].text.ends_with("endfinally"), "{}", v4.lines[5].text);
+        assert!(
+            v4.lines[5].text.ends_with("endfinally"),
+            "{}",
+            v4.lines[5].text
+        );
         assert!(v4.lines[6].text.ends_with("return"), "{}", v4.lines[6].text);
         assert_eq!(v4.lines[6].stack_before, Some(0));
 

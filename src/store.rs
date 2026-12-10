@@ -4001,7 +4001,10 @@ fn format_hex64(digest: &[u8; 32]) -> [u8; 64] {
 struct HexDigest([u8; 64]);
 
 impl Serialize for HexDigest {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         // INVARIANT: `format_hex64` writes only ASCII hex digits.
         let text = std::str::from_utf8(&self.0).expect("hex digest is ASCII");
         serializer.serialize_str(text)
@@ -4021,7 +4024,10 @@ impl BlockFileName {
 }
 
 impl Serialize for BlockFileName {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         // INVARIANT: `BlockFileName` holds ASCII prefix, hex digits, and suffix only.
         let text = std::str::from_utf8(&self.0).expect("block filename is ASCII");
         serializer.serialize_str(text)
@@ -4176,7 +4182,8 @@ fn hash_graph_manifest_only(
         for block in graph.all_blocks() {
             scratch.block_buf.clear();
             serde_json::to_writer(&mut scratch.block_buf, block)?;
-            let length = u64::try_from(scratch.block_buf.len()).context("block size exceeds u64")?;
+            let length =
+                u64::try_from(scratch.block_buf.len()).context("block size exceeds u64")?;
             let next_offset = offset
                 .checked_add(length)
                 .and_then(|end| end.checked_add(1))
@@ -5208,10 +5215,7 @@ mod derived {
         Ok((encoded.manifest, pack))
     }
 
-    pub(super) fn open(
-        located: &batch_pack::Located,
-        use_cache: bool,
-    ) -> Result<StoredGraph> {
+    pub(super) fn open(located: &batch_pack::Located, use_cache: bool) -> Result<StoredGraph> {
         let container = located.container();
         // Bound derived header read to 64 bytes before touching payload or cache (I1).
         let (artifact_id, header, mut payload) = located.open_derived(64, false)?;
@@ -5231,7 +5235,11 @@ mod derived {
                     .and_then(|name| name.to_str())
                     .context("batch container is outside an object directory")?;
                 validate_binary_id(binary_id)?;
-                if header.first().copied().is_some_and(indexed_graph::is_version) {
+                if header
+                    .first()
+                    .copied()
+                    .is_some_and(indexed_graph::is_version)
+                {
                     payload.enable_indexed_reads(use_cache);
                     let (manifest, source) =
                         indexed_graph::open(located, &artifact_id, &header, payload, use_cache)?;
@@ -7731,21 +7739,21 @@ mod tests {
         graph.call_targets = (0..1200_u64).map(|i| 0x10_0000 + i * 0x10).collect();
 
         let saved = save_function(&root, &binary_id, &graph)?;
-        let page = read_function_page_artifact(
-            &root,
-            &binary_id,
-            0x1000,
-            0,
-            4,
-            Some(&saved.artifact_id),
-        )?;
+        let page =
+            read_function_page_artifact(&root, &binary_id, 0x1000, 0, 4, Some(&saved.artifact_id))?;
         assert_eq!(page.call_targets.len(), 1200);
         assert!(!page.call_targets_truncated);
         assert_eq!(page.call_targets[0], 0x10_0000);
         assert_eq!(page.call_targets[1199], 0x10_0000 + 1199 * 0x10);
 
-        let (loaded, loaded_id) =
-            load_function_graph(&root, &binary_id, 0x1000, Some(&saved.artifact_id), 100, 100)?;
+        let (loaded, loaded_id) = load_function_graph(
+            &root,
+            &binary_id,
+            0x1000,
+            Some(&saved.artifact_id),
+            100,
+            100,
+        )?;
         assert_eq!(loaded_id, saved.artifact_id);
         assert_eq!(loaded.call_targets, graph.call_targets);
 
@@ -7847,7 +7855,8 @@ mod tests {
             blocks: Vec::new(),
         }));
         let ref_saved = save_function(&root, &binary_id, &large_eh)?;
-        let ref_pack = export_function_pack(&root, &binary_id, 0x9000, &ref_saved.artifact_id, 1 << 24)?;
+        let ref_pack =
+            export_function_pack(&root, &binary_id, 0x9000, &ref_saved.artifact_id, 1 << 24)?;
         let batch_root = scratch.join("batch-v5");
         fs::create_dir_all(&batch_root)?;
         let mut snap_copy = vec![0u8; 64];
@@ -7859,7 +7868,8 @@ mod tests {
         writer.append(staged.context("large EH graph staged")?)?;
         writer.commit()?;
         let pack_dir = batch_pack::directory(&batch_root, &binary_id)?;
-        let located = batch_pack::find(&pack_dir, 0x9000, batch_pack::Kind::Graph, Some(&staged_id))?;
+        let located =
+            batch_pack::find(&pack_dir, 0x9000, batch_pack::Kind::Graph, Some(&staged_id))?;
         assert_eq!(located.len(), 1);
         let (hdr, _) = located[0].open(64, false)?;
         assert_eq!(hdr[0], indexed_graph::VERSION);
@@ -7880,10 +7890,16 @@ mod tests {
     fn hash_graph_manifest_only_matches_encode_graph_bit_for_bit() -> Result<()> {
         let binary_id = "c".repeat(64);
         let mut graph = small_graph(0x401000, 0x402000);
-        graph.warnings.push("indirect calls have unresolved targets".to_owned());
+        graph
+            .warnings
+            .push("indirect calls have unresolved targets".to_owned());
         graph.arm_mode = Some(crate::arm32::ArmMode::Thumb);
-        let expected =
-            encode_graph(&mut std::io::sink(), &binary_id, &graph, AnalysisProfile::Current)?;
+        let expected = encode_graph(
+            &mut std::io::sink(),
+            &binary_id,
+            &graph,
+            AnalysisProfile::Current,
+        )?;
         let actual = hash_graph_manifest_only(&binary_id, &graph, AnalysisProfile::Current)?;
         assert_eq!(actual, (expected.manifest_digest, expected.block_digest));
 
@@ -7905,8 +7921,12 @@ mod tests {
             },
             blocks: Vec::new(),
         }));
-        let expected_eh =
-            encode_graph(&mut std::io::sink(), &binary_id, &graph, AnalysisProfile::Current)?;
+        let expected_eh = encode_graph(
+            &mut std::io::sink(),
+            &binary_id,
+            &graph,
+            AnalysisProfile::Current,
+        )?;
         let actual_eh = hash_graph_manifest_only(&binary_id, &graph, AnalysisProfile::Current)?;
         assert_eq!(
             actual_eh,

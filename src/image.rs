@@ -1922,15 +1922,13 @@ impl Image {
     /// bound by `R_X86_64_RELATIVE` or `R_AARCH64_RELATIVE` to a local
     /// executable address (standard `-fno-plt -Wl,-z,relro,-z,now` PIE output).
     pub(crate) fn elf_relro_code_slots(&self) -> &BTreeMap<u64, u64> {
-        self.function_evidence
-            .elf_relro_code_slots
-            .get_or_init(|| {
-                if self.info.format == "elf" {
-                    self.parse_elf_relro_code_slots().unwrap_or_default()
-                } else {
-                    BTreeMap::new()
-                }
-            })
+        self.function_evidence.elf_relro_code_slots.get_or_init(|| {
+            if self.info.format == "elf" {
+                self.parse_elf_relro_code_slots().unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            }
+        })
     }
 
     fn is_elf_relro_or_readonly(&self, slot: u64) -> bool {
@@ -2322,8 +2320,8 @@ impl Image {
                     };
                     let slot_protected =
                         rel_type == jump_slot_type || self.is_elf_relro_or_readonly(slot);
-                    let local_target = candidate_local_target
-                        .filter(|_| addend == 0 && slot_protected);
+                    let local_target =
+                        candidate_local_target.filter(|_| addend == 0 && slot_protected);
                     let relocation = start + index as u64 * RELA_BYTES;
                     let (Some(slot_file_offset), Some(binding_file_offset)) = (
                         self.elf_file_offset(slot, 8),

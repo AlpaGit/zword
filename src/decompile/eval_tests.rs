@@ -2623,14 +2623,8 @@ fn bounded_opaque_nzcv_clears_nzcv_in_reference_evaluator() {
         exact(vec![Effect::Flags {
             op: BinaryOp::Subtract,
             rule: FlagRule::Aarch64Subtract,
-            left: crate::ir::Value::Constant {
-                value: 5,
-                bits: 64,
-            },
-            right: crate::ir::Value::Constant {
-                value: 5,
-                bits: 64,
-            },
+            left: crate::ir::Value::Constant { value: 5, bits: 64 },
+            right: crate::ir::Value::Constant { value: 5, bits: 64 },
             bits: 64,
         }]),
         exact(vec![Effect::BoundedOpaque {

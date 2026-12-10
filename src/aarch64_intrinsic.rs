@@ -341,8 +341,9 @@ impl Aarch64IntrinsicOp {
             | Self::Absolute { bits }
             | Self::CountOnes { bits }
             | Self::CountTrailingZeros { bits } => scalar(bits),
-            Self::VectorCompare { bits, lane, .. }
-            | Self::Permute { bits, lane, .. } => vector_shape(bits, lane) && lane < bits,
+            Self::VectorCompare { bits, lane, .. } | Self::Permute { bits, lane, .. } => {
+                vector_shape(bits, lane) && lane < bits
+            }
             Self::ShiftByRegister { bits, lane, .. }
             | Self::Negate { bits, lane }
             | Self::LaneAbsolute { bits, lane } => vector_shape(bits, lane) && lane <= bits,
@@ -387,8 +388,7 @@ impl Aarch64IntrinsicOp {
                 lane,
                 container,
             } => vector_shape(bits, lane) && matches!(container, 16 | 32 | 64) && lane < container,
-            Self::PairwiseAddLong { bits, lane, .. }
-            | Self::PairwiseExtreme { bits, lane, .. } => {
+            Self::PairwiseAddLong { bits, lane, .. } | Self::PairwiseExtreme { bits, lane, .. } => {
                 vector_shape(bits, lane) && lane <= 32 && lane < bits
             }
             Self::PolynomialMultiplyLong { lane, .. } => matches!(lane, 8 | 64),
@@ -1022,7 +1022,11 @@ pub(crate) fn evaluate(op: Aarch64IntrinsicOp, operands: &[u128]) -> Option<u128
             let half = count / 2;
             let mut result = 0;
             for i in 0..count {
-                let (src, idx) = if i < half { (a, i * 2) } else { (b, (i - half) * 2) };
+                let (src, idx) = if i < half {
+                    (a, i * 2)
+                } else {
+                    (b, (i - half) * 2)
+                };
                 let x = get(src, idx, lane);
                 let y = get(src, idx + 1, lane);
                 let x_gt = if signed {

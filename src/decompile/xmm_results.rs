@@ -246,16 +246,16 @@ fn step(
                 );
                 match fast {
                     Some(true) => {}
-                    Some(false) => match aarch64_intrinsic_write(effect, bank)
-                        .filter(|_| follows_intrinsics)
-                    {
-                        Some((read, written, shows)) => {
-                            reads |= read;
-                            writes |= written;
-                            shown |= shows;
+                    Some(false) => {
+                        match aarch64_intrinsic_write(effect, bank).filter(|_| follows_intrinsics) {
+                            Some((read, written, shows)) => {
+                                reads |= read;
+                                writes |= written;
+                                shown |= shows;
+                            }
+                            None => return Step::Unknown,
                         }
-                        None => return Step::Unknown,
-                    },
+                    }
                     None => {
                         let Some((read, written)) = effect_variables(effect, schema_version) else {
                             return Step::Unknown;
