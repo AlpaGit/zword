@@ -1490,3 +1490,29 @@ fn every_tag_builds_its_callee_graph_under_the_rules_it_was_made_with() {
     }
     assert_eq!(PreservedAbi::from_wire_tag(17), None);
 }
+
+/// The Microsoft x64 callee-saved layout keeps `rsi` and `rdi`, which a
+/// string instruction writes: a callee that runs `rep movsb` keeps them only
+/// when it saves and restores them.
+#[test]
+fn a_string_copy_writes_rsi_and_rdi_under_the_microsoft_callee_saved_layout() {
+    let kept = |code: &[u8], name: &str| {
+        let abi = PreservedAbi::MicrosoftX64CalleeSavedStrict;
+        let (path, image) = temp_image(name, &minimal_elf64(62, code));
+        let body = analyze_preserved_body(&image, 0x1000, abi, &|addr| {
+            image.is_executable_code_address(addr).then_some(addr)
+        })
+        .expect(name);
+        drop(image);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let kept = body.upper_bound();
+        (kept & bit(abi, "rsi") != 0, kept & bit(abi, "rdi") != 0)
+    };
+    // rep movsb; ret
+    assert_eq!(kept(&[0xf3, 0xa4, 0xc3], "movsb_bare"), (false, false));
+    // push rsi; push rdi; rep movsb; pop rdi; pop rsi; ret
+    assert_eq!(
+        kept(&[0x56, 0x57, 0xf3, 0xa4, 0x5f, 0x5e, 0xc3], "movsb_saved"),
+        (true, true)
+    );
+}

@@ -914,6 +914,73 @@ mod tests {
         Ok(())
     }
 
+    /// A masked selector with fewer readable rows than the mask admits may
+    /// reach past them: the table is refused, where the extent rule of
+    /// v137 kept its three rows.
+    #[test]
+    fn a_mask_with_fewer_rows_than_it_admits_refuses_the_table() -> anyhow::Result<()> {
+        use crate::analysis::AnalysisProfile;
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x89, 0xf8,                               // 0x401000 mov eax, edi
+            0x83, 0xe0, 0x03,                         // 0x401002 and eax, 3
+            0x48, 0x8d, 0x0d, 0xf4, 0x0f, 0x00, 0x00, // 0x401005 lea rcx, [rip + 0xff4]
+            0x48, 0x63, 0x14, 0x81,                   // 0x40100c movsxd rdx, [rcx + rax*4]
+            0x48, 0x01, 0xca,                         // 0x401010 add rdx, rcx
+            0xff, 0xe2,                               // 0x401013 jmp rdx
+            0xb8, 1, 0, 0, 0, 0xc3,                   // 0x401015 mov eax, 1; ret
+            0xb8, 2, 0, 0, 0, 0xc3,                   // 0x40101b
+            0xb8, 3, 0, 0, 0, 0xc3,                   // 0x401021
+        ];
+        // Three rows, then one outside the image's code.
+        let rodata = rows_to(&[0x40_1015, 0x40_101b, 0x40_1021, 0x50_0000]);
+        let masked = elf_table_under(&code, &rodata, 0x40_1013, AnalysisProfile::Current, "short")?;
+        assert!(masked.is_none(), "{masked:?}");
+        let v137 = elf_table_under(
+            &code,
+            &rodata,
+            0x40_1013,
+            AnalysisProfile::PreRustTables,
+            "short-v137",
+        )?
+        .expect("v137 keeps the rows it reads");
+        assert_eq!(v137.entries.len(), 3);
+        Ok(())
+    }
+
+    /// `and rax, -16` sign-extends its immediate: it keeps the selector's
+    /// high bits and bounds nothing, so the rows are read as for any
+    /// unguarded table and keep their assumption.
+    #[test]
+    fn a_negative_mask_bounds_no_table() -> anyhow::Result<()> {
+        use crate::analysis::AnalysisProfile;
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x89, 0xf8,                               // 0x401000 mov eax, edi
+            0x48, 0x83, 0xe0, 0xf0,                   // 0x401002 and rax, -16
+            0x48, 0x8d, 0x0d, 0xf3, 0x0f, 0x00, 0x00, // 0x401006 lea rcx, [rip + 0xff3]
+            0x48, 0x63, 0x14, 0x81,                   // 0x40100d movsxd rdx, [rcx + rax*4]
+            0x48, 0x01, 0xca,                         // 0x401011 add rdx, rcx
+            0xff, 0xe2,                               // 0x401014 jmp rdx
+            0xb8, 1, 0, 0, 0, 0xc3,                   // 0x401016 mov eax, 1; ret
+            0xb8, 2, 0, 0, 0, 0xc3,                   // 0x40101c
+            0xb8, 3, 0, 0, 0, 0xc3,                   // 0x401022
+            0xb8, 4, 0, 0, 0, 0xc3,                   // 0x401028
+        ];
+        let rodata = rows_to(&[0x40_1016, 0x40_101c, 0x40_1022, 0x40_1028, 0x50_0000]);
+        let table = elf_table_under(
+            &code,
+            &rodata,
+            0x40_1014,
+            AnalysisProfile::Current,
+            "negative",
+        )?
+        .expect("the rows are read as for any unguarded table");
+        assert_eq!(table.entries.len(), 4);
+        assert!(!table.assumptions.is_empty());
+        Ok(())
+    }
+
     /// The graph of a callee for the preserved-register proof is built
     /// under the profile its tag names, not under the rules of the build
     /// that runs: the extent rule of `PreRustTables` (tags 1 to 10) rejects
