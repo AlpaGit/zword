@@ -1399,7 +1399,13 @@ pub(crate) enum AnalysisProfile {
     /// `v136` AArch64 callee summaries (`SummaryMode::TrapChecked`).
     /// Identical to `Current` for every other format and architecture.
     PreStrictTraps,
-    /// From sweep v124 for PE32+ x64, v137 for ELF x86-64, v138 for ELF
+    /// `Current` as sweep v137 saved it for ELF x86-64: an unguarded table's
+    /// rows are read while their destinations stay inside the function's
+    /// extent (`jump_table::UnguardedRows::Extent`), so rows past a table
+    /// that lead into its cases' instructions leave it unresolved.
+    /// Identical to `Current` for every other format and architecture.
+    PreRustTables,
+    /// From sweep v124 for PE32+ x64, v139 for ELF x86-64, v138 for ELF
     /// AArch64, and one-function commands.
     Current,
     /// Sweep v120 for PE i386 inputs, and one-function commands on them
@@ -1433,6 +1439,7 @@ impl AnalysisProfile {
                 | Self::PreAarch64CalleeEffectsV2
                 | Self::PreTrapNoReturn
                 | Self::PreStrictTraps
+                | Self::PreRustTables
                 | Self::Current
         )
     }
@@ -1458,6 +1465,7 @@ impl AnalysisProfile {
             | Self::PreAarch64CalleeEffectsV2
             | Self::PreTrapNoReturn
             | Self::PreStrictTraps
+            | Self::PreRustTables
             | Self::PrePeDispatchReentry => Self::Current,
             other => other,
         }
@@ -1747,6 +1755,21 @@ pub(crate) fn analyze_function_with_profile_scratch(
     inferred_arm_mode: Option<ArmMode>,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
+    // `Current` on ELF x86-64 (sweep v139, one-function commands) reads an
+    // unguarded table's rows under the proved rules; v137 plans arrive as
+    // `PreRustTables`, which is `Current` with the extent rule.
+    let unguarded_rows = if matches!(profile, AnalysisProfile::Current)
+        && image.info.format == "elf"
+        && image.info.architecture == "x86_64"
+    {
+        crate::jump_table::UnguardedRows::Proved
+    } else {
+        crate::jump_table::UnguardedRows::Extent
+    };
+    let profile = match profile {
+        AnalysisProfile::PreRustTables => AnalysisProfile::Current,
+        profile => profile,
+    };
     // One-function commands analyze a PE i386 function as sweeps v120 and
     // v134 do (tester report H6): `Current` and `PreXbeKernelImports` build
     // the same PE i386 graph, and `I386Abi` adds its import slots and callee
@@ -1853,6 +1876,7 @@ pub(crate) fn analyze_function_with_profile_scratch(
         aarch64_callee_mode,
         aarch64_tail_jumps,
         rules,
+        unguarded_rows,
         scratch,
     )
 }
@@ -1907,6 +1931,7 @@ pub(crate) fn analyze_for_callee_summary(
         None,
         image.info.format == "elf",
         NoReturnRules::Archived,
+        crate::jump_table::UnguardedRows::Extent,
         &mut scratch,
     )?;
     graph.format = image.info.format.clone();
@@ -1978,6 +2003,7 @@ pub(crate) fn analyze_for_preserved_summary(
         None,
         aarch64_tail_jumps,
         rules,
+        crate::jump_table::UnguardedRows::Extent,
         &mut scratch,
     )?;
     graph.format = image.info.format.clone();
@@ -2025,6 +2051,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         crate::callee_effects::SummaryMode::Legacy,
         false,
         NoReturnRules::Archived,
+        crate::jump_table::UnguardedRows::Extent,
         &mut scratch,
     )
 }
@@ -2042,6 +2069,7 @@ fn analyze_function_as(
     aarch64_callee_mode: crate::callee_effects::SummaryMode,
     aarch64_tail_jumps: bool,
     rules: NoReturnRules,
+    unguarded_rows: crate::jump_table::UnguardedRows,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
     if matches!(profile, AnalysisProfile::I386Abi) {
@@ -2057,6 +2085,7 @@ fn analyze_function_as(
             crate::callee_effects::SummaryMode::Legacy,
             false,
             NoReturnRules::Archived,
+            crate::jump_table::UnguardedRows::Extent,
             scratch,
         )?;
         crate::x86_32_abi::annotate(image, &mut graph);
@@ -2277,6 +2306,7 @@ fn analyze_function_as(
                 early_stack_failure,
                 aarch64_tail_jumps,
                 rules,
+                unguarded_rows,
                 scratch,
             )
         };
@@ -3187,6 +3217,7 @@ fn refine(
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
     aarch64_tail_jumps: bool,
     rules: NoReturnRules,
+    unguarded_rows: crate::jump_table::UnguardedRows,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
     let profile = analysis_profile.decoding();
@@ -3232,7 +3263,13 @@ fn refine(
         let inferred = if foreign {
             Vec::new()
         } else {
-            infer_dispatches(image, &graph, analysis_profile, go.is_some())
+            infer_dispatches(
+                image,
+                &graph,
+                analysis_profile,
+                go.is_some(),
+                unguarded_rows,
+            )
         };
         for dispatch in inferred {
             if tables.len() == MAX_FUNCTION_TABLES
@@ -3246,24 +3283,39 @@ fn refine(
                 break;
             }
             tables.push(dispatch);
-            let proposed =
-                analyze(&tables, &noreturn)
-                    .ok()
-                    .and_then(|(candidate, candidate_omitted)| {
-                        let guards = tables
-                            .iter()
-                            .map(|table| {
-                                verified_dispatch(
-                                    &candidate,
-                                    table,
-                                    true,
-                                    candidate_omitted,
-                                    reentry_image,
-                                )
-                            })
-                            .collect::<Option<Vec<_>>>()?;
-                        Some((candidate, candidate_omitted, guards))
-                    });
+            let mut proposed = None;
+            for _ in 0..=MAX_UNGUARDED_RETRIES {
+                let Ok((candidate, candidate_omitted)) = analyze(&tables, &noreturn) else {
+                    break;
+                };
+                let guards = tables
+                    .iter()
+                    .map(|table| {
+                        verified_dispatch(&candidate, table, true, candidate_omitted, reentry_image)
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(guards) = guards {
+                    proposed = Some((candidate, candidate_omitted, guards));
+                    break;
+                }
+                // Under the proved rows of an unguarded table, the graph
+                // its rows gave decodes their destinations: read on it, the
+                // table ends at the first row that leads inside one of
+                // those instructions. Try it again with fewer rows.
+                let Some(shorter) = shorter_unguarded(
+                    image,
+                    &candidate,
+                    analysis_profile,
+                    go.is_some(),
+                    unguarded_rows,
+                    tables.last(),
+                ) else {
+                    break;
+                };
+                if let Some(last) = tables.last_mut() {
+                    *last = shorter;
+                }
+            }
             if let Some((candidate, candidate_omitted, guards)) = proposed {
                 for (table, guards) in tables.iter_mut().zip(guards) {
                     table.evidence.reentry_guards = guards;
@@ -3294,7 +3346,13 @@ fn refine(
         if settled {
             break;
         }
-        let current = infer_dispatches(image, &graph, analysis_profile, go.is_some());
+        let current = infer_dispatches(
+            image,
+            &graph,
+            analysis_profile,
+            go.is_some(),
+            unguarded_rows,
+        );
         let mut changed = false;
         tables.retain_mut(
             |table| match current.iter().find(|again| same_dispatch(again, table)) {
@@ -3917,11 +3975,42 @@ fn aarch64_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
     offsets
 }
 
+/// Most times an unguarded table proposal is read again with fewer rows.
+const MAX_UNGUARDED_RETRIES: usize = 3;
+
+/// The unguarded table that ends at the jump of `table`, read again on the
+/// graph its proposal gave, when the proved rows rule reads fewer rows
+/// there (and at least two).
+fn shorter_unguarded(
+    image: &Image,
+    candidate: &FunctionGraph,
+    profile: AnalysisProfile,
+    has_go_table: bool,
+    unguarded_rows: crate::jump_table::UnguardedRows,
+    table: Option<&crate::jump_table::Dispatch>,
+) -> Option<crate::jump_table::Dispatch> {
+    let table = table?;
+    if unguarded_rows != crate::jump_table::UnguardedRows::Proved
+        || table.evidence.default_address.is_some()
+    {
+        return None;
+    }
+    infer_dispatches(image, candidate, profile, has_go_table, unguarded_rows)
+        .into_iter()
+        .find(|again| {
+            again.jump_address == table.jump_address
+                && again.evidence.default_address.is_none()
+                && again.evidence.table_address == table.evidence.table_address
+                && (2..table.evidence.entries.len()).contains(&again.evidence.entries.len())
+        })
+}
+
 fn infer_dispatches(
     image: &Image,
     graph: &FunctionGraph,
     profile: AnalysisProfile,
     has_go_table: bool,
+    unguarded_rows: crate::jump_table::UnguardedRows,
 ) -> Vec<crate::jump_table::Dispatch> {
     let extended = matches!(
         profile,
@@ -3943,7 +4032,7 @@ fn infer_dispatches(
                 AnalysisProfile::PrePeRemappedSwitches => PeSwitchProfile::Reentry,
                 _ => PeSwitchProfile::Original,
             };
-            crate::jump_table::infer_all(image, graph, extended, pe_profile)
+            crate::jump_table::infer_all(image, graph, extended, pe_profile, unguarded_rows)
         }
         ("elf" | "macho" | "pe", "aarch64") => {
             let mut tables = crate::aarch64_jump_table::infer_all(image, graph, bounded_dispatch);

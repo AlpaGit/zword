@@ -200,8 +200,17 @@ const ELF_AARCH64_TRAP_NORETURN_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-aarch64-callee-effects-v3"
 );
 
-/// ELF x86-64 under `AnalysisProfile::Current` (sweep v137 and one-function
-/// commands) for an image without Go functions: v135's proofs, where only
+/// ELF x86-64 under `AnalysisProfile::Current` (sweep v139 and one-function
+/// commands): v137's graphs, an unguarded table's rows read under
+/// `jump_table::UnguardedRows::Proved` (a masked selector bounds the rows,
+/// and they stop at the first destination inside a decoded instruction).
+const ELF_X64_RUST_TABLES_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-elf-x64-unguarded-rows-v1"
+);
+
+/// ELF x86-64 sweeps v137 (`AnalysisProfile::PreRustTables`) for an image
+/// without Go functions: v135's proofs, where only
 /// `ud2`, `int 0x29` or `int3` padding past the function's declared end
 /// after a call ends a path, and a nested call that needs its call site's
 /// evidence grounds nothing (`analysis::NoReturnRules::TrapAfterCall`).
@@ -236,6 +245,7 @@ fn analyzer_version(
                 | AnalysisProfile::PrePeUnwindInCode
                 | AnalysisProfile::PreTrapNoReturn
                 | AnalysisProfile::PreStrictTraps
+                | AnalysisProfile::PreRustTables
         ) && format == "pe"
             && architecture == "i386")
     {
@@ -245,7 +255,9 @@ fn analyzer_version(
     let elf_aarch64 = format == "elf" && crate::aarch64::is_aarch64(architecture);
     if elf_aarch64 {
         match profile {
-            AnalysisProfile::Current => return ELF_AARCH64_STRICT_TRAP_ANALYZER,
+            AnalysisProfile::Current | AnalysisProfile::PreRustTables => {
+                return ELF_AARCH64_STRICT_TRAP_ANALYZER;
+            }
             AnalysisProfile::PreStrictTraps => return ELF_AARCH64_TRAP_NORETURN_ANALYZER,
             AnalysisProfile::PreTrapNoReturn => return ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER,
             AnalysisProfile::PreAarch64CalleeEffectsV2 => {
@@ -256,7 +268,8 @@ fn analyzer_version(
     }
     if format == "elf" && architecture == "x86_64" {
         match profile {
-            AnalysisProfile::Current => return ELF_X64_STRICT_TRAP_ANALYZER,
+            AnalysisProfile::Current => return ELF_X64_RUST_TABLES_ANALYZER,
+            AnalysisProfile::PreRustTables => return ELF_X64_STRICT_TRAP_ANALYZER,
             AnalysisProfile::PreStrictTraps => return ELF_X64_TRAP_NORETURN_ANALYZER,
             _ => {}
         }
@@ -267,7 +280,8 @@ fn analyzer_version(
         | AnalysisProfile::PreAarch64CalleeEffects
         | AnalysisProfile::PreAarch64CalleeEffectsV2
         | AnalysisProfile::PreTrapNoReturn
-        | AnalysisProfile::PreStrictTraps => AnalysisProfile::Current,
+        | AnalysisProfile::PreStrictTraps
+        | AnalysisProfile::PreRustTables => AnalysisProfile::Current,
         profile => profile,
     };
     if matches!(profile, AnalysisProfile::MachoEarlyStackFailure)
@@ -3331,6 +3345,7 @@ fn current_manifest(
                     | ELF_X64_TRAP_NORETURN_ANALYZER
                     | ELF_AARCH64_TRAP_NORETURN_ANALYZER
                     | ELF_X64_STRICT_TRAP_ANALYZER
+                    | ELF_X64_RUST_TABLES_ANALYZER
                     | ELF_AARCH64_STRICT_TRAP_ANALYZER
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
@@ -3451,6 +3466,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreAarch64CalleeEffectsV2
             | AnalysisProfile::PreTrapNoReturn
             | AnalysisProfile::PreStrictTraps
+            | AnalysisProfile::PreRustTables
             | AnalysisProfile::Current,
         ) => MACHO_CLEANUP_ANALYZER,
         None => concat!(
@@ -5259,6 +5275,7 @@ mod derived {
                 | ELF_X64_TRAP_NORETURN_ANALYZER
                 | ELF_AARCH64_TRAP_NORETURN_ANALYZER
                 | ELF_X64_STRICT_TRAP_ANALYZER
+                | ELF_X64_RUST_TABLES_ANALYZER
                 | ELF_AARCH64_STRICT_TRAP_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
@@ -5266,6 +5283,7 @@ mod derived {
                 // `Current` names a PE i386 graph with the i386 ABI analyzer;
                 // a v70 graph of it keeps the function-bounds name.
                 | PE_I386_ABI_ANALYZER => &[
+                    AnalysisProfile::PreRustTables,
                     AnalysisProfile::PreStrictTraps,
                     AnalysisProfile::PreTrapNoReturn,
                     AnalysisProfile::PreAarch64CalleeEffectsV2,

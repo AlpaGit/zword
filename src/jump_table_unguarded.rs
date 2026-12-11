@@ -16,13 +16,24 @@
 //! the first row that leaves it, at the address of another table the
 //! function addresses, or after [`MAX_ROWS`]. The evidence says so in its
 //! assumptions, and has no default destination.
+//!
+//! On ELF x86-64 under [`UnguardedRows::Proved`] (sweep v139), two more
+//! rules hold. A selector the setup last writes with `and` to a 32- or
+//! 64-bit register (`and eax, 3`) is at most the mask: the table has at most
+//! the mask plus one rows, and when all of them are read it is bounded
+//! without assumption. And rows stop at the first whose destination lies
+//! inside an instruction the function's graph decodes: the rows of the
+//! table lead to instruction starts, and the bytes after it, read as rows,
+//! mostly do not. The analysis reads the table again on the graph its first
+//! rows give, so that rows past the table that reach into the cases'
+//! instructions end it there.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
 
 use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register};
 
-use super::{Dispatch, JumpTableEntry, JumpTableEvidence, decode_any};
+use super::{Dispatch, JumpTableEntry, JumpTableEvidence, UnguardedRows, decode_any};
 use crate::analysis::{Block, FunctionGraph};
 use crate::image::Image;
 
@@ -47,6 +58,7 @@ pub(super) fn infer(
     block: &Block,
     facts: Option<&super::general::Facts>,
     lea_targets: &mut Option<BTreeSet<u64>>,
+    rows_rule: UnguardedRows,
 ) -> Option<Dispatch> {
     let [setup @ .., before_jump, jump_record] = block.instructions.as_slice() else {
         return None;
@@ -123,6 +135,16 @@ pub(super) fn infer(
         base_assumed = assumed;
     }
     let table = table?;
+    let proved = rows_rule == UnguardedRows::Proved && image.info.format == "elf";
+    // The rows a masked selector admits, when the setup's last write to it
+    // is `and` with an immediate to its 32- or 64-bit register.
+    let masked_rows = proved
+        .then(|| {
+            let load = load_idx?;
+            masked_selector_rows(setup.get(..load)?, selector, &mut info)
+        })
+        .flatten();
+    let max_rows = masked_rows.unwrap_or(MAX_ROWS);
     // Built once per function on the first candidate whose setup matches.
     let others = lea_targets.get_or_insert_with(|| rip_relative_lea_targets(graph));
     let next_aligned_target = others
@@ -133,8 +155,8 @@ pub(super) fn infer(
     let mut entries = Vec::new();
     let mut table_file_offset = None;
     let mut row_address = table;
-    'rows: while entries.len() < MAX_ROWS {
-        let mut rows = CHUNK_ROWS.min(MAX_ROWS - entries.len());
+    'rows: while entries.len() < max_rows {
+        let mut rows = CHUNK_ROWS.min(max_rows - entries.len());
         if let Some(stop) = next_aligned_target {
             if row_address >= stop {
                 break;
@@ -163,7 +185,9 @@ pub(super) fn infer(
             }
             let word = i32::from_le_bytes(*row);
             let target_address = table.checked_add_signed(i64::from(word))?;
-            if !extent.contains(&target_address) || (jump.ip()..jump_end).contains(&target_address)
+            if !extent.contains(&target_address)
+                || (jump.ip()..jump_end).contains(&target_address)
+                || (proved && inside_instruction(graph, target_address))
             {
                 break 'rows;
             }
@@ -180,11 +204,24 @@ pub(super) fn infer(
     if entries.len() < 2 {
         return None;
     }
-    let mut assumptions = vec![format!(
-        "no guard bounds the selector: rows are read while their destinations stay \
-         inside the function extent {extent_source} declares, up to another \
-         table the function addresses"
-    )];
+    let mut assumptions = match masked_rows {
+        // Every row the mask admits was read: nothing is assumed of the
+        // selector.
+        Some(rows) if entries.len() == rows => Vec::new(),
+        // Fewer rows than the mask admits: the selector may reach past them.
+        Some(_) => return None,
+        None if proved => vec![format!(
+            "no guard bounds the selector: rows are read while their destinations stay \
+             inside the function extent {extent_source} declares and none lies inside \
+             an instruction the function decodes, up to another table the function \
+             addresses"
+        )],
+        None => vec![format!(
+            "no guard bounds the selector: rows are read while their destinations stay \
+             inside the function extent {extent_source} declares, up to another \
+             table the function addresses"
+        )],
+    };
     if base_assumed {
         assumptions.push(format!(
             "{} keeps its value across a call, as the {} calling convention requires",
@@ -216,6 +253,58 @@ pub(super) fn infer(
             entries,
             assumptions,
         },
+    })
+}
+
+/// The rows a selector admits when the last write to it in `before` (the
+/// setup ahead of the row load) is `and` with an immediate to its 32- or
+/// 64-bit register: at most the mask plus one, as a 32-bit destination also
+/// clears the upper half (Intel SDM volume 1, section 3.4.1.1).
+fn masked_selector_rows(
+    before: &[crate::analysis::InstructionRecord],
+    selector: Register,
+    info: &mut InstructionInfoFactory,
+) -> Option<usize> {
+    for record in before.iter().rev() {
+        let instruction = decode_any(record)?;
+        if !writes_any(info, &instruction, &[selector]) {
+            continue;
+        }
+        let masked = matches!(
+            instruction.code(),
+            Code::And_rm32_imm8
+                | Code::And_rm32_imm32
+                | Code::And_EAX_imm32
+                | Code::And_rm64_imm8
+                | Code::And_rm64_imm32
+                | Code::And_RAX_imm32
+        ) && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register().full_register() == selector;
+        if !masked {
+            return None;
+        }
+        let mask = instruction.immediate(1);
+        // A sign-extended negative mask keeps the high bits: no bound.
+        return usize::try_from(mask)
+            .ok()
+            .filter(|&mask| mask < MAX_ROWS)
+            .map(|mask| mask + 1);
+    }
+    None
+}
+
+/// Whether `address` lies inside, not at the start of, an instruction of
+/// the graph. Blocks are sorted by start; the instruction holding the
+/// address starts in one of the last blocks that start at or below it.
+fn inside_instruction(graph: &FunctionGraph, address: u64) -> bool {
+    let after = graph.blocks.partition_point(|block| block.start <= address);
+    graph.blocks[..after].iter().rev().take(4).any(|block| {
+        let at = block
+            .instructions
+            .partition_point(|record| record.address < address);
+        at.checked_sub(1)
+            .and_then(|at| block.instructions.get(at))
+            .is_some_and(|record| address < record.address.saturating_add(u64::from(record.size)))
     })
 }
 
@@ -467,42 +556,12 @@ mod tests {
         result
     }
 
-    #[test]
-    fn recovers_unguarded_signed_i32_table_in_elf_x64() -> anyhow::Result<()> {
+    /// An ELF x86-64 executable with `code` at `TEXT_VA` (one function
+    /// symbol over all of it) and `rodata` at `RODATA_VA`.
+    fn build_elf(code: &[u8], rodata: &[u8]) -> Vec<u8> {
         const TEXT_VA: u64 = 0x40_1000;
         const RODATA_VA: u64 = 0x40_2000;
-        const TABLE_VA: u64 = RODATA_VA;
-        // Function at 0x401000:
-        //   0x401000: lea rcx, [rip + 0xff9]  (0x401007 + 0xff9 = 0x402000)
-        //   0x401007: movsxd rdx, dword ptr [rcx + rax*4]
-        //   0x40100b: add rdx, rcx
-        //   0x40100e: jmp rdx
-        //   0x401010: mov eax, 1; ret
-        //   0x401016: mov eax, 2; ret
-        //   0x40101c: mov eax, 3; ret
-        #[rustfmt::skip]
-        let code: Vec<u8> = vec![
-            0x48, 0x8d, 0x0d, 0xf9, 0x0f, 0x00, 0x00,
-            0x48, 0x63, 0x14, 0x81,
-            0x48, 0x01, 0xca,
-            0xff, 0xe2,
-            0xb8, 1, 0, 0, 0, 0xc3,
-            0xb8, 2, 0, 0, 0, 0xc3,
-            0xb8, 3, 0, 0, 0, 0xc3,
-        ];
         let fn_len = code.len() as u64;
-        // Signed 32-bit offsets from TABLE_VA (0x402000) back into .text (0x401010..0x40101c)
-        // followed by a sentinel outside the function extent.
-        let mut rodata = Vec::new();
-        for target in [
-            TEXT_VA + 0x10,
-            TEXT_VA + 0x16,
-            TEXT_VA + 0x1c,
-            TEXT_VA + 0x200,
-        ] {
-            let disp = (target as i64 - TABLE_VA as i64) as i32;
-            rodata.extend_from_slice(&disp.to_le_bytes());
-        }
         let strtab = b"\0switch_fn\0";
         let mut symtab = vec![0u8; 48];
         symtab[24..28].copy_from_slice(&1u32.to_le_bytes());
@@ -556,8 +615,8 @@ mod tests {
         ph1[40..48].copy_from_slice(&(rodata.len() as u64).to_le_bytes());
         ph1[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
 
-        elf[text_off..text_off + code.len()].copy_from_slice(&code);
-        elf[rodata_off..rodata_off + rodata.len()].copy_from_slice(&rodata);
+        elf[text_off..text_off + code.len()].copy_from_slice(code);
+        elf[rodata_off..rodata_off + rodata.len()].copy_from_slice(rodata);
         elf[symtab_off..symtab_off + symtab.len()].copy_from_slice(&symtab);
         elf[strtab_off..strtab_off + strtab.len()].copy_from_slice(strtab);
         elf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
@@ -614,7 +673,45 @@ mod tests {
             0,
             0,
         );
+        elf
+    }
 
+    #[test]
+    fn recovers_unguarded_signed_i32_table_in_elf_x64() -> anyhow::Result<()> {
+        const TEXT_VA: u64 = 0x40_1000;
+        const RODATA_VA: u64 = 0x40_2000;
+        const TABLE_VA: u64 = RODATA_VA;
+        // Function at 0x401000:
+        //   0x401000: lea rcx, [rip + 0xff9]  (0x401007 + 0xff9 = 0x402000)
+        //   0x401007: movsxd rdx, dword ptr [rcx + rax*4]
+        //   0x40100b: add rdx, rcx
+        //   0x40100e: jmp rdx
+        //   0x401010: mov eax, 1; ret
+        //   0x401016: mov eax, 2; ret
+        //   0x40101c: mov eax, 3; ret
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x48, 0x8d, 0x0d, 0xf9, 0x0f, 0x00, 0x00,
+            0x48, 0x63, 0x14, 0x81,
+            0x48, 0x01, 0xca,
+            0xff, 0xe2,
+            0xb8, 1, 0, 0, 0, 0xc3,
+            0xb8, 2, 0, 0, 0, 0xc3,
+            0xb8, 3, 0, 0, 0, 0xc3,
+        ];
+        // Signed 32-bit offsets from TABLE_VA (0x402000) back into .text (0x401010..0x40101c)
+        // followed by a sentinel outside the function extent.
+        let mut rodata = Vec::new();
+        for target in [
+            TEXT_VA + 0x10,
+            TEXT_VA + 0x16,
+            TEXT_VA + 0x1c,
+            TEXT_VA + 0x200,
+        ] {
+            let disp = (target as i64 - TABLE_VA as i64) as i32;
+            rodata.extend_from_slice(&disp.to_le_bytes());
+        }
+        let elf = build_elf(&code, &rodata);
         let path =
             std::env::temp_dir().join(format!("zword-elf-unguarded-jt-{}", std::process::id()));
         std::fs::write(&path, elf)?;
@@ -641,6 +738,127 @@ mod tests {
         })();
         std::fs::remove_file(&path)?;
         result
+    }
+
+    /// Analyze the function at `TEXT_VA` of an ELF made of `code` and
+    /// `rodata` under `profile`, and return the table of its jump at
+    /// `jump`, if one was recovered.
+    fn elf_table_under(
+        code: &[u8],
+        rodata: &[u8],
+        jump: u64,
+        profile: crate::analysis::AnalysisProfile,
+        name: &str,
+    ) -> anyhow::Result<Option<crate::jump_table::JumpTableEvidence>> {
+        let path =
+            std::env::temp_dir().join(format!("zword-elf-unguarded-{name}-{}", std::process::id()));
+        std::fs::write(&path, build_elf(code, rodata))?;
+        let result = (|| -> anyhow::Result<_> {
+            let image = Image::open(&path)?;
+            let graph = crate::analysis::analyze_function_with_profile(
+                &image,
+                0x40_1000,
+                Limits {
+                    max_instructions: 256,
+                    max_blocks: 64,
+                },
+                profile,
+                None,
+            )?;
+            Ok(graph
+                .blocks
+                .iter()
+                .filter_map(|block| block.instructions.last())
+                .find(|record| record.address == jump)
+                .and_then(|record| record.jump_table.clone()))
+        })();
+        std::fs::remove_file(&path)?;
+        result
+    }
+
+    /// Rows of an i32 table at 0x402000 relative to it.
+    fn rows_to(targets: &[u64]) -> Vec<u8> {
+        targets
+            .iter()
+            .flat_map(|&target| ((target as i64 - 0x40_2000) as i32).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn a_selector_masked_with_and_bounds_an_elf_table_without_assumption() -> anyhow::Result<()> {
+        use crate::analysis::AnalysisProfile;
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x89, 0xf8,                               // 0x401000 mov eax, edi
+            0x83, 0xe0, 0x03,                         // 0x401002 and eax, 3
+            0x48, 0x8d, 0x0d, 0xf4, 0x0f, 0x00, 0x00, // 0x401005 lea rcx, [rip + 0xff4]
+            0x48, 0x63, 0x14, 0x81,                   // 0x40100c movsxd rdx, [rcx + rax*4]
+            0x48, 0x01, 0xca,                         // 0x401010 add rdx, rcx
+            0xff, 0xe2,                               // 0x401013 jmp rdx
+            0xb8, 1, 0, 0, 0, 0xc3,                   // 0x401015 mov eax, 1; ret
+            0xb8, 2, 0, 0, 0, 0xc3,                   // 0x40101b
+            0xb8, 3, 0, 0, 0, 0xc3,                   // 0x401021
+            0xb8, 4, 0, 0, 0, 0xc3,                   // 0x401027
+        ];
+        // The four rows the mask admits, then bytes that read as a row into
+        // the middle of the first case's `mov`.
+        let rodata = rows_to(&[0x40_1015, 0x40_101b, 0x40_1021, 0x40_1027, 0x40_1016]);
+        let table = elf_table_under(&code, &rodata, 0x40_1013, AnalysisProfile::Current, "mask")?
+            .expect("the masked table is recovered");
+        let targets: Vec<u64> = table.entries.iter().map(|row| row.target_address).collect();
+        assert_eq!(targets, [0x40_1015, 0x40_101b, 0x40_1021, 0x40_1027]);
+        assert!(table.assumptions.is_empty(), "{:?}", table.assumptions);
+        // v137 reads the fifth row too, and its graph then rejects the table.
+        let v137 = elf_table_under(
+            &code,
+            &rodata,
+            0x40_1013,
+            AnalysisProfile::PreRustTables,
+            "mask-v137",
+        )?;
+        assert!(v137.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unbounded_rows_stop_at_the_first_destination_inside_a_decoded_instruction()
+    -> anyhow::Result<()> {
+        use crate::analysis::AnalysisProfile;
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x0f, 0xb6, 0x07,                         // 0x401000 movzx eax, byte [rdi]
+            0x48, 0x8d, 0x0d, 0xf6, 0x0f, 0x00, 0x00, // 0x401003 lea rcx, [rip + 0xff6]
+            0x48, 0x63, 0x14, 0x81,                   // 0x40100a movsxd rdx, [rcx + rax*4]
+            0x48, 0x01, 0xca,                         // 0x40100e add rdx, rcx
+            0xff, 0xe2,                               // 0x401011 jmp rdx
+            0xb8, 1, 0, 0, 0, 0xc3,                   // 0x401013 mov eax, 1; ret
+            0xb8, 2, 0, 0, 0, 0xc3,                   // 0x401019
+            0xb8, 3, 0, 0, 0, 0xc3,                   // 0x40101f
+        ];
+        // Three rows, then one into the first case's `mov`, one to a case
+        // start, and one outside the function.
+        let rodata = rows_to(&[
+            0x40_1013, 0x40_1019, 0x40_101f, 0x40_1014, 0x40_101f, 0x40_1200,
+        ]);
+        let table = elf_table_under(&code, &rodata, 0x40_1011, AnalysisProfile::Current, "stop")?
+            .expect("the table is recovered up to the row inside an instruction");
+        let targets: Vec<u64> = table.entries.iter().map(|row| row.target_address).collect();
+        assert_eq!(targets, [0x40_1013, 0x40_1019, 0x40_101f]);
+        assert_eq!(table.assumptions.len(), 1);
+        assert!(
+            table.assumptions[0].contains("none lies inside an instruction the function decodes"),
+            "{:?}",
+            table.assumptions
+        );
+        let v137 = elf_table_under(
+            &code,
+            &rodata,
+            0x40_1011,
+            AnalysisProfile::PreRustTables,
+            "stop-v137",
+        )?;
+        assert!(v137.is_none());
+        Ok(())
     }
 
     #[test]

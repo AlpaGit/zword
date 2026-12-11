@@ -102,6 +102,22 @@ mod rounded_mask {
     }
 }
 
+/// How the rows of an unguarded table (`jump_table_unguarded`) are counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnguardedRows {
+    /// While each destination stays inside the function's declared extent,
+    /// up to another table the function addresses (every profile before
+    /// ELF x86-64 sweep v139).
+    Extent,
+    /// On ELF x86-64 under `AnalysisProfile::Current` (sweep v139), as
+    /// `Extent` does, with two more rules: a selector the setup masks with
+    /// `and` to a 32- or 64-bit register admits at most the mask plus one
+    /// rows, which bounds the table without assumption when all of them are
+    /// read; and reading stops at the first row whose destination lies
+    /// inside an instruction the function's graph decodes.
+    Proved,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PeSwitchProfile {
     Original,
@@ -183,6 +199,7 @@ pub(crate) fn infer_all(
     graph: &FunctionGraph,
     allow_prospero: bool,
     pe_profile: PeSwitchProfile,
+    unguarded_rows: UnguardedRows,
 ) -> Vec<Dispatch> {
     if !matches!(image.info.format.as_str(), "elf" | "pe") || image.info.architecture != "x86_64" {
         return Vec::new();
@@ -248,9 +265,14 @@ pub(crate) fn infer_all(
             }
             let facts_ref = facts
                 .get_or_insert_with(|| general::Facts::compute(image, graph, prospero, pe_profile));
-            if let Some(dispatch) =
-                unguarded::infer(image, graph, block, Some(facts_ref), &mut lea_targets)
-            {
+            if let Some(dispatch) = unguarded::infer(
+                image,
+                graph,
+                block,
+                Some(facts_ref),
+                &mut lea_targets,
+                unguarded_rows,
+            ) {
                 dispatches.push(dispatch);
             }
         }
