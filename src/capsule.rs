@@ -1,10 +1,8 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
-// FFI: renameat2(RENAME_NOREPLACE) on Linux, to publish a capsule without replacing an existing file.
-#![allow(unsafe_code)]
 //! Bounded experiment for a sealed, detached native sweep capsule.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -698,21 +696,24 @@ impl Write for BoundedArchive {
 fn open_directory(path: &Path) -> io::Result<File> {
     #[cfg(target_os = "macos")]
     {
+        let named = |error| crate::macos_path_trust::named(error, "capsule directory", path);
         crate::macos_path_trust::admit_original_path(
             path,
             crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
             false,
-        )?;
+        )
+        .map_err(named)?;
         let file = crate::macos_path_trust::admit_open_path(
             path,
             crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
-        )?;
-        admit_capsule_directory(&file)?;
+        )
+        .map_err(named)?;
+        admit_capsule_directory(&file).map_err(named)?;
         return Ok(file);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mut options = OpenOptions::new();
+        let mut options = fs::OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
         {
@@ -747,7 +748,8 @@ fn admit_capsule_file(file: &File) -> Result<()> {
     crate::macos_path_trust::admit_fd(
         file.as_raw_fd(),
         crate::macos_path_trust::ObjectKind::ConfidentialFile,
-    )?;
+    )
+    .context("capsule file failed the macOS path trust check")?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
@@ -789,7 +791,10 @@ impl Destination {
                 &original,
                 crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
                 false,
-            )?;
+            )
+            .with_context(|| {
+                crate::macos_path_trust::refusal("capsule destination directory", &original)
+            })?;
         }
         let parent = requested_parent.canonicalize()?;
         let directory = open_directory(&parent)?;
@@ -819,8 +824,13 @@ impl Destination {
                 &original,
                 crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
                 false,
-            )?;
-            admit_capsule_directory(&self.directory)?;
+            )
+            .with_context(|| {
+                crate::macos_path_trust::refusal("capsule destination directory", &original)
+            })?;
+            admit_capsule_directory(&self.directory).with_context(|| {
+                crate::macos_path_trust::refusal("capsule destination directory", &self.parent)
+            })?;
         }
         ensure!(
             self.requested_parent.canonicalize()? == self.parent
@@ -1246,7 +1256,8 @@ impl CapsuleReadLease {
             "capsule read cache was replaced or is open to other users"
         );
         #[cfg(target_os = "macos")]
-        admit_capsule_directory(&self.directory)?;
+        admit_capsule_directory(&self.directory)
+            .context("capsule directory failed the macOS path trust check")?;
         self.tree
             .check()
             .context("capsule read cache changed after it was verified")
@@ -1569,13 +1580,11 @@ const READ_CACHE_PREFIX: &str = ".zword-capsule-read-";
 
 /// Remove read caches left in the private scratch directory by processes
 /// that no longer run (a lease removes its own cache when dropped, a kill
-/// does not). Only names of the form `<prefix><pid>-...` whose process is
-/// gone are touched, only where `/proc` says so, and never a link: the
-/// directory is this user's alone, so nothing else is there to remove.
+/// does not). Only names of the form `<prefix><pid>-...` whose process the
+/// system reports gone (kill with signal 0, POSIX) are touched, and never a
+/// link: the directory is this user's alone, so nothing else is there to
+/// remove. Where the system cannot say, nothing is removed.
 fn reap_stale_read_caches(private: &Path) {
-    if !Path::new("/proc/self").is_dir() {
-        return;
-    }
     let Ok(entries) = fs::read_dir(private) else {
         return;
     };
@@ -1589,7 +1598,9 @@ fn reap_stale_read_caches(private: &Path) {
         else {
             continue;
         };
-        if pid == std::process::id() || Path::new("/proc").join(pid.to_string()).exists() {
+        if pid == std::process::id()
+            || crate::isolation::os_limits::process_exists(pid) != Some(false)
+        {
             continue;
         }
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -1706,7 +1717,8 @@ impl StagedNativeTree {
     fn check(&self) -> Result<()> {
         for directory in &self.directories {
             #[cfg(target_os = "macos")]
-            admit_capsule_directory(&directory.fd)?;
+            admit_capsule_directory(&directory.fd)
+                .context("capsule directory failed the macOS path trust check")?;
             let current = fs::symlink_metadata(&directory.path)?;
             ensure!(
                 current.is_dir() && same_object(&directory.fd.metadata()?, &current),
@@ -1799,6 +1811,7 @@ struct ScratchRestore<'a> {
 impl<'a> ScratchRestore<'a> {
     fn create(destination: &'a Destination) -> Result<Self> {
         destination.check()?;
+        #[allow(unused_mut)]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -1825,7 +1838,8 @@ impl<'a> ScratchRestore<'a> {
     fn check(&self) -> Result<()> {
         self.destination.check()?;
         #[cfg(target_os = "macos")]
-        admit_capsule_directory(&self.directory)?;
+        admit_capsule_directory(&self.directory)
+            .context("capsule directory failed the macOS path trust check")?;
         let current = fs::symlink_metadata(&self.destination.path)?;
         ensure!(
             current.is_dir() && same_object(&self.directory.metadata()?, &current),
@@ -2911,7 +2925,7 @@ mod macos_acl_tests {
             .err()
             .context("inherited read ACL was admitted")?;
         ensure!(
-            refused.to_string().contains("ACL"),
+            format!("{refused:#}").contains("ACL"),
             "unexpected capsule refusal: {refused:#}"
         );
         ensure!(

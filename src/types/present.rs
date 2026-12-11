@@ -2217,6 +2217,14 @@ impl Context<'_> {
                 edits.push(edit);
                 continue;
             }
+            // The address of a frame slot a debug file names.
+            if original == self.stack_pointer
+                && let Some(edit) = self.slot_address(text, start)
+            {
+                covered = edit.end;
+                edits.push(edit);
+                continue;
+            }
             if token.kind == TokenKind::Operator && original.starts_with("*(") {
                 // Nothing typed: no access can be rewritten.
                 if self.vars.is_empty() && self.slots.is_empty() && self.globals.is_empty() {

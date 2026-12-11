@@ -300,8 +300,11 @@ fn versions_before(bytes: &[u8], suffix: &str) -> Vec<String> {
 
 /// A real build names what it stores after the package version: the sweep
 /// profile, the graph analyzer and the analyzer version of a decompilation
-/// manifest. This test links the library as a release does, so it fails if
-/// a real build stops following the package version.
+/// manifest. The library's unit tests derive those names under the version
+/// their recorded artifact IDs were made with (`identity_version!` in
+/// `src/lib.rs`); this test links the library as a release does, so it
+/// fails if that test-only version ever reaches a real build, or if a real
+/// build stops following the package version.
 #[test]
 fn a_real_build_names_its_artifacts_after_the_package_version() -> Result<()> {
     const PACKAGE: &str = env!("CARGO_PKG_VERSION");

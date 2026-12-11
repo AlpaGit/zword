@@ -87,7 +87,7 @@ pub(crate) const fn semantic_profile_for_ir(ir_version: u32) -> ProfileId {
         _ => SEMANTIC_PROFILE,
     }
 }
-const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const ANALYZER_VERSION: &str = identity_version!();
 pub const MAX_DECOMPILATION_PAGE_LINES: usize = 128;
 const MAX_CHUNK_BYTES: usize = 256 * 1024;
 /// Upper bound for a single oversized pseudocode line (stored in its own
@@ -9485,6 +9485,9 @@ mod tests {
         // Blob bytes and offsets do not depend on the package version.
         assert_eq!(blobs, GOLDEN_BLOBS);
         assert_eq!(pack.len(), GOLDEN_PACK_BYTES);
+        // Unit tests name every artifact under the version the golden
+        // values were recorded with (`identity_version!` in `src/lib.rs`).
+        assert_eq!(ANALYZER_VERSION, crate::RECORDED_UNDER);
         let versioned = |text: &str| text.replace("0.1.0", ANALYZER_VERSION);
         assert_eq!(manifest, versioned(GOLDEN_MANIFEST));
         let directory = function_dir(&root.0, BINARY_ID, ENTRY)?;

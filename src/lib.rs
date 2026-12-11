@@ -20,6 +20,37 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// The version that is part of every stored identity: the analyzer version
+/// in a manifest, the name of a semantic cache entry, a graph analyzer name
+/// and a sweep profile name. An artifact ID is a digest over these, so it
+/// changes with this string.
+///
+/// A build of the package uses the package version. The unit tests of this
+/// library use `RECORDED_UNDER` instead, the package version their recorded
+/// artifact IDs, sweep keys and manifests were made with, so those tests
+/// compare real IDs whatever the package version is now. The names are
+/// compile-time constants joined with `concat!`, which is why the version
+/// is chosen here and not passed to each derivation as an argument.
+/// `a_real_build_names_its_artifacts_after_the_package_version` in
+/// `tests/sweep_run_to_completion.rs` checks the names a real build stores.
+#[cfg(not(test))]
+macro_rules! identity_version {
+    () => {
+        env!("CARGO_PKG_VERSION")
+    };
+}
+#[cfg(test)]
+macro_rules! identity_version {
+    () => {
+        "0.1.0"
+    };
+}
+
+/// The package version the recorded artifact IDs in this library's unit
+/// tests were made with. Changing it invalidates every one of them.
+#[cfg(test)]
+pub(crate) const RECORDED_UNDER: &str = identity_version!();
+
 mod aarch64;
 mod aarch64_jump_table;
 pub mod aea;

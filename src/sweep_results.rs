@@ -873,6 +873,23 @@ pub(crate) fn scan_statuses_for_runner(
 /// The result files of one results directory that a runner has admitted
 /// ([`crate::store::trust::admit_local_cached_file`]), by name and by the
 /// file index their volume gives them.
+///
+/// On Windows a scan of a store this installation produced admits every
+/// result file: it opens the file and checks that the file and the path to
+/// it let no untrusted principal read, replace or rewrite them. A runner
+/// scans before every claim, so without this record a sweep repeats the
+/// check of every published file for every later claim, and its cost grows
+/// with the square of the candidate count.
+///
+/// Skipping the repeat does not let a file in that the repeat would have
+/// refused, short of a trusted principal changing it. Every scan still
+/// checks the directory and its ancestors first, so nobody else can add,
+/// remove or replace a name in it; the admitted file's own access list lets
+/// nobody else rewrite or re-permission it; and the scan lists the
+/// directory with the file index of each name, so a name that now stands
+/// for another object, or for a reparse point, is opened and checked as a
+/// new file. A listing of another directory under the same path forgets
+/// every admitted file.
 #[derive(Default)]
 pub(crate) struct AdmittedResults {
     #[cfg(windows)]
@@ -1298,11 +1315,15 @@ fn scan_directory(
         }
         let _ = admitted;
     }
+    // The root of a store this installation produced: its results
+    // directory is checked here, once for this listing, and each file below.
     #[cfg(windows)]
     let local_root = match root {
         Some(root) if crate::store::trust::admit_local_cached_listing(root, results)? => Some(root),
         _ => None,
     };
+    // The admitted files of this directory, and those this scan finds
+    // admitted: the names that are gone are forgotten with the old record.
     #[cfg(windows)]
     let mut admitted = admitted.filter(|_| local_root.is_some());
     #[cfg(windows)]

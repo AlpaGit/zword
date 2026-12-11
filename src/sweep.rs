@@ -94,156 +94,156 @@ const MAX_ERROR_CHARS: usize = 512;
 const MAX_CANDIDATES: usize = crate::discovery::MAX_DISCOVERY_CANDIDATES;
 /// Candidates a plan of a profile before v46 holds inside its manifest.
 const MAX_INLINE_CANDIDATES: usize = 20_000;
-const LEGACY_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1");
-const LEGACY_V2_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v2");
-const LEGACY_V3_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v3");
-const LEGACY_V4_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v4");
-const LEGACY_V5_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v5");
-const LEGACY_V6_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v6");
-const LEGACY_V7_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v7");
-const LEGACY_V8_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v8");
-const LEGACY_V9_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v9");
-const LEGACY_V10_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v10");
-const LEGACY_V11_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v11");
-const LEGACY_V12_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v12");
-const LEGACY_V13_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v13");
-const LEGACY_V14_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v14");
-const LEGACY_V15_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v15");
-const LEGACY_V16_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v16");
-const LEGACY_V17_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v17");
-const LEGACY_V18_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v18");
-const LEGACY_V19_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v19");
-const LEGACY_V20_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v20");
-const LEGACY_V21_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v21");
-const LEGACY_V22_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v22");
-const LEGACY_V23_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v23");
-const LEGACY_V24_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v24");
-const LEGACY_V25_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v25");
-const LEGACY_V26_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v26");
-const LEGACY_V27_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v27");
-const LEGACY_V28_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v28");
-const LEGACY_V29_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v29");
-const LEGACY_V30_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v30");
-const LEGACY_V31_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v31");
-const LEGACY_V32_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v32");
-const LEGACY_V33_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v33");
-const LEGACY_V34_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v34");
-const LEGACY_V35_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v35");
-const LEGACY_V36_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v36");
-const LEGACY_V37_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v37");
-const LEGACY_V38_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v38");
-const LEGACY_V39_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v39");
-const LEGACY_V40_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v40");
-const LEGACY_V41_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v41");
-const LEGACY_V42_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v42");
-const LEGACY_V43_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v43");
-const LEGACY_V44_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v44");
-const LEGACY_V45_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v45");
+const LEGACY_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v1");
+const LEGACY_V2_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v2");
+const LEGACY_V3_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v3");
+const LEGACY_V4_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v4");
+const LEGACY_V5_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v5");
+const LEGACY_V6_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v6");
+const LEGACY_V7_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v7");
+const LEGACY_V8_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v8");
+const LEGACY_V9_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v9");
+const LEGACY_V10_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v10");
+const LEGACY_V11_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v11");
+const LEGACY_V12_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v12");
+const LEGACY_V13_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v13");
+const LEGACY_V14_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v14");
+const LEGACY_V15_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v15");
+const LEGACY_V16_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v16");
+const LEGACY_V17_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v17");
+const LEGACY_V18_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v18");
+const LEGACY_V19_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v19");
+const LEGACY_V20_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v20");
+const LEGACY_V21_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v21");
+const LEGACY_V22_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v22");
+const LEGACY_V23_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v23");
+const LEGACY_V24_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v24");
+const LEGACY_V25_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v25");
+const LEGACY_V26_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v26");
+const LEGACY_V27_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v27");
+const LEGACY_V28_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v28");
+const LEGACY_V29_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v29");
+const LEGACY_V30_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v30");
+const LEGACY_V31_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v31");
+const LEGACY_V32_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v32");
+const LEGACY_V33_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v33");
+const LEGACY_V34_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v34");
+const LEGACY_V35_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v35");
+const LEGACY_V36_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v36");
+const LEGACY_V37_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v37");
+const LEGACY_V38_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v38");
+const LEGACY_V39_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v39");
+const LEGACY_V40_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v40");
+const LEGACY_V41_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v41");
+const LEGACY_V42_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v42");
+const LEGACY_V43_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v43");
+const LEGACY_V44_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v44");
+const LEGACY_V45_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v45");
 /// Binary-scale discovery with a sealed plan; the legacy semantic profile
 /// of IR schema 32.
-const LEGACY_V46_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v46");
+const LEGACY_V46_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v46");
 /// v46 discovery with the native decompiler pipeline: semantic profile 36
 /// on IR schema 32.
-const LEGACY_V47_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v47");
+const LEGACY_V47_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v47");
 /// v47 semantics with verified ARM64 Mach-O import stub witnesses.
-const LEGACY_V48_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v48");
+const LEGACY_V48_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v48");
 /// v48 discovery with bit-extract bounded Go AArch64 dispatch recovery.
-const LEGACY_V49_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v49");
+const LEGACY_V49_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v49");
 /// v49 plus low-mask ARM64 and signed relative Prospero jump tables.
-const LEGACY_V50_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v50");
+const LEGACY_V50_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v50");
 /// v50 plus detached Mach-O arm64 cleanup traversal.
-const LEGACY_V51_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v51");
+const LEGACY_V51_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v51");
 /// v51 graph recovery with the PAC-LR semantic profile.
-const LEGACY_V52_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v52");
+const LEGACY_V52_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v52");
 /// v52 plus MIPS-I and PS-X EXE native analysis.
-const LEGACY_V53_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v53");
+const LEGACY_V53_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v53");
 /// v53 plus local MIPS-I O32 call effects after the delay slot.
-const LEGACY_V54_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v54");
+const LEGACY_V54_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v54");
 /// v54 plus a larger instruction budget for large PE x64 unwind owners.
-const LEGACY_V55_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v55");
+const LEGACY_V55_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v55");
 /// v55 plus PE x64 exception continuations from verified unwind metadata.
-const LEGACY_V56_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v56");
+const LEGACY_V56_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v56");
 /// v56 plus more verified Windows x64 language handlers.
-const LEGACY_V57_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v57");
+const LEGACY_V57_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v57");
 /// v57 plus verified PE x64 dispatch re-entry and sign-extended selectors.
-const LEGACY_V58_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v58");
+const LEGACY_V58_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v58");
 /// v58 plus verified PE x64 dispatch through immutable selector-to-row maps.
-const LEGACY_V59_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v59");
+const LEGACY_V59_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v59");
 /// v59 plus verified PE x64 bounds from additional selector and guard forms.
-const LEGACY_V60_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v60");
+const LEGACY_V60_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v60");
 /// v60 plus verified compressed C++ exception metadata on x64 PE.
-const LEGACY_V61_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v61");
+const LEGACY_V61_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v61");
 /// v61 plus detached Go panic-recovery paths on ARM64.
-const LEGACY_V62_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v62");
+const LEGACY_V62_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v62");
 /// v62 plus semantic documents for the isolated Go recovery epilogues.
-const LEGACY_V63_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v63");
+const LEGACY_V63_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v63");
 /// v63 plus cleanup rows in typed ARM64 Mach-O exception tables.
-const LEGACY_V64_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v64");
-const LEGACY_V65_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v65");
+const LEGACY_V64_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v64");
+const LEGACY_V65_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v65");
 /// v65 plus a separate semantic document for Mach-O cleanup effects.
-const LEGACY_V66_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v66");
+const LEGACY_V66_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v66");
 /// v66 plus symbolic memory effects in the detached Mach-O cleanup document.
-const LEGACY_V67_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v67");
+const LEGACY_V67_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v67");
 /// v67 plus conditional flows in the detached Mach-O cleanup document.
-const LEGACY_V68_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v68");
+const LEGACY_V68_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v68");
 /// v68 plus guarded Mach-O inline data exclusion.
-const LEGACY_V69_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v69");
+const LEGACY_V69_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v69");
 /// v69 plus modeled MIPS-I multiplication and division.
-const SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v70");
+const SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v70");
 /// v70 plus original Xbox kernel import slot witnesses.
-const LEGACY_V71_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v71");
+const LEGACY_V71_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v71");
 /// v71 plus original Xbox export-backed discovery candidates.
-const XBE_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v72");
+const XBE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v72");
 /// A separate target profile for little-endian ELF32 R5900 executables.
-const R5900_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v73");
+const R5900_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v73");
 /// Raw Orbis ELF plans include relocation-bound PLT candidates.
-const ORBIS_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v74");
-const CELL_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v75");
-const PPU_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v76");
-const SPU_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v77");
-const R5900_FRAME_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v78");
+const ORBIS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v74");
+const CELL_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v75");
+const PPU_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v76");
+const SPU_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v77");
+const R5900_FRAME_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v78");
 const R5900_CONDITIONAL_MOVE_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v79");
+    concat!(identity_version!(), "+image-sweep-v79");
 const R5900_FLOAT_MEMORY_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v80");
+    concat!(identity_version!(), "+image-sweep-v80");
 const R5900_QUADWORD_MEMORY_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v81");
+    concat!(identity_version!(), "+image-sweep-v81");
 const MACHO_SELECTOR_TAIL_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v82");
-const MACHO_ARC_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v83");
+    concat!(identity_version!(), "+image-sweep-v82");
+const MACHO_ARC_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v83");
 const AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v84");
+    concat!(identity_version!(), "+image-sweep-v84");
 const MACHO_VECTOR_COMPARE_ADD_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v85");
+    concat!(identity_version!(), "+image-sweep-v85");
 const MACHO_DARWIN_STACK_CHECK_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v86");
+    concat!(identity_version!(), "+image-sweep-v86");
 const MACHO_DARWIN_STACK_CHECK_X12_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v87");
+    concat!(identity_version!(), "+image-sweep-v87");
 const MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v88");
+    concat!(identity_version!(), "+image-sweep-v88");
 /// Mach-O arm64 from v93: v87 semantics over graphs whose detached blocks
 /// also start at landing pads with catch or filter actions, so the direct
 /// references made from handler code are stored. v87 sweeps keep the
 /// cleanup-only traversal they were made with.
-const MACHO_ACTION_PAD_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v93");
+const MACHO_ACTION_PAD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v93");
 /// The same graphs for the thin desktop executables of v90, with v90's
 /// semantics.
 const MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v94");
+    concat!(identity_version!(), "+image-sweep-v94");
 /// Mach-O arm64 from v96: v93's graphs, with A64 system instructions
 /// (system registers, barriers, hints, SVC; IR schema 47) lifted in the
 /// functions that have them, under the system twin of v93's selection.
 const MACHO_AARCH64_SYSTEM_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v96");
+    concat!(identity_version!(), "+image-sweep-v96");
 /// The same for the thin desktop executables of v94, over v94's selection.
 const THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v97");
+    concat!(identity_version!(), "+image-sweep-v97");
 /// Mach-O arm64 with observed writes to convention-preserved registers.
 const MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v110");
+    concat!(identity_version!(), "+image-sweep-v110");
 /// The same graph evidence for the thin desktop profiles of v97.
 const THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v111");
+    concat!(identity_version!(), "+image-sweep-v111");
 /// From v117: new sweeps of every Mach-O arm64 input (v110 and v111
 /// before), with their graphs and the Objective-C message twin of v111's
 /// readable dispatcher (`decompile::objc_messages`): each message send is
@@ -251,48 +251,48 @@ const THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE: &str =
 /// method IMP is named above its definition. v110 and v111 sweeps keep
 /// their keys and bytes.
 const MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v117");
+    concat!(identity_version!(), "+image-sweep-v117");
 /// From v106: new sweeps of ELF AArch64 inputs (v98 before), with v98's
 /// graphs (`AnalysisProfile::PreXbeKernelImports`) and the readable twin of
 /// the system dispatcher of v97.
 const ELF_AARCH64_SYSTEM_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v106");
-const AARCH64_AES_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v89");
+    concat!(identity_version!(), "+image-sweep-v106");
+const AARCH64_AES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v89");
 const MACHO_AARCH64_AES_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v90");
+    concat!(identity_version!(), "+image-sweep-v90");
 const PE_X64_VEX_EXTRACT_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v91");
+    concat!(identity_version!(), "+image-sweep-v91");
 /// From v98 (track `readable`): new sweeps of PE x64, ELF x86-64 and ELF
 /// AArch64 inputs, which v91, v70 and v89 made, with the same graphs
 /// (`AnalysisProfile::PreXbeKernelImports`) and the readable twin of the
 /// v91 dispatcher, which selects what v70 and v89 select for their graphs.
-const READABLE_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v98");
+const READABLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v98");
 /// From v99: new sweeps of thin macOS arm64 executables (v94 before), with
 /// v94's graphs and the readable twin of its dispatcher.
-const MACHO_READABLE_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v99");
+const MACHO_READABLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v99");
 /// From v92: new sweeps of PE32+ x64 inputs (v98 before), with v98's
 /// readable dispatcher over graphs whose language handlers are identified
 /// by kind (analyzer `+reachable-disassembly-v31`, `image::pe_eh::kinds`).
 /// v98 and v91 sweeps keep the template-proved
 /// handlers they were made with. ELF x86-64 stays on v98.
 const PE_X64_HANDLER_KIND_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v92");
+    concat!(identity_version!(), "+image-sweep-v92");
 /// v92 with proof of FH4 catches that exit by throwing without a normal continuation.
 const PE_X64_FH4_THROW_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v112");
+    concat!(identity_version!(), "+image-sweep-v112");
 /// From v113: new sweeps of PE32+ x64 inputs (v112 before), with v112's
 /// graphs and the readable twin of the dispatcher that lifts SSE2 packed
 /// conversions with IR schema 48 (semantic row 72). A function without one
 /// keeps the pseudocode v112 gives it; v112 and earlier sweeps keep theirs.
 const PE_X64_PACKED_CONVERT_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v113");
+    concat!(identity_version!(), "+image-sweep-v113");
 /// From v114: new sweeps of PE32+ x64 inputs (v113 before), with v113's
 /// graphs and the readable twin of the dispatcher that renders the
 /// continuations only an exception reaches (semantic row 73). A function
 /// without one keeps the pseudocode v113 gives it; v113 and earlier sweeps
 /// keep theirs.
 const PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v114");
+    concat!(identity_version!(), "+image-sweep-v114");
 /// v115: v113's graphs and IR schema and the readable twin of the
 /// dispatcher that renders floating-point arguments and return values
 /// (semantic row 74, layered over row 73). Never the default for new
@@ -300,7 +300,7 @@ const PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE: &str =
 /// keep it. A function row 72's rule does not pick keeps the pseudocode
 /// v114 gives it.
 const PE_X64_FLOAT_VALUES_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v115");
+    concat!(identity_version!(), "+image-sweep-v115");
 /// From v116: new sweeps of PE32+ x64 inputs (v114 before), with v113's
 /// graphs and the readable twin of the dispatcher that shows a carried
 /// return register whose value is a load however long the history of that
@@ -308,26 +308,26 @@ const PE_X64_FLOAT_VALUES_SWEEP_PROFILE: &str =
 /// call keeps the pseudocode v115 gives it; v115 and earlier sweeps keep
 /// theirs.
 const PE_X64_CARRIED_LOAD_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v116");
+    concat!(identity_version!(), "+image-sweep-v116");
 /// From v121: new sweeps of PE32+ ARM64 inputs, ARM64X hybrids included
 /// (v70 before), with the current analyzer (A64 literal loads, and the
 /// ARM64X code map choosing x64 or AArch64 decoding per range; discovery
 /// seeds the x64 ranges separately) and the readable twin of the dispatcher
 /// of semantic row 80 (IR schema 60). v70 sweeps keep their keys.
-const PE_AARCH64_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v121");
+const PE_AARCH64_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v121");
 /// From v120: new sweeps of PE32 i386 inputs (v70 before), with v70's
 /// graphs plus 32-bit import slots and callee stack evidence
 /// (`AnalysisProfile::I386Abi`), IR schema 49 and the readable twin of the
 /// dispatcher that models 32-bit x86 calls (semantic row 79). v70 and
 /// earlier sweeps keep their keys.
-const PE_I386_ABI_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v120");
+const PE_I386_ABI_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v120");
 /// From v134: new sweeps of PE32 i386 inputs (v120 before), with v120's
 /// graphs (`AnalysisProfile::I386Abi`) and IR schema, and the readable twin
 /// of semantic row 86, which shows a direct call of a 32-bit import thunk
 /// under the import's name and prototype (upstream sweep v128). v120 and
 /// earlier sweeps keep their keys.
 const PE_I386_IMPORT_THUNKS_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v134");
+    concat!(identity_version!(), "+image-sweep-v134");
 /// From v122: new sweeps of PE32+ x64 inputs (v116 before),
 /// with v116's graphs and the
 /// readable twin of the dispatcher that shows a Control Flow Guard
@@ -335,14 +335,14 @@ const PE_I386_IMPORT_THUNKS_SWEEP_PROFILE: &str =
 /// (semantic row 81). A function without a call keeps the pseudocode v116
 /// gives it; v116 and earlier sweeps keep theirs.
 const PE_X64_GUARD_DISPATCH_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v122");
+    concat!(identity_version!(), "+image-sweep-v122");
 /// From v123: new sweeps of PE32+ x64 inputs (v122 before), with v116's
 /// graphs and the readable twin of the dispatcher that names the resource a
 /// resource-loading call with constant arguments loads (semantic row 82). A
 /// function that calls no resource loader keeps the pseudocode v122 gives
 /// it; v122 and earlier sweeps keep theirs.
 const PE_X64_RESOURCE_CALLS_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v123");
+    concat!(identity_version!(), "+image-sweep-v123");
 /// From v124: new sweeps of PE32+ x64 inputs (v123 before), with v123's IR
 /// schema and semantic profile (the readable twin of row 82) over graphs
 /// made under `AnalysisProfile::Current`, which also reads unwind records
@@ -353,28 +353,28 @@ const PE_X64_RESOURCE_CALLS_SWEEP_PROFILE: &str =
 /// pseudocode v123 gives it, under new graph ids. v112 to v123 sweeps arrive
 /// as `AnalysisProfile::PrePeUnwindInCode` and keep theirs.
 const PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v124");
+    concat!(identity_version!(), "+image-sweep-v124");
 /// From v126: new sweeps of PE32+ x64 inputs (v124 before), with v124's graphs
 /// and the readable twin of semantic row 83 (IR schema 50, x86 SIMD and AVX
 /// intrinsics). v124 and earlier sweeps keep theirs.
-const PE_X64_SIMD_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v126");
+const PE_X64_SIMD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v126");
 /// From v127: new sweeps of little-endian x86-64 ELF inputs (v98 before),
 /// with v98's graphs and the readable twin of semantic row 83 (IR schema 50,
 /// x86 SIMD and AVX intrinsics). v98 sweeps keep theirs.
-const ELF_X64_SIMD_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v127");
+const ELF_X64_SIMD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v127");
 /// From v128: new sweeps of little-endian AArch64 ELF inputs (v106 before),
 /// with `AnalysisProfile::Current` (AArch64 tail jumps and 512-entry jump
 /// tables) and the readable twin of semantic row 80 (IR schema 60, NEON
 /// interleaved and single-lane structure transfers). v106 sweeps keep theirs.
 const ELF_AARCH64_NEON_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v128");
+    concat!(identity_version!(), "+image-sweep-v128");
 /// From v129: new sweeps of little-endian x86-64 ELF inputs (v127 before),
 /// with `AnalysisProfile::Current` (unguarded signed 32-bit RIP-relative
 /// jump tables within verified ELF function extents) and the readable twin
 /// of semantic row 83 (IR schema 50, x86 SIMD and AVX intrinsics). v127
 /// sweeps keep theirs.
 const ELF_X64_JUMP_TABLE_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v129");
+    concat!(identity_version!(), "+image-sweep-v129");
 /// From v130: new sweeps of little-endian AArch64 ELF inputs (v128 before),
 /// with `AnalysisProfile::Current` (extended AArch64 callee summaries with
 /// `x18`, schema 61 callee lifting, non-recursive `noreturn`/jump-table callee
@@ -382,18 +382,18 @@ const ELF_X64_JUMP_TABLE_SWEEP_PROFILE: &str =
 /// row 84 (IR schema 61, `MRS`/`MSR` `FPCR`/`FPSR`/`NZCV` and conservative
 /// `Effect::BoundedOpaque`). v128 sweeps keep theirs.
 const ELF_AARCH64_BOUNDED_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v130");
+    concat!(identity_version!(), "+image-sweep-v130");
 /// From v131: new sweeps of PE32+ x86-64 inputs (v126 before), with v126's
 /// graphs and the readable twin of semantic row 85 (IR schema 51, EVEX AVX-512
 /// integer families and basic x87 FPU lifting). v126 sweeps keep theirs.
 const PE_X64_AVX512_X87_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v131");
+    concat!(identity_version!(), "+image-sweep-v131");
 /// From v132: new sweeps of little-endian x86-64 ELF inputs (v129 before),
 /// with v129's graphs and the readable twin of semantic row 85 (IR schema 51,
 /// EVEX AVX-512 integer families and basic x87 FPU lifting). v129 sweeps keep
 /// theirs.
 const ELF_X64_AVX512_X87_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v132");
+    concat!(identity_version!(), "+image-sweep-v132");
 /// From v133: new sweeps of little-endian AArch64 ELF inputs (v130 before),
 /// with `AnalysisProfile::Current` (v2 ELF AArch64 callee summaries: consumes
 /// `Effect::BoundedOpaque` register sets, summarizes `Partial` graphs with
@@ -401,7 +401,7 @@ const ELF_X64_AVX512_X87_SWEEP_PROFILE: &str =
 /// nesting/callee caps) and the readable twin of semantic row 84 (IR schema 61).
 /// v130 sweeps arrive as `PreAarch64CalleeEffectsV2` and keep theirs.
 const ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v133");
+    concat!(identity_version!(), "+image-sweep-v133");
 /// v135: sweeps of little-endian x86-64 ELF inputs (v132 before, v137
 /// after), with v132's IR schema and semantic profile over graphs made under
 /// what is now `AnalysisProfile::PreStrictTraps`, which proves that a call does not return
@@ -411,7 +411,7 @@ const ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE: &str =
 /// `+reachable-disassembly-elf-x64-trap-noreturn-v1`). v132 and earlier
 /// sweeps arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
 const ELF_X64_TRAP_NORETURN_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v135");
+    concat!(identity_version!(), "+image-sweep-v135");
 /// v136: sweeps of little-endian AArch64 ELF inputs (v133 before, v138
 /// after), with v133's IR schema and semantic profile over graphs made under
 /// what is now `AnalysisProfile::PreStrictTraps`: v3 callee summaries, which summarize a
@@ -421,7 +421,7 @@ const ELF_X64_TRAP_NORETURN_SWEEP_PROFILE: &str =
 /// `+reachable-disassembly-elf-aarch64-callee-effects-v3`). v133 sweeps
 /// arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
 const ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v136");
+    concat!(identity_version!(), "+image-sweep-v136");
 /// v137: sweeps of little-endian x86-64 ELF inputs (v135 before, v139
 /// after), with v135's IR schema and semantic profile over graphs made under
 /// what is now `AnalysisProfile::PreRustTables`, whose noreturn proofs take
@@ -431,7 +431,7 @@ const ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE: &str =
 /// `+reachable-disassembly-elf-x64-trap-noreturn-v2`). v135 sweeps arrive as
 /// `AnalysisProfile::PreStrictTraps` and keep theirs.
 const ELF_X64_STRICT_TRAP_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v137");
+    concat!(identity_version!(), "+image-sweep-v137");
 /// v139: sweeps of little-endian x86-64 ELF inputs (v137 before, v140
 /// after), with v137's IR schema and semantic profile over graphs made under
 /// what is now `AnalysisProfile::PreRowBounds`, whose unguarded tables read
@@ -441,7 +441,7 @@ const ELF_X64_STRICT_TRAP_SWEEP_PROFILE: &str =
 /// `+reachable-disassembly-elf-x64-unguarded-rows-v1`). v137 sweeps arrive
 /// as `AnalysisProfile::PreRustTables` and keep theirs.
 const ELF_X64_RUST_TABLES_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v139");
+    concat!(identity_version!(), "+image-sweep-v139");
 /// From v140: new sweeps of little-endian x86-64 ELF inputs (v139 before),
 /// with v139's IR schema and semantic profile over graphs made under
 /// `AnalysisProfile::Current`, whose unguarded tables read their rows under
@@ -453,7 +453,7 @@ const ELF_X64_RUST_TABLES_SWEEP_PROFILE: &str =
 /// not exhaustive (analyzer `+reachable-disassembly-elf-x64-unguarded-rows-v2`).
 /// v139 sweeps arrive as `AnalysisProfile::PreRowBounds` and keep theirs.
 const ELF_X64_ROW_BOUNDS_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v140");
+    concat!(identity_version!(), "+image-sweep-v140");
 /// From v138: new sweeps of little-endian AArch64 ELF inputs (v136 before),
 /// with v136's IR schema and semantic profile over graphs made under
 /// `AnalysisProfile::Current`: v4 callee summaries, which summarize a
@@ -463,33 +463,33 @@ const ELF_X64_ROW_BOUNDS_SWEEP_PROFILE: &str =
 /// `+reachable-disassembly-elf-aarch64-callee-effects-v4`). v136 sweeps
 /// arrive as `AnalysisProfile::PreStrictTraps` and keep theirs.
 const ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v138");
+    concat!(identity_version!(), "+image-sweep-v138");
 /// Little-endian RISC-V ELF images (RV64 and RV32), whose sweeps under
 /// v70 were sealed `unsupported`. A separate profile keeps those plans and
 /// their sweep ids as they were.
-const RISCV_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v95");
+const RISCV_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v95");
 /// PowerPC ELF images (`ppc`, `ppc64`, `ppc64le`; not Cell OS), whose
 /// sweeps under v70 were sealed `unsupported`. A separate profile keeps
 /// those plans and their sweep ids as they were.
-const POWER_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v104");
+const POWER_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v104");
 /// MIPS32/MIPS64 ELF images (`mips32`, `mips32le`, `mipsn32`, `mipsn32le`,
 /// `mips64`, `mips64le`; not the PlayStation MIPS-I or R5900 profiles),
 /// whose sweeps under earlier profiles were sealed `unsupported`
 /// (architecture `mips`). A separate profile keeps those plans and their
 /// sweep ids as they were.
-const MIPS_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v105");
+const MIPS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v105");
 /// SPARC ELF images (`sparc`, `sparcv9`), whose sweeps under v70 were
 /// sealed `unsupported`. A separate profile keeps those plans and their
 /// sweep ids as they were.
-const SPARC_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v107");
+const SPARC_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v107");
 /// AVR ELF images (`avr`), whose sweeps under v70 were sealed
 /// `unsupported`. A separate profile keeps those plans and their sweep ids
 /// as they were.
-const AVR_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v108");
+const AVR_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v108");
 /// Xtensa ELF images (`xtensa`, `xtensa_call0`), whose sweeps under v70
 /// were sealed `unsupported`. A separate profile keeps those plans and
 /// their sweep ids as they were.
-const XTENSA_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v109");
+const XTENSA_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v109");
 
 /// Profiles whose plan is a sealed manifest with a chunked inventory. Every
 /// profile after v45 belongs here.
@@ -938,7 +938,7 @@ struct ProfileKey {
 /// v124, `PreXbeKernelImports` for v98), graphs and pseudocode stay those
 /// of the plan's profile; only discovery, and with it the sweep id,
 /// changes. Plans of v124 and earlier keep their keys and discovery.
-const STUB_PADDING_DISCOVERY: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v125");
+const STUB_PADDING_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v125");
 
 /// The key of a new plan: the latest semantic key, plus the v125 discovery
 /// marker for the formats whose discovery it changes.

@@ -1545,3 +1545,31 @@ fn sysv_float_prototype_calls_pass_exact_integer_and_xmm_banks_without_phantom_r
         "ldexp() should pass edi=5 and xmm0, not stray esi=9:\n{ldexp_text}"
     );
 }
+
+
+#[test]
+fn a_float_parameter_and_a_stack_parameter_keep_their_positions() {
+    // addsd xmm0, xmm0; movsd [rsp+0x30], xmm0; mov eax, [rsp+0x28]; ret:
+    // XMM0 is the first floating-point parameter (its sum is stored, so the
+    // read is live) and [rsp+0x28] the first stack parameter under Microsoft
+    // x64. The integer registers of the positions already listed (position
+    // 0, whose floating-point register is listed) are not added again, so
+    // the stack parameters follow R8's position.
+    let run = run(&block(&[
+        &[0xf2, 0x0f, 0x58, 0xc0],
+        &[0xf2, 0x0f, 0x11, 0x44, 0x24, 0x30],
+        &[0x8b, 0x44, 0x24, 0x28],
+        RET,
+    ]));
+    let params: Vec<String> = run
+        .output
+        .emitted
+        .as_ref()
+        .expect("the emitter ran")
+        .summary
+        .params
+        .iter()
+        .map(|param| param.name.clone())
+        .collect();
+    assert_eq!(params, ["xmm0", "rdx", "r8", "r9", "stack_28"]);
+}
