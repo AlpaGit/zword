@@ -14,7 +14,6 @@
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey">
 </p>
 
-
 ## About this fork
 
 This fork of [sai2fast/zword](https://github.com/sai2fast/zword) combines the 0.2.1 engine with additional x86 and Arm lifting, call and type recovery, and compact storage for native, CIL and WebAssembly sweeps. [Changes](CHANGELOG.md#fork-changes-alpagitzword) and [pseudocode semantics](docs/pseudocode-semantics.md) describe the differences.
@@ -27,7 +26,7 @@ zword --help
 zword-mcp --help
 ```
 
-Use Rust 1.98.1 or later. Each package version uses its own stores.
+Use Rust 1.98.1 or later. To update a source build, run `git pull --ff-only` and repeat the install command. Check `zword --version` before reopening a project. Each package version uses its own stores.
 
 ## Benchmarks
 
@@ -57,7 +56,7 @@ Zword counts only strict complete results. Ghidra counts successful decompilatio
 
 ## Documentation
 
-[Install](docs/install.md) | [CLI](docs/cli-reference.md) | [MCP](docs/quickstart-agents.md) | [Benchmarks](benchmarks/README.md) | [Security](SECURITY.md)
+[Install](docs/install.md) | [CLI](docs/cli-reference.md) | [MCP](docs/quickstart-agents.md) | [Benchmarks](benchmarks/README.md) | [Upstream comparison with Kuna and Ghidra](benchmarks/results/kuna-compare-0.2.1/README.md) | [Security](SECURITY.md)
 
 ## License
 

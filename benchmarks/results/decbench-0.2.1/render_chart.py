@@ -4,7 +4,7 @@ Usage: python render_decbench.py data.json out.png
 Style follows docs/assets/zword-vs-ghidra.png (launch chart): Zword red, others gray,
 direct value labels on every bar, recessive axes, footnote with method.
 """
-import json, sys
+import json, sys, textwrap
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -79,13 +79,20 @@ for i, s in enumerate(sets):
     ax.set_title(f"{s['name']}\n", fontsize=14, fontweight="bold", color=INK, loc="left", pad=2)
     ax.text(0, 1.02, s["detail"], transform=ax.transAxes, fontsize=11, color=MUTED)
 
-# Footnote
-fig.text(0.04, 0.085,
-         "DecBench public scorer (decbench.com), run locally: Zword 0.2.1 against DecBench's published outputs for the other tools. "
-         "A function counts if it is perfect on control-flow match (GED),\n"
-         "on types, or on byte-exact recompilation. LLM-based entries are not shown: they cover the 250-function sample (49.6 to 62.4 there) "
-         "but only about 100 functions of each full set. Also below Zword: glaurung, fission, r2dec, reko, dewolf.",
-         fontsize=9.5, color=MUTED, va="top", linespacing=1.5)
+# Footnote, wrapped to the measured width so no line runs past the right margin.
+FOOTNOTE = ("DecBench public scorer (decbench.com), run locally: Zword 0.2.1 against DecBench's published outputs for the other tools. "
+            "A function counts if it is perfect on control-flow match (GED), on types, or on byte-exact recompilation. "
+            "LLM-based entries are not shown: they cover the 250-function sample (49.6 to 62.4 there) "
+            "but only about 100 functions of each full set. Also below Zword: glaurung, fission, r2dec, reko, dewolf.")
+RIGHT = 0.96
+for columns in range(220, 60, -2):
+    note = fig.text(0.04, 0.085, textwrap.fill(FOOTNOTE, columns), fontsize=9.5, color=MUTED, va="top",
+                    linespacing=1.5)
+    box = note.get_window_extent(renderer).transformed(fig.transFigure.inverted())
+    if box.x1 <= RIGHT:
+        break
+    note.remove()
+assert box.x1 <= RIGHT and box.y0 >= 0.005, (box.x1, box.y0)
 
 if data.get("draft_note"):
     fig.text(0.5, 0.5, "DRAFT", fontsize=140, color=RED, alpha=0.08, ha="center", va="center",

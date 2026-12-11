@@ -23,6 +23,7 @@ import image as I  # noqa: E402
 import layout as L  # noqa: E402
 import replay as R  # noqa: E402
 import translate as T  # noqa: E402
+import translate_kuna as TK  # noqa: E402
 
 
 class FakeNames:
@@ -2102,6 +2103,129 @@ class ZwordTypeShim(unittest.TestCase):
         self.assertNotIn("extern uint64_t g_3000[]", unit.source)
         r = self.compile(unit.source, "-w", "-Wno-error=int-conversion")
         self.assertEqual(r.returncode, 0, f"{r.stderr[:2000]}\n{unit.source}")
+
+
+class KunaRules(unittest.TestCase):
+    """translate_kuna.kuna_unit: generic_unit after Kuna's spelling rules and facts from its .h.
+    The texts are written in the shape Kuna's decompile-project prints (tar, v1.1017)."""
+
+    @staticmethod
+    def shim():
+        parts = [T.shim_names(str(HERE / "shims" / h)) for h in ("borer.h", "generic.h", "kuna.h")]
+        return tuple(a | b | c for a, b, c in zip(*parts))
+
+    def unit(self, lines, header, abi=L.ABI_SYSV):
+        return TK.kuna_unit(lines, header, abi, lambda n: "unresolved:" + n, set(), self.shim(), lambda n: None)
+
+    def test_header_facts_type_globals_and_narrow_call_results(self):
+        header = {"types": "/* user-defined types */\ntypedef struct struct_3 struct_3;\n\nstruct struct_3 {\n"
+                           "    long field_0x0;\n    char field_0x8;\n};\n",
+                  "globals": {"dat_6b9e0": "char dat_6b9e0", "s_5c2e0": "char s_5c2e0[17]"},
+                  "prototypes": {"sub_3a070": "bool", "sub_4b220": "void *", "sub_26760": "void"},
+                  "multi_typed": {"dat_6b508": ["unsigned long", "unsigned long *"]}}
+        lines = ["unsigned long sub_2d810(struct_3 *a0) // early-return",
+                 "{",
+                 "  long v1; // rax",
+                 "  ",
+                 "  if (dat_6b9e0) { // branch-flip",
+                 "    dat_6b9e0 = '\\0';",
+                 "    *dat_6b508 = 1;",
+                 "  }",
+                 "  if (!sub_3a070(0,s_5c2e0))",
+                 "    v1 = (long)sub_4b220(a0->field_0x0) + a0->field_0x8;",
+                 "  sub_26760(1);",
+                 "  return v1;",
+                 "}"]
+        unit = self.unit(lines, header)
+        src = unit.source
+        self.assertIn('#include "generic.h"\n#include "kuna.h"\n', src)
+        self.assertIn("struct struct_3 {", src)                       # the type block, because the text names struct_3
+        self.assertIn("#define dat_6b9e0 (*(char*)0x6b9e0ULL)", src)   # the .h's declared type, at its address
+        self.assertIn("#define dat_6b508 (*(unsigned long **)0x6b508ULL)", src)  # dereferenced: first pointer type listed
+        self.assertIn("(dat_6b9e0) = '\\0';", src)                     # a use, not a declaration
+        self.assertIn("(bool)(uint8_t)sub_3a070(0, ((char *)&DAT_5c2e0))", src)  # bool: the low byte; array: its address
+        # a0->field_0x<offset> at the member types of Kuna's struct_3 (layout), not 64 bits each
+        self.assertIn("((void *)sub_4b220((*(int64_t*)((char*)(uintptr_t)(a0) + (0)))))", src)
+        self.assertIn("(*(int8_t*)((char*)(uintptr_t)(a0) + (8)))", src)
+        self.assertNotIn("(void)sub_26760", src)                       # a void prototype is left alone
+        self.assertEqual(unit.return_bits, 64)
+
+    def test_function_pointer_and_array_pointer_types_are_respelled(self):
+        lines = ["void sub_1a800(char (*a0)[16],void (*a1)(int,char *))",
+                 "{",
+                 "  void (*v6)(unsigned long,char *); // rdi",
+                 "  ",
+                 "  v6 = *(void (**)(unsigned long,char *))(a0[1] + 0x10);",
+                 "  (*v6)(1,(char *)a0);",
+                 "  return;",
+                 "}"]
+        unit = self.unit(lines, {})
+        spaced = " ".join(unit.source.split())
+        self.assertIn("typedef char kuna_arr16_char[16];", unit.source)
+        self.assertIn("void sub_1a800(kuna_arr16_char * a0, code * a1)", spaced)
+        self.assertIn("code *v6;", spaced)
+        self.assertIn("*(code **)(a0[1] + 0x10)", spaced)
+
+    def test_go_names_are_spelled_as_native_replay_sanitizes_symbols(self):
+        lines = ["void go/build/constraint.appendSplitAnd(void *a0,unsigned long *a1)",
+                 "{",
+                 "  if (a0 == go:itab.*go/build/constraint.AndExpr,go/build/constraint.Expr)",
+                 "    sync.(*Once).Do((int4 *)(a1 + 8),a0);",
+                 "  return;",
+                 "}"]
+        unit = self.unit(lines, {}, abi=L.ABI_A64)
+        self.assertEqual(unit.function, "go_build_constraint_appendSplitAnd")
+        self.assertIn("go_itab__go_build_constraint_AndExpr_go_build_constraint_Expr", unit.source)
+        self.assertIn("sync___Once__Do", unit.source)
+        self.assertIn("(int4 *)(a1 + 8)", unit.source)
+
+    def test_only_needed_definitions_register_like_names_and_keyword_members(self):
+        header = {"types": "/* user-defined types */\ntypedef struct struct_1 struct_1;\ntypedef struct struct_2 struct_2;\n"
+                           "\nstruct struct_1 {\n    struct_2 *kfield;\n    bool signed;\n};\n"
+                           "\nstruct struct_2 {\n    long x;\n};\n"
+                           "\nstruct struct_9 {\n    undefined_nonexistent y;\n};\n"}
+        lines = ["unsigned long sub_43a70(struct_1 *a0)",
+                 "{",
+                 "  long v6; // x0",
+                 "  ",
+                 "  v6 = a0->signed;",
+                 "  return v6 + a0->kfield->x;",
+                 "}"]
+        unit = self.unit(lines, header, abi=L.ABI_A64)
+        src = unit.source
+        self.assertIn("struct struct_1 {", src)
+        self.assertIn("struct struct_2 {", src)              # named by struct_1's definition
+        self.assertNotIn("struct_9", src)                    # named by nothing the text needs
+        self.assertIn("bool signed_;", src)
+        self.assertIn("kv_v6 = a0->signed_;", src)           # v6 is an AArch64 register name
+        self.assertNotIn("zb_entry_reg(\"v6\")", src)
+
+    def test_opaque_libc_types_get_layouts_only_in_the_generous_variant(self):
+        header = {"types": "/* user-defined types */\ntypedef struct stat stat; /* opaque */\n"}
+        lines = ["int sub_2a000(char *a0)", "{", "  stat v1;", "  ", "  return sub_8000(a0,&v1);", "}"]
+        old = os.environ.pop("KUNA_LIBC_LAYOUTS", None)
+        try:
+            strict = self.unit(lines, header).source
+            self.assertNotIn("struct stat {", strict)
+            os.environ["KUNA_LIBC_LAYOUTS"] = "1"
+            generous = self.unit(lines, header).source
+            self.assertIn("struct stat {", generous)
+            self.assertLess(generous.index("struct timespec {"), generous.index("struct stat {"))
+            # Only ELF x86-64 gets glibc's layouts; CFStringRef is the same pointer everywhere.
+            arm = self.unit(lines, header, abi=L.ABI_A64).source
+            self.assertNotIn("struct stat {", arm)
+            cf = self.unit(["void sub_1000(CFStringRef a0)", "{", "  sub_2000(a0);", "}"], {}, abi=L.ABI_A64)
+            self.assertIn("typedef const struct __CFString *CFStringRef;", cf.source)
+        finally:
+            os.environ.pop("KUNA_LIBC_LAYOUTS", None)
+            if old is not None:
+                os.environ["KUNA_LIBC_LAYOUTS"] = old
+
+    def test_pe_long_stays_borers_32_bit_rule_and_long_long_is_64(self):
+        lines = ["long long sub_180001000(long a0,unsigned long long a1)", "{", "  return a0 + a1;", "}"]
+        unit = self.unit(lines, {}, abi=L.ABI_MS)
+        self.assertIn("int64_t sub_180001000(int a0, uint64_t a1)", " ".join(unit.source.split()))
+        self.assertEqual(unit.return_bits, 64)
 
 
 if __name__ == "__main__":

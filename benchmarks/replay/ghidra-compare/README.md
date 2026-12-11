@@ -130,6 +130,73 @@ Addresses: Ghidra loads a position-independent ELF (tar, python3.12) at 0x100000
   zword's and Borer's correctness are the batch 4 verdicts for the same builds. Their timings are re-measured here.
 - **4 and 5.** These follow the gate's definitions. Ghidra's own markers of code it could not express are `halt_baddata()`, `halt_unimplemented()` and `UNRECOVERED_JUMPTABLE`. Native replay compiles Ghidra's C against `native-replay/shims/ghidra.h` with the sidecar's facts; the rules are listed in `../native-replay/README.md`.
 
+## Kuna
+
+Kuna (https://github.com/Noelo-Lab/kuna, Apache-2.0) is a Rust decompiler originally ported from Ghidra. It is measured as a fourth tool on metric 1 (whole binary), metric 2 (first answer) and metric 5 (native replay), through the same sandbox, wrapper and CPU as the other three (`kuna_adapter.py`). It keeps no store between processes and has no MCP server, so metrics 3 and 6 are not measured for it; metric 4 is not wired yet.
+
+### Release under test
+
+| | |
+|---|---|
+| Release | Kuna v1.1017, published 2026-12-08, the latest release with a prebuilt Linux x86-64 binary when this adapter was written. Tag `v1.1017` points at commit `7b341790e20a2994dd19a4eb14525951d0406ab3`. Kuna releases nightly; newer releases are not picked up |
+| Archive | `kuna-v1.1017-linux-x86_64.tar.gz` (the glibc build; the release notes say the musl build decompiles about a fifth slower), https://github.com/Noelo-Lab/kuna/releases/download/v1.1017/kuna-v1.1017-linux-x86_64.tar.gz, SHA-256 `3118b06a0c1e2091d634dac51a02fe08de310d1637b4363847e92dfb6dad71fd`. The release publishes no checksum file; this is the GitHub asset digest, which the download matched. `kuna_setup` checks it again |
+| Binary | `kuna` inside the archive, SHA-256 `4e76c0549bb21360bc9ad0a1dd86e7f7af89a09b06824ee3b1f563c8ef08379a`, `kuna --version` prints `kuna 1.1017` |
+| Specs | `kuna-v1.1017-specs.tar.gz`, SHA-256 `288405cdf3b65e1c202ff6e7adfc9d41fc8b68e1c38c33bb00671d0b0f81741a` (asset digest), used only to check the tree below |
+| Tree | `$KUNA_ROOT` (default `~/zword-bench/peers/kuna-v1.1017`): `dl/` (both archives), `tree/kuna-v1.1017-linux-x86_64/` (the extracted release), `specs/` (the extracted specs asset), `specs-builtin/specs-d4b81d1795b39911/` (the tree kuna unpacked itself). Each was created empty for its contents. The download is untrusted: `kuna` runs only inside the sandbox |
+
+To recreate the tree: download both assets into `dl/`, check them with `sha256sum -c` against the values above, extract the binary archive into `tree/` and the specs archive into `specs/`; `kuna_setup` lets kuna unpack its built-in tree (inside the sandbox) and copies it to `specs-builtin/`.
+
+### Configuration
+
+- **Kuna's defaults.** No `--mode`: Kuna's documented `auto` policy picks `aggressive` under 500 KiB (notepad, tar), `reliable` up to 2 MiB (none here) and `fast` from 2 MiB (the other six), with `ctypes` on. No `--jobs` (the default, one serial process). Kuna's default per-function watchdog: 10 s in an unfiltered `fast` export, 120 s otherwise. A function the watchdog stops is a failure; `export_counts` counts it as a timeout.
+- **Fastest configuration.** `kuna_fast` runs `--mode fast`, Kuna's documented latency-first preset, where `auto` is not already `fast` (notepad and tar). The speed rows take the faster of the two runs, as Ghidra's take the fastest of its three. Function counts, texts and replay use the default run.
+- **Specs.** A release `kuna` unpacks its compiled SLEIGH tree into the user cache on first use. A fresh sandbox would do that install step again in every measured process. Every measured process therefore reads the tree kuna unpacked itself, read-only, through `KUNA_SPECS` (the override `docs/cli.md` documents). `kuna_setup` checks that the tree's 529 files are byte-identical to the compiled files of the specs asset. The smoke test checked that the text is byte-identical with and without the override.
+- **Sandbox.** As for every tool: Kuna's tree read-only at `/kuna`, the specs at `/kuna-specs`, `HOME` and `XDG_CACHE_HOME` under `/out`, no network.
+
+### Steps
+
+| Step | What runs | Output under `GC_OUT/raw` |
+|---|---|---|
+| `kuna_setup` | checks both archive digests and the binary hash, unpacks the built-in specs once if needed, checks them against the specs asset | `kuna-manifest.json` |
+| `kuna_m1` | metric 1: `kuna decompile-project /corpus/<bin> -o /out/proj` in a fresh directory, `GC_ROUNDS` times. A first run longer than `GC_KUNA_LONG_RUN_S` (300 s CPU, mainstream-compare's `LONG_RUN_S`) is not repeated; Ghidra's whole-binary runs are one per configuration. Counts come from the completion line (`functions: N ok, M failed`), checked against the README and the `.c` blocks | `kuna-m1/<bin>.default.json` |
+| `kuna_fast` | the same with `--mode fast`, on inputs under 2 MiB | `kuna-m1/<bin>.fast.json` |
+| `kuna_recount` | the counts of each recorded `kuna_m1`/`kuna_fast` run whose export is kept (the first trial), read again: functions, decompiled, failed, and `budget_stops`, the failures that are Kuna's per-function budget (its error reason `per-function decompile budget exceeded`). A failed function is a block of its own in the `.c` (header with the reason, no body); runs recorded before that rule counted 0 | `kuna-m1/<bin>.*.json`, updated in place |
+| `kuna_first` | metric 2: `kuna decompile /corpus/<bin> <target> --addr`, fresh directory, `GC_ROUNDS` + 1 runs (the first one not recorded) | `kuna-m2/<bin>.json` |
+| `kuna_texts` | Kuna's text for every sampled entry, from `kuna_m1`'s first export; entries the export lacks via `kuna decompile-all --addr @FILE --json` (one untimed process); the `.h` type block, global declarations and prototypes | `kuna-texts/<bin>.json.gz`, `.header.json.gz`, `.inventory.json.gz` |
+| `replay` | with `raw/kuna-texts` present, Kuna is the fourth tool (`../native-replay/README.md`, "Kuna as a fourth tool") | `m5-native-seed<seed>/<bin>.json` |
+| `summarize_kuna.py` | four-tool tables for metrics 1, 2 and 5 | `../summary-kuna.md`, `../summary-kuna.json` |
+
+`GC_REPLAY_SAMPLE` and `GC_REPLAY_SEEDS` shrink the replay for a smoke test (the samples are the lowest hash ranks, so a smaller sample is the start of the full one).
+
+### The timed run
+
+`run_kuna_timing.sh` runs, one after another on `GC_CPU` (default 16, the driver on `GC_DRIVER_CPU`, default 18): `setup`, `kuna_setup`, `peers_first`, `ghidra_first`, `kuna_first`, `peers_m1`, `kuna_m1`, `kuna_fast`, `ghidra_fast`, `ghidra_tuned` (on the six binaries where tuned was the faster Ghidra configuration in ghidra-compare-2) and `summarize_kuna.py`. It copies the harness to ext4 first (`GC_RUN_ROOT`), and logs the load average and the busiest processes before every step (`logs/timed-load.log`). `ZWORD_BIN` and `ZWORD_MCP_BIN` must name the zword build under test; there is no default. The correctness steps (`kuna_texts`, `replay`) are not timing steps and are run separately.
+
+### Smoke test (2026-12-09, no timings)
+
+Each binary exported once with the default configuration, two at a time on CPUs 30 and 31 while other agents' builds kept the host loaded (load average 10 to 74). Wall times are not measurements. Kuna loaded every format, the arm64e BootabilityBrain included; nothing was refused. Ghidra's count from ghidra-compare-3 is given for scale (different discovery rules).
+
+| binary | format | `auto` resolves to | functions found | decompiled | failed | first answer (`decompile --addr`, gate target) | wall, loaded host |
+|---|---|---|---:|---:|---:|---|---:|
+| notepad.exe | PE x86-64 | aggressive | 522 (Ghidra 519) | 522 | 0 | complete C | 178 s |
+| tar | ELF x86-64 PIE | aggressive | 823 (Ghidra 827) | 823 | 0 | complete C | 23 to 48 s |
+| gofmt | Mach-O arm64 | fast | 3,322 (Ghidra 3,321) | 3,322 | 0 | complete C | 45 s |
+| gofmt | ELF arm64 | fast | 3,181 (Ghidra 2,192) | 3,181 | 0 | complete C | 42 s |
+| ntdll.dll | PE x86-64 | fast | 4,651 (Ghidra 4,656) | 4,649 | 2 | complete C | 146 s |
+| python3.12 | ELF x86-64 PIE | fast | 25,682 (Ghidra 7,270) | 25,447 | 235, all stopped by the 10 s watchdog | complete C | 3,609 s |
+| BootabilityBrain | Mach-O arm64e | fast | 13,957 (Ghidra 14,228) | 13,957 | 0 | complete C | 167 s |
+| shell32.dll | PE x86-64 | fast | 32,159 (Ghidra 32,455) | 32,154 | 5 | complete C | 538 s |
+
+Adapter check (`kuna_m1`, `kuna_first` and `kuna_texts` through the harness, one round): tar 823 functions, 0 failed, all 322 sampled entries found in the export; on shell32 28 of the 399 sampled entries came from the selection run, on notepad 1 of 311. Native replay of all four tools on tar, seed 20261119, 100 functions, on a loaded host: zword 81, Ghidra 73, Borer 56, Kuna 55 (compiled: zword 100, Ghidra 97, Borer 89, Kuna 79). The first twelve sampled functions on five more binaries, Kuna against Ghidra: notepad 10 and 11, shell32 10 and 11, BootabilityBrain 9 and 8, Mach-O gofmt 2 and 5, ELF gofmt 2 and 7. These are smoke figures, not results.
+
+### Not like for like
+
+- Each tool runs with its own defaults. Ghidra's per-function decompile timeout is 30 s; Kuna's watchdog is 10 s on the six `fast` inputs and 120 s on notepad and tar. On python3.12 the watchdog stopped 235 functions in the smoke run, so about 2,350 s of that run's 3,609 s were functions Kuna gave up on (Ghidra: 26 timeouts at 30 s in ghidra-compare-3).
+- Kuna's `auto` changes with input size: notepad and tar get the slower `aggressive` preset, the larger inputs the `fast` preset, which discovers fewer functions by design (`docs/modes.md`). The speed rows take the faster of `auto` and `fast`.
+- `decompile-project` always writes a labelled disassembly of every code section beside the C (127 MB for shell32), which Ghidra's and zword's whole-binary runs do not. It has no option to skip it, so Kuna's whole-binary time includes that I/O.
+- Kuna's replay texts come from its whole-binary export, with program-wide prototypes, as Ghidra's come from its analysed project. They compile against Kuna's own `.h`, which leaves some libc types opaque. A local of such a type does not compile: 12 of tar's 100 seed-20261119 functions (locals of `stat`, `tm`, `timespec`). This adapter does not supply the platform layout Kuna did not print.
+- Kuna's Go texts name things that are not C and that the adapter does not resolve: Go symbols with no image address in the text's spelling (`go:typedesc`), and pieces of values wider than 8 bytes (`v31._0_40_`). On the gofmt samples these are most of Kuna's compile errors.
+
 ## Limits
 
 - One run of each whole-binary configuration per binary (not three).

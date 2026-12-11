@@ -3,6 +3,7 @@
 Usage: python3 compare.py <step> [<step> ...]
 Steps: setup ghidra_m1 ghidra_tuned ghidra_fast ghidra_first ghidra_warm ghidra_agent ghidra_texts
        peers_m1 peers_first peers_warm peers_agent quality replay
+       kuna_setup kuna_m1 kuna_fast kuna_first kuna_texts (Kuna, README.md "Kuna")
 Environment: GC_OUT (results), GC_WORK (scratch, local ext4), GC_CPU (default 28), BATCH4
 (the Borer gate's batch 4 results, for targets, samples and inventories), ZWORD_BIN,
 ZWORD_MCP_BIN, BORER_BIN, GC_ONLY=name,... to restrict binaries, GC_ROUNDS (default 3)."""
@@ -1115,6 +1116,233 @@ def step_peers_agent():
         write_json(OUT / "raw" / "peers-m6" / f"{name}.json", result)
 
 
+# ------------------------------------------------------------------ Kuna (kuna_adapter.py)
+
+def kuna():
+    import kuna_adapter as K
+    if not K.available():
+        raise SystemExit(f"Kuna is not installed at {K.KUNA_ROOT} (kuna_setup prepares it; README.md, \"Kuna\")")
+    return K
+
+
+KUNA_TIMEOUT = float(os.environ.get("GC_KUNA_TIMEOUT", str(6 * 3600)))  # per whole-binary process
+# A first whole-binary run longer than this (CPU seconds) is not repeated (mainstream-compare's
+# LONG_RUN_S rule, for Kuna's whole-binary rows only; zword's and Borer's are repeated as before).
+KUNA_LONG_RUN_S = float(os.environ.get("GC_KUNA_LONG_RUN_S", "300"))
+
+
+def step_kuna_setup():
+    """Checks the pinned Kuna archives and binary, lets kuna unpack its own SLEIGH tree once
+    (KUNA_ROOT/specs-builtin) if that has not been done, checks the tree against the specs
+    asset, and records it all in raw/kuna-manifest.json."""
+    import kuna_adapter as K
+    if not K.KUNA_BIN.exists():
+        raise SystemExit(f"no kuna binary at {K.KUNA_BIN}; extract {K.KUNA_URL} there (README.md, \"Kuna\")")
+    if not K.SPECS_DIR.is_dir():
+        d = fresh_dir(WORK / "kuna" / "unpack")
+        t = targets()["elf-x64-tar"]["target"]["address"]
+        run = G.measured(K.first_argv("elf-x64-tar", t), d, ro=[(K.KUNA_DIR, "/kuna")], timeout=600)
+        src = d / "home" / ".cache" / "kuna" / K.KUNA_BUILTIN_SPECS
+        if run["exit_code"] != 0 or not src.is_dir():
+            raise SystemExit("kuna did not unpack its specs: " + run["stderr"][-800:])
+        K.SPECS_DIR.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, K.SPECS_DIR, symlinks=True)
+    rec = K.manifest()
+    rec.update(cpu=G.CPU, load_average_1m_at_setup=os.getloadavg()[0], rounds=ROUNDS, long_run_s=KUNA_LONG_RUN_S,
+               whole_binary_timeout_s=KUNA_TIMEOUT)
+    write_json(OUT / "raw" / "kuna-manifest.json", rec)
+    log("kuna setup ok", rec["binary_sha256"], rec["specs_tree_equals_asset"])
+
+
+def kuna_whole(name, mode, label):
+    """Metric 1 for Kuna: `decompile-project` (every function Kuna finds, one process), in a
+    fresh directory per trial; GC_ROUNDS trials, the first one alone when it is long."""
+    K = kuna()
+    trials = []
+    for r in range(ROUNDS):
+        d = fresh_dir(peer_dir("kuna", name, f"{label}-{r}"))
+        run = K.measured(d, K.project_argv(name, mode), KUNA_TIMEOUT)
+        trial = G.slim(run)
+        trial["stdout_tail"] = run["stdout"][-600:]
+        trial["stderr_tail"] = run["stderr"][-1500:]
+        counts = K.export_counts(d / "proj", name, run["stdout"])
+        trial.update(counts)
+        trial["retained_bytes"] = tree_bytes(d / "proj")
+        trial["ok"] = run["exit_code"] == 0 and not run["timed_out"] and counts["functions"] is not None
+        trial["status"] = "complete" if trial["ok"] else ("timeout" if run["timed_out"] else "failed")
+        trials.append(trial)
+        log("kuna m1", label, name, r, trial["status"], round(trial["wall_s"] or 0, 2), trial["cpu_s"],
+            trial["peak_rss_kib"], "fns", counts["functions"], "ok", counts["decompiled"], "fail", counts["failures"],
+            "budget stops", counts["budget_stops"])
+        if r == 0 and (trial["cpu_s"] or trial["wall_s"] or 0) > KUNA_LONG_RUN_S:
+            log("   long run: not repeated")
+            break
+        if r > 0:  # keep the first trial's export (texts); later trials only measure
+            shutil.rmtree(d / "proj", ignore_errors=True)
+    return {"binary": name, "config": "default" if mode is None else label, "mode": mode or "auto",
+            "resolved_mode": mode or K.auto_mode((CORPUS / name).stat().st_size),
+            "argv": K.project_argv(name, mode), "summary": summarize(trials), "trials": trials,
+            "load_average_1m": os.getloadavg()[0]}
+
+
+def step_kuna_m1():
+    for name in binaries():
+        write_json(OUT / "raw" / "kuna-m1" / f"{name}.default.json", kuna_whole(name, None, "m1"))
+
+
+def step_kuna_recount():
+    """The counts of each recorded Kuna whole-binary run whose export is still kept (the first
+    trial of each configuration), read again with the current kuna_adapter.export_counts.
+    Before it split failed functions into blocks of their own, a run recorded 0 budget stops
+    (`timeouts`) whatever Kuna's export said. Updates raw/kuna-m1 in place; the timings are
+    untouched."""
+    K = kuna()
+    for path in sorted((OUT / "raw" / "kuna-m1").glob("*.json")):
+        rec = read_json(path)
+        if not rec.get("trials"):
+            continue
+        name, label = rec["binary"], ("m1" if rec.get("config") == "default" else rec.get("config"))
+        trial = rec["trials"][0]
+        proj = peer_dir("kuna", name, f"{label}-0") / "proj"
+        if not (proj / f"{name}.c").exists():
+            log("kuna recount", name, label, "no kept export")
+            continue
+        counts = K.export_counts(proj, name, trial.get("stdout_tail") or "")
+        trial.pop("timeouts", None)
+        trial.update(counts, recounted="kuna_adapter.export_counts, failed functions as blocks of their own")
+        write_json(path, rec)
+        log("kuna recount", name, label, "fns", counts["functions"], "fail", counts["failures"],
+            "budget stops", counts["budget_stops"], "blocks", counts.get("c_blocks"))
+
+
+def step_kuna_fast():
+    """Kuna's documented fastest whole-binary configuration, `--mode fast`, where the
+    default `auto` does not already resolve to it (inputs under 2 MiB)."""
+    K = kuna()
+    for name in binaries():
+        if (CORPUS / name).stat().st_size >= K.MODE_FAST_FROM:
+            write_json(OUT / "raw" / "kuna-m1" / f"{name}.fast.json",
+                       {"binary": name, "config": "fast", "same_as": "default",
+                        "note": "auto resolves to fast at 2 MiB or more: the default run is the fast run"})
+            continue
+        write_json(OUT / "raw" / "kuna-m1" / f"{name}.fast.json", kuna_whole(name, "fast", "fast"))
+
+
+def step_kuna_first():
+    """Metric 2 for Kuna: one process, `decompile <path> <address> --addr` on a fresh
+    directory (Kuna keeps nothing between processes); the gate's target."""
+    K = kuna()
+    for name in binaries():
+        target = targets()[name]["target"]["address"]
+        trials, text = [], ""
+        for r in range(ROUNDS + 1):
+            d = fresh_dir(peer_dir("kuna", name, "first"))
+            run = K.measured(d, K.first_argv(name, target), 1800)
+            text = run["stdout"]
+            trial = G.slim(run)
+            trial["ok"] = run["exit_code"] == 0 and K.is_body(text)
+            trial["lines"] = len(text.splitlines())
+            if r:
+                trials.append(trial)
+            log("kuna m2", name, r, trial["ok"], trial["wall_s"], trial["cpu_s"], trial["peak_rss_kib"])
+        write_json(OUT / "raw" / "kuna-m2" / f"{name}.json",
+                   {"binary": name, "address": target, "route": "kuna decompile <path> <address> --addr",
+                    "summary": summarize(trials), "trials": trials, "first_text": text[:4000],
+                    "stderr_tail": run["stderr"][-1000:]})
+
+
+KUNA_PROTOTYPE = re.compile(r"^(?!typedef\b|extern\b|struct\b|union\b|enum\b|#)([A-Za-z_][^;()]*?)\s*\b([A-Za-z_]\w*)\s*\((.*)\)\s*;\s*$")
+
+
+def kuna_header(h_text):
+    """The parts of an export's .h a function text needs to compile: the user-defined type
+    block (typedefs and struct/union/enum definitions), the declared type of every global
+    the .c names by address (`extern T dat_<hex>;`) and the return type of every function
+    prototype (one per decompiled function, the .c definition line)."""
+    types, globals_, prototypes = "", {}, {}
+    start = h_text.find("/* user-defined types */")
+    if start >= 0:
+        end = min([i for i in (h_text.find("/* C name conflicts", start), h_text.find("/* globals the code names", start))
+                   if i >= 0] or [len(h_text)])
+        types = h_text[start:end]
+    for m in re.finditer(r"^extern\s+(.+?)\s*;\s*$", h_text, re.M):
+        decl = m.group(1)
+        n = re.search(r"\b((?:dat|s|ptr)_[0-9a-fA-F]+)\b", decl)
+        if n:
+            globals_[n.group(1)] = decl
+    for line in h_text.splitlines():
+        m = KUNA_PROTOTYPE.match(line)
+        if m and m.group(1).strip():
+            prototypes.setdefault(m.group(2), m.group(1).strip())
+    # `/* dat_<hex> is read at two types, so it is not declared: T1 dat_<hex>, T2 dat_<hex> */`
+    multi = {}
+    for m in re.finditer(r"^/\* (\w+) is read at two types, so it is not declared: (.*?) \*/\s*$", h_text, re.M):
+        multi[m.group(1)] = [re.sub(rf"\s*\b{re.escape(m.group(1))}\b.*$", "", part).strip()
+                             for part in m.group(2).split(", ")]
+    return {"types": types, "globals": globals_, "prototypes": prototypes, "multi_typed": multi}
+
+
+def step_kuna_texts():
+    """Kuna's text for every sampled entry (metric 4's sample and both metric 5 samples):
+    the entry's definition in the default whole-binary export (kuna_m1's first trial, as
+    Ghidra's texts come from its analysed project), and for an entry the export has no
+    definition at, Kuna's own decompile by address (`decompile-all --addr @FILE --json`, one
+    process, untimed), as a user would ask. Writes raw/kuna-texts/<bin>.json.gz (address ->
+    record), <bin>.header.json.gz (types and global declarations of the export's .h) and
+    <bin>.inventory.json.gz (the export's function entries)."""
+    K = kuna()
+    dest = OUT / "raw" / "kuna-texts"
+    for name in binaries():
+        proj = peer_dir("kuna", name, "m1-0") / "proj"
+        c_path, h_path = proj / f"{name}.c", proj / f"{name}.h"
+        if not c_path.exists():
+            log("kuna texts", name, "no export (run kuna_m1 first)")
+            continue
+        blocks = K.split_functions(c_path.read_text(errors="replace"))
+        defs = {}
+        for a, n, t in blocks:
+            defs.setdefault(a, (n, t))
+        header = kuna_header(h_path.read_text(errors="replace")) if h_path.exists() else {"types": "", "globals": {}}
+        addrs = sample_addresses(name)
+        data, missing = {}, []
+        for a in addrs:
+            if a in defs:
+                n, t = defs[a]
+                data[a] = {"status": "ok" if K.is_body(t) else "failed", "c": t, "name": n, "source": "project"}
+            else:
+                missing.append(a)
+        if missing:
+            d = fresh_dir(peer_dir("kuna", name, "texts"))
+            (d / "addresses.txt").write_text("\n".join(missing) + "\n")
+            run = K.measured(d, K.selection_argv(name, "/out/addresses.txt"), KUNA_TIMEOUT)
+            try:
+                doc = json.loads(run["stdout"])
+            except ValueError:
+                doc = {}
+            by_addr = {}
+            for f in doc.get("functions") or []:
+                a = f.get("address_hex") or (hex(f["address"]) if isinstance(f.get("address"), int) else None)
+                if a:
+                    by_addr.setdefault(hex(int(a, 16)), f)
+            for a in missing:
+                f = by_addr.get(a)
+                if f and f.get("code") and not f.get("error"):
+                    data[a] = {"status": "ok", "c": f["code"], "name": f.get("name"), "source": "selection",
+                               "warnings": f.get("warnings")}
+                else:
+                    data[a] = {"status": "failed" if f else "missing", "source": "selection",
+                               "message": ((f or {}).get("error") or doc.get("error") or run["stderr"][-300:] or "")[:300]}
+        write_json(dest / f"{name}.json.gz", data)
+        write_json(dest / f"{name}.header.json.gz", header)
+        write_json(dest / f"{name}.inventory.json.gz",
+                   {"functions": [{"address": a, "name": n} for a, (n, _t) in sorted(defs.items(), key=lambda x: int(x[0], 16))]})
+        statuses = {}
+        for rec in data.values():
+            key = f"{rec['status']}/{rec['source']}"
+            statuses[key] = statuses.get(key, 0) + 1
+        log("kuna texts", name, len(addrs), statuses)
+
+
 # ------------------------------------------------------------------ quality and replay
 
 def step_quality():
@@ -1167,6 +1395,8 @@ def step_replay():
     """Metric 5: native replay of all three tools on both seeds, in one run per seed, with
     Ghidra's texts from ghidra_texts. zword's and Borer's texts are the gate build's (GC_TEXTS_FROM, or captured)."""
     os.environ["GHIDRA_TEXTS"] = str(OUT / "raw" / "ghidra-texts")
+    if (OUT / "raw" / "kuna-texts").is_dir():
+        os.environ["KUNA_TEXTS"] = str(OUT / "raw" / "kuna-texts")  # Kuna as a fourth tool (kuna_texts)
     import importlib
     import replay as R
     importlib.reload(R)
@@ -1180,7 +1410,11 @@ def step_replay():
                       ZWORD_BIN=str(ZWORD), ZWORD_MCP_BIN=str(ZWORD_MCP), BORER_BIN=str(BORER),
                       BENCH_ONLY=",".join(binaries()))
     os.environ.setdefault("QEMU_AARCH64", "/root/zword-bench/tools/qemu-aarch64")
-    for seed in SEEDS:
+    # GC_REPLAY_SAMPLE / GC_REPLAY_SEEDS: a smaller replay for a smoke test (the samples are the
+    # lowest hash ranks, so a smaller sample is the first entries of the full one).
+    size = int(os.environ.get("GC_REPLAY_SAMPLE", str(REPLAY_SAMPLE)))
+    seeds = [int(s) for s in os.environ.get("GC_REPLAY_SEEDS", ",".join(map(str, SEEDS))).split(",") if s]
+    for seed in seeds:
         os.environ["BENCH_SEED"] = str(seed)
         os.environ["BENCH_WORK"] = str(WORK / f"replay-work-{seed}")
         cfg = Config()
@@ -1195,7 +1429,7 @@ def step_replay():
                 cache.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, cache)
             try:
-                res = R.replay_binary(cfg, row, REPLAY_SAMPLE, tc, keep_sources=False)
+                res = R.replay_binary(cfg, row, size, tc, keep_sources=False)
                 res["status"] = "ran"
             except Exception as error:  # noqa: BLE001
                 res = {"binary": n, "status": "failed", "error": repr(error)[:1500]}
@@ -1209,7 +1443,10 @@ STEPS = {"setup": step_setup, "ghidra_m1": step_ghidra_m1, "ghidra_tuned": step_
          "peers_m1": step_peers_m1, "peers_first": step_peers_first, "peers_warm": step_peers_warm,
          "peers_agent": step_peers_agent, "quality": step_quality, "replay": step_replay,
          "ghidra_texts": step_ghidra_texts, "scripts": step_scripts, "reuse": step_reuse,
-         "texts_identical": step_texts_identical}
+         "texts_identical": step_texts_identical,
+         "kuna_setup": step_kuna_setup, "kuna_m1": step_kuna_m1, "kuna_fast": step_kuna_fast,
+         "kuna_recount": step_kuna_recount,
+         "kuna_first": step_kuna_first, "kuna_texts": step_kuna_texts}
 
 
 def main():

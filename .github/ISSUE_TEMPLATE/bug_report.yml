@@ -1,0 +1,34 @@
+name: Bug report
+description: Wrong, missing or partial output, a crash, or a refused input
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the [latest release](https://github.com/sai2fast/zword/releases/latest) first: a source build from an older commit may already be fixed.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The first line of `zword --version` (or `zword-mcp --version`).
+      placeholder: zword 0.2.1 (commit 0123456789ab, x86_64-pc-windows-msvc)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you ran
+      description: The command or MCP tool call, with its arguments.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what you expected
+      description: Paste the relevant part of the output. If another tool shows it better, say which and what it shows.
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: Input
+      description: A small C file with the compiler and flags that reproduce it, or the binary's SHA-256 and where it comes from. Don't attach malware.
