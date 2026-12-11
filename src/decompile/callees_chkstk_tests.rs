@@ -396,7 +396,9 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     let unverified = pipeline::run_with(&saved_x12, &current, &NoCallees);
     let below_float_results =
         profile::without_aapcs64_float_results(profile::without_recorded_answers(
-            profile::without_shown_arity(profile::without_strict_shown_arity(unverified.profile)),
+            profile::without_shown_arity(profile::without_strict_shown_arity(
+                profile::without_unread_unknown_bits(unverified.profile),
+            )),
         ));
     assert_eq!(
         profile::without_extended_abi_arity(profile::without_var_storage(

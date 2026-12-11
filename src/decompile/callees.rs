@@ -155,7 +155,24 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if !semantic.has_strict_shown_arity() {
         return digest;
     }
-    strict_shown_arity_digest(digest)
+    let digest = strict_shown_arity_digest(digest);
+    if !semantic.has_unread_unknown_bits() {
+        return digest;
+    }
+    unread_unknown_bits_digest(digest)
+}
+
+/// The digest of a profile whose recorded runs keep the answers of callees
+/// decompiled with unknown bits nothing reads left out
+/// (`PassSet::UNREAD_UNKNOWN_BITS`): a callee's own text, complete more
+/// often, answers the callee-types layer (`callee_reads::body_signature`),
+/// so a log of the strict shown-arity layer is never read for them. Called
+/// once per profile ([`source_digest_for_profile`] keeps the answer).
+fn unread_unknown_bits_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0unread-unknown-bits/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
 /// The digest of a profile whose recorded runs keep the strict shown-arity

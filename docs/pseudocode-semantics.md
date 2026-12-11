@@ -353,6 +353,18 @@ The strict shown-arity layer (profile bit 48, `PassSet::STRICT_SHOWN_ARITY`) app
 
 Earlier keys keep their text: their calls read the shown arity of bit 47, or the callee arity before it.
 
+### Unread unknown bits (profile bit 49, `src/decompile/condense_demand.rs`)
+
+The unread-unknown-bits layer (`PassSet::UNREAD_UNKNOWN_BITS`, profile bit 49, over bit 48; new sweep semantic key and callee digest `unread-unknown-bits/v1`) removes unknown bits that no reader observes while leaving any genuinely read unknown value untouched:
+
+- **Narrow x86-64 arguments and results.** A register an x86-64 call left unknown and that every path wrote only in its low 8 or 16 bits (through joins, zero extensions and low extracts) is a narrow argument at an x86-64 call or a narrow result in `rax` at a return: both x86-64 conventions leave the bits above a narrow argument or result undefined, so its reader demands only the bits written. A join with a full write or with a path that never wrote the register stays whole, and a write over an unknown from an unmodeled instruction stays whole.
+- **Unshown call candidates.** After call recovery, an unknown read only as the kept upper part of a narrow write and as a candidate argument that no shown call reads (with a call shown as `(?)` still reading every candidate) is zeroed only if re-running simplification and call recovery keeps every call's shown arity and argument slots unchanged.
+- **Carry-free `inc`/`dec` flags.** `inc` and `dec` set every flag other than CF identically to `add 1` and `sub 1`. When their incoming flags are unknown and no reader reads CF (no `b`, `ae`, `be`, `a` condition or carry flag bit), they simplify to the `add`/`sub` flags without the unknown carry input.
+- **Self lane equality.** Integer SIMD lane equality (`pcmpeqb`/`w`/`d`/`q`, `vpcmpeq*`) of a register with itself evaluates to all ones regardless of what the register held.
+- **Bitwise `and` with provably zero bits.** In `a & b`, any bit that is provably zero in one operand (from zero extensions, masks, constant shifts or constants) is not demanded from the other operand.
+
+Earlier keys (bits 46, 47 and 48) keep their text and resume under their own semantic profile and callee digest.
+
 ## 32-bit x86 calls (PE i386)
 
 From semantic profile 79 (sweep profile v120, IR schema 49; `src/x86_32_abi.rs`) a call in a PE i386 function is modeled only when evidence fixes how many bytes its callee removes from the stack; otherwise it stays `__opaque` with the reason (`32-bit call stack effect is not known: ...`). The evidence, in the order it is used:

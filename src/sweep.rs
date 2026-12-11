@@ -1605,15 +1605,15 @@ fn shown_arity_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(shown_arity_semantic_key(key))
 }
 
-/// New plans print the strict shown-arity layer over the shown-arity layer
-/// (profile bit 48): an unresolved indirect call or tail jump that leaves
-/// an argument register past what it shows holding the entry value leaves
-/// its body open, an argument a prototype declares wider than the bits
-/// written is not narrowed, and a direct tail jump to a prototyped callee
-/// is no forward. Their callee sources take the strict digest, whose
-/// recorded runs keep the strict answers. Plans made under an earlier key
-/// keep it and their bytes.
-fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+/// Plans made under the strict shown-arity layer over the shown-arity layer
+/// (profile bit 48), Iteration 27B: an unresolved indirect call or tail
+/// jump that leaves an argument register past what it shows holding the
+/// entry value leaves its body open, an argument a prototype declares wider
+/// than the bits written is not narrowed, and a direct tail jump to a
+/// prototyped callee is no forward. Their callee sources take the strict
+/// digest, whose recorded runs keep the strict answers. Such plans keep the
+/// key and their bytes.
+fn strict_shown_arity_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = shown_arity_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_strict_shown_arity(semantic);
@@ -1623,9 +1623,34 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// The key of a v125 plan of [`strict_shown_arity_semantic_key`]: with the
+/// v125 discovery marker.
+fn strict_shown_arity_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(strict_shown_arity_semantic_key(key))
+}
+
+/// New plans print the unread-unknown-bits layer over the strict
+/// shown-arity layer (profile bit 49): unknown bits nothing reads leave the
+/// text (a narrow x86-64 argument or result written over what a call left,
+/// `inc` and `dec` flags under a condition that reads no carry, `pcmpeq`
+/// of a register with itself). Their callee sources take the layer's
+/// digest, whose recorded runs keep the answers of callees decompiled under
+/// it. Plans made under an earlier key keep it and their bytes.
+fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = strict_shown_arity_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_unread_unknown_bits(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let strict = strict_shown_arity_semantic_key(key.clone());
+    let strict_marked = strict_shown_arity_newest_key(key.clone());
     let shown = shown_arity_semantic_key(key.clone());
     let shown_marked = shown_arity_newest_key(key.clone());
     let recorded = recorded_answers_semantic_key(key.clone());
@@ -1685,7 +1710,11 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let prior = with_aarch64_signed_add(explicit.clone());
     [
         (newest != latest).then_some(newest),
-        (latest != shown).then_some(latest),
+        (latest != strict).then_some(latest),
+        // A v125 plan of the strict shown-arity layer made before unread
+        // unknown bits left the text: its key with the discovery marker.
+        (strict_marked != strict).then_some(strict_marked),
+        (strict != shown).then_some(strict),
         // A v125 plan of the shown-arity layer made before the strict rules:
         // its key with the discovery marker.
         (shown_marked != shown).then_some(shown_marked),
@@ -4172,15 +4201,18 @@ impl SweepRunner {
                         || *key == sliced_strings_newest_key(profile(&key.name))
                         || *key == merged_exits_semantic_key(profile(&key.name))
                         || *key == merged_exits_newest_key(profile(&key.name))
-                        // The plans of Iteration 24B (recorded answers) and
-                        // of Iterations 26 and 27 (shown arity, sweeps v135
-                        // and v136 among them) resume under their own
-                        // semantic profile, callee digest and analysis
-                        // profile, so a plan never mixes renderings.
+                        // The plans of Iteration 24B (recorded answers), of
+                        // Iterations 26 and 27 (shown arity, sweeps v135
+                        // and v136 among them) and of Iteration 27B (strict
+                        // shown arity) resume under their own semantic
+                        // profile, callee digest and analysis profile, so a
+                        // plan never mixes renderings.
                         || *key == recorded_answers_semantic_key(profile(&key.name))
                         || *key == recorded_answers_newest_key(profile(&key.name))
                         || *key == shown_arity_semantic_key(profile(&key.name))
                         || *key == shown_arity_newest_key(profile(&key.name))
+                        || *key == strict_shown_arity_semantic_key(profile(&key.name))
+                        || *key == strict_shown_arity_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -6602,6 +6634,8 @@ mod tests {
                             || detached == super::recorded_answers_newest_key(key.clone())
                             || detached == super::shown_arity_semantic_key(key.clone())
                             || detached == super::shown_arity_newest_key(key.clone())
+                            || detached == super::strict_shown_arity_semantic_key(key.clone())
+                            || detached == super::strict_shown_arity_newest_key(key.clone())
                     );
                     continue;
                 }
@@ -9724,7 +9758,7 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[5..8],
+                keys[6..9],
                 [mba_add.clone(), use_types.clone(), extended.clone()]
             );
             let ids: Vec<_> = [&mba_add, &use_types, &extended]
@@ -9750,7 +9784,8 @@ mod tests {
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
             PE_AARCH64_SWEEP_PROFILE,
         ] {
-            let strict = latest_semantic_key(profile(name));
+            let unread = latest_semantic_key(profile(name));
+            let strict = strict_shown_arity_semantic_key(profile(name));
             let shown = shown_arity_semantic_key(profile(name));
             let latest = recorded_answers_semantic_key(profile(name));
             let recorded_v1 = recorded_answers_on_float_results_semantic_key(profile(name));
@@ -9779,8 +9814,9 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[..6],
+                keys[..7],
                 [
+                    unread.clone(),
                     strict.clone(),
                     shown.clone(),
                     latest.clone(),
@@ -9790,6 +9826,7 @@ mod tests {
                 ]
             );
             let ids: std::collections::BTreeSet<_> = [
+                &unread,
                 &strict,
                 &shown,
                 &latest,
@@ -9800,7 +9837,7 @@ mod tests {
             .into_iter()
             .map(|key| profile_id_for(DiscoveryLimits::default(), key).unwrap())
             .collect();
-            assert_eq!(ids.len(), 6);
+            assert_eq!(ids.len(), 7);
         }
     }
 
@@ -9843,11 +9880,12 @@ mod tests {
         }
     }
 
-    /// New plans print the strict shown-arity layer (bit 48) over the shown
-    /// arity, with a callee digest of their own; the shown-arity plans of
-    /// Iteration 26 stay findable and render under their own profile.
+    /// New plans print the unread-unknown-bits layer (bit 49) over the
+    /// strict shown arity, with a callee digest of their own; the strict
+    /// shown-arity plans of Iteration 27B stay findable and render under
+    /// their own profile.
     #[test]
-    fn new_plans_print_the_strict_shown_arity_and_the_26_keys_stay_findable() {
+    fn new_plans_leave_unread_unknown_bits_out_and_the_27b_keys_stay_findable() {
         for name in [
             READABLE_SWEEP_PROFILE,
             ELF_X64_STRICT_TRAP_SWEEP_PROFILE,
@@ -9855,6 +9893,45 @@ mod tests {
             PE_AARCH64_SWEEP_PROFILE,
         ] {
             let latest = latest_semantic_key(profile(name));
+            let strict = strict_shown_arity_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(strict.semantic_profile).unwrap();
+            assert!(semantic.has_unread_unknown_bits() && semantic.has_strict_shown_arity());
+            assert!(!below.has_unread_unknown_bits() && below.has_strict_shown_arity());
+            assert_eq!(
+                semantic_profiles::without_unread_unknown_bits(semantic),
+                below
+            );
+            assert_ne!(latest.callee_sources, strict.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&strict)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            let marked = strict_shown_arity_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != strict {
+                listed.next(&marked);
+            }
+            listed.next(&strict);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &strict).unwrap()
+            );
+        }
+    }
+
+    /// The strict shown-arity layer (bit 48) over the shown arity, with a
+    /// callee digest of its own; the shown-arity plans of Iteration 26 stay
+    /// findable and render under their own profile.
+    #[test]
+    fn the_strict_shown_arity_plans_and_the_26_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_X64_STRICT_TRAP_SWEEP_PROFILE,
+            ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = strict_shown_arity_semantic_key(profile(name));
             let shown = shown_arity_semantic_key(profile(name));
             let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
             let below = semantic_profiles::profile(shown.semantic_profile).unwrap();

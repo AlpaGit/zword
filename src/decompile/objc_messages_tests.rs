@@ -488,11 +488,12 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
     // declarations, named types, exact casts, struct types, propagated
     // types, callee types, array types, cast types, names, return types,
     // field types, AAPCS64 floating-point results, recorded answers, shown
-    // arity, strict shown arity) apply to every format.
-    let elf_below_float_results =
-        profile::without_aapcs64_float_results(profile::without_recorded_answers(
-            profile::without_shown_arity(profile::without_strict_shown_arity(elf)),
-        ));
+    // arity, strict shown arity, unread unknown bits) apply to every format.
+    let elf_below_float_results = profile::without_aapcs64_float_results(
+        profile::without_recorded_answers(profile::without_shown_arity(
+            profile::without_strict_shown_arity(profile::without_unread_unknown_bits(elf)),
+        )),
+    );
     assert_eq!(
         profile::without_extended_abi_arity(profile::without_var_storage(
             profile::without_merged_exits(profile::without_sliced_strings(

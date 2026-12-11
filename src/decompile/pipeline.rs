@@ -869,6 +869,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_recorded_answers)
         .map(profile::with_shown_arity)
         .map(profile::with_strict_shown_arity)
+        .map(profile::with_unread_unknown_bits)
     })
 }
 
@@ -1350,43 +1351,50 @@ fn native_with_scratch(
             // cancelled run skips the stages left and returns the flat
             // listing, which its caller discards.
             let mut cancelled = super::cancel::requested();
-            let simplify = (profile.passes.contains(PassSet::SIMPLIFY) && !cancelled).then(|| {
-                let options = simplify::Options {
-                    work_budget: options
-                        .work_budget
-                        .saturating_sub(discarded_work.saturating_add(build.stats.work)),
-                    constants: true,
-                    conditions: profile.passes.contains(PassSet::CONDITIONS),
-                    aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
-                    mba_add: profile.has_mba_add(),
-                };
-                let mut stats =
-                    simplify::run_with_scratch(&mut function, &options, &mut scratch.simplify);
-                // The use-types layer also folds the loads of constant data
-                // and Darwin's stack canary, which the image's own tables
-                // decide (`LiteralSource`). Both fold here, where every
-                // address simplification can make a constant is one, so
-                // that the simplification after pointer-authentication
-                // cleanup propagates them when it runs; the canary pass
-                // runs one when it did not.
-                let layer = callees
-                    .constant_literals()
-                    .filter(|_| profile.has_use_types());
-                let (folded, canary) = match layer {
-                    Some(source) if stats.limit.is_none() => (
-                        super::sccp::fold_read_only(&mut function, &|address, bits| {
-                            source.read_only_value(address, bits)
-                        }),
-                        super::condense_canary::run_darwin(&mut function, source),
-                    ),
-                    _ => (0, false),
-                };
-                stats.constants += folded;
-                let rounds = stats.rounds;
-                let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
-                let pending = (folded > 0 || canary) && stats.rounds == rounds;
-                super::condense_canary::run_and_simplify(&mut function, &options, stats, pending)
-            });
+            let mut simplify =
+                (profile.passes.contains(PassSet::SIMPLIFY) && !cancelled).then(|| {
+                    let options = simplify::Options {
+                        work_budget: options
+                            .work_budget
+                            .saturating_sub(discarded_work.saturating_add(build.stats.work)),
+                        constants: true,
+                        conditions: profile.passes.contains(PassSet::CONDITIONS),
+                        aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
+                        mba_add: profile.has_mba_add(),
+                        unread_unknown_bits: profile.has_unread_unknown_bits(),
+                    };
+                    let mut stats =
+                        simplify::run_with_scratch(&mut function, &options, &mut scratch.simplify);
+                    // The use-types layer also folds the loads of constant data
+                    // and Darwin's stack canary, which the image's own tables
+                    // decide (`LiteralSource`). Both fold here, where every
+                    // address simplification can make a constant is one, so
+                    // that the simplification after pointer-authentication
+                    // cleanup propagates them when it runs; the canary pass
+                    // runs one when it did not.
+                    let layer = callees
+                        .constant_literals()
+                        .filter(|_| profile.has_use_types());
+                    let (folded, canary) = match layer {
+                        Some(source) if stats.limit.is_none() => (
+                            super::sccp::fold_read_only(&mut function, &|address, bits| {
+                                source.read_only_value(address, bits)
+                            }),
+                            super::condense_canary::run_darwin(&mut function, source),
+                        ),
+                        _ => (0, false),
+                    };
+                    stats.constants += folded;
+                    let rounds = stats.rounds;
+                    let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
+                    let pending = (folded > 0 || canary) && stats.rounds == rounds;
+                    super::condense_canary::run_and_simplify(
+                        &mut function,
+                        &options,
+                        stats,
+                        pending,
+                    )
+                });
             let mut fallback = None;
             let mut emitted = None;
             let mut provenance = None;
@@ -1402,21 +1410,66 @@ fn native_with_scratch(
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.
                 function.values.shrink_to_fit();
-                let mut table = calls::recover_with_objc_arc(
-                    &function,
-                    callees,
-                    &objc_arc_calls,
-                    profile.has_explicit_call_arguments(),
-                    profile.has_objc_arc_contracts(),
-                    profile.carries_registers_through_loads(),
-                    profile.dispatches_guard_targets(),
-                    profile.has_callee_arity(),
-                    profile.has_extended_abi_arity(),
-                    calls::ShownArity::of(profile),
-                    side.as_ref()
-                        .filter(|_| profile.has_use_types())
-                        .map(|side| side.format.as_str()),
-                );
+                let recover = |function: &hir::Function| {
+                    calls::recover_with_objc_arc(
+                        function,
+                        callees,
+                        &objc_arc_calls,
+                        profile.has_explicit_call_arguments(),
+                        profile.has_objc_arc_contracts(),
+                        profile.carries_registers_through_loads(),
+                        profile.dispatches_guard_targets(),
+                        profile.has_callee_arity(),
+                        profile.has_extended_abi_arity(),
+                        calls::ShownArity::of(profile),
+                        side.as_ref()
+                            .filter(|_| profile.has_use_types())
+                            .map(|side| side.format.as_str()),
+                    )
+                };
+                let mut table = recover(&function);
+                // The unread-unknown-bits layer: an unknown that only the
+                // part a narrow write kept and call arguments read, and
+                // that no reader the text shows demands, leaves the text;
+                // the function is then simplified, and its calls recovered,
+                // again. It stands only if every call shows what it showed.
+                if profile.has_unread_unknown_bits()
+                    && let Some(stats) = simplify.as_mut()
+                    && stats.limit.is_none()
+                {
+                    let zeroed = super::condense_demand::unread_by_shown(&function, &table);
+                    if !zeroed.is_empty() {
+                        // Cloned only on the few functions with a candidate
+                        // unknown so we can roll back if call recovery changes.
+                        let before = function.clone();
+                        super::condense_demand::zero(&mut function, &zeroed);
+                        let spent = discarded_work
+                            .saturating_add(build.stats.work)
+                            .saturating_add(stats.work);
+                        let again = simplify::run(
+                            &mut function,
+                            &simplify::Options {
+                                work_budget: options.work_budget.saturating_sub(spent),
+                                constants: true,
+                                conditions: profile.passes.contains(PassSet::CONDITIONS),
+                                aarch64_signed_add: profile
+                                    .passes
+                                    .contains(PassSet::AARCH64_SIGNED_ADD),
+                                mba_add: profile.has_mba_add(),
+                                unread_unknown_bits: true,
+                            },
+                        );
+                        let recovered = recover(&function);
+                        if again.limit.is_none()
+                            && super::condense_demand::same_calls(&table, &recovered)
+                        {
+                            stats.absorb(again);
+                            table = recovered;
+                        } else {
+                            function = before;
+                        }
+                    }
+                }
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
                 if renders_xmm_values {

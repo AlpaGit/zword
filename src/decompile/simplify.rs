@@ -104,6 +104,37 @@ pub struct Options {
     pub aarch64_signed_add: bool,
     /// Recover addition hidden by mixed Boolean-arithmetic.
     pub mba_add: bool,
+    /// Unknown bits nothing reads leave the text
+    /// (`PassSet::UNREAD_UNKNOWN_BITS`, see `condense_demand`).
+    pub unread_unknown_bits: bool,
+}
+
+impl Stats {
+    /// Add the counts of a later run over the same function; its value
+    /// counts and limit are the function's now.
+    pub(crate) fn absorb(&mut self, again: Stats) {
+        self.values_after = again.values_after;
+        self.placed_after = again.placed_after;
+        self.rounds += again.rounds;
+        self.rewrites += again.rewrites;
+        self.forwards += again.forwards;
+        self.merged += again.merged;
+        self.constants += again.constants;
+        self.folded_branches += again.folded_branches;
+        self.removed_blocks += again.removed_blocks;
+        self.dead_values += again.dead_values;
+        self.eliminated_dead += again.eliminated_dead;
+        self.eliminated_forwarded += again.eliminated_forwarded;
+        self.eliminated_never_executed += again.eliminated_never_executed;
+        if self.fired.len() < again.fired.len() {
+            self.fired.resize(again.fired.len(), 0);
+        }
+        for (total, count) in self.fired.iter_mut().zip(&again.fired) {
+            *total += count;
+        }
+        self.limit = again.limit;
+        self.work += again.work;
+    }
 }
 
 impl Default for Options {
@@ -114,6 +145,7 @@ impl Default for Options {
             conditions: true,
             aarch64_signed_add: false,
             mba_add: false,
+            unread_unknown_bits: false,
         }
     }
 }
