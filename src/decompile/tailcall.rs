@@ -27,8 +27,7 @@
 //! Putting one back can expose a jump to a further start that is refused
 //! in turn; the pipeline repeats until no jump is refused.
 
-use std::collections::HashMap;
-
+use crate::fast_hash::{FastHashMap, FastHashSet};
 use crate::ir::{ControlTarget, Effect, FunctionIr, LiftStatus};
 
 use super::calls::{CalleeSource, Start};
@@ -103,8 +102,7 @@ pub fn tail_starts(ir: &FunctionIr, callees: &dyn CalleeSource, kept: &[u64]) ->
 /// there makes the jump a tail call; `calls::prepare` still converts it
 /// only in tail position.
 fn jumps_out(ir: &FunctionIr, callees: &dyn CalleeSource, kept: &[u64]) -> Vec<u64> {
-    let blocks: std::collections::HashSet<u64> =
-        ir.blocks.iter().map(|block| block.start).collect();
+    let blocks: FastHashSet<u64> = ir.blocks.iter().map(|block| block.start).collect();
     ir.blocks
         .iter()
         .filter_map(|block| jump_destination(&block.instructions.last()?.effects))
@@ -122,7 +120,7 @@ fn jumps_out(ir: &FunctionIr, callees: &dyn CalleeSource, kept: &[u64]) -> Vec<u
 
 /// The named starts inside the graph that only jumps reach.
 fn starts_in_graph(ir: &FunctionIr, callees: &dyn CalleeSource, kept: &[u64]) -> Vec<u64> {
-    let index: HashMap<u64, usize> = ir
+    let index: FastHashMap<u64, usize> = ir
         .blocks
         .iter()
         .enumerate()
@@ -177,7 +175,7 @@ pub fn leave_out(ir: &mut FunctionIr, starts: &[u64]) {
     if starts.is_empty() {
         return;
     }
-    let index: HashMap<u64, usize> = ir
+    let index: FastHashMap<u64, usize> = ir
         .blocks
         .iter()
         .enumerate()

@@ -16,10 +16,11 @@ use crate::ir::CallConvention;
 use crate::ssa::Variable;
 
 use super::calls::{
-    CallTable, argument_registers, entry_stack_offset, incoming_stack_base, stack_pointer,
+    CallTable, argument_registers, entry_stack_offset, float_argument_registers,
+    incoming_stack_base, stack_pointer,
 };
 use super::confidence::Confidence;
-use super::emit::{printed_operands, terminator_operands};
+use super::emit::{cumulative_fp_status_input, printed_operands, terminator_operands};
 use super::hir::{Function, IntrinsicDef, Op, RetLoc, Terminator, ValueId, VarId};
 
 pub const SUMMARY_SCHEMA_VERSION: u32 = 1;
@@ -244,6 +245,14 @@ fn only_lane_preserved(function: &Function, live: ValueId, root: &str) -> bool {
 /// what a call left in it, for the sake of a later call that shows no such
 /// argument, does not read the register.
 fn real_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
+    real_uses_with(function, calls, true)
+}
+
+fn real_uses_without_stores(function: &Function, calls: &CallTable) -> Vec<bool> {
+    real_uses_with(function, calls, false)
+}
+
+fn real_uses_with(function: &Function, calls: &CallTable, include_stores: bool) -> Vec<bool> {
     let mut used = vec![false; function.values.len()];
     let mut work: Vec<ValueId> = Vec::new();
     let mark = |id: ValueId, used: &mut Vec<bool>, work: &mut Vec<ValueId>| {
@@ -256,7 +265,9 @@ fn real_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
     let mut operands = Vec::new();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
-            if function.is_root(id) {
+            if function.is_root(id)
+                && (include_stores || !matches!(function.value(id).op, Op::Store { .. }))
+            {
                 mark(id, &mut used, &mut work);
             }
         }
@@ -279,7 +290,15 @@ fn real_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
                     mark(input, &mut used, &mut work);
                 }
             }
-            Op::Result { of, .. } | Op::CallResult { call: of, .. } => {
+            Op::Result { of, index } => {
+                let of = *of;
+                let index = *index;
+                mark(of, &mut used, &mut work);
+                if let Some(status_arg) = cumulative_fp_status_input(function, of, index) {
+                    mark(status_arg, &mut used, &mut work);
+                }
+            }
+            Op::CallResult { call: of, .. } => {
                 mark(*of, &mut used, &mut work);
             }
             _ => {
@@ -295,21 +314,31 @@ fn real_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
 
 /// Summarise a simplified function under the convention of its image.
 ///
-/// With `float_parameters` (semantic rows 74 and 83) the parameters the
-/// body reads from floating-point argument registers are listed too. Row
-/// 74's convention passes the argument of a position in one of two
-/// registers, but the System V AMD64 and AAPCS64 conventions of row 83
-/// number their floating-point registers by value class, not by argument
-/// position: for them the integer and floating-point registers the body
-/// reads are listed as two ordered classes, and no C parameter order is
-/// claimed between them. A floating-point position listed before a later
-/// one the body reads is its floating-point register with `Low`
-/// confidence, never the integer register of the same position.
+/// With `float_parameters` (semantic row 74) a Microsoft x64 function's
+/// parameter at a position is its XMM register when the body reads that
+/// register's entry value and not the integer register's: the convention
+/// passes the argument of a position in one of the two.
 pub fn summarize(
     function: &Function,
     calls: &CallTable,
     convention: Option<CallConvention>,
     float_parameters: bool,
+) -> FunctionSummary {
+    summarize_with_go_floats(function, calls, convention, float_parameters, false, false)
+}
+
+/// As [`summarize`], and when `go_float_parameters` is set
+/// (`PassSet::EXTENDED_ABI_ARITY`), also lists floating-point parameters passed
+/// in Go's independent FP register bank (`xmm0` to `xmm14` on amd64, `v0` to
+/// `v15` on arm64). With `printed_stack_reads` (the use-types layer) a load
+/// of a stack argument slot whose value nothing printed reads, such as an
+/// epilogue's restore of a register its caller saved, reads no argument.
+pub(super) fn summarize_with_go_floats(
+    function: &Function,
+    calls: &CallTable,
+    convention: Option<CallConvention>,
+    float_parameters: bool,
+    go_float_parameters: bool,
     printed_stack_reads: bool,
 ) -> FunctionSummary {
     let used = real_uses(function, calls);
@@ -450,15 +479,64 @@ pub fn summarize(
                 }
             }
         }
+        // Independent floating-point parameter register bank (Go internal ABI:
+        // `xmm0` to `xmm14` on amd64, `v0` to `v15` on arm64; System V AMD64:
+        // `xmm0` to `xmm7`).
+        if go_float_parameters {
+            let fp_regs = if !float_parameters && convention == CallConvention::SysvAmd64 {
+                &super::ssa_build::SYSV_AMD64_FLOAT_ARGUMENTS[..]
+            } else {
+                float_argument_registers(convention)
+            };
+            if !fp_regs.is_empty() {
+                // On System V AMD64 (section 3.5.7), a variadic prologue reads
+                // AL (`rax`) and conditionally stores all 8 XMM0..XMM7 into the
+                // register save area for `va_arg`. Those stores are not real FP
+                // parameters; require a non-store use when `rax` is live-in.
+                let sysv_variadic = convention == CallConvention::SysvAmd64
+                    && register(function, "rax")
+                        .and_then(&live_in)
+                        .is_some_and(|value| used[value]);
+                let non_store_used =
+                    sysv_variadic.then(|| real_uses_without_stores(function, calls));
+                let fp_used = non_store_used.as_deref().unwrap_or(&used);
+                let fp_read: Vec<Option<(VarId, bool)>> = fp_regs
+                    .iter()
+                    .map(|root| {
+                        let var = register(function, root)?;
+                        Some((var, live_in(var).is_some_and(|value| fp_used[value])))
+                    })
+                    .collect();
+                let fp_count = fp_read
+                    .iter()
+                    .rposition(|entry| entry.is_some_and(|(_, used)| used))
+                    .map_or(0, |last| last + 1);
+                for (index, root) in fp_regs.iter().enumerate().take(fp_count) {
+                    let (var, confidence) = match fp_read[index] {
+                        Some((var, true)) => (Some(var), Confidence::Medium),
+                        Some((var, false)) => (Some(var), Confidence::Low),
+                        None => (None, Confidence::Low),
+                    };
+                    params.push(Param {
+                        place: ParamPlace::Register(var.unwrap_or(VarId::MAX)),
+                        name: (*root).to_owned(),
+                        confidence,
+                    });
+                }
+            }
+        }
         // Stack parameters: slots above the incoming base that the body
-        // loads and never stores. They follow a full set of register
-        // parameters, which the heuristic adds at low confidence.
+        // loads without storing, OR loads in the entry block before any store
+        // to that slot (handles compilers that later spill back into their
+        // own incoming stack-parameter slot). They follow a full set of
+        // register parameters, which the heuristic adds at low confidence.
         if let (Some(base), Some(sp)) = (
             incoming_stack_base(convention),
             stack_pointer(convention).and_then(|root| register(function, root)),
         ) {
-            let mut loaded = vec![false; MAX_STACK_PARAMETERS];
-            let mut stored = vec![false; MAX_STACK_PARAMETERS];
+            let mut loaded = [false; MAX_STACK_PARAMETERS];
+            let mut stored = [false; MAX_STACK_PARAMETERS];
+            let mut loaded_before_store = [false; MAX_STACK_PARAMETERS];
             let word = super::calls::stack_argument_slot_bytes(convention);
             let slot = |address: ValueId| {
                 let relative = entry_stack_offset(function, address, sp)?.checked_sub(base)?;
@@ -467,29 +545,70 @@ pub fn summarize(
                     && (relative / word) < MAX_STACK_PARAMETERS as i64)
                     .then_some((relative / word) as usize)
             };
+            // Mark every argument slot whose byte interval overlaps a stack
+            // store `[relative, relative + bytes)` (including unaligned or wide
+            // stores that straddle a slot boundary).
+            let mark_store_overlap = |address: ValueId,
+                                      value_id: ValueId,
+                                      target: &mut [bool; MAX_STACK_PARAMETERS]|
+             -> bool {
+                let Some(offset) = entry_stack_offset(function, address, sp) else {
+                    return false;
+                };
+                let Some(relative) = offset.checked_sub(base) else {
+                    return true;
+                };
+                let bytes = i64::from(function.value(value_id).bits.max(8).div_ceil(8));
+                let Some(end) = relative.checked_add(bytes) else {
+                    return true;
+                };
+                for (index, slot_flag) in target.iter_mut().enumerate() {
+                    let slot_start = word * index as i64;
+                    let slot_end = slot_start + word;
+                    if relative < slot_end && end > slot_start {
+                        *slot_flag = true;
+                    }
+                }
+                true
+            };
+            if let Some(entry_block) = function.blocks.first() {
+                let mut stored_in_entry = [false; MAX_STACK_PARAMETERS];
+                for &id in &entry_block.body {
+                    match &function.value(id).op {
+                        Op::Load { addr, .. } if used[id as usize] => {
+                            if let Some(index) = slot(*addr)
+                                && !stored_in_entry[index]
+                            {
+                                loaded_before_store[index] = true;
+                            }
+                        }
+                        Op::Store { addr, v, .. } => {
+                            if !mark_store_overlap(*addr, *v, &mut stored_in_entry) {
+                                break;
+                            }
+                        }
+                        Op::Call { .. } | Op::OpaqueEffect { memory: true, .. } => break,
+                        _ => {}
+                    }
+                }
+            }
             for (id, value) in function.values.iter().enumerate() {
                 match &value.op {
                     Op::Load { addr, .. } => {
-                        // The use-types layer (`printed_stack_reads`): a
-                        // load whose value nothing printed reads, such as
-                        // an epilogue's restore of a register its caller
-                        // saved, reads no argument.
                         if let Some(index) = slot(*addr)
                             && (!printed_stack_reads || used[id])
                         {
                             loaded[index] = true;
                         }
                     }
-                    Op::Store { addr, .. } => {
-                        if let Some(index) = slot(*addr) {
-                            stored[index] = true;
-                        }
+                    Op::Store { addr, v, .. } => {
+                        mark_store_overlap(*addr, *v, &mut stored);
                     }
                     _ => {}
                 }
             }
             let stack = (0..MAX_STACK_PARAMETERS)
-                .rposition(|index| loaded[index] && !stored[index])
+                .rposition(|index| loaded[index] && (!stored[index] || loaded_before_store[index]))
                 .map_or(0, |last| last + 1);
             if stack > 0 {
                 for (index, root) in registers.iter().enumerate().skip(integer_listed) {
@@ -612,6 +731,9 @@ pub fn summarize(
 /// not an unbound result, and not a join that some path reaches with either. A
 /// function that leaves the register alone on one path does not return a
 /// value a caller could use.
+/// not an unbound result, and not a join that some path reaches with either. A
+/// function that leaves the register alone on one path does not return a
+/// value a caller could use.
 pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
     // Only an unknown, an entry value and a join need the walk below; any
     // other value is one the function produced.
@@ -646,4 +768,47 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decompile::calls::CallTable;
+    use crate::decompile::ssa_build::tests::{
+        based, block, constant, function, load, store, write,
+    };
+    use crate::decompile::ssa_build::{BuildOptions, build};
+    use crate::ir::CallConvention;
+
+    #[test]
+    fn unaligned_stack_store_overlapping_arg_slot_suppresses_false_stack_param() {
+        // SysV x86-64: incoming stack arg 0 is at [rsp + 8..16).
+        // Writing an 8-byte store at [rsp + 4..12) overlaps arg slot 0 before
+        // loading [rsp + 8]; it must NOT be treated as an incoming stack param.
+        let ir = function(vec![block(
+            0,
+            &[],
+            vec![
+                store(based("rsp", 4), constant(0x1122_3344_5566_7788)),
+                write("rax", load(based("rsp", 8))),
+                crate::ir::Effect::Return { stack_pop_bytes: 0 },
+            ],
+        )]);
+        let built = build(&ir, &BuildOptions::default()).expect("ssa");
+        let calls = CallTable::default();
+        let summary = summarize(
+            &built.function,
+            &calls,
+            Some(CallConvention::SysvAmd64),
+            false,
+        );
+        assert!(
+            !summary
+                .params
+                .iter()
+                .any(|p| matches!(p.place, ParamPlace::Stack { .. })),
+            "overlapping unaligned store must not produce a stack param: {:?}",
+            summary.params
+        );
+    }
 }

@@ -117,6 +117,280 @@ fn arc_contract_source_digest() -> &'static str {
 /// (`entry_signature`) and the built-in rows of `library_types::known`;
 /// bump the suffix when either changes.
 pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
+    // Asked several times per function in a sweep: one read lock answers a
+    // profile seen before, instead of the locks of every layer below.
+    static DIGESTS: OnceLock<
+        std::sync::RwLock<crate::fast_hash::FastHashMap<super::profile::ProfileId, &'static str>>,
+    > = OnceLock::new();
+    let digests = DIGESTS.get_or_init(Default::default);
+    if let Some(&known) = digests
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&profile)
+    {
+        return known;
+    }
+    let digest = layered_source_digest(profile);
+    digests
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(profile, digest);
+    digest
+}
+
+/// [`source_digest_for_profile`] computed through every layer.
+fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_literal_answers(profile);
+    let Some(semantic) =
+        super::profile::profile(profile).filter(|semantic| records_every_answer(semantic))
+    else {
+        return digest;
+    };
+    let digest = recorded_answers_digest(digest);
+    if !semantic.has_shown_arity() {
+        return digest;
+    }
+    let digest = shown_arity_digest(digest);
+    if !semantic.has_strict_shown_arity() {
+        return digest;
+    }
+    let digest = strict_shown_arity_digest(digest);
+    if !semantic.has_unread_unknown_bits() {
+        return digest;
+    }
+    let digest = unread_unknown_bits_digest(digest);
+    if !semantic.has_callee_preserved_regs() {
+        return digest;
+    }
+    let digest = callee_preserved_regs_digest(digest);
+    if !semantic.has_callee_saved_table_bases() {
+        return digest;
+    }
+    let digest = callee_saved_table_bases_digest(digest);
+    if !semantic.has_strict_callee_proofs() {
+        return digest;
+    }
+    let digest = strict_callee_proofs_digest(digest);
+    if !semantic.has_indirect_tail_targets() {
+        return digest;
+    }
+    let digest = indirect_tail_targets_digest(digest);
+    if !semantic.has_static_jump_targets() {
+        return digest;
+    }
+    static_jump_targets_digest(digest)
+}
+
+/// The digest of a profile whose callee bodies resolve the jumps the
+/// image's static data decides (`PassSet::STATIC_JUMP_TARGETS`): the arity
+/// a callee's body proves may change, so an earlier recorded run is not
+/// read for it.
+fn static_jump_targets_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0static-jump-targets/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+}
+
+/// The digest of a profile whose callee bodies read indirect jumps further
+/// as tail calls (`PassSet::INDIRECT_TAIL_TARGETS`): the arity a callee's
+/// body proves may change, so an earlier recorded run is not read for it.
+fn indirect_tail_targets_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0indirect-tail-targets/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+}
+
+/// The digest of a profile whose recorded runs keep the answers of the
+/// strict callee proofs (`PassSet::STRICT_CALLEE_PROOFS`, callee log tags 11
+/// to 16): an earlier log holds none of them, so it is never read for them.
+fn strict_callee_proofs_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0strict-callee-proofs/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+}
+
+/// The digest of a profile whose recorded runs also keep the proved masks of
+/// the registers a convention has a callee preserve
+/// (`PreservedAbi::SysvAmd64CalleeSaved`, `MicrosoftX64CalleeSaved`,
+/// `PassSet::CALLEE_SAVED_TABLE_BASES`): an earlier log holds none of those
+/// answers, so it is never read for them. Called once per profile
+/// ([`source_digest_for_profile`] keeps the answer).
+fn callee_saved_table_bases_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0callee-saved-table-bases/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+}
+
+/// The digest of a profile whose recorded runs also keep proved
+/// callee-preserved register bitmasks (`CalleeSource::callee_preserved`,
+/// `PassSet::CALLEE_PRESERVED_REGS`): an earlier log holds none of those
+/// answers, so it is never read for them. Called once per profile
+/// ([`source_digest_for_profile`] keeps the answer).
+fn callee_preserved_regs_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0callee-preserved-regs/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+}
+
+/// The digest of a profile whose recorded runs keep the answers of callees
+/// decompiled with unknown bits nothing reads left out
+/// (`PassSet::UNREAD_UNKNOWN_BITS`): a callee's own text, complete more
+/// often, answers the callee-types layer (`callee_reads::body_signature`),
+/// so a log of the strict shown-arity layer is never read for them. Called
+/// once per profile ([`source_digest_for_profile`] keeps the answer).
+fn unread_unknown_bits_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0unread-unknown-bits/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+}
+
+/// The digest of a profile whose recorded runs keep the strict shown-arity
+/// answers (`CalleeSource::strict_shown_arity`) under the shown-arity tags:
+/// a log of the shown-arity layer holds the answers of the earlier rules,
+/// so it is never read for them. Called once per profile
+/// ([`source_digest_for_profile`] keeps the answer).
+fn strict_shown_arity_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0strict-shown-arity/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+}
+
+/// The digest of a profile whose recorded runs also keep the shown-arity
+/// answers (`CalleeSource::shown_arity`), which a log written before holds
+/// none of, so it is never read for them.
+fn shown_arity_digest(base: &'static str) -> &'static str {
+    static SHOWN_ARITY_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = SHOWN_ARITY_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(base).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(base.as_bytes());
+        hasher.update(b"\0shown-arity/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// The digest of a profile whose recorded runs also keep in their callee
+/// log the answers they used to lose: the use-types layer's import pointers
+/// and read-only values (`LiteralSource::import_pointer`, `read_only_value`),
+/// documented void results, local PLT targets, strings and data names at
+/// call arguments (`CalleeSource::returns_void`, `local_plt_target`,
+/// `string_at`, `data_name`), as the direct decompile reads them. A log
+/// written before holds none of them, so it is never read for them.
+fn recorded_answers_digest(base: &'static str) -> &'static str {
+    static LITERAL_ANSWER_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = LITERAL_ANSWER_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(base).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(base.as_bytes());
+        hasher.update(b"\0recorded-answers/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// Whether a recorded run under `profile` gives and keeps every answer the
+/// direct decompile reads, as the `recorded-answers/v1` digest says: the
+/// recorded-answers layer (profile bit 53). An earlier profile's runs leave
+/// those answers unasked, as they always did.
+pub(crate) fn records_every_answer(profile: &super::profile::SemanticProfile) -> bool {
+    profile.has_recorded_answers()
+}
+
+/// The callee digest The recorded-answers variant gave a profile of the AAPCS64
+/// floating-point results layer (bit 52) without the recorded-answers layer
+/// (bit 53), when it kept the recorded answers and the stricter rules
+/// under bit 52 itself: the digest of that profile's recorded-answers twin.
+/// `None` for any other profile.
+pub(crate) fn recorded_answers_digest_on_float_results(
+    profile: &super::profile::SemanticProfile,
+) -> Option<&'static str> {
+    (profile.has_aapcs64_float_results() && !profile.has_recorded_answers())
+        .then(|| recorded_answers_digest(source_digest_before_literal_answers(profile.id)))
+}
+
+/// The profile whose rules rendered the output of a sweep plan or a stored
+/// artifact of `profile` with callee digest `callee_sources`: the
+/// recorded-answers twin for a bit-52 profile with the digest The recorded-answers variant
+/// gave it (`recorded_answers_digest_on_float_results`), so what that build
+/// wrote reads and resumes as it was written; `profile` itself otherwise.
+pub(crate) fn rendering_profile(
+    profile: &'static super::profile::SemanticProfile,
+    callee_sources: Option<&str>,
+) -> &'static super::profile::SemanticProfile {
+    match recorded_answers_digest_on_float_results(profile) {
+        Some(digest) if callee_sources == Some(digest) => {
+            super::profile::with_recorded_answers(profile)
+        }
+        _ => profile,
+    }
+}
+
+/// The digest before recorded runs kept every answer they use: the
+/// use-types layer's and those before it.
+pub(crate) fn source_digest_before_literal_answers(
+    profile: super::profile::ProfileId,
+) -> &'static str {
+    let digest = source_digest_before_use_types(profile);
+    if !super::profile::profile(profile).is_some_and(super::profile::SemanticProfile::has_use_types)
+    {
+        return digest;
+    }
+    // The use-types layer also asks which routines of the Microsoft x64 C
+    // runtime a callee's code is (`CalleeSource::msvc_x64_helper`), in a
+    // section of the callee log of its own: a log written before the layer
+    // holds none of those answers, so it is never read for them.
+    static USE_TYPES_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = USE_TYPES_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0use-types/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// The digest before the use-types layer: the callee-arity layer's and
+/// those before it.
+fn source_digest_before_use_types(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_callee_arity(profile);
+    if !super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::has_callee_arity)
+    {
+        return digest;
+    }
+    static CALLEE_ARITY_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = CALLEE_ARITY_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0callee-arity/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+fn source_digest_before_callee_arity(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_source_structure(profile);
     if !super::profile::profile(profile)
         .is_some_and(super::profile::SemanticProfile::has_source_structure)
@@ -292,11 +566,41 @@ fn source_digest_before_callee_types(profile: super::profile::ProfileId) -> &'st
 /// data names, library types and resource notes of the profiles that read
 /// them.
 fn source_digest_before_structure(profile: super::profile::ProfileId) -> &'static str {
-    let digest = source_digest_before_resources(profile);
-    if super::profile::base_profile_id(profile) == super::profile::PE_I386_IMPORT_THUNKS_PROFILE {
-        return pe32_thunk_digest(digest);
+    let thunks = super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::names_pe32_import_thunks);
+    let digest = source_digest_with_resources(profile);
+    // Row 84 also asks which import a PE32 i386 thunk reaches.
+    if thunks {
+        pe32_thunk_digest(digest)
+    } else {
+        digest
     }
-    if super::profile::base_profile_id(profile) != super::profile::PE_RESOURCE_CALLS_PROFILE {
+}
+
+/// The digest of the PE32 i386 import thunk row (86), over `digest`.
+fn pe32_thunk_digest(digest: &'static str) -> &'static str {
+    static DIGESTS: Mutex<Vec<(&'static str, &'static str)>> = Mutex::new(Vec::new());
+    let mut digests = DIGESTS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, derived)) = digests.iter().find(|(base, _)| *base == digest) {
+        return derived;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(digest.as_bytes());
+    hasher.update(b"\0pe32-import-thunks/v1");
+    // At most one per base digest, of which there are a handful.
+    let derived: &'static str = Box::leak(format!("sha256:{:x}", hasher.finalize()).into());
+    digests.push((digest, derived));
+    derived
+}
+
+/// The digest with resource notes for the profiles that ask for them: row
+/// 82 and the dispatchers over it, row 84 included, whose selection for a
+/// PE32+ x86-64 graph can be row 82.
+fn source_digest_with_resources(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_resources(profile);
+    if !super::profile::profile(profile).is_some_and(|profile| {
+        profile.annotates_pe_resource_calls() || profile.names_pe32_import_thunks()
+    }) {
         return digest;
     }
     // Row 82 also asks for the image's resources (`resource_calls`).
@@ -311,23 +615,6 @@ fn source_digest_before_structure(profile: super::profile::ProfileId) -> &'stati
     hasher.update(digest.as_bytes());
     hasher.update(b"\0pe-resource-calls/v1");
     // At most one per base digest, of which there are four.
-    let derived: &'static str = Box::leak(format!("sha256:{:x}", hasher.finalize()).into());
-    digests.push((digest, derived));
-    derived
-}
-
-/// Row 84 also names the PE32 i386 import thunks a direct call reaches
-/// (`CalleeSource::pe32_import_thunk`).
-fn pe32_thunk_digest(digest: &'static str) -> &'static str {
-    static DIGESTS: Mutex<Vec<(&'static str, &'static str)>> = Mutex::new(Vec::new());
-    let mut digests = DIGESTS.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((_, derived)) = digests.iter().find(|(base, _)| *base == digest) {
-        return derived;
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(digest.as_bytes());
-    hasher.update([0]);
-    hasher.update(b"pe32-import-thunks/v1");
     let derived: &'static str = Box::leak(format!("sha256:{:x}", hasher.finalize()).into());
     digests.push((digest, derived));
     derived
@@ -537,13 +824,13 @@ pub struct CalleeNames {
     /// later read them; earlier rows keep the names they printed.
     guard_dispatch_starts: BTreeSet<u64>,
     guard_dispatch_slots: BTreeSet<u64>,
-    /// PE32 i386 import thunks (`Builder::pe32_thunks`). Only semantic row
-    /// 84 reads them; earlier rows keep the names they printed.
-    pe32_thunks: HashMap<u64, calls::Pe32ImportThunk>,
     /// Routines of the Microsoft x64 C runtime recognised from their code
     /// (`Builder::msvc_x64_helpers`). Only the use-types layer reads them
     /// (`CalleeSource::msvc_x64_helper`); the names every other profile
     /// prints stay as they were.
+    /// PE32 i386 import thunks (`Builder::pe32_thunks`). Only semantic row
+    /// 86 reads them; earlier rows keep the names they printed.
+    pe32_thunks: HashMap<u64, calls::Pe32ImportThunk>,
     msvc_x64_helpers: HashMap<u64, calls::MsvcX64Helper>,
     /// Import slots of data objects (ELF `STT_OBJECT` imports): the slot
     /// holds the variable's address, so a call through the pointer the
@@ -578,6 +865,13 @@ pub struct CalleeNames {
     /// What the image holds at an address, for the names layer
     /// (`CalleeSource::address_name`).
     address_book: super::names::AddressBook,
+    /// ELF PLT stub address to uniquely defined local executable function
+    /// address in the same image (for `-rdynamic` and shared-library self-calls).
+    local_plt_targets: crate::fast_hash::FastHashMap<u64, u64>,
+    /// ELF GOT/RELRO slot address to local executable function target
+    /// (`R_X86_64_RELATIVE` / `R_AARCH64_RELATIVE` inside `PT_GNU_RELRO` or
+    /// read-only segments, and exported local `GLOB_DAT` / `JUMP_SLOT` slots).
+    slot_local_targets: crate::fast_hash::FastHashMap<u64, u64>,
     /// Mach-O `__got` slots and the import the loader binds each to
     /// (`LiteralSource::import_pointer`). Only the use-types layer reads
     /// them; earlier rows keep the text they printed.
@@ -1264,6 +1558,8 @@ impl CalleeNames {
             format: image.info.format.clone(),
             candidates: Vec::new(),
             slots: Vec::new(),
+            export_plt_slots: Vec::new(),
+            direct_local_plt_targets: Vec::new(),
             objc_arc_registers: HashMap::new(),
             darwin_stack_checks: BTreeSet::new(),
             ordinal_exports: Vec::new(),
@@ -1825,6 +2121,68 @@ impl CalleeSource for CalleeNames {
         self.reads.as_ref()?.argument_reads(address, convention)
     }
 
+    fn callee_arity(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.reads.as_ref()?.callee_arity(address, convention, self)
+    }
+
+    fn shown_arity(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.reads
+            .as_ref()?
+            .shown_arity(address, convention, self, false)
+    }
+
+    fn strict_shown_arity(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.reads
+            .as_ref()?
+            .shown_arity(address, convention, self, true)
+    }
+
+    fn local_plt_target(&self, address: u64) -> Option<u64> {
+        self.local_plt_targets.get(&address).copied()
+    }
+
+    fn is_import_stub(&self, address: u64) -> bool {
+        self.functions.get(&address).is_some_and(|entry| {
+            matches!(
+                entry.source,
+                NameSource::ImportStub | NameSource::ImportSlot
+            )
+        })
+    }
+
+    fn declared_start(&self, address: u64) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.declared_function_start(address))
+    }
+
+    fn callee_preserved(
+        &self,
+        address: u64,
+        abi: crate::callee_effects::PreservedAbi,
+        wanted: u64,
+    ) -> u64 {
+        self.reads.as_ref().map_or(0, |reads| {
+            reads.callee_preserved(address, abi, wanted, self)
+        })
+    }
+
+    fn slot_local_target(&self, slot: u64) -> Option<u64> {
+        self.slot_local_targets.get(&slot).copied()
+    }
+
     fn closed_argument_reads(
         &self,
         address: u64,
@@ -2193,21 +2551,18 @@ const MAX_RTTI_NAME: usize = 256;
 /// computes: REX.W (48, or 4C for r8..r15), 8D, a ModRM byte with mod 00
 /// and r/m 101. Every byte offset is tried; the caller keeps only targets
 /// that pass its own checks.
-pub fn rip_lea_targets(base: u64, bytes: &[u8]) -> Vec<u64> {
-    let mut found = Vec::new();
-    for at in 0..bytes.len().saturating_sub(6) {
-        if bytes[at] & 0xfb != 0x48 || bytes[at + 1] != 0x8d || bytes[at + 2] & 0xc7 != 0x05 {
-            continue;
+pub fn rip_lea_targets(base: u64, bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    bytes.windows(7).enumerate().filter_map(move |(at, lea)| {
+        if lea[0] & 0xfb != 0x48 || lea[1] != 0x8d || lea[2] & 0xc7 != 0x05 {
+            return None;
         }
-        let displacement =
-            i32::from_le_bytes([bytes[at + 3], bytes[at + 4], bytes[at + 5], bytes[at + 6]]);
-        found.push(
+        let displacement = i32::from_le_bytes([lea[3], lea[4], lea[5], lea[6]]);
+        Some(
             base.wrapping_add(at as u64)
                 .wrapping_add(7)
                 .wrapping_add_signed(i64::from(displacement)),
-        );
-    }
-    found
+        )
+    })
 }
 
 /// The read-only data of an image, by address.
@@ -2669,6 +3024,12 @@ struct Builder {
     /// (address, source, raw name, library) of every function name found.
     candidates: Vec<(u64, NameSource, String, Option<String>)>,
     slots: Vec<(u64, String, Option<String>)>,
+    /// Relocation slots bound to locally defined exported ELF functions
+    /// (`-rdynamic` or shared-library self-calls): `(slot, raw name, local target)`.
+    export_plt_slots: Vec<(u64, String, u64)>,
+    /// Exact ELF PLT stub to local function mappings discovered from
+    /// `export_plt_slots` during PLT scanning.
+    direct_local_plt_targets: Vec<(u64, u64)>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
     /// PE exports with an ordinal and no name, until the image's own name
@@ -2696,8 +3057,9 @@ struct Builder {
     delay_thunks: Vec<(u64, (u64, u64))>,
     guard_dispatch_starts: BTreeSet<u64>,
     guard_dispatch_slots: BTreeSet<u64>,
-    pe32_thunks: Vec<(u64, calls::Pe32ImportThunk)>,
     /// Recognised Microsoft x64 run-time routines, by address.
+    /// PE32 i386 import thunks, by thunk address.
+    pe32_thunks: Vec<(u64, calls::Pe32ImportThunk)>,
     msvc_x64_helpers: Vec<(u64, calls::MsvcX64Helper)>,
 }
 
@@ -3116,12 +3478,6 @@ impl Builder {
         self.delay_merges.sort_unstable();
     }
 
-    /// PE32 i386 import thunks: `jmp dword ptr [slot]` (FF 25 and the
-    /// slot's absolute address) through a slot of the image's 4-byte import
-    /// address table, ordinary or delay-load. They are kept apart from the
-    /// names every profile reads: only semantic row 84 asks for them
-    /// (`CalleeSource::pe32_import_thunk`), so the tables of earlier rows,
-    /// and their warnings, stay as they were.
     /// Routines of the Microsoft x64 C runtime that a PE x86-64 image holds
     /// without a name, recognised from code alone:
     ///
@@ -3141,6 +3497,77 @@ impl Builder {
     /// (ntdll.dll exports its own `__chkstk`): what it is follows from its
     /// body, whatever it is called. They are kept apart from the names
     /// every profile reads: only the use-types layer asks for them.
+    /// The PE32 i386 import thunks of an image: every `jmp dword ptr
+    /// [slot]` (`FF 25` and the slot's absolute address) in executable
+    /// segments whose slot is a row of the image's 4-byte import address
+    /// table, ordinary or delay-load (`CalleeSource::pe32_import_thunk`).
+    fn pe32_thunks(&mut self, image: &Image) {
+        if image.info.architecture != "i386" {
+            return;
+        }
+        let Ok(Some(imports)) = image.read_pe32_import_index() else {
+            return;
+        };
+        let mut scanned = 0_usize;
+        // Overlapping scan windows see a thunk twice: sorted and deduped
+        // below, which a hash table would only do with more memory.
+        let mut thunks: Vec<(u64, u64)> = Vec::new();
+        for segment in image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| segment.executable)
+        {
+            let length = segment.file_size.min(segment.memory_size);
+            let complete = scan_windows(
+                image,
+                segment.address,
+                length,
+                &mut scanned,
+                |address, bytes| {
+                    for at in 0..bytes.len().saturating_sub(5) {
+                        if bytes[at] != 0xff || bytes[at + 1] != 0x25 {
+                            continue;
+                        }
+                        let slot = u64::from(u32::from_le_bytes([
+                            bytes[at + 2],
+                            bytes[at + 3],
+                            bytes[at + 4],
+                            bytes[at + 5],
+                        ]));
+                        if imports.contains_key(&slot) {
+                            thunks.push((address + at as u64, slot));
+                        }
+                    }
+                },
+            );
+            if !complete {
+                break;
+            }
+        }
+        thunks.sort_unstable();
+        thunks.dedup_by_key(|&mut (thunk, _)| thunk);
+        self.pe32_thunks.reserve(thunks.len());
+        for (thunk, slot) in thunks {
+            let Some(target) = imports.get(&slot) else {
+                continue;
+            };
+            self.pe32_thunks.push((
+                thunk,
+                calls::Pe32ImportThunk {
+                    slot,
+                    library: target.library.text.clone(),
+                    name: target
+                        .name
+                        .as_ref()
+                        .map(|name| name.text.clone())
+                        .filter(|name| !name.is_empty()),
+                    ordinal: target.ordinal,
+                },
+            ));
+        }
+    }
+
     fn msvc_x64_helpers(&mut self, image: &Image) {
         if image.info.architecture != "x86_64" {
             return;
@@ -3187,65 +3614,6 @@ impl Builder {
                 *helper == calls::MsvcX64Helper::StackProbe || !named.contains(address)
             })
             .collect();
-    }
-
-    fn pe32_thunks(&mut self, image: &Image) {
-        if image.info.architecture != "i386" {
-            return;
-        }
-        let Ok(Some(imports)) = image.read_pe32_import_index() else {
-            return;
-        };
-        let ranges: Vec<(u64, u64)> = image
-            .info
-            .segments
-            .iter()
-            .filter(|segment| segment.executable)
-            .map(|segment| (segment.address, segment.file_size.min(segment.memory_size)))
-            .collect();
-        let mut scanned = 0_usize;
-        let mut thunks: HashMap<u64, u64> = HashMap::new();
-        for &(start, length) in &ranges {
-            let complete = scan_windows(image, start, length, &mut scanned, |address, bytes| {
-                for at in 0..bytes.len().saturating_sub(5) {
-                    if bytes[at] != 0xff || bytes[at + 1] != 0x25 {
-                        continue;
-                    }
-                    let slot = u64::from(u32::from_le_bytes([
-                        bytes[at + 2],
-                        bytes[at + 3],
-                        bytes[at + 4],
-                        bytes[at + 5],
-                    ]));
-                    if imports.contains_key(&slot) {
-                        thunks.insert(address + at as u64, slot);
-                    }
-                }
-            });
-            if !complete {
-                break;
-            }
-        }
-        let mut thunks: Vec<(u64, u64)> = thunks.into_iter().collect();
-        thunks.sort_unstable();
-        for (thunk, slot) in thunks {
-            let Some(target) = imports.get(&slot) else {
-                continue;
-            };
-            self.pe32_thunks.push((
-                thunk,
-                calls::Pe32ImportThunk {
-                    slot,
-                    library: target.library.text.clone(),
-                    name: target
-                        .name
-                        .as_ref()
-                        .map(|name| name.text.clone())
-                        .filter(|name| !name.is_empty()),
-                    ordinal: target.ordinal,
-                },
-            ));
-        }
     }
 
     /// PE import thunks: `jmp [rip+disp32]` (FF 25), optionally with REX.W
@@ -3634,6 +4002,7 @@ impl Builder {
                     self.warn("symbol tables were read partially".to_owned());
                 }
                 let linked = collected.address_kind == "virtual_address";
+                let interposable = !macho && image.elf_exports_interposable();
                 for row in collected.rows {
                     use crate::symbols::SymbolRole;
                     if row.name.is_empty()
@@ -3694,6 +4063,25 @@ impl Builder {
                     } else {
                         address
                     };
+                    if !macho
+                        && row.role == SymbolRole::Export
+                        && !row.slots.is_empty()
+                        && image.is_executable_address(address)
+                    {
+                        for slot in &row.slots {
+                            // A shared library's export may be another
+                            // module's at run time: its slot reaches this
+                            // definition only where the symbol cannot be
+                            // interposed (`Image::local_plt_slot_target`).
+                            if interposable
+                                && image.local_plt_slot_target(slot.address) != Some(address)
+                            {
+                                continue;
+                            }
+                            self.export_plt_slots
+                                .push((slot.address, row.name.clone(), address));
+                        }
+                    }
                     self.candidates.push((address, source, row.name, None));
                 }
             }
@@ -3886,7 +4274,12 @@ impl Builder {
             .iter()
             .map(|(slot, name, _)| (*slot, name.clone()))
             .collect();
-        if named.is_empty() {
+        let local_named: crate::fast_hash::FastHashMap<u64, (String, u64)> = self
+            .export_plt_slots
+            .iter()
+            .map(|(slot, name, target)| (*slot, (name.clone(), *target)))
+            .collect();
+        if named.is_empty() && local_named.is_empty() {
             return;
         }
         let Ok(crate::nav_format::Opened::Image(mut source, _)) =
@@ -3939,6 +4332,12 @@ impl Builder {
             if let Some(name) = named.get(&slot) {
                 self.candidates
                     .push((entry, NameSource::ImportStub, name.clone(), None));
+            } else if let Some((name, target)) = local_named.get(&slot) {
+                self.candidates
+                    .push((entry, NameSource::ImportStub, name.clone(), None));
+                if *target != entry {
+                    self.direct_local_plt_targets.push((entry, *target));
+                }
             }
         }
     }
@@ -3983,11 +4382,41 @@ impl Builder {
             library: library.map(String::into_boxed_str),
             source,
         };
-        let functions = self
+        let functions: HashMap<u64, Entry> = self
             .candidates
             .into_iter()
             .map(|(address, source, raw, library)| (address, entry(raw, library, source)))
             .collect();
+        // A PLT entry reaches the function of its name in this image only
+        // when no module loaded before the image can interpose the name: an
+        // executable is searched first, while a shared library's
+        // default-visibility export may be another module's at run time.
+        // The slots `Image::import_slots` binds to a definition nothing can
+        // interpose are followed below, through `direct_local_plt_targets`.
+        let mut local_plt_targets =
+            if image.info.format == "elf" && !image.elf_exports_interposable() {
+                collect_elf_local_plt_targets(&functions, |address| {
+                    image.is_executable_address(address)
+                })
+            } else {
+                crate::fast_hash::FastHashMap::default()
+            };
+        let mut slot_local_targets = crate::fast_hash::FastHashMap::default();
+        if image.info.format == "elf" {
+            for (stub, target) in self.direct_local_plt_targets {
+                if stub != target && image.is_executable_address(target) {
+                    local_plt_targets.entry(stub).or_insert(target);
+                }
+            }
+            for (slot, _, target) in &self.export_plt_slots {
+                if image.is_executable_address(*target) {
+                    slot_local_targets.entry(*slot).or_insert(*target);
+                }
+            }
+            for (&slot, &target) in image.elf_relro_code_slots() {
+                slot_local_targets.entry(slot).or_insert(target);
+            }
+        }
         let slots = self
             .slots
             .into_iter()
@@ -4040,6 +4469,8 @@ impl Builder {
             resource_index: OnceLock::new(),
             runtime_starts: Vec::new(),
             address_book: super::names::AddressBook::default(),
+            local_plt_targets,
+            slot_local_targets,
             import_pointers: HashMap::new(),
             constant_data: ConstantData::default(),
         }
@@ -4251,9 +4682,6 @@ fn build_stored(
     (names, opened)
 }
 
-/// Make `for_binary` answer for `binary_id` in `root` with the names of a
-/// Mach-O AArch64 image whose only call target is an import stub of the
-/// libobjc ARC entry `symbol` at `address`, as a verified stub records it.
 #[cfg(test)]
 pub(crate) fn prime_macho_arc_stub_for_tests(
     root: &Path,
@@ -4333,4 +4761,57 @@ fn auth_stub_keeps_archived_name_and_rejects_conflicting_slot_binding() {
         authenticated_stub_contract("_objc_release", slot, &named),
         Some(("_objc_release".to_owned(), None))
     );
+}
+
+fn collect_elf_local_plt_targets(
+    functions: &HashMap<u64, Entry>,
+    is_executable: impl Fn(u64) -> bool,
+) -> crate::fast_hash::FastHashMap<u64, u64> {
+    let mut defined_by_name: crate::fast_hash::FastHashMap<&str, Option<u64>> =
+        crate::fast_hash::FastHashMap::default();
+    for (&address, entry) in functions {
+        if entry.source == NameSource::Symbol && is_executable(address) {
+            defined_by_name
+                .entry(entry.raw.as_ref())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(address));
+        }
+    }
+    let mut targets = crate::fast_hash::FastHashMap::default();
+    for (&address, entry) in functions {
+        if entry.source == NameSource::ImportStub
+            && entry.library.is_none()
+            && let Some(Some(target)) = defined_by_name.get(entry.raw.as_ref())
+            && *target != address
+        {
+            targets.insert(address, *target);
+        }
+    }
+    targets
+}
+
+#[cfg(test)]
+#[test]
+fn elf_local_plt_targets_map_unique_local_symbols_and_skip_ambiguous_or_external() {
+    let entry = |name: &str, source: NameSource| Entry {
+        name: name.to_owned().into_boxed_str(),
+        raw: name.to_owned().into_boxed_str(),
+        library: None,
+        source,
+    };
+    let functions = HashMap::from([
+        (0x1010, entry("helper_zero", NameSource::ImportStub)),
+        (0x4000, entry("helper_zero", NameSource::Symbol)),
+        (0x1020, entry("external_only", NameSource::ImportStub)),
+        (0x1030, entry("dup_sym", NameSource::ImportStub)),
+        (0x5000, entry("dup_sym", NameSource::Symbol)),
+        (0x5100, entry("dup_sym", NameSource::Symbol)),
+        (0x1040, entry("data_sym", NameSource::ImportStub)),
+        (0x9000, entry("data_sym", NameSource::Symbol)),
+    ]);
+    let targets = collect_elf_local_plt_targets(&functions, |addr| addr < 0x8000);
+    assert_eq!(targets.get(&0x1010), Some(&0x4000));
+    assert_eq!(targets.get(&0x1020), None);
+    assert_eq!(targets.get(&0x1030), None);
+    assert_eq!(targets.get(&0x1040), None);
 }
