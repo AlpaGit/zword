@@ -201,7 +201,7 @@ pub struct Prototype {
 pub(crate) enum ShownArity {
     /// Before the shown-arity layer.
     Off,
-    /// The shown-arity layer as The earlier arity proof printed it.
+    /// Original shown-arity rules before the stricter register checks.
     On,
     /// The shown-arity layer with the stricter rules: an argument a
     /// prototype declares wider than the bits written over its register's

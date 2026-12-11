@@ -7744,7 +7744,7 @@ mod callee_log_tests {
     /// A sweep under a profile before the recorded-answers layer (bit 53),
     /// the use-types one (bit 52) among them, neither gives nor keeps those
     /// answers, so it prints what it printed under its key; a run under the
-    /// current profile, or under a plan The recorded-answers variant made with bit 52 and
+    /// current profile, or under a legacy plan with bit 52 and
     /// the recorded-answers digest (`callees::rendering_profile`), gives and
     /// keeps them.
     #[test]
@@ -11432,10 +11432,9 @@ mod tests {
     }
 
     /// A compact artifact of the AAPCS64 floating-point results profile
-    /// (bit 52) reads back whichever build wrote it: The use-types variant with the
-    /// use-types callee digest, the profile's digest again, or The recorded-answers variant
-    /// with the recorded-answers digest it gave bit 52, whose output the
-    /// recorded-answers twin (bit 53) renders and replays. Any other digest
+    /// (bit 52) accepts the use-types digest, its own digest or the legacy
+    /// recorded-answers digest. The recorded-answers twin (bit 53) renders
+    /// and replays the last of these. Any other digest
     /// is refused.
     #[test]
     fn bit_52_artifacts_with_either_callee_digest_read_back() -> Result<()> {

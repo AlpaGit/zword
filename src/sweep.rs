@@ -1682,7 +1682,7 @@ fn mba_add_newest_key(key: ProfileKey) -> ProfileKey {
 
 /// Plans made under the AAPCS64 floating-point results layer over mixed
 /// Boolean-arithmetic (`PassSet::AAPCS64_FLOAT_RESULTS`, profile bit 52) in
-/// The use-types variant, with the use-types callee digest: their callee logs hold
+/// the use-types variant. Their callee logs hold
 /// none of the answers recorded runs used to lose. Such plans keep the key
 /// and their bytes.
 fn aapcs64_float_results_v1_semantic_key(key: ProfileKey) -> ProfileKey {
@@ -1699,9 +1699,9 @@ fn aapcs64_float_results_v1_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(aapcs64_float_results_v1_semantic_key(key))
 }
 
-/// Plans The recorded-answers variant made: the AAPCS64 floating-point results
-/// profile (bit 52) with the recorded-answers callee digest that build gave
-/// it (`callees::recorded_answers_digest_on_float_results`). Such plans keep
+/// Legacy plans use the AAPCS64 floating-point results profile (bit 52)
+/// with the recorded-answers callee digest
+/// (`callees::recorded_answers_digest_on_float_results`). Such plans keep
 /// the key and resume under that build's rules, which the recorded-answers
 /// twin (bit 53) holds (`rendering_profile_of`).
 fn recorded_answers_on_float_results_semantic_key(key: ProfileKey) -> ProfileKey {

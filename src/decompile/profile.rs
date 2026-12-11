@@ -326,8 +326,7 @@ impl PassSet {
     /// profiles keep their old text. Applied last, over `RECORDED_ANSWERS`
     /// (profile bit 54).
     pub const SHOWN_ARITY: Self = Self(1 << 47);
-    /// Strict shown arity: the shown-arity layer's proofs without what the
-    /// review found they over-read. An unresolved
+    /// Strict shown arity limits the proof to observed register reads. An unresolved
     /// indirect call or tail jump that leaves an argument register past the
     /// arguments it shows holding the entry value leaves the body open; an
     /// argument a prototype declares wider than the bits written over the

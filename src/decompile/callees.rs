@@ -310,7 +310,7 @@ pub(crate) fn records_every_answer(profile: &super::profile::SemanticProfile) ->
     profile.has_recorded_answers()
 }
 
-/// The callee digest The recorded-answers variant gave a profile of the AAPCS64
+/// The legacy callee digest for a profile of the AAPCS64
 /// floating-point results layer (bit 52) without the recorded-answers layer
 /// (bit 53), when it kept the recorded answers and the stricter rules
 /// under bit 52 itself: the digest of that profile's recorded-answers twin.
@@ -324,8 +324,8 @@ pub(crate) fn recorded_answers_digest_on_float_results(
 
 /// The profile whose rules rendered the output of a sweep plan or a stored
 /// artifact of `profile` with callee digest `callee_sources`: the
-/// recorded-answers twin for a bit-52 profile with the digest The recorded-answers variant
-/// gave it (`recorded_answers_digest_on_float_results`), so what that build
+/// recorded-answers twin for a bit-52 profile with the legacy digest
+/// (`recorded_answers_digest_on_float_results`), so what that build
 /// wrote reads and resumes as it was written; `profile` itself otherwise.
 pub(crate) fn rendering_profile(
     profile: &'static super::profile::SemanticProfile,
