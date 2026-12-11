@@ -1724,6 +1724,22 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// Whether a plan was made under rules a review found wrong: sweep v135,
+/// whose noreturn proofs took a call that a trap or `int3` follows
+/// (`analysis::NoReturnRules::TrapAfterCallV1`), or the callee
+/// preserved-registers layer of bit 50 alone, which proved a register kept
+/// from the lowest block of a callee (`PreservedRules::LowestBlock`). Such
+/// a plan stays readable, its rows and artifacts as they were written, but
+/// is never resumed: finishing it would add rows under those rules. A new
+/// plan starts under the current ones.
+fn under_retired_rules(key: Option<&ProfileKey>) -> bool {
+    key.is_some_and(|key| {
+        key.name == ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+            || semantic_profile_of(Some(key)).preserved_rules()
+                == Some(crate::callee_effects::PreservedRules::LowestBlock)
+    })
+}
+
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
@@ -4133,7 +4149,7 @@ impl SweepRunner {
         batch_pack::forget_binary_listing(root, &manifest.binary_id)?;
         let summary = initial_progress(&manifest);
         let addresses = manifest.addresses(root, &directory, 0..manifest.candidate_count())?;
-        let writable = manifest.profile.as_ref() == Some(&current_profile())
+        let known = manifest.profile.as_ref() == Some(&current_profile())
             || manifest.profile.as_ref() == Some(&profile(PE_X64_SIMD_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_SIMD_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_NEON_SWEEP_PROFILE))
@@ -4323,6 +4339,7 @@ impl SweepRunner {
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
+        let writable = known && !under_retired_rules(manifest.profile.as_ref());
         let batched = manifest.has_batch_results();
         let analysis_profile = match manifest.profile_version.as_deref() {
             Some(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE) => {
@@ -10483,7 +10500,6 @@ mod tests {
         for id in [
             &old.sweep_id,
             &v132.sweep_id,
-            &v135.sweep_id,
             &v137.sweep_id,
             &default.sweep_id,
         ] {
@@ -10492,6 +10508,8 @@ mod tests {
                 0
             );
         }
+        // v135's noreturn rule was found wrong: its plan is read, not run.
+        assert!(run_sweep_slice(&fixture.root, &fixture.binary_id, &v135.sweep_id, 8).is_err());
         let rows = |id: &str| -> Result<Vec<SweepResult>> {
             Ok(
                 read_sweep_page(&fixture.root, &fixture.binary_id, id, 0, 8)?
@@ -10501,31 +10519,27 @@ mod tests {
                     .collect(),
             )
         };
-        let (old_rows, v132_rows, v135_rows, v137_rows, new_rows) = (
+        let (old_rows, v132_rows, v137_rows, new_rows) = (
             rows(&old.sweep_id)?,
             rows(&v132.sweep_id)?,
-            rows(&v135.sweep_id)?,
             rows(&v137.sweep_id)?,
             rows(&default.sweep_id)?,
         );
+        assert!(rows(&v135.sweep_id)?.is_empty());
         assert_eq!(old_rows.len(), new_rows.len());
         assert_eq!(v132_rows.len(), new_rows.len());
-        assert_eq!(v135_rows.len(), new_rows.len());
         assert_eq!(v137_rows.len(), new_rows.len());
-        for ((((old, v132), v135), v137), new) in old_rows
+        for (((old, v132), v137), new) in old_rows
             .iter()
             .zip(&v132_rows)
-            .zip(&v135_rows)
             .zip(&v137_rows)
             .zip(&new_rows)
         {
             assert_eq!(old.status, new.status);
             assert_eq!(old.graph_artifact_id, v132.graph_artifact_id);
             assert_ne!(old.graph_artifact_id, new.graph_artifact_id);
-            assert_ne!(v135.graph_artifact_id, new.graph_artifact_id);
             // v137 and v139 name their graphs with their own analyzers.
             assert_ne!(v137.graph_artifact_id, new.graph_artifact_id);
-            assert_ne!(v137.graph_artifact_id, v135.graph_artifact_id);
             assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
         }
         Ok(())
@@ -10662,11 +10676,12 @@ mod tests {
     }
 
     /// A v135 plan, as Iteration 27 wrote it (the shown-arity key of bit 47
-    /// over sweep v135), resumes under this build with the rules it was made
-    /// with: `AnalysisProfile::PreStrictTraps` and its own semantic profile,
-    /// never the strict layer of bit 48.
+    /// over sweep v135), opens under this build with the rules it was made
+    /// with (`AnalysisProfile::PreStrictTraps` and its own semantic profile,
+    /// never the strict layer of bit 48) but is not resumed: its noreturn
+    /// rule was found wrong. Its manifest keeps its bytes.
     #[test]
-    fn a_v135_plan_of_iteration_27_resumes_under_its_own_rules() -> Result<()> {
+    fn a_v135_plan_of_iteration_27_opens_under_its_own_rules_but_does_not_resume() -> Result<()> {
         let fixture = Fixture::build(62);
         let current = fixture.prepare();
         let root = &fixture.root;
@@ -10704,15 +10719,55 @@ mod tests {
         fs::write(dir.join("manifest.json"), &bytes)?;
 
         let runner = SweepRunner::open(root, binary_id, &id)?;
-        assert!(runner.writable);
+        assert!(!runner.writable);
         assert!(matches!(
             runner.context.analysis_profile,
             AnalysisProfile::PreStrictTraps
         ));
         let rendering = rendering_profile_of(Some(&key));
         assert!(rendering.has_shown_arity() && !rendering.has_strict_shown_arity());
-        assert_eq!(run_sweep_slice(root, binary_id, &id, 8)?.pending, 0);
+        let pending = sweep_progress(root, binary_id, &id)?.pending;
+        assert!(pending > 0);
+        let error = run_sweep_slice(root, binary_id, &id, 8).unwrap_err();
+        assert!(error.to_string().contains("read-only"));
+        assert_eq!(sweep_progress(root, binary_id, &id)?.pending, pending);
         assert_eq!(fs::read(dir.join("manifest.json"))?, bytes);
+        Ok(())
+    }
+
+    /// Plans of the callee preserved-registers layer alone (bit 50, whose
+    /// lowest-block proofs were found wrong) open but are not resumed;
+    /// those of bit 51 and of the current layer are.
+    #[test]
+    fn bit_50_plans_stay_readable_but_do_not_resume() -> Result<()> {
+        let fixture = Fixture::build(62);
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let snapshot = open_snapshot(root, binary)?;
+        let name = ELF_X64_RUST_TABLES_SWEEP_PROFILE;
+        for (key, resumes) in [
+            (callee_preserved_regs_semantic_key(profile(name)), false),
+            (callee_preserved_regs_newest_key(profile(name)), false),
+            (callee_saved_table_bases_newest_key(profile(name)), true),
+            (newest_key(profile(name)), true),
+        ] {
+            let plan = prepare_sweep_profile(
+                root,
+                binary,
+                DiscoveryLimits::default(),
+                key,
+                Some(&snapshot),
+                || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+            )?;
+            let id = &plan.sweep_id;
+            assert_eq!(SweepRunner::open(root, binary, id)?.writable, resumes);
+            let run = run_sweep_slice(root, binary, id, 8);
+            if resumes {
+                assert_eq!(run?.pending, 0);
+            } else {
+                assert!(run.unwrap_err().to_string().contains("read-only"));
+                assert!(sweep_progress(root, binary, id)?.pending > 0);
+            }
+        }
         Ok(())
     }
 
