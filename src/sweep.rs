@@ -1650,14 +1650,13 @@ fn unread_unknown_bits_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(unread_unknown_bits_semantic_key(key))
 }
 
-/// New plans print the callee-preserved-registers layer over the
-/// unread-unknown-bits layer (profile bit 50): caller-saved integer and
-/// vector registers proved intact across local, non-interposable direct
-/// callees (including transitive calls, tail calls, switches, private stack
-/// saves, and call cycles) stay live across calls. Their callee sources take
-/// the layer's digest, whose recorded runs keep the proved preserved masks.
-/// Plans made under an earlier key keep it and their bytes.
-fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+/// Plans made under the callee-preserved-registers layer over the
+/// unread-unknown-bits layer (profile bit 50), Iteration 29: caller-saved
+/// integer and vector registers proved intact across local, non-interposable
+/// direct callees stay live across calls. Their callee sources take the
+/// layer's digest, whose recorded runs keep the proved preserved masks. Such
+/// plans keep the key and their bytes.
+fn callee_preserved_regs_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = unread_unknown_bits_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_callee_preserved_regs(semantic);
@@ -1667,9 +1666,35 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// The key of a v125 plan of [`callee_preserved_regs_semantic_key`]: with
+/// the v125 discovery marker.
+fn callee_preserved_regs_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(callee_preserved_regs_semantic_key(key))
+}
+
+/// New plans print the callee-saved table-bases layer over the
+/// callee-preserved-registers layer (profile bit 51): a jump table whose
+/// base or selector a caller keeps in a callee-saved register across calls
+/// to local, non-interposable direct callees proved to keep it is a switch,
+/// its evidence then taking nothing beyond the table's bytes for granted.
+/// Their callee sources take the layer's digest, whose recorded runs keep
+/// the proved callee-saved masks. Plans made under an earlier key keep it
+/// and their bytes.
+fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = callee_preserved_regs_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_callee_saved_table_bases(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let preserved = callee_preserved_regs_semantic_key(key.clone());
+    let preserved_marked = callee_preserved_regs_newest_key(key.clone());
     let unread = unread_unknown_bits_semantic_key(key.clone());
     let unread_marked = unread_unknown_bits_newest_key(key.clone());
     let strict = strict_shown_arity_semantic_key(key.clone());
@@ -1733,7 +1758,11 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let prior = with_aarch64_signed_add(explicit.clone());
     [
         (newest != latest).then_some(newest),
-        (latest != unread).then_some(latest),
+        (latest != preserved).then_some(latest),
+        // A v125 plan of the callee-preserved-registers layer made before
+        // callee-saved table bases: its key with the discovery marker.
+        (preserved_marked != preserved).then_some(preserved_marked),
+        (preserved != unread).then_some(preserved),
         // A v125 plan of the unread-unknown-bits layer made before
         // callee-preserved registers: its key with the discovery marker.
         (unread_marked != unread).then_some(unread_marked),
@@ -4242,6 +4271,8 @@ impl SweepRunner {
                         || *key == strict_shown_arity_newest_key(profile(&key.name))
                         || *key == unread_unknown_bits_semantic_key(profile(&key.name))
                         || *key == unread_unknown_bits_newest_key(profile(&key.name))
+                        || *key == callee_preserved_regs_semantic_key(profile(&key.name))
+                        || *key == callee_preserved_regs_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -6667,6 +6698,8 @@ mod tests {
                             || detached == super::strict_shown_arity_newest_key(key.clone())
                             || detached == super::unread_unknown_bits_semantic_key(key.clone())
                             || detached == super::unread_unknown_bits_newest_key(key.clone())
+                            || detached == super::callee_preserved_regs_semantic_key(key.clone())
+                            || detached == super::callee_preserved_regs_newest_key(key.clone())
                     );
                     continue;
                 }
@@ -9789,7 +9822,7 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[7..10],
+                keys[8..11],
                 [mba_add.clone(), use_types.clone(), extended.clone()]
             );
             let ids: Vec<_> = [&mba_add, &use_types, &extended]
@@ -9815,7 +9848,8 @@ mod tests {
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
             PE_AARCH64_SWEEP_PROFILE,
         ] {
-            let preserved = latest_semantic_key(profile(name));
+            let table_bases = latest_semantic_key(profile(name));
+            let preserved = callee_preserved_regs_semantic_key(profile(name));
             let unread = unread_unknown_bits_semantic_key(profile(name));
             let strict = strict_shown_arity_semantic_key(profile(name));
             let shown = shown_arity_semantic_key(profile(name));
@@ -9846,8 +9880,9 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[..8],
+                keys[..9],
                 [
+                    table_bases.clone(),
                     preserved.clone(),
                     unread.clone(),
                     strict.clone(),
@@ -9859,6 +9894,7 @@ mod tests {
                 ]
             );
             let ids: std::collections::BTreeSet<_> = [
+                &table_bases,
                 &preserved,
                 &unread,
                 &strict,
@@ -9871,7 +9907,7 @@ mod tests {
             .into_iter()
             .map(|key| profile_id_for(DiscoveryLimits::default(), key).unwrap())
             .collect();
-            assert_eq!(ids.len(), 8);
+            assert_eq!(ids.len(), 9);
         }
     }
 
@@ -9914,8 +9950,50 @@ mod tests {
         }
     }
 
-    /// New plans prove callee-preserved registers (bit 50) over the
-    /// unread-unknown-bits layer, with a callee digest of their own; the
+    /// New plans prove callee-saved table bases (bit 51) over the
+    /// callee-preserved-registers layer, with a callee digest of their own;
+    /// the callee-preserved-registers plans of Iteration 29 stay findable and
+    /// render under their own profile.
+    #[test]
+    fn new_plans_prove_callee_saved_table_bases_and_the_29_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_X64_STRICT_TRAP_SWEEP_PROFILE,
+            ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = latest_semantic_key(profile(name));
+            let preserved = callee_preserved_regs_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(preserved.semantic_profile).unwrap();
+            assert!(
+                semantic.has_callee_saved_table_bases() && semantic.has_callee_preserved_regs()
+            );
+            assert!(!below.has_callee_saved_table_bases() && below.has_callee_preserved_regs());
+            assert_eq!(
+                semantic_profiles::without_callee_saved_table_bases(semantic),
+                below
+            );
+            assert_ne!(latest.callee_sources, preserved.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&preserved)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            let marked = callee_preserved_regs_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != preserved {
+                listed.next(&marked);
+            }
+            listed.next(&preserved);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &preserved).unwrap()
+            );
+        }
+    }
+
+    /// The callee-preserved-registers layer (bit 50) over the
+    /// unread-unknown-bits layer, with a callee digest of its own; the
     /// unread-unknown-bits plans of Iteration 28 stay findable and render
     /// under their own profile.
     #[test]
@@ -9926,7 +10004,7 @@ mod tests {
             ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
             PE_AARCH64_SWEEP_PROFILE,
         ] {
-            let latest = latest_semantic_key(profile(name));
+            let latest = callee_preserved_regs_semantic_key(profile(name));
             let unread = unread_unknown_bits_semantic_key(profile(name));
             let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
             let below = semantic_profiles::profile(unread.semantic_profile).unwrap();

@@ -163,7 +163,24 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if !semantic.has_callee_preserved_regs() {
         return digest;
     }
-    callee_preserved_regs_digest(digest)
+    let digest = callee_preserved_regs_digest(digest);
+    if !semantic.has_callee_saved_table_bases() {
+        return digest;
+    }
+    callee_saved_table_bases_digest(digest)
+}
+
+/// The digest of a profile whose recorded runs also keep the proved masks of
+/// the registers a convention has a callee preserve
+/// (`PreservedAbi::SysvAmd64CalleeSaved`, `MicrosoftX64CalleeSaved`,
+/// `PassSet::CALLEE_SAVED_TABLE_BASES`): an earlier log holds none of those
+/// answers, so it is never read for them. Called once per profile
+/// ([`source_digest_for_profile`] keeps the answer).
+fn callee_saved_table_bases_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0callee-saved-table-bases/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
 /// The digest of a profile whose recorded runs also keep proved

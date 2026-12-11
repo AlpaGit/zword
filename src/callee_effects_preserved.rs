@@ -67,7 +67,7 @@ pub(crate) const MAX_PRESERVED_BODIES: usize = 64;
 const MAX_TRACKED_SLOTS: usize = 32;
 
 /// Platform calling-convention candidate layout for `u64` preserved-register
-/// bitmasks.
+/// bitmasks, with where the proof of a callee starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreservedAbi {
     /// ELF or Mach-O x86-64 (`CallConvention::SysvAmd64`): 8 GPRs, 16 XMM,
@@ -82,6 +82,36 @@ pub enum PreservedAbi {
     /// Mach-O or PE AArch64 (`CallConvention::Aapcs64`): `x1..x15`, `v0..v31`
     /// (47 bits; `x18` is reserved by the platform).
     PlatformAapcs64,
+    /// ELF or Mach-O x86-64 (`CallConvention::SysvAmd64`), the registers the
+    /// convention has a callee preserve: `rbx`, `rbp`, `r12..r15` (6 bits).
+    /// Proved, not assumed, for the jump-table bases a caller keeps in them
+    /// (`PassSet::CALLEE_SAVED_TABLE_BASES`, profile bit 51).
+    SysvAmd64CalleeSaved,
+    /// PE x86-64 (`CallConvention::MicrosoftX64`), the registers the
+    /// convention has a callee preserve: `rbx`, `rbp`, `rsi`, `rdi`,
+    /// `r12..r15` (8 bits), as [`Self::SysvAmd64CalleeSaved`].
+    MicrosoftX64CalleeSaved,
+    /// [`Self::SysvAmd64`], its save proof started at the callee's entry
+    /// block (profile bit 51) rather than at its lowest block.
+    SysvAmd64FromEntry,
+    /// [`Self::MicrosoftX64`] from the entry block (profile bit 51).
+    MicrosoftX64FromEntry,
+    /// [`Self::ElfAapcs64`] from the entry block (profile bit 51).
+    ElfAapcs64FromEntry,
+    /// [`Self::PlatformAapcs64`] from the entry block (profile bit 51).
+    PlatformAapcs64FromEntry,
+}
+
+/// The register layouts of [`PreservedAbi`], each with its candidates in bit
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    SysvAmd64,
+    MicrosoftX64,
+    ElfAapcs64,
+    PlatformAapcs64,
+    SysvAmd64CalleeSaved,
+    MicrosoftX64CalleeSaved,
 }
 
 const SYSV_CANDIDATES: [&str; 40] = [
@@ -104,6 +134,11 @@ const ELF_AAPCS64_CANDIDATES: [&str; 48] = [
     "v27", "v28", "v29", "v30", "v31",
 ];
 
+const SYSV_CALLEE_SAVED_CANDIDATES: [&str; 6] = ["rbx", "rbp", "r12", "r13", "r14", "r15"];
+
+const WIN64_CALLEE_SAVED_CANDIDATES: [&str; 8] =
+    ["rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"];
+
 const PLATFORM_AAPCS64_CANDIDATES: [&str; 47] = [
     "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
     "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
@@ -112,13 +147,19 @@ const PLATFORM_AAPCS64_CANDIDATES: [&str; 47] = [
 ];
 
 impl PreservedAbi {
-    /// Stable wire tag (`1..=4`) stored in `CalleeLog`.
+    /// Stable wire tag (`1..=10`) stored in `CalleeLog`.
     pub(crate) const fn wire_tag(self) -> u8 {
         match self {
             Self::SysvAmd64 => 1,
             Self::MicrosoftX64 => 2,
             Self::ElfAapcs64 => 3,
             Self::PlatformAapcs64 => 4,
+            Self::SysvAmd64CalleeSaved => 5,
+            Self::MicrosoftX64CalleeSaved => 6,
+            Self::SysvAmd64FromEntry => 7,
+            Self::MicrosoftX64FromEntry => 8,
+            Self::ElfAapcs64FromEntry => 9,
+            Self::PlatformAapcs64FromEntry => 10,
         }
     }
 
@@ -129,6 +170,12 @@ impl PreservedAbi {
             2 => Some(Self::MicrosoftX64),
             3 => Some(Self::ElfAapcs64),
             4 => Some(Self::PlatformAapcs64),
+            5 => Some(Self::SysvAmd64CalleeSaved),
+            6 => Some(Self::MicrosoftX64CalleeSaved),
+            7 => Some(Self::SysvAmd64FromEntry),
+            8 => Some(Self::MicrosoftX64FromEntry),
+            9 => Some(Self::ElfAapcs64FromEntry),
+            10 => Some(Self::PlatformAapcs64FromEntry),
             _ => None,
         }
     }
@@ -153,24 +200,71 @@ impl PreservedAbi {
         }
     }
 
-    pub(crate) const fn convention(self) -> CallConvention {
+    const fn layout(self) -> Layout {
         match self {
-            Self::SysvAmd64 => CallConvention::SysvAmd64,
-            Self::MicrosoftX64 => CallConvention::MicrosoftX64,
-            Self::ElfAapcs64 | Self::PlatformAapcs64 => CallConvention::Aapcs64,
+            Self::SysvAmd64 | Self::SysvAmd64FromEntry => Layout::SysvAmd64,
+            Self::MicrosoftX64 | Self::MicrosoftX64FromEntry => Layout::MicrosoftX64,
+            Self::ElfAapcs64 | Self::ElfAapcs64FromEntry => Layout::ElfAapcs64,
+            Self::PlatformAapcs64 | Self::PlatformAapcs64FromEntry => Layout::PlatformAapcs64,
+            Self::SysvAmd64CalleeSaved => Layout::SysvAmd64CalleeSaved,
+            Self::MicrosoftX64CalleeSaved => Layout::MicrosoftX64CalleeSaved,
+        }
+    }
+
+    /// The same layout, its save proof started at the callee's entry block
+    /// (profile bit 51). The layouts of bit 50 start at the lowest block, as
+    /// their recorded answers did: a compiler-split part laid out below the
+    /// function (a GCC `.cold` block in `.text.unlikely`) is then where the
+    /// proof starts, which proves too little, and can prove a register
+    /// saved that the path from the entry does not restore.
+    pub(crate) const fn entry_proved(self) -> Self {
+        match self {
+            Self::SysvAmd64 => Self::SysvAmd64FromEntry,
+            Self::MicrosoftX64 => Self::MicrosoftX64FromEntry,
+            Self::ElfAapcs64 => Self::ElfAapcs64FromEntry,
+            Self::PlatformAapcs64 => Self::PlatformAapcs64FromEntry,
+            other => other,
+        }
+    }
+
+    /// Whether the save proof starts at the callee's entry block rather than
+    /// at its lowest block.
+    pub(crate) const fn starts_at_entry(self) -> bool {
+        !matches!(
+            self,
+            Self::SysvAmd64 | Self::MicrosoftX64 | Self::ElfAapcs64 | Self::PlatformAapcs64
+        )
+    }
+
+    /// Whether the layout holds the registers the convention has a callee
+    /// preserve (rather than those a call may clobber).
+    pub(crate) const fn is_callee_saved(self) -> bool {
+        matches!(
+            self.layout(),
+            Layout::SysvAmd64CalleeSaved | Layout::MicrosoftX64CalleeSaved
+        )
+    }
+
+    pub(crate) const fn convention(self) -> CallConvention {
+        match self.layout() {
+            Layout::SysvAmd64 | Layout::SysvAmd64CalleeSaved => CallConvention::SysvAmd64,
+            Layout::MicrosoftX64 | Layout::MicrosoftX64CalleeSaved => CallConvention::MicrosoftX64,
+            Layout::ElfAapcs64 | Layout::PlatformAapcs64 => CallConvention::Aapcs64,
         }
     }
 
     pub(crate) const fn is_x86(self) -> bool {
-        matches!(self, Self::SysvAmd64 | Self::MicrosoftX64)
+        !matches!(self.layout(), Layout::ElfAapcs64 | Layout::PlatformAapcs64)
     }
 
     pub(crate) const fn candidates(self) -> &'static [&'static str] {
-        match self {
-            Self::SysvAmd64 => &SYSV_CANDIDATES,
-            Self::MicrosoftX64 => &WIN64_CANDIDATES,
-            Self::ElfAapcs64 => &ELF_AAPCS64_CANDIDATES,
-            Self::PlatformAapcs64 => &PLATFORM_AAPCS64_CANDIDATES,
+        match self.layout() {
+            Layout::SysvAmd64 => &SYSV_CANDIDATES,
+            Layout::MicrosoftX64 => &WIN64_CANDIDATES,
+            Layout::ElfAapcs64 => &ELF_AAPCS64_CANDIDATES,
+            Layout::PlatformAapcs64 => &PLATFORM_AAPCS64_CANDIDATES,
+            Layout::SysvAmd64CalleeSaved => &SYSV_CALLEE_SAVED_CANDIDATES,
+            Layout::MicrosoftX64CalleeSaved => &WIN64_CALLEE_SAVED_CANDIDATES,
         }
     }
 
@@ -179,23 +273,27 @@ impl PreservedAbi {
     }
 
     /// Bitmask covering all `ymmh0..ymmh15` candidate bits on x86-64 (`0` on
-    /// AArch64).
+    /// AArch64 and in the callee-saved layouts).
     pub(crate) const fn ymmh_mask(self) -> u64 {
-        match self {
-            Self::SysvAmd64 => ((1u64 << 16) - 1) << 24,
-            Self::MicrosoftX64 => ((1u64 << 16) - 1) << 12,
-            Self::ElfAapcs64 | Self::PlatformAapcs64 => 0,
+        match self.layout() {
+            Layout::SysvAmd64 => ((1u64 << 16) - 1) << 24,
+            Layout::MicrosoftX64 => ((1u64 << 16) - 1) << 12,
+            Layout::ElfAapcs64
+            | Layout::PlatformAapcs64
+            | Layout::SysvAmd64CalleeSaved
+            | Layout::MicrosoftX64CalleeSaved => 0,
         }
     }
 
     /// Bitmask covering all vector/FP candidate bits for this ABI (`xmm*` and
     /// `ymmh*` on x86-64, `v0..v31` on AArch64).
     pub(crate) const fn vector_mask(self) -> u64 {
-        match self {
-            Self::SysvAmd64 => ((1u64 << 32) - 1) << 8,
-            Self::MicrosoftX64 => ((1u64 << 22) - 1) << 6,
-            Self::ElfAapcs64 => ((1u64 << 32) - 1) << 16,
-            Self::PlatformAapcs64 => ((1u64 << 32) - 1) << 15,
+        match self.layout() {
+            Layout::SysvAmd64 => ((1u64 << 32) - 1) << 8,
+            Layout::MicrosoftX64 => ((1u64 << 22) - 1) << 6,
+            Layout::ElfAapcs64 => ((1u64 << 32) - 1) << 16,
+            Layout::PlatformAapcs64 => ((1u64 << 32) - 1) << 15,
+            Layout::SysvAmd64CalleeSaved | Layout::MicrosoftX64CalleeSaved => 0,
         }
     }
 
@@ -203,8 +301,8 @@ impl PreservedAbi {
     /// constant time.
     pub(crate) fn bit_of_root(self, root: &str) -> Option<u32> {
         let bytes = root.as_bytes();
-        match self {
-            Self::SysvAmd64 => match bytes {
+        match self.layout() {
+            Layout::SysvAmd64 => match bytes {
                 b"rcx" => Some(0),
                 b"rdx" => Some(1),
                 b"rsi" => Some(2),
@@ -217,7 +315,7 @@ impl PreservedAbi {
                     .map(|idx| 8 + idx)
                     .or_else(|| parse_prefixed_index(bytes, b"ymmh", 16).map(|idx| 24 + idx)),
             },
-            Self::MicrosoftX64 => match bytes {
+            Layout::MicrosoftX64 => match bytes {
                 b"rcx" => Some(0),
                 b"rdx" => Some(1),
                 b"r8" => Some(2),
@@ -228,7 +326,7 @@ impl PreservedAbi {
                     .map(|idx| 6 + idx)
                     .or_else(|| parse_prefixed_index(bytes, b"ymmh", 16).map(|idx| 12 + idx)),
             },
-            Self::ElfAapcs64 => {
+            Layout::ElfAapcs64 => {
                 if let Some(idx) = parse_prefixed_index(bytes, b"x", 19) {
                     match idx {
                         1..=15 => Some(idx - 1),
@@ -239,13 +337,33 @@ impl PreservedAbi {
                     parse_prefixed_index(bytes, b"v", 32).map(|idx| 16 + idx)
                 }
             }
-            Self::PlatformAapcs64 => {
+            Layout::PlatformAapcs64 => {
                 if let Some(idx) = parse_prefixed_index(bytes, b"x", 16) {
                     (idx >= 1).then_some(idx - 1)
                 } else {
                     parse_prefixed_index(bytes, b"v", 32).map(|idx| 15 + idx)
                 }
             }
+            Layout::SysvAmd64CalleeSaved => match bytes {
+                b"rbx" => Some(0),
+                b"rbp" => Some(1),
+                b"r12" => Some(2),
+                b"r13" => Some(3),
+                b"r14" => Some(4),
+                b"r15" => Some(5),
+                _ => None,
+            },
+            Layout::MicrosoftX64CalleeSaved => match bytes {
+                b"rbx" => Some(0),
+                b"rbp" => Some(1),
+                b"rsi" => Some(2),
+                b"rdi" => Some(3),
+                b"r12" => Some(4),
+                b"r13" => Some(5),
+                b"r14" => Some(6),
+                b"r15" => Some(7),
+                _ => None,
+            },
         }
     }
 
@@ -255,36 +373,14 @@ impl PreservedAbi {
 
     /// Full architectural width in bits of the register at `bit`.
     pub(crate) const fn bit_width(self, bit: u32) -> u8 {
-        match self {
-            Self::SysvAmd64 => {
-                if bit < 8 {
-                    64
-                } else {
-                    128
-                }
-            }
-            Self::MicrosoftX64 => {
-                if bit < 6 {
-                    64
-                } else {
-                    128
-                }
-            }
-            Self::ElfAapcs64 => {
-                if bit < 16 {
-                    64
-                } else {
-                    128
-                }
-            }
-            Self::PlatformAapcs64 => {
-                if bit < 15 {
-                    64
-                } else {
-                    128
-                }
-            }
-        }
+        let scalar = match self.layout() {
+            Layout::SysvAmd64 => 8,
+            Layout::MicrosoftX64 => 6,
+            Layout::ElfAapcs64 => 16,
+            Layout::PlatformAapcs64 => 15,
+            Layout::SysvAmd64CalleeSaved | Layout::MicrosoftX64CalleeSaved => u32::MAX,
+        };
+        if bit < scalar { 64 } else { 128 }
     }
 }
 
@@ -541,7 +637,15 @@ pub(crate) fn analyze_preserved_graph(
             }
         }
     }
-    if !reaches_return[0] {
+    // The block control enters by (`PreservedAbi::entry_proved`). The layouts
+    // of bit 50 keep reading block 0, the lowest address, as their entry, as
+    // their recorded answers did.
+    let entry_block = if abi.starts_at_entry() {
+        *block_index.get(&graph.entry)?
+    } else {
+        0
+    };
+    if !reaches_return[entry_block] {
         return None;
     }
 
@@ -819,16 +923,24 @@ pub(crate) fn analyze_preserved_graph(
     };
 
     // Only run the private stack-slot save/restore verifier when at least one
-    // written candidate register is stored full-width to memory.
-    let saved_across_calls = if written_mask & maybe_saved_mask != 0 {
+    // written candidate register is stored full-width to memory. A register
+    // the convention has a callee preserve is saved by a callee that calls
+    // out, written or not: a call may clobber it as far as the proof knows.
+    let saved_candidates = if abi.is_callee_saved() {
+        maybe_saved_mask
+    } else {
+        written_mask & maybe_saved_mask
+    };
+    let saved_across_calls = if saved_candidates != 0 {
         prove_saved_and_restored(
             &ir,
+            entry_block,
             &succs,
             &reaches_return,
             &is_return,
             &is_tail_exit,
             abi,
-            written_mask & maybe_saved_mask,
+            saved_candidates,
         )
     } else {
         0
@@ -1069,8 +1181,42 @@ fn eval_sp_or_fp_update(
     }
 }
 
+/// Follow a register write for the candidate it may hit: a full-width copy
+/// of itself keeps whether it holds its entry value, a full-width load of the
+/// private slot that holds its entry value restores it, and any other write
+/// loses it.
+fn track_candidate_write(
+    state: &mut SaveState,
+    pre: &SaveState,
+    slice: &RegisterSlice,
+    value: &Value,
+    zero_extend_upper: bool,
+    abi: PreservedAbi,
+    (sp_name, fp_name): (&str, &str),
+) {
+    let Some(bit) = abi.bit_of_root(&slice.root) else {
+        return;
+    };
+    if is_full_self_copy(slice, value, zero_extend_upper, abi, bit) {
+        // Preserves current `reg_holds_entry` bit.
+    } else if let Value::Read { location } = value
+        && let Location::Memory { address, bits } = location.as_ref()
+        && slice.low_bit == 0
+        && slice.bits == abi.bit_width(bit)
+        && *bits == u16::from(abi.bit_width(bit))
+        && let Some(off) = stack_address_offset(address, sp_name, fp_name, pre)
+        && pre.lookup_slot(off, (*bits / 8) as u8) == Some(bit)
+    {
+        state.reg_holds_entry |= 1u64 << bit;
+    } else {
+        state.reg_holds_entry &= !(1u64 << bit);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prove_saved_and_restored(
     ir: &FunctionIr,
+    entry_block: usize,
     succs: &[Vec<usize>],
     reaches_return: &[bool],
     is_return: &[bool],
@@ -1085,14 +1231,14 @@ fn prove_saved_and_restored(
     };
     let n = ir.blocks.len();
     let mut entry_states: Vec<Option<SaveState>> = vec![None; n];
-    entry_states[0] = Some(SaveState {
+    entry_states[entry_block] = Some(SaveState {
         sp_delta: 0,
         fp_delta: None,
         reg_holds_entry: interesting_mask,
         slots: Vec::new(),
     });
     let mut worklist = Vec::with_capacity(n.min(32));
-    worklist.push(0usize);
+    worklist.push(entry_block);
     let mut steps = 0usize;
     let max_steps = n.saturating_mul(8).max(64);
     let mut result_mask = interesting_mask;
@@ -1134,6 +1280,17 @@ fn prove_saved_and_restored(
                                 } else {
                                     None
                                 };
+                                // The frame pointer is itself a candidate of
+                                // the callee-saved layouts (`rbp`).
+                                track_candidate_write(
+                                    &mut state,
+                                    &pre,
+                                    slice,
+                                    value,
+                                    *zero_extend_upper,
+                                    abi,
+                                    (sp_name, fp_name),
+                                );
                             } else {
                                 // Writing SP/FP address into any other register
                                 // escapes the stack frame: bail out.
@@ -1152,25 +1309,15 @@ fn prove_saved_and_restored(
                                         return 0;
                                     }
                                 }
-                                if let Some(bit) = abi.bit_of_root(&slice.root) {
-                                    if is_full_self_copy(slice, value, *zero_extend_upper, abi, bit)
-                                    {
-                                        // Preserves current `reg_holds_entry` bit.
-                                    } else if let Value::Read { location } = value
-                                        && let Location::Memory { address, bits } =
-                                            location.as_ref()
-                                        && slice.low_bit == 0
-                                        && slice.bits == abi.bit_width(bit)
-                                        && *bits == u16::from(abi.bit_width(bit))
-                                        && let Some(off) =
-                                            stack_address_offset(address, sp_name, fp_name, &pre)
-                                        && pre.lookup_slot(off, (*bits / 8) as u8) == Some(bit)
-                                    {
-                                        state.reg_holds_entry |= 1u64 << bit;
-                                    } else {
-                                        state.reg_holds_entry &= !(1u64 << bit);
-                                    }
-                                }
+                                track_candidate_write(
+                                    &mut state,
+                                    &pre,
+                                    slice,
+                                    value,
+                                    *zero_extend_upper,
+                                    abi,
+                                    (sp_name, fp_name),
+                                );
                             }
                         }
                         Location::Memory { address, bits } => {

@@ -272,6 +272,33 @@ mod remap;
 mod unguarded;
 pub use reentry::ReentryGuardEvidence;
 
+/// The registers (bit `n` for the `n`th general-purpose register, `rax`
+/// first) whose value across a call the evidence of an x86-64 table takes
+/// for granted from the image's calling convention, when that is all it
+/// takes for granted.
+pub(crate) fn kept_registers(format: &str, evidence: &JumpTableEvidence) -> Option<u16> {
+    general::kept_registers(format, evidence)
+}
+
+/// The direct calls, as (call address, raw target), from whose blocks
+/// control can reach the x86-64 dispatch that ends at `jump`.
+pub(crate) fn calls_reaching(graph: &FunctionGraph, jump: u64) -> Vec<(u64, u64)> {
+    general::calls_reaching(graph, jump)
+}
+
+/// For each table, by the address of its jump with the registers it takes
+/// as kept across calls (from [`kept_registers`]), whether it holds without
+/// that assumption when each direct call in `kept` (by address) is proved
+/// to keep the registers it names.
+pub(crate) fn proves_kept(
+    format: &str,
+    graph: &FunctionGraph,
+    tables: &[(u64, u16)],
+    kept: crate::fast_hash::FastHashMap<u64, u16>,
+) -> Vec<bool> {
+    general::proves_kept(format, graph, tables, kept)
+}
+
 pub(crate) fn replays_guarded_setup(graph: &FunctionGraph, table: &Dispatch) -> bool {
     general::replay_from_guard(graph, table).is_some()
 }

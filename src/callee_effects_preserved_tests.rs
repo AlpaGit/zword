@@ -284,7 +284,8 @@ fn vex_callee_preserves_gpr_and_vector_regs_and_completes_caller_under_bit_50() 
     struct ProvedCallee(u64);
     impl CalleeSource for ProvedCallee {
         fn callee_preserved(&self, address: u64, req_abi: PreservedAbi, wanted: u64) -> u64 {
-            if address == 0x1020 && req_abi == PreservedAbi::SysvAmd64 {
+            if address == 0x1020 && req_abi.entry_proved() == PreservedAbi::SysvAmd64.entry_proved()
+            {
                 self.0 & wanted
             } else {
                 0
@@ -934,7 +935,8 @@ fn unmentioned_entry_register_is_not_forwarded_across_preserved_callee() {
     struct Proved(u64);
     impl CalleeSource for Proved {
         fn callee_preserved(&self, address: u64, req_abi: PreservedAbi, wanted: u64) -> u64 {
-            if address == 0x1020 && req_abi == PreservedAbi::SysvAmd64 {
+            if address == 0x1020 && req_abi.entry_proved() == PreservedAbi::SysvAmd64.entry_proved()
+            {
                 self.0 & wanted
             } else {
                 0
@@ -965,6 +967,265 @@ fn unmentioned_entry_register_is_not_forwarded_across_preserved_callee() {
     assert!(
         !text.contains("uint64_t r9") && !text.contains("uint64_t rsi"),
         "unmentioned entry registers must not leak as phantom parameters:\n{text}"
+    );
+    drop(image);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn callee_saved_layout_proves_saved_r12_and_frame_pointer_while_an_unsaved_write_is_refused() {
+    let abi = PreservedAbi::SysvAmd64CalleeSaved;
+    let kept = |code: &[u8], name: &str| {
+        let (path, image) = temp_image(name, &minimal_elf64(62, code));
+        let body = analyze_preserved_body(&image, 0x1000, abi, &|addr| {
+            image.is_executable_code_address(addr).then_some(addr)
+        })
+        .expect(name);
+        drop(image);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        body.upper_bound()
+    };
+    // push r12; mov r12, rdi; call rax (unproven); pop r12; ret: r12 is
+    // saved and restored around a call that may clobber it; rbx, never
+    // written but not saved, is not proved across that call.
+    let saved = kept(
+        &[
+            0x41, 0x54, // push r12
+            0x49, 0x89, 0xfc, // mov r12, rdi
+            0xff, 0xd0, // call rax
+            0x41, 0x5c, // pop r12
+            0xc3, // ret
+        ],
+        "callee_saved_r12",
+    );
+    assert_ne!(saved & bit(abi, "r12"), 0, "push r12 / pop r12 keeps r12");
+    assert_eq!(
+        saved & bit(abi, "rbx"),
+        0,
+        "an unsaved rbx crosses an unproven call"
+    );
+    // push rbp; mov rbp, rsp; call rax; leave; ret: the frame pointer is
+    // saved, written, and restored from its slot by `leave`.
+    let frame = kept(
+        &[
+            0x55, // push rbp
+            0x48, 0x89, 0xe5, // mov rbp, rsp
+            0xff, 0xd0, // call rax
+            0xc9, // leave
+            0xc3, // ret
+        ],
+        "callee_saved_rbp",
+    );
+    assert_ne!(frame & bit(abi, "rbp"), 0, "push rbp / leave keeps rbp");
+    // mov r12, rdi; ret: r12 is written and not restored; rbx is kept.
+    let clobbered = kept(
+        &[
+            0x49, 0x89, 0xfc, // mov r12, rdi
+            0xc3, // ret
+        ],
+        "callee_saved_clobbered",
+    );
+    assert_eq!(
+        clobbered & bit(abi, "r12"),
+        0,
+        "an unsaved write of r12 is refused"
+    );
+    assert_ne!(clobbered & bit(abi, "rbx"), 0, "rbx is never written");
+    // The caller-saved layout of the same convention holds none of them.
+    assert_eq!(PreservedAbi::SysvAmd64.bit_of_root("r12"), None);
+    assert_eq!(PreservedAbi::from_wire_tag(abi.wire_tag()), Some(abi));
+}
+
+/// A caller keeps a jump table's base in r12 and its selector in ebx across
+/// a call to `callee` (at 0x1100), then dispatches on them.
+fn table_base_kept_across_call(callee: &[u8]) -> Vec<u8> {
+    let mut code = vec![0xccu8; 0x120];
+    let caller: &[u8] = &[
+        0x41, 0x54, // 0x1000 push r12
+        0x53, // 0x1002 push rbx
+        0x89, 0xfb, // 0x1003 mov ebx, edi
+        0x4c, 0x8d, 0x25, 0x74, 0x00, 0x00, 0x00, // 0x1005 lea r12, [rip + 0x74] (0x1080)
+        0xe8, 0xef, 0x00, 0x00, 0x00, // 0x100c call 0x1100
+        0x83, 0xfb, 0x03, // 0x1011 cmp ebx, 3
+        0x77, 0x4a, // 0x1014 ja 0x1060
+        0x49, 0x63, 0x04, 0x9c, // 0x1016 movsxd rax, dword ptr [r12 + rbx*4]
+        0x4c, 0x01, 0xe0, // 0x101a add rax, r12
+        0xff, 0xe0, // 0x101d jmp rax
+    ];
+    code[..caller.len()].copy_from_slice(caller);
+    for (case, value) in [(0x20usize, 11u8), (0x30, 22), (0x40, 33), (0x50, 44)] {
+        // mov eax, value; pop rbx; pop r12; ret
+        code[case..case + 9].copy_from_slice(&[0xb8, value, 0, 0, 0, 0x5b, 0x41, 0x5c, 0xc3]);
+    }
+    // 0x1060 default: xor eax, eax; pop rbx; pop r12; ret
+    code[0x60..0x66].copy_from_slice(&[0x31, 0xc0, 0x5b, 0x41, 0x5c, 0xc3]);
+    // 0x1080 table: rows relative to the table.
+    for (row, case) in [0x1020i64, 0x1030, 0x1040, 0x1050].into_iter().enumerate() {
+        let entry = ((case - 0x1080) as i32).to_le_bytes();
+        code[0x80 + row * 4..0x84 + row * 4].copy_from_slice(&entry);
+    }
+    code[0x100..0x100 + callee.len()].copy_from_slice(callee);
+    minimal_elf64(62, &code)
+}
+
+#[test]
+fn table_base_kept_in_r12_across_a_proved_callee_is_a_complete_switch_under_bit_51() {
+    const UNPROVED_TABLE: &str = "indirect jump may continue outside its inferred destinations";
+    struct Proved(u64);
+    impl CalleeSource for Proved {
+        fn callee_preserved(&self, address: u64, abi: PreservedAbi, wanted: u64) -> u64 {
+            if address == 0x1100 && abi == PreservedAbi::SysvAmd64CalleeSaved {
+                self.0 & wanted
+            } else {
+                0
+            }
+        }
+    }
+    let run = |callee: &[u8], name: &str| {
+        let (path, image) = temp_image(name, &table_base_kept_across_call(callee));
+        let abi = PreservedAbi::SysvAmd64CalleeSaved;
+        let mask = analyze_preserved_body(&image, 0x1100, abi, &|addr| {
+            image.is_executable_code_address(addr).then_some(addr)
+        })
+        .expect("callee body")
+        .upper_bound();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x1000,
+            Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+        )
+        .unwrap();
+        let table = graph
+            .blocks
+            .iter()
+            .filter_map(|block| block.instructions.last()?.jump_table.as_ref())
+            .next()
+            .expect("the dispatch is a recovered table")
+            .clone();
+        let source = Proved(mask);
+        let before = pipeline::run_with(
+            &graph,
+            &pipeline::Context::for_profile(profile::before_callee_saved_table_bases()),
+            &source,
+        );
+        let after = pipeline::run_with(&graph, &pipeline::Context::current(), &source);
+        drop(image);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        (table, before.decompilation, after.decompilation)
+    };
+    let unproved = |decompilation: &crate::decompile::Decompilation| {
+        decompilation
+            .unknowns
+            .iter()
+            .any(|unknown| unknown.reason == UNPROVED_TABLE)
+    };
+
+    // push r12; mov r12, rdi; mov rax, r12; pop r12; ret: r12 is restored
+    // and rbx never written.
+    let (table, before, after) = run(
+        &[
+            0x41, 0x54, 0x49, 0x89, 0xfc, 0x4c, 0x89, 0xe0, 0x41, 0x5c, 0xc3,
+        ],
+        "table_base_saved",
+    );
+    assert_eq!(
+        table.assumptions,
+        [
+            "rbx keeps its value across a call, as the System V AMD64 calling convention requires",
+            "r12 keeps its value across a call, as the System V AMD64 calling convention requires",
+        ]
+    );
+    assert_eq!(
+        before.status,
+        crate::decompile::DecompilationStatus::Partial
+    );
+    assert!(unproved(&before), "{:?}", before.unknowns);
+    assert_eq!(
+        after.status,
+        crate::decompile::DecompilationStatus::Complete,
+        "{:?}\n{}",
+        after.unknowns,
+        after.text()
+    );
+    assert!(after.text().contains("switch"), "{}", after.text());
+
+    // mov r12, rdi; mov rax, r12; ret: the callee clobbers the base.
+    let (_, _, clobbered) = run(
+        &[0x49, 0x89, 0xfc, 0x4c, 0x89, 0xe0, 0xc3],
+        "table_base_clobbered",
+    );
+    assert_eq!(
+        clobbered.status,
+        crate::decompile::DecompilationStatus::Partial
+    );
+    assert!(unproved(&clobbered), "{:?}", clobbered.unknowns);
+}
+
+#[test]
+fn a_cold_part_below_the_entry_misleads_the_lowest_block_proof_but_not_the_entry_proof() {
+    // 0x1000, a part split below the function: xor eax, eax; ret.
+    // 0x1010, the entry: mov rsi, [rdi]; mov [rdx], rsi; test edi, edi;
+    // je 0x1000; mov eax, 1; ret. rsi is written and never restored.
+    let mut code = vec![0xccu8; 0x20];
+    code[..3].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+    code[0x10..0x20].copy_from_slice(&[
+        0x48, 0x8b, 0x37, // mov rsi, [rdi]
+        0x48, 0x89, 0x32, // mov [rdx], rsi
+        0x85, 0xff, // test edi, edi
+        0x74, 0xe6, // je 0x1000
+        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+        0xc3, // ret
+    ]);
+    let (path, image) = temp_image("cold_below_entry", &minimal_elf64(62, &code));
+    let lowest = PreservedAbi::SysvAmd64;
+    let entry = lowest.entry_proved();
+    assert!(!lowest.starts_at_entry() && entry.starts_at_entry());
+    assert_eq!(PreservedAbi::from_wire_tag(entry.wire_tag()), Some(entry));
+    let resolve = |addr: u64| image.is_executable_code_address(addr).then_some(addr);
+    let from_lowest = analyze_preserved_body(&image, 0x1010, lowest, &resolve).unwrap();
+    let from_entry = analyze_preserved_body(&image, 0x1010, entry, &resolve).unwrap();
+    // Bit 50 keeps what it answered: started in the split part, which
+    // returns at once, its save proof wrongly keeps rsi.
+    assert_ne!(from_lowest.upper_bound() & bit(lowest, "rsi"), 0);
+    assert_eq!(
+        from_entry.upper_bound() & bit(entry, "rsi"),
+        0,
+        "rsi is clobbered"
+    );
+    assert_ne!(
+        from_entry.upper_bound() & bit(entry, "rcx"),
+        0,
+        "rcx is never written"
+    );
+
+    // push r9; mov r9d, 7; call rax; test eax, eax; je 0x1000 (the split
+    // part: xor eax, eax; jmp back); back: pop r9; ret. From the entry the
+    // save of r9 is proved; from the split part it is not.
+    let mut code = vec![0xccu8; 0x30];
+    code[..4].copy_from_slice(&[0x31, 0xc0, 0xeb, 0x1a]); // xor eax, eax; jmp 0x101e
+    code[0x10..0x21].copy_from_slice(&[
+        0x41, 0x51, // 0x1010 push r9
+        0x41, 0xb9, 0x07, 0x00, 0x00, 0x00, // 0x1012 mov r9d, 7
+        0xff, 0xd0, // 0x1018 call rax
+        0x85, 0xc0, // 0x101a test eax, eax
+        0x74, 0xe2, // 0x101c je 0x1000
+        0x41, 0x59, // 0x101e pop r9
+        0xc3, // 0x1020 ret
+    ]);
+    drop(image);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let (path, image) = temp_image("cold_below_entry_save", &minimal_elf64(62, &code));
+    let resolve = |addr: u64| image.is_executable_code_address(addr).then_some(addr);
+    let from_lowest = analyze_preserved_body(&image, 0x1010, lowest, &resolve).unwrap();
+    let from_entry = analyze_preserved_body(&image, 0x1010, entry, &resolve).unwrap();
+    assert_eq!(from_lowest.saved_across_calls & bit(lowest, "r9"), 0);
+    assert_ne!(
+        from_entry.saved_across_calls & bit(entry, "r9"),
+        0,
+        "push r9 / pop r9"
     );
     drop(image);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());

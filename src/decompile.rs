@@ -112,6 +112,7 @@ mod structure_merge;
 pub mod structure_tail;
 pub mod summary;
 pub mod switch;
+mod table_bases;
 pub mod tailcall;
 pub mod tokens;
 #[cfg(test)]

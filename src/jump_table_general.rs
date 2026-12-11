@@ -33,6 +33,7 @@ use super::{
     SelectorProof, decode_any,
 };
 use crate::analysis::{FunctionGraph, InstructionRecord};
+use crate::fast_hash::FastHashMap;
 use crate::image::Image;
 
 /// Largest table this recovery reads. The guard's bound gives the count.
@@ -140,6 +141,10 @@ pub(super) struct Facts {
     pe_profile: PeSwitchProfile,
     interior_call_paths: BTreeSet<u64>,
     unknown_interior_call_path: bool,
+    /// The registers (bit `n` for register `n`) each direct call, by its
+    /// address, is proved to keep: across it they keep their facts as
+    /// they are, not as the convention has them.
+    kept: FastHashMap<u64, u16>,
 }
 
 impl Facts {
@@ -150,7 +155,14 @@ impl Facts {
         pe_profile: PeSwitchProfile,
     ) -> Self {
         let format = image.info.format.as_str();
-        Self::compute_with_policy(format, graph, true, prospero, pe_profile)
+        Self::compute_with_policy(
+            format,
+            graph,
+            true,
+            prospero,
+            pe_profile,
+            FastHashMap::default(),
+        )
     }
 
     #[cfg(test)]
@@ -166,6 +178,7 @@ impl Facts {
             tracks_address_copies,
             tracks_address_copies,
             pe_profile,
+            FastHashMap::default(),
         )
     }
 
@@ -175,6 +188,7 @@ impl Facts {
         tracks_address_copies: bool,
         reject_interior_calls: bool,
         pe_profile: PeSwitchProfile,
+        kept: FastHashMap<u64, u16>,
     ) -> Self {
         let index: BTreeMap<u64, usize> = graph
             .blocks
@@ -203,12 +217,13 @@ impl Facts {
             let block = &graph.blocks[position];
             let mut state = entry[&start];
             for record in &block.instructions {
-                transfer(
+                transfer_kept(
                     format,
                     record,
                     &mut state,
                     tracks_address_copies,
                     pe_profile,
+                    kept.get(&record.address).copied().unwrap_or(0),
                 );
             }
             for successor in &block.successors {
@@ -288,6 +303,7 @@ impl Facts {
             pe_profile,
             interior_call_paths,
             unknown_interior_call_path,
+            kept,
         }
     }
 
@@ -306,12 +322,13 @@ impl Facts {
             }
         }
         for record in block.instructions.get(..end)? {
-            transfer(
+            transfer_kept(
                 format,
                 record,
                 &mut state,
                 self.tracks_address_copies,
                 self.pe_profile,
+                self.kept.get(&record.address).copied().unwrap_or(0),
             );
         }
         Some(state)
@@ -332,6 +349,29 @@ impl Facts {
         match state[slot] {
             Fact::Address { address, assumed } => Some((address, assumed)),
             _ => None,
+        }
+    }
+}
+
+/// [`transfer`], with the registers in `kept` (bit `n` for register `n`)
+/// proved kept by the call `record` is: those the convention has a callee
+/// preserve keep their facts across it as they were, with no assumption.
+fn transfer_kept(
+    format: &str,
+    record: &InstructionRecord,
+    state: &mut State,
+    tracks_address_copies: bool,
+    pe_profile: PeSwitchProfile,
+    kept: u16,
+) {
+    let before = *state;
+    transfer(format, record, state, tracks_address_copies, pe_profile);
+    if kept == 0 || record.flow != "call" || record.go_call.is_some() {
+        return;
+    }
+    for (index, fact) in state.iter_mut().enumerate() {
+        if kept & (1 << index) != 0 && preserved(format, index) {
+            *fact = before[index];
         }
     }
 }
@@ -843,15 +883,7 @@ pub(super) fn infer(
     assumptions.sort_unstable();
     assumptions.dedup();
     for index in assumptions {
-        notes.push(format!(
-            "{} keeps its value across a call, as the {} calling convention requires",
-            REGISTER_NAMES[index],
-            if format == "pe" {
-                "Microsoft x64"
-            } else {
-                "System V AMD64"
-            }
-        ));
+        notes.push(kept_register_note(format, index));
     }
     if prospero {
         notes.push(
@@ -1033,6 +1065,171 @@ fn table_encoding(
 /// A secondary guard bounds only the selector. Prove that the dispatch
 /// still reaches the same immutable table without relying on any other
 /// register values or unguarded high bits from its primary predecessor.
+/// The note a table records for a register whose value across a call it
+/// takes for granted, as the image's calling convention has it.
+fn kept_register_note(format: &str, index: usize) -> String {
+    format!(
+        "{} keeps its value across a call, as the {} calling convention requires",
+        REGISTER_NAMES[index],
+        if format == "pe" {
+            "Microsoft x64"
+        } else {
+            "System V AMD64"
+        }
+    )
+}
+
+/// The registers (bit `n` for register `n`) whose value across a call the
+/// evidence takes for granted, when that is all it takes for granted.
+pub(super) fn kept_registers(format: &str, evidence: &JumpTableEvidence) -> Option<u16> {
+    if evidence.assumptions.is_empty() {
+        return None;
+    }
+    let mut registers = 0u16;
+    for assumption in &evidence.assumptions {
+        let index = (0..REGISTER_NAMES.len())
+            .filter(|&index| preserved(format, index))
+            .find(|&index| *assumption == kept_register_note(format, index))?;
+        registers |= 1 << index;
+    }
+    Some(registers)
+}
+
+/// The block that ends in the indirect jump at `jump`, and the blocks
+/// that enter it.
+fn dispatch_and_entries(
+    graph: &FunctionGraph,
+    jump: u64,
+) -> Option<(&crate::analysis::Block, Vec<&crate::analysis::Block>)> {
+    let dispatch = graph.blocks.iter().find(|block| {
+        block
+            .instructions
+            .last()
+            .is_some_and(|last| last.address == jump && last.flow == "indirect_branch")
+    })?;
+    let entries: Vec<_> = graph
+        .blocks
+        .iter()
+        .filter(|block| block.successors.contains(&dispatch.start))
+        .collect();
+    (!entries.is_empty()).then_some((dispatch, entries))
+}
+
+/// The direct calls (address, raw target) of the blocks from which control
+/// can reach the dispatch that ends at `jump`: the only calls whose effect
+/// can reach the facts its guards see.
+pub(super) fn calls_reaching(graph: &FunctionGraph, jump: u64) -> Vec<(u64, u64)> {
+    let Some((_, entries)) = dispatch_and_entries(graph, jump) else {
+        return Vec::new();
+    };
+    let index: BTreeMap<u64, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); graph.blocks.len()];
+    for (position, block) in graph.blocks.iter().enumerate() {
+        for successor in &block.successors {
+            if let Some(&to) = index.get(successor) {
+                predecessors[to].push(position);
+            }
+        }
+    }
+    let mut seen = vec![false; graph.blocks.len()];
+    let mut work: Vec<usize> = entries
+        .iter()
+        .filter_map(|block| index.get(&block.start).copied())
+        .collect();
+    let mut calls = Vec::new();
+    while let Some(position) = work.pop() {
+        if std::mem::replace(&mut seen[position], true) {
+            continue;
+        }
+        for record in &graph.blocks[position].instructions {
+            if record.flow == "call"
+                && let Some(target) = crate::analysis::direct_record_target(
+                    crate::analysis::InstructionSet::X86,
+                    record,
+                )
+            {
+                calls.push((record.address, target));
+            }
+        }
+        work.extend(predecessors[position].iter().copied());
+    }
+    calls.sort_unstable();
+    calls
+}
+
+/// For each table, by the address of its jump with the registers it takes as
+/// kept across calls (from [`kept_registers`]), whether those registers are
+/// kept without that assumption when each direct call in `kept` keeps the
+/// registers it names: the facts every guard sees for them are the ones the
+/// convention gives, and none of them rests on a call that is not proved to
+/// keep it. The facts are computed once for all the tables.
+pub(super) fn proves_kept(
+    format: &str,
+    graph: &FunctionGraph,
+    tables: &[(u64, u16)],
+    kept: FastHashMap<u64, u16>,
+) -> Vec<bool> {
+    if kept.is_empty() {
+        return vec![false; tables.len()];
+    }
+    let assumed = Facts::compute_with_policy(
+        format,
+        graph,
+        true,
+        false,
+        PeSwitchProfile::Bounds,
+        FastHashMap::default(),
+    );
+    let proved =
+        Facts::compute_with_policy(format, graph, true, false, PeSwitchProfile::Bounds, kept);
+    tables
+        .iter()
+        .map(|&(jump, registers)| {
+            registers != 0
+                && dispatch_and_entries(graph, jump).is_some_and(|(_, entries)| {
+                    entries_keep(format, &assumed, &proved, &entries, registers)
+                })
+        })
+        .collect()
+}
+
+/// Whether, before the comparison that ends each of `entries`, every register
+/// in `registers` holds under `proved` the fact it holds under `assumed`,
+/// without the assumption `assumed` takes for it.
+fn entries_keep(
+    format: &str,
+    assumed: &Facts,
+    proved: &Facts,
+    entries: &[&crate::analysis::Block],
+    registers: u16,
+) -> bool {
+    entries.iter().all(|entry| {
+        let Some(end) = entry.instructions.len().checked_sub(2) else {
+            return false;
+        };
+        let (Some(conventional), Some(shown)) = (
+            assumed.at(format, entry, end),
+            proved.at(format, entry, end),
+        ) else {
+            return false;
+        };
+        (0..conventional.len())
+            .filter(|&index| registers & (1 << index) != 0)
+            .all(|index| {
+                let (under, without) = (conventional[index], shown[index]);
+                under != Fact::Unknown
+                    && under.assume() == under
+                    && without.assume() == under
+                    && without != under
+            })
+    })
+}
+
 pub(super) fn replay_from_guard(graph: &FunctionGraph, table: &Dispatch) -> Option<()> {
     let primary = graph.blocks.iter().find(|block| {
         block

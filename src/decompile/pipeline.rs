@@ -232,6 +232,9 @@ impl GraphSideInfo {
             if profile.has_terminal_noreturn_abi() {
                 side.terminal_noreturn_zero_args = terminal_noreturn_zero_args(graph, callees);
             }
+            if profile.has_callee_saved_table_bases() {
+                super::table_bases::discharge(graph, &mut side.jump_tables, callees);
+            }
             if profile.renders_pe_catch_continuations() && pe_catch::has_continuations(graph) {
                 // The continuations are rendered after the body
                 // (`with_exception_continuations`), each with the warnings
@@ -871,6 +874,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_strict_shown_arity)
         .map(profile::with_unread_unknown_bits)
         .map(profile::with_callee_preserved_regs)
+        .map(profile::with_callee_saved_table_bases)
     })
 }
 
@@ -1513,11 +1517,19 @@ fn native_with_scratch(
                     && calls_pass
                     && let Some(abi) = side.as_ref().and_then(|s| {
                         let convention = calls::function_convention(&ir, Some(s))?;
-                        crate::callee_effects::PreservedAbi::for_image(
+                        let abi = crate::callee_effects::PreservedAbi::for_image(
                             &s.format,
                             &s.architecture,
                             convention,
-                        )
+                        )?;
+                        // Bit 51 proves from the callee's entry block
+                        // (`PreservedAbi::entry_proved`), under answers of its
+                        // own; bit 50 keeps its answers and its text.
+                        Some(if profile.has_callee_saved_table_bases() {
+                            abi.entry_proved()
+                        } else {
+                            abi
+                        })
                     })
                 {
                     const MAX_PRESERVED_ROUNDS: usize = 8;

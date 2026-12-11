@@ -1,0 +1,121 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
+//! Jump tables whose base or selector a caller keeps in a register the
+//! calling convention has a callee preserve (`PassSet::CALLEE_SAVED_TABLE_BASES`,
+//! profile bit 51).
+//!
+//! GCC and Clang hoist a table's base (`lea r12, [rip + table]`) out of a
+//! loop and keep it in a callee-saved register across the calls of the loop
+//! body. The graph's recovery of such a table records that it takes the
+//! register's value across those calls from the convention
+//! (`jump_table::kept_registers`), and the dispatch is then not shown as a
+//! switch: its rows rest on more than the table's bytes.
+//!
+//! The assumption is discharged, not dropped, where it is proved: every
+//! direct call from whose blocks control reaches the dispatch is asked which
+//! of those registers its local, non-interposable callee is proved to keep
+//! (`CalleeSource::callee_preserved` under the callee-saved layout of
+//! [`PreservedAbi`], the proof of `PassSet::CALLEE_PRESERVED_REGS`: never
+//! written on a returning path, or saved full-width to a private frame slot
+//! and restored before every return). The register facts at every guard are
+//! computed again with the proved calls keeping those registers as they
+//! were; when each fact the table rests on is then the same fact with no
+//! assumption, the table's evidence takes nothing beyond its bytes for
+//! granted. An import, an indirect call or an unproved callee on the way
+//! leaves the assumption, and the function as it was.
+
+use crate::analysis::FunctionGraph;
+use crate::callee_effects::PreservedAbi;
+use crate::fast_hash::FastHashMap;
+use crate::jump_table::JumpTableEvidence;
+
+use super::calls::CalleeSource;
+
+/// The x86-64 general-purpose registers by number (`rax` first), as the
+/// jump-table recovery numbers them.
+const GPR_NAMES: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15",
+];
+
+/// Clear the assumptions of each table in `tables` whose only assumption,
+/// registers kept across calls, the callees on its way are proved to honour.
+pub(super) fn discharge(
+    graph: &FunctionGraph,
+    tables: &mut [(u64, JumpTableEvidence)],
+    callees: &dyn CalleeSource,
+) {
+    if graph.architecture != "x86_64" {
+        return;
+    }
+    let (format, abi) = match graph.format.as_str() {
+        "elf" => ("elf", PreservedAbi::SysvAmd64CalleeSaved),
+        "pe" => ("pe", PreservedAbi::MicrosoftX64CalleeSaved),
+        _ => return,
+    };
+    // The tables that take registers as kept, with those registers: most
+    // functions have none, and pay for nothing more than this scan.
+    let assumed: Vec<(u64, u16)> = tables
+        .iter()
+        .filter_map(|(jump, evidence)| {
+            let registers = crate::jump_table::kept_registers(format, evidence)?;
+            (abi_bits(abi, registers) != 0).then_some((*jump, registers))
+        })
+        .collect();
+    if assumed.is_empty() {
+        return;
+    }
+    let wanted = abi_bits(
+        abi,
+        assumed
+            .iter()
+            .fold(0, |registers, &(_, more)| registers | more),
+    );
+    // The calls on the way to any of them, each callee asked once: a proof
+    // of more registers than one table needs is still a proof.
+    let mut calls: Vec<(u64, u64)> = assumed
+        .iter()
+        .flat_map(|&(jump, _)| crate::jump_table::calls_reaching(graph, jump))
+        .collect();
+    calls.sort_unstable();
+    calls.dedup();
+    let mut answers: FastHashMap<u64, u16> = FastHashMap::default();
+    let mut kept = FastHashMap::default();
+    for (call, target) in calls {
+        let proved = *answers
+            .entry(target)
+            .or_insert_with(|| gpr_bits(abi, callees.callee_preserved(target, abi, wanted)));
+        if proved != 0 {
+            kept.insert(call, proved);
+        }
+    }
+    let proved = crate::jump_table::proves_kept(format, graph, &assumed, kept);
+    for (&(jump, _), proved) in assumed.iter().zip(proved) {
+        if proved && let Some((_, evidence)) = tables.iter_mut().find(|(at, _)| *at == jump) {
+            evidence.assumptions.clear();
+        }
+    }
+}
+
+/// The bits of `abi` for the general-purpose registers in `registers` (bit
+/// `n` for register `n`); a register the layout does not hold has none.
+fn abi_bits(abi: PreservedAbi, registers: u16) -> u64 {
+    GPR_NAMES
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| registers & (1 << index) != 0)
+        .filter_map(|(_, name)| abi.bit_of_root(name))
+        .fold(0, |bits, bit| bits | (1 << bit))
+}
+
+/// The general-purpose registers (bit `n` for register `n`) of the bits of
+/// `abi` in `mask`.
+fn gpr_bits(abi: PreservedAbi, mask: u64) -> u16 {
+    GPR_NAMES
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| {
+            abi.bit_of_root(name)
+                .is_some_and(|bit| mask & (1 << bit) != 0)
+        })
+        .fold(0, |registers, (index, _)| registers | (1 << index))
+}
