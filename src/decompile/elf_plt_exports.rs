@@ -61,6 +61,10 @@ impl<'a> ElfPltExports<'a> {
 }
 
 impl CalleeSource for ElfPltExports<'_> {
+    fn is_import_stub(&self, address: u64) -> bool {
+        self.export(address).is_none() && self.inner.is_import_stub(address)
+    }
+
     fn arm32_vfp_arguments(&self) -> bool {
         self.inner.arm32_vfp_arguments()
     }

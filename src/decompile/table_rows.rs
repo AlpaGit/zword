@@ -1,7 +1,7 @@
 // Added in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Indirect jumps whose target the image's static data decides (the
 //! static-jump-targets layer, `PassSet::STATIC_JUMP_TARGETS`, profile bit
-//! 54).
+//! 61).
 //!
 //! A compiler may copy a switch's dispatch into the blocks before it, and
 //! the decompiler may then prove the selector of a copy constant (stored to

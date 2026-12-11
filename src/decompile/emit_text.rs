@@ -91,6 +91,7 @@ const MAX_CHAINED_STORES: usize = 8;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EmitStats {
+    pub(crate) import_abi_table_bases: u32,
     pub tree: TreeStats,
     /// Unknown values some printed expression reads.
     pub live_unknowns: u32,
@@ -7401,7 +7402,7 @@ impl Printer<'_> {
         }
     }
 
-    fn header(&mut self) {
+    fn header(&mut self, import_bases: u32) {
         let function = self.function;
         let assumed: Vec<&RecoveredCall> = self
             .calls
@@ -7420,6 +7421,13 @@ impl Printer<'_> {
             .collect();
         // What the text rests on, in one line.
         let mut parts = Vec::new();
+        if import_bases != 0 {
+            // The header owns its formatted assumptions until the line is emitted.
+            parts.push(format!(
+                "import ABI preserves {import_bases} jump table base{}",
+                if import_bases == 1 { "" } else { "s" }
+            ));
+        }
         if let Some(first) = assumed.first() {
             parts.push(format!(
                 "{} at {} call{} with inferred arguments",
@@ -8718,6 +8726,14 @@ fn emit_with(
     scratch: &mut EmitScratch,
 ) -> Result<(Emitted, Option<Recorded>), EmitError> {
     let switches = switch::recover_with(function, jump_tables, profile.has_unoptimized_switches());
+    let mut import_bases = 0u32;
+    if profile.has_strict_tables() {
+        for (_, table) in jump_tables {
+            if super::table_bases::uses_import_abi(table) {
+                import_bases = import_bases.saturating_add(1);
+            }
+        }
+    }
     // The source-returns layer applies to a frame with the evidence of
     // unoptimized code.
     let params: Vec<&str> = summary
@@ -9004,6 +9020,7 @@ fn emit_with(
             unknown_seen: std::mem::take(&mut scratch.unknown_seen),
             substitute: None,
             stats: EmitStats {
+                import_abi_table_bases: import_bases,
                 tree: tree.stats,
                 ..EmitStats::default()
             },
@@ -9061,7 +9078,7 @@ fn emit_with(
             printer.count_gotos();
         }
         printer.number_all(&tree.nodes);
-        printer.header();
+        printer.header(import_bases);
         match printer.trailing_return(&tree.nodes) {
             // A `void` function's last statement `return;` is its closing
             // brace: the brace cites the return and stands for it.
@@ -9388,9 +9405,9 @@ fn emit_with(
     for (index, block) in function.blocks.iter().enumerate() {
         // A dispatch laid out as a switch goes nowhere but its cases, unless
         // its table evidence takes more than the table's bytes for granted.
-        let switched = switches
-            .get(&(index as BlockId))
-            .is_some_and(|switch| !switch.assumed || switch.exhaustive_unguarded);
+        let switched = switches.get(&(index as BlockId)).is_some_and(|switch| {
+            !switch.assumed || (!profile.has_strict_tables() && switch.exhaustive_unguarded)
+        });
         let address = (block.insn_count > 0)
             .then(|| {
                 function
@@ -9409,6 +9426,13 @@ fn emit_with(
                 result.unknown(address, "switch dispatch is not structured")
             }
             _ => {}
+        }
+    }
+    if import_bases != 0 {
+        for (jump, table) in jump_tables {
+            if super::table_bases::uses_import_abi(table) {
+                result.unknown(Some(*jump), super::table_bases::IMPORT_ABI);
+            }
         }
     }
     if stats.live_unknowns > 0 {

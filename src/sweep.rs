@@ -490,6 +490,7 @@ const ELF_X64_RUST_TABLES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+i
 const ELF_X64_ROW_BOUNDS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v151");
 
 // Separate plans where the graph policy and the instruction lift now coexist.
+const ELF_X64_STRICT_TABLES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v155");
 const ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+image-sweep-v152");
 const ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE: &str =
@@ -594,6 +595,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
             | ELF_X64_RUST_TABLES_SWEEP_PROFILE
             | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+            | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
             | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
             | ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE
             | ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE
@@ -893,6 +895,7 @@ impl Manifest {
                     | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
                     | ELF_X64_RUST_TABLES_SWEEP_PROFILE
                     | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+                    | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
                     | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
                     | ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE
                     | ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE
@@ -1151,6 +1154,7 @@ fn with_stub_padding_discovery(mut key: ProfileKey) -> ProfileKey {
             | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
             | ELF_X64_RUST_TABLES_SWEEP_PROFILE
             | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+            | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
             | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
             | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
     ) {
@@ -1895,7 +1899,7 @@ fn indirect_tail_targets_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// New plans resolve the jumps the image's static data decides (profile bit
-/// 54) over the indirect tail targets: a fixed row of a recovered table is
+/// 61) over the indirect tail targets: a fixed row of a recovered table is
 /// its value, a jump that then has one known target goes there, and a start
 /// the image's function table declares counts as a function. Their callee
 /// sources take the layer's digest. Plans made under an earlier key keep it
@@ -1920,7 +1924,23 @@ fn static_jump_targets_semantic_key(key: ProfileKey) -> ProfileKey {
 /// plan starts under the current ones.
 fn under_retired_rules(key: Option<&ProfileKey>) -> bool {
     key.is_some_and(|key| {
+        // These x64 plans can publish an exhaustive switch from a prefix.
+        // Leave the recorded graph and documents available for inspection.
         key.name == ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+            || (!semantic_profile_of(Some(key)).has_strict_tables()
+                && matches!(
+                    key.name.as_str(),
+                    ELF_X64_RUST_TABLES_SWEEP_PROFILE
+                        | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+                        | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
+                        | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
+                        | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
+                        | ELF_X64_AVX512_X87_SWEEP_PROFILE
+                        | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
+                        | PE_X64_LARGE_DIRECTORY_AVX_SWEEP_PROFILE
+                        | PE_X64_AVX512_X87_SWEEP_PROFILE
+                        | PE_X64_SIMD_SWEEP_PROFILE
+                ))
             || semantic_profile_of(Some(key)).preserved_rules()
                 == Some(crate::callee_effects::PreservedRules::LowestBlock)
     })
@@ -2077,7 +2097,7 @@ fn mba_carry_add_newest_key(key: ProfileKey) -> ProfileKey {
 /// an earlier one, keep it and their bytes. The layer asks the callee source
 /// nothing, so the callee sources keep the source-structure digest, and no
 /// sweep is renamed.
-fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+fn loads_read_once_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = mba_carry_add_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_loads_read_once(semantic);
@@ -2087,9 +2107,35 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+fn loads_read_once_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(loads_read_once_semantic_key(
+        key,
+    )))
+}
+
+fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = loads_read_once_semantic_key(key);
+    let semantic = semantic_profiles::with_strict_tables(semantic_profile_of(Some(&key)));
+    key.semantic_profile = semantic.id;
+    // The plan owns the digest beyond the borrowed profile lookup.
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
+    // An iterator must own the historic keys after the caller drops the request.
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    [(newest != latest).then_some(newest), Some(latest)]
+        .into_iter()
+        .flatten()
+        .chain(loads_read_once_and_older_keys(key))
+}
+
+fn loads_read_once_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
+    let newest = loads_read_once_newest_key(key.clone());
+    let latest = loads_read_once_semantic_key(key.clone());
     let carry = mba_carry_add_semantic_key(key.clone());
     [
         (newest != latest).then_some(newest),
@@ -2457,6 +2503,7 @@ fn profile(name: &str) -> ProfileKey {
         | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
         | ELF_X64_RUST_TABLES_SWEEP_PROFILE
         | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+        | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
         | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE => crate::ir::X86_AVX512_X87_IR_SCHEMA_VERSION,
         PE_AARCH64_SWEEP_PROFILE | ELF_AARCH64_NEON_SWEEP_PROFILE => {
             crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
@@ -2628,6 +2675,7 @@ fn profile(name: &str) -> ProfileKey {
         | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
         | ELF_X64_RUST_TABLES_SWEEP_PROFILE
         | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+        | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
         | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::x86_avx512_x87())
         }
@@ -2750,6 +2798,7 @@ fn profile(name: &str) -> ProfileKey {
                 | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
                 | ELF_X64_RUST_TABLES_SWEEP_PROFILE
                 | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+                | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
                 | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
                 | ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE
                 | ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE
@@ -3207,6 +3256,7 @@ fn prepare_earlier_sweep_without_snapshot(
 ) -> Result<SweepProgress> {
     for existing_profile in [
         // Prefer the newest plan in stores that hold more than one version.
+        profile(ELF_X64_STRICT_TABLES_SWEEP_PROFILE),
         profile(ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE),
         profile(ELF_X64_ROW_BOUNDS_SWEEP_PROFILE),
         profile(ELF_X64_RUST_TABLES_SWEEP_PROFILE),
@@ -3569,7 +3619,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (ORBIS_SWEEP_PROFILE, false);
         }
         if header[4..7] == [2, 1, 1] && header[18..20] == [62, 0] {
-            return (ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE, false);
+            return (ELF_X64_STRICT_TABLES_SWEEP_PROFILE, false);
         }
         // Linked little-endian ARM32 ELF (`ET_EXEC` or `ET_DYN`), the
         // images `Image` analyses as ARM32, plan v134 (v70 before).
@@ -4753,6 +4803,7 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_STRICT_TRAP_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_RUST_TABLES_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_STRICT_TABLES_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_ROW_BOUNDS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE))
@@ -4957,6 +5008,8 @@ impl SweepRunner {
                         || *key == unoptimized_switches_semantic_key(profile(&key.name))
                         || *key == unoptimized_switches_newest_key(profile(&key.name))
  || *key == static_jump_targets_semantic_key(profile(&key.name)) || *key == static_jump_targets_newest_key(profile(&key.name))
+                        || *key == loads_read_once_semantic_key(profile(&key.name))
+                        || *key == loads_read_once_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -4999,17 +5052,15 @@ impl SweepRunner {
                 | PPU_SWEEP_PROFILE
                 | SPU_SWEEP_PROFILE
                 | LEGACY_V71_SWEEP_PROFILE
-                | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
+                | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
                 | ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE
                 // ELF AArch64 with the no-return closure and the PLT export
                 // evidence (issue #25).
                 | ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE
                 // Linked ARM32 ELF with the declared Thumb-only core.
                 | ARM32_ELF_CORE_SWEEP_PROFILE
-                // ELF x86-64 as one-function commands analyze it, the jump
-                // tables of unoptimized code included.
-                | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE,
             ) => AnalysisProfile::Current,
+            Some(ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE) => AnalysisProfile::PreStrictTables,
             // `Current` before ELF x86-64 unguarded tables stopped at the
             // next table of the image and took bounds for their rows (v151).
             Some(ELF_X64_RUST_TABLES_SWEEP_PROFILE) => AnalysisProfile::PreRowBounds,
@@ -7640,6 +7691,8 @@ mod tests {
                     assert!(
                         detached == super::latest_semantic_key(key.clone())
                             || detached == super::newest_key(key.clone())
+                            || detached == super::loads_read_once_newest_key(key.clone())
+                            || detached == super::loads_read_once_semantic_key(key.clone())
                             || detached == super::static_jump_targets_semantic_key(key.clone())
                             || detached == super::static_jump_targets_newest_key(key.clone())
                             || detached == super::callee_semantic_key(key.clone())
@@ -9392,7 +9445,7 @@ mod tests {
     /// `PreUnoptimizedDispatch` and keeps its graphs: there the jump of an
     /// `-O0` switch stays unresolved.
     #[test]
-    fn v152_adds_bounded_rows_to_the_v137_unoptimized_dispatch_graphs() -> Result<()> {
+    fn v155_freezes_the_v137_and_v152_unoptimized_dispatch_graphs() -> Result<()> {
         let v137 = ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE;
         let v132 = ELF_X64_PLT_EXPORTS_SWEEP_PROFILE;
         assert!(v137.ends_with("+image-sweep-v137") && is_sealed_profile(v137));
@@ -9413,9 +9466,18 @@ mod tests {
             default.sweep_id,
             profile_id_for(
                 limits,
-                &newest_key(profile(ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE))
+                &newest_key(profile(ELF_X64_STRICT_TABLES_SWEEP_PROFILE))
             )?
         );
+        for name in [v137, ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE] {
+            let saved = fixture.prepare_profile(name);
+            let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &saved.sweep_id)?;
+            assert!(!runner.writable);
+            assert!(matches!(
+                runner.context.analysis_profile,
+                AnalysisProfile::PreStrictTables
+            ));
+        }
         let v132_key = unoptimized_switches_newest_key(profile(v132));
         assert!(detached_semantic_keys(profile(v132)).any(|key| key == v132_key));
         let earlier = prepare_v132_sweep(&fixture.root, &fixture.binary_id, limits)?;
@@ -12186,7 +12248,7 @@ mod tests {
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
-            let latest = latest_semantic_key(profile(name));
+            let latest = loads_read_once_semantic_key(profile(name));
             let carry = mba_carry_add_semantic_key(profile(name));
             assert_eq!(latest.name, carry.name);
             let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
@@ -12210,9 +12272,9 @@ mod tests {
             let mut below = latest.clone();
             below.semantic_profile = carry.semantic_profile;
             assert_eq!(below, carry);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
-            if newest_key(profile(name)) != latest {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
+            let mut keys: Vec<ProfileKey> = loads_read_once_and_older_keys(profile(name)).collect();
+            if loads_read_once_newest_key(profile(name)) != latest {
+                assert_eq!(keys.remove(0), loads_read_once_newest_key(profile(name)));
             }
             assert_eq!(keys.remove(0), latest);
             // Every earlier key, as it was listed before the layer.
@@ -12650,20 +12712,21 @@ mod tests {
                 .analysis_profile,
             AnalysisProfile::PreStrictTraps
         ));
-        for id in [
-            &old.sweep_id,
-            &v144.sweep_id,
-            &v148.sweep_id,
-            &v150.sweep_id,
-            &default.sweep_id,
-        ] {
+        for id in [&old.sweep_id, &default.sweep_id] {
             assert_eq!(
                 run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
                 0
             );
         }
-        // v146's noreturn rule was found wrong: its plan is read, not run.
-        assert!(run_sweep_slice(&fixture.root, &fixture.binary_id, &v146.sweep_id, 8).is_err());
+        for retired in [&v144, &v146, &v148, &v150] {
+            assert!(
+                run_sweep_slice(&fixture.root, &fixture.binary_id, &retired.sweep_id, 8).is_err()
+            );
+            assert_eq!(
+                sweep_progress(&fixture.root, &fixture.binary_id, &retired.sweep_id)?.pending,
+                retired.pending
+            );
+        }
         let rows = |id: &str| -> Result<Vec<SweepResult>> {
             Ok(
                 read_sweep_page(&fixture.root, &fixture.binary_id, id, 0, 8)?
@@ -12673,25 +12736,10 @@ mod tests {
                     .collect(),
             )
         };
-        let (old_rows, v144_rows, v148_rows, v150_rows, new_rows) = (
-            rows(&old.sweep_id)?,
-            rows(&v144.sweep_id)?,
-            rows(&v148.sweep_id)?,
-            rows(&v150.sweep_id)?,
-            rows(&default.sweep_id)?,
-        );
-        assert!(rows(&v146.sweep_id)?.is_empty());
+        let old_rows = rows(&old.sweep_id)?;
+        let new_rows = rows(&default.sweep_id)?;
         assert_eq!(old_rows.len(), new_rows.len());
-        assert_eq!(v144_rows.len(), new_rows.len());
-        assert_eq!(v148_rows.len(), new_rows.len());
-        assert_eq!(v150_rows.len(), new_rows.len());
-        for ((((old, v144), v148), v150), new) in old_rows
-            .iter()
-            .zip(&v144_rows)
-            .zip(&v148_rows)
-            .zip(&v150_rows)
-            .zip(&new_rows)
-        {
+        for (old, new) in old_rows.iter().zip(&new_rows) {
             // The new float row tracks an unrendered value at a bare return.
             assert_eq!(old.status, SweepResultStatus::Complete);
             let expected = match new.address {
@@ -12700,12 +12748,7 @@ mod tests {
                 other => panic!("unexpected sweep entry {other:#x}"),
             };
             assert_eq!(new.status, expected, "{:#x}", new.address);
-            assert_eq!(old.graph_artifact_id, v144.graph_artifact_id);
             assert_ne!(old.graph_artifact_id, new.graph_artifact_id);
-            // v148, v150 and v151 name their graphs with their own analyzers.
-            assert_ne!(v148.graph_artifact_id, new.graph_artifact_id);
-            assert_ne!(v150.graph_artifact_id, new.graph_artifact_id);
-            assert_ne!(v150.graph_artifact_id, v148.graph_artifact_id);
             assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
         }
         Ok(())

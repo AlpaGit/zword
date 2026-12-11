@@ -1087,6 +1087,38 @@ fn table_base_kept_across_call(callee: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn import_table_base_is_visible_and_remains_partial() {
+    struct Import;
+    impl CalleeSource for Import {
+        fn is_import_stub(&self, address: u64) -> bool {
+            address == 0x1100
+        }
+    }
+    let (path, image) = temp_image("table_import", &table_base_kept_across_call(&[0xc3]));
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1000,
+        Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        },
+    )
+    .unwrap();
+    drop(image);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let output = pipeline::run_with(&graph, &pipeline::Context::current(), &Import);
+    let doc = output.decompilation;
+    assert_eq!(doc.status, crate::decompile::DecompilationStatus::Partial);
+    assert!(doc.text().contains("import ABI"), "{}", doc.text());
+    assert_eq!(doc.confidence.unwrap().import_abi_table_bases, 1);
+    assert!(
+        doc.unknowns
+            .iter()
+            .any(|issue| issue.address == Some(0x101d) && issue.reason.contains("import ABI"))
+    );
+}
+
+#[test]
 fn table_base_kept_in_r12_across_a_proved_callee_is_a_complete_switch_under_bit_51() {
     const UNPROVED_TABLE: &str = "indirect jump may continue outside its inferred destinations";
     struct Proved(u64);
@@ -1161,6 +1193,7 @@ fn table_base_kept_in_r12_across_a_proved_callee_is_a_complete_switch_under_bit_
         crate::decompile::DecompilationStatus::Partial
     );
     assert!(unproved(&before), "{:?}", before.unknowns);
+    assert_eq!(after.confidence.as_ref().unwrap().import_abi_table_bases, 0);
     assert_eq!(
         after.status,
         crate::decompile::DecompilationStatus::Complete,

@@ -2791,8 +2791,9 @@ fn replay_v2_verified(
                         "recorded callee answers hold preserved registers of another layer"
                     );
                     ensure!(
-                        log.declared_starts_match(profile.has_static_jump_targets()),
-                        "recorded callee answers hold declared starts of another layer"
+                        log.declared_starts_match(profile.has_static_jump_targets())
+                            && log.imports_match(profile.has_strict_tables()),
+                        "recorded callee answers hold starts or imports of another layer"
                     );
                     log
                 }
@@ -2984,8 +2985,9 @@ fn derive_document(
                             "recorded callee answers hold preserved registers of another layer"
                         );
                         ensure!(
-                            log.declared_starts_match(profile.has_static_jump_targets()),
-                            "recorded callee answers hold declared starts of another layer"
+                            log.declared_starts_match(profile.has_static_jump_targets())
+                                && log.imports_match(profile.has_strict_tables()),
+                            "recorded callee answers hold starts or imports of another layer"
                         );
                         log
                     }
@@ -3568,7 +3570,8 @@ mod compact_manifest {
     const FLAG_OUTPUT_LIMITED: u16 = 1 << 13;
     const FLAG_DIAGNOSTICS_OMITTED: u16 = 1 << 14;
     const ALL_FLAGS_V1: u16 = (1 << 14) - 1;
-    const ALL_FLAGS_V2: u16 = (1 << 15) - 1;
+    const FLAG_IMPORT_BASES: u16 = 1 << 15;
+    const ALL_FLAGS_V2: u16 = u16::MAX;
 
     fn push_varint(out: &mut Vec<u8>, mut value: u64) {
         loop {
@@ -3696,8 +3699,11 @@ mod compact_manifest {
         if manifest.hir.is_some() {
             flags |= FLAG_HAS_HIR;
         }
-        if manifest.confidence.is_some() {
+        if let Some(conf) = &manifest.confidence {
             flags |= FLAG_HAS_CONFIDENCE;
+            if conf.import_abi_table_bases != 0 {
+                flags |= FLAG_IMPORT_BASES;
+            }
         }
         if manifest.documents_sha256.is_some() {
             flags |= FLAG_HAS_DOCUMENTS_SHA256;
@@ -3810,6 +3816,9 @@ mod compact_manifest {
             encode_blob(&mut out, hir, false, omit_derived_len)?;
         }
         if let Some(conf) = &manifest.confidence {
+            if conf.import_abi_table_bases != 0 {
+                push_varint(&mut out, u64::from(conf.import_abi_table_bases));
+            }
             push_varint(&mut out, u64::from(conf.abi_assumed_calls));
             push_varint(&mut out, u64::from(conf.prototype_calls));
             push_varint(&mut out, u64::from(conf.documented_arc_signature_calls));
@@ -4093,8 +4102,23 @@ mod compact_manifest {
         } else {
             None
         };
+        let import_abi_table_bases = if flags & FLAG_IMPORT_BASES != 0 {
+            let count = cursor.varint_u32()?;
+            ensure!(
+                count > 0
+                    && flags & FLAG_HAS_CONFIDENCE != 0
+                    && status != DecompilationStatus::Complete
+                    && crate::decompile::profile::profile(semantic_profile)
+                        .is_some_and(|p| p.has_strict_tables()),
+                "invalid import ABI table count"
+            );
+            count
+        } else {
+            0
+        };
         let confidence = if flags & FLAG_HAS_CONFIDENCE != 0 {
             Some(ConfidenceSummary {
+                import_abi_table_bases,
                 abi_assumed_calls: cursor.varint_u32()?,
                 prototype_calls: cursor.varint_u32()?,
                 documented_arc_signature_calls: cursor.varint_u32()?,
@@ -4595,6 +4619,8 @@ mod callee_log {
     // Sections after preserved masks hold second-register and closed-body answers.
     const CALL_EVIDENCE_VERSION: u8 = 18;
     const DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION: u8 = 19;
+    const IMPORT_STUBS_VERSION: u8 = 20;
+    const DARWIN_STACK_CHECK_IMPORT_STUBS_VERSION: u8 = 21;
     const MAX_CONVENTION_TAG: u8 = 35;
     /// The last shown-arity tag (`shown_arity_tag`).
     const MAX_SHOWN_ARITY_TAG: u8 = 38;
@@ -4683,6 +4709,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION
                     | CALL_EVIDENCE_VERSION
                     | DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION
+                    | IMPORT_STUBS_VERSION
+                    | DARWIN_STACK_CHECK_IMPORT_STUBS_VERSION
             )
         })
     }
@@ -4823,6 +4851,8 @@ mod callee_log {
         /// The callees `CalleeSource::returns_void` answered true for, by
         /// kind (version 12 on).
         void_addresses: BTreeSet<u64>,
+        // Only positive answers need storage. Empty sets allocate nothing.
+        import_stubs: BTreeSet<u64>,
         void_slots: BTreeSet<u64>,
         void_imports: BTreeSet<ImportKey>,
         /// `CalleeSource::local_plt_target` answers (version 12 on).
@@ -4848,7 +4878,8 @@ mod callee_log {
         const FLAG_PLT_TARGETS: u64 = 1 << 10;
         const FLAG_STRINGS: u64 = 1 << 11;
         const FLAG_DATA_NAMES: u64 = 1 << 12;
-        const ALL_LATE_FLAGS: u64 = (1 << 13) - 1;
+        const FLAG_IMPORT_STUBS: u64 = 1 << 13;
+        const ALL_LATE_FLAGS: u64 = (1 << 14) - 1;
 
         fn is_empty(&self) -> bool {
             !self.has_literal_source
@@ -4863,6 +4894,7 @@ mod callee_log {
         fn has_late_answers(&self) -> bool {
             !self.import_pointers.is_empty()
                 || !self.read_only_values.is_empty()
+                || !self.import_stubs.is_empty()
                 || !self.void_addresses.is_empty()
                 || !self.void_slots.is_empty()
                 || !self.void_imports.is_empty()
@@ -4895,6 +4927,7 @@ mod callee_log {
                 flags |= Self::FLAG_READ_ONLY_VALUES;
             }
             for (empty, flag) in [
+                (self.import_stubs.is_empty(), Self::FLAG_IMPORT_STUBS),
                 (self.void_addresses.is_empty(), Self::FLAG_VOID_ADDRESSES),
                 (self.void_slots.is_empty(), Self::FLAG_VOID_SLOTS),
                 (self.void_imports.is_empty(), Self::FLAG_VOID_IMPORTS),
@@ -5005,7 +5038,7 @@ mod callee_log {
                     previous = address;
                 }
             }
-            for set in [&self.void_addresses, &self.void_slots] {
+            for set in [&self.void_addresses, &self.void_slots, &self.import_stubs] {
                 if !set.is_empty() {
                     push_varint(out, set.len() as u64);
                     let mut previous = entry;
@@ -5226,6 +5259,7 @@ mod callee_log {
             };
             let void_addresses = Self::read_set(input, entry, flags & Self::FLAG_VOID_ADDRESSES)?;
             let void_slots = Self::read_set(input, entry, flags & Self::FLAG_VOID_SLOTS)?;
+            let import_stubs = Self::read_set(input, entry, flags & Self::FLAG_IMPORT_STUBS)?;
             let void_imports = if (flags & Self::FLAG_VOID_IMPORTS) != 0 {
                 let count = input.count()?;
                 ensure!(count > 0, "empty void_imports section");
@@ -5288,6 +5322,7 @@ mod callee_log {
                 import_pointers,
                 read_only_values,
                 void_addresses,
+                import_stubs,
                 void_slots,
                 void_imports,
                 plt_targets,
@@ -6197,6 +6232,10 @@ mod callee_log {
 
         /// Whether a declared start (code 3) appears only in a log of a
         /// profile that asks for it (bit 61).
+        pub(crate) fn imports_match(&self, strict_tables: bool) -> bool {
+            strict_tables || self.render.import_stubs.is_empty()
+        }
+
         pub(crate) fn declared_starts_match(&self, static_jump_targets: bool) -> bool {
             static_jump_targets || !self.has_declared_starts()
         }
@@ -6364,6 +6403,10 @@ mod callee_log {
             let preserved = late && !self.extension.callee_preserved.is_empty();
             let shown = late && self.extension.has_shown_arity();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if !self.render.import_stubs.is_empty() => IMPORT_STUBS_VERSION,
+                (true, false) if !self.render.import_stubs.is_empty() => {
+                    DARWIN_STACK_CHECK_IMPORT_STUBS_VERSION
+                }
                 (true, true) if self.extension.has_call_evidence() => CALL_EVIDENCE_VERSION,
                 (true, false) if self.extension.has_call_evidence() => {
                     DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION
@@ -6410,10 +6453,15 @@ mod callee_log {
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
             let mut input = Reader(bytes);
             let version = input.byte()?;
-            let allow_call_evidence = matches!(
+            let imports = matches!(
                 version,
-                CALL_EVIDENCE_VERSION | DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION
+                IMPORT_STUBS_VERSION | DARWIN_STACK_CHECK_IMPORT_STUBS_VERSION
             );
+            let allow_call_evidence = imports
+                || matches!(
+                    version,
+                    CALL_EVIDENCE_VERSION | DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION
+                );
             let allow_preserved = allow_call_evidence
                 || matches!(
                     version,
@@ -6447,7 +6495,8 @@ mod callee_log {
                 | LATE_SECTIONS_VERSION
                 | SHOWN_ARITY_VERSION
                 | CALLEE_PRESERVED_VERSION
-                | CALL_EVIDENCE_VERSION => BTreeMap::new(),
+                | CALL_EVIDENCE_VERSION
+                | IMPORT_STUBS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
                 | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
@@ -6455,7 +6504,8 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION
                 | DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION
                 | DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION
-                | DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION => {
+                | DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION
+                | DARWIN_STACK_CHECK_IMPORT_STUBS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
                     slots
@@ -6568,7 +6618,11 @@ mod callee_log {
             }
             // The last nonempty section determines the canonical version.
             ensure!(
-                allow_call_evidence == extension.has_call_evidence(),
+                imports != render.import_stubs.is_empty(),
+                "import stub answers disagree with the journal version"
+            );
+            ensure!(
+                allow_call_evidence == (imports || extension.has_call_evidence()),
                 "callee answers declare a call evidence version without call evidence"
             );
             ensure!(
@@ -6692,6 +6746,10 @@ mod callee_log {
                 Some(&StartAnswer::Start(start)) => Some(start),
                 Some(StartAnswer::Declared) | None => None,
             }
+        }
+
+        fn is_import_stub(&self, address: u64) -> bool {
+            self.render.import_stubs.contains(&address)
         }
 
         fn declared_start(&self, address: u64) -> bool {
@@ -7066,7 +7124,11 @@ mod callee_log {
         }
 
         fn is_import_stub(&self, address: u64) -> bool {
-            self.inner.is_import_stub(address)
+            let imported = self.inner.is_import_stub(address);
+            if imported {
+                self.log.borrow_mut().render.import_stubs.insert(address);
+            }
+            imported
         }
 
         fn callee_preserved(
@@ -10462,7 +10524,7 @@ mod tests {
                     ))
                 ))
             )),
-            pipeline::run(&graph, &pipeline::Context::current()).profile
+            pipeline::run(&graph, &pipeline::Context::for_profile(profile::before_strict_tables())).profile
         );
         let mut wide = pipeline::run(&graph, &pipeline::Context::for_profile(probe));
         // Store the HIR document too: its page reports the profile id.

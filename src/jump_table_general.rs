@@ -1448,33 +1448,83 @@ pub(super) fn calls_reaching(
 pub(super) fn proves_kept(
     format: &str,
     graph: &FunctionGraph,
-    tables: &[(u64, u16)],
+    tables: &[(u64, u16, u64)],
     kept: FastHashMap<u64, u16>,
+    imports: &[(u64, u16)],
     guarded_entries: bool,
-) -> Vec<bool> {
-    if kept.is_empty() {
-        return vec![false; tables.len()];
+) -> Vec<super::TableBasis> {
+    use super::TableBasis;
+    // One result per dispatch. Reuse the call map and conventional facts
+    // when an import-only explanation needs a second pass.
+    let mut result = vec![TableBasis::Unknown; tables.len()];
+    if kept.is_empty() && imports.is_empty() {
+        return result;
     }
-    let assumed = Facts::compute_with_policy(
-        format,
-        graph,
-        true,
-        false,
-        PeSwitchProfile::Bounds,
-        FastHashMap::default(),
-    );
-    let proved =
-        Facts::compute_with_policy(format, graph, true, false, PeSwitchProfile::Bounds, kept);
-    tables
-        .iter()
-        .map(|&(jump, registers)| {
-            registers != 0
-                && dispatch_and_entries(graph, jump).is_some_and(|(_, entries)| {
-                    (!guarded_entries || entries.iter().all(|entry| is_guard(entry)))
-                        && entries_keep(format, &assumed, &proved, &entries, registers)
+    let facts = |calls| {
+        Facts::compute_with_policy(format, graph, true, false, PeSwitchProfile::Bounds, calls)
+    };
+    let assumed = facts(FastHashMap::default());
+    let local = (!kept.is_empty()).then(|| facts(kept));
+    for (out, &(jump, registers, table)) in result.iter_mut().zip(tables) {
+        let Some((_, entries)) = dispatch_and_entries(graph, jump) else {
+            continue;
+        };
+        if registers == 0 || (guarded_entries && !entries.iter().all(|entry| is_guard(entry))) {
+            continue;
+        }
+        if local
+            .as_ref()
+            .is_some_and(|proved| entries_keep(format, &assumed, proved, &entries, registers))
+        {
+            *out = TableBasis::Proven;
+        } else if !imports.is_empty()
+            && entries.iter().any(|entry| {
+                let Some(end) = entry.instructions.len().checked_sub(2) else {
+                    return false;
+                };
+                let Some(state) = assumed.at(format, entry, end) else {
+                    return false;
+                };
+                let known = local
+                    .as_ref()
+                    .and_then(|proved| proved.at(format, entry, end));
+                // A selector alone, or a different hoisted address in scope,
+                // cannot explain preservation of this table's base.
+                state.iter().enumerate().any(|(i, fact)| {
+                    registers & (1 << i) != 0
+                        && *fact
+                            == (Fact::Address {
+                                address: table,
+                                assumed: true,
+                            })
+                        && known.as_ref().is_none_or(|s| {
+                            s[i] != (Fact::Address {
+                                address: table,
+                                assumed: false,
+                            })
+                        })
                 })
-        })
-        .collect()
+            })
+        {
+            *out = TableBasis::ImportAbi;
+        }
+    }
+    if result.contains(&TableBasis::ImportAbi) {
+        // This pass can only reject an attribution. It cannot grant a proof.
+        let mut calls = local.map_or_else(FastHashMap::default, |facts| facts.kept);
+        calls.extend(imports.iter().copied());
+        let conventional = facts(calls);
+        for (out, &(jump, registers, _)) in result.iter_mut().zip(tables) {
+            if *out == TableBasis::ImportAbi
+                && !dispatch_and_entries(graph, jump).is_some_and(|(_, entries)| {
+                    entries_keep(format, &assumed, &conventional, &entries, registers)
+                })
+            {
+                *out = TableBasis::Unknown;
+            }
+        }
+    }
+    result
 }
 
 /// Whether, before the comparison that ends each of `entries`, every register

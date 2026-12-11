@@ -26,7 +26,16 @@
 use crate::analysis::FunctionGraph;
 use crate::callee_effects::PreservedAbi;
 use crate::fast_hash::FastHashMap;
-use crate::jump_table::JumpTableEvidence;
+use crate::jump_table::{JumpTableEvidence, TableBasis};
+
+pub(super) const IMPORT_ABI: &str = "table base assumed preserved by the import ABI";
+
+pub(super) fn uses_import_abi(table: &JumpTableEvidence) -> bool {
+    table
+        .assumptions
+        .last()
+        .is_some_and(|note| note == IMPORT_ABI)
+}
 
 use super::calls::CalleeSource;
 
@@ -50,8 +59,9 @@ pub(super) fn discharge(
     graph: &FunctionGraph,
     tables: &mut [(u64, JumpTableEvidence)],
     callees: &dyn CalleeSource,
-    strict: bool,
+    profile: &super::profile::SemanticProfile,
 ) {
+    let strict = profile.has_strict_callee_proofs();
     if graph.architecture != "x86_64" {
         return;
     }
@@ -63,11 +73,11 @@ pub(super) fn discharge(
     let abi = if strict { abi.strict() } else { abi };
     // The tables that take registers as kept, with those registers: most
     // functions have none, and pay for nothing more than this scan.
-    let assumed: Vec<(u64, u16)> = tables
+    let assumed: Vec<(u64, u16, u64)> = tables
         .iter()
         .filter_map(|(jump, evidence)| {
             let registers = crate::jump_table::kept_registers(format, evidence)?;
-            (abi_bits(abi, registers) != 0).then_some((*jump, registers))
+            (abi_bits(abi, registers) != 0).then_some((*jump, registers, evidence.table_address))
         })
         .collect();
     if assumed.is_empty() {
@@ -80,15 +90,21 @@ pub(super) fn discharge(
             abi,
             assumed
                 .iter()
-                .fold(0, |registers, &(_, more)| registers | more),
+                .fold(0, |registers, &(_, more, _)| registers | more),
         )
     };
     // The calls on the way to any of them, each callee asked once: a proof
     // of more registers than one table needs is still a proof.
-    let calls = crate::jump_table::calls_reaching(graph, assumed.iter().map(|&(jump, _)| jump));
+    let calls = crate::jump_table::calls_reaching(graph, assumed.iter().map(|&(jump, _, _)| jump));
     let mut answers: FastHashMap<u64, u16> = FastHashMap::default();
     let mut kept = FastHashMap::default();
+    // Only the rare import case needs a list of hypothetical masks.
+    let mut imports = Vec::new();
     for (call, target) in calls {
+        if profile.has_strict_tables() && callees.is_import_stub(target) {
+            imports.push((call, gpr_bits(abi, abi.valid_mask())));
+            continue;
+        }
         let proved = *answers
             .entry(target)
             .or_insert_with(|| gpr_bits(abi, callees.callee_preserved(target, abi, wanted)));
@@ -96,10 +112,15 @@ pub(super) fn discharge(
             kept.insert(call, proved);
         }
     }
-    let proved = crate::jump_table::proves_kept(format, graph, &assumed, kept, strict);
-    for (&(jump, _), proved) in assumed.iter().zip(proved) {
-        if proved && let Some((_, evidence)) = tables.iter_mut().find(|(at, _)| *at == jump) {
-            evidence.assumptions.clear();
+    let bases = crate::jump_table::proves_kept(format, graph, &assumed, kept, &imports, strict);
+    for (&(jump, _, _), basis) in assumed.iter().zip(bases) {
+        if let Some((_, evidence)) = tables.iter_mut().find(|(at, _)| *at == jump) {
+            match basis {
+                TableBasis::Proven => evidence.assumptions.clear(),
+                // Evidence owns the note through emission and offline replay.
+                TableBasis::ImportAbi => evidence.assumptions.push(IMPORT_ABI.to_owned()),
+                TableBasis::Unknown => {}
+            }
         }
     }
 }
