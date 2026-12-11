@@ -26,7 +26,7 @@
 use crate::analysis::FunctionGraph;
 use crate::callee_effects::PreservedAbi;
 use crate::fast_hash::FastHashMap;
-use crate::jump_table::{JumpTableEvidence, TableBasis};
+use crate::jump_table::{CallPreservation, JumpTableEvidence, TableBasis};
 
 pub(super) const IMPORT_ABI: &str = "table base assumed preserved by the import ABI";
 
@@ -96,23 +96,25 @@ pub(super) fn discharge(
     // The calls on the way to any of them, each callee asked once: a proof
     // of more registers than one table needs is still a proof.
     let calls = crate::jump_table::calls_reaching(graph, assumed.iter().map(|&(jump, _, _)| jump));
-    let mut answers: FastHashMap<u64, u16> = FastHashMap::default();
+    // Cache one answer per target, with a separate map for instruction
+    // addresses so loop joins can replay the same call without a query.
+    let mut answers = FastHashMap::default();
     let mut kept = FastHashMap::default();
-    // Only the rare import case needs a list of hypothetical masks.
-    let mut imports = Vec::new();
     for (call, target) in calls {
-        if profile.has_strict_tables() && callees.is_import_stub(target) {
-            imports.push((call, gpr_bits(abi, abi.valid_mask())));
-            continue;
-        }
-        let proved = *answers
-            .entry(target)
-            .or_insert_with(|| gpr_bits(abi, callees.callee_preserved(target, abi, wanted)));
-        if proved != 0 {
-            kept.insert(call, proved);
+        let answer = *answers.entry(target).or_insert_with(|| {
+            if profile.has_strict_tables()
+                && callees.is_import_stub(target)
+                && callees.local_plt_target(target).is_none()
+            {
+                return CallPreservation::Import;
+            }
+            CallPreservation::Proven(gpr_bits(abi, callees.callee_preserved(target, abi, wanted)))
+        });
+        if !matches!(answer, CallPreservation::Proven(0)) {
+            kept.insert(call, answer);
         }
     }
-    let bases = crate::jump_table::proves_kept(format, graph, &assumed, kept, &imports, strict);
+    let bases = crate::jump_table::proves_kept(format, graph, &assumed, kept, strict);
     for (&(jump, _, _), basis) in assumed.iter().zip(bases) {
         if let Some((_, evidence)) = tables.iter_mut().find(|(at, _)| *at == jump) {
             match basis {

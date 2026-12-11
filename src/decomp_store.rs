@@ -6230,12 +6230,13 @@ mod callee_log {
             })
         }
 
-        /// Whether a declared start (code 3) appears only in a log of a
-        /// profile that asks for it (bit 61).
+        /// Import answers are only requested by the strict table layer.
         pub(crate) fn imports_match(&self, strict_tables: bool) -> bool {
             strict_tables || self.render.import_stubs.is_empty()
         }
 
+        /// Whether a declared start (code 3) appears only in a log of a
+        /// profile that asks for it (bit 61).
         pub(crate) fn declared_starts_match(&self, static_jump_targets: bool) -> bool {
             static_jump_targets || !self.has_declared_starts()
         }

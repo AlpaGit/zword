@@ -70,6 +70,9 @@ enum Fact {
     Address {
         address: u64,
         assumed: bool,
+        // Set only in the discharge pass. It follows address copies and
+        // joins, even when a different call also requires an assumption.
+        imported: bool,
     },
 }
 
@@ -94,14 +97,17 @@ impl Fact {
                 Self::Address {
                     address: a,
                     assumed: x,
+                    imported: from_import,
                 },
                 Self::Address {
                     address: b,
                     assumed: y,
+                    imported: other_import,
                 },
             ) if a == b => Self::Address {
                 address: a,
                 assumed: x || y,
+                imported: from_import || other_import,
             },
             (Self::SignExtended32 { assumed: a }, Self::SignExtended32 { assumed: b }) => {
                 Self::SignExtended32 { assumed: a || b }
@@ -116,8 +122,11 @@ impl Fact {
                 bits,
                 assumed: true,
             },
-            Self::Address { address, .. } => Self::Address {
+            Self::Address {
+                address, imported, ..
+            } => Self::Address {
                 address,
+                imported,
                 assumed: true,
             },
             Self::SignExtended32 { .. } => Self::SignExtended32 { assumed: true },
@@ -227,7 +236,7 @@ pub(super) struct Facts {
     /// The registers (bit `n` for register `n`) each direct call, by its
     /// address, is proved to keep: across it they keep their facts as
     /// they are, not as the convention has them.
-    kept: FastHashMap<u64, u16>,
+    kept: FastHashMap<u64, super::CallPreservation>,
 }
 
 impl Facts {
@@ -271,7 +280,7 @@ impl Facts {
         tracks_address_copies: bool,
         reject_interior_calls: bool,
         pe_profile: PeSwitchProfile,
-        kept: FastHashMap<u64, u16>,
+        kept: FastHashMap<u64, super::CallPreservation>,
     ) -> Self {
         let index = BlockIndex::new(&graph.blocks);
         // Only block starts are ever read; an entry that starts no block
@@ -306,7 +315,7 @@ impl Facts {
                     &mut state,
                     tracks_address_copies,
                     pe_profile,
-                    kept.get(&record.address).copied().unwrap_or(0),
+                    kept.get(&record.address).copied(),
                 );
             }
             for successor in &block.successors {
@@ -416,7 +425,7 @@ impl Facts {
                 &mut state,
                 self.tracks_address_copies,
                 self.pe_profile,
-                self.kept.get(&record.address).copied().unwrap_or(0),
+                self.kept.get(&record.address).copied(),
             );
         }
         Some(state)
@@ -435,7 +444,9 @@ impl Facts {
         let slot = gpr(register)?;
         let state = self.at(format, block, end)?;
         match state[slot] {
-            Fact::Address { address, assumed } => Some((address, assumed)),
+            Fact::Address {
+                address, assumed, ..
+            } => Some((address, assumed)),
             _ => None,
         }
     }
@@ -450,17 +461,29 @@ fn transfer_kept(
     state: &mut State,
     tracks_address_copies: bool,
     pe_profile: PeSwitchProfile,
-    kept: u16,
+    kept: Option<super::CallPreservation>,
 ) {
     let before = *state;
     transfer(format, record, state, tracks_address_copies, pe_profile);
-    if kept == 0 || record.flow != "call" || record.go_call.is_some() {
+    if record.flow != "call" || record.go_call.is_some() {
         return;
     }
-    for (index, fact) in state.iter_mut().enumerate() {
-        if kept & (1 << index) != 0 && preserved(format, index) {
-            *fact = before[index];
+    match kept {
+        Some(super::CallPreservation::Proven(mask)) => {
+            for (index, fact) in state.iter_mut().enumerate() {
+                if mask & (1 << index) != 0 && preserved(format, index) {
+                    *fact = before[index];
+                }
+            }
         }
+        Some(super::CallPreservation::Import) => {
+            for fact in state {
+                if let Fact::Address { imported, .. } = fact {
+                    *imported = true;
+                }
+            }
+        }
+        None => {}
     }
 }
 
@@ -507,7 +530,12 @@ fn transfer(
         && instruction.memory_index() == Register::None
     {
         gpr(instruction.memory_base()).and_then(|index| match state[index] {
-            Fact::Address { address, assumed } => Some(Fact::Address {
+            Fact::Address {
+                address,
+                assumed,
+                imported,
+            } => Some(Fact::Address {
+                imported,
                 address: address.wrapping_add(instruction.memory_displacement64()),
                 assumed,
             }),
@@ -566,6 +594,7 @@ fn written_fact(
         }
         Code::Lea_r64_m if instruction.is_ip_rel_memory_operand() => Fact::Address {
             address: instruction.ip_rel_memory_address(),
+            imported: false,
             assumed: false,
         },
         Code::Movzx_r32_rm8 => Fact::Narrow {
@@ -830,7 +859,10 @@ pub(super) fn infer(
     extra_guard_addresses.sort_unstable();
     let mut registers = [Abstract::Unknown; 16];
     for (index, fact) in state.iter().enumerate() {
-        if let Fact::Address { address, assumed } = fact {
+        if let Fact::Address {
+            address, assumed, ..
+        } = fact
+        {
             registers[index] = Abstract::Constant(*address);
             if *assumed {
                 assumptions.push(index);
@@ -1449,87 +1481,33 @@ pub(super) fn proves_kept(
     format: &str,
     graph: &FunctionGraph,
     tables: &[(u64, u16, u64)],
-    kept: FastHashMap<u64, u16>,
-    imports: &[(u64, u16)],
+    kept: FastHashMap<u64, super::CallPreservation>,
     guarded_entries: bool,
 ) -> Vec<super::TableBasis> {
     use super::TableBasis;
-    // One result per dispatch. Reuse the call map and conventional facts
-    // when an import-only explanation needs a second pass.
-    let mut result = vec![TableBasis::Unknown; tables.len()];
-    if kept.is_empty() && imports.is_empty() {
-        return result;
+    if kept.is_empty() {
+        return vec![TableBasis::Unknown; tables.len()];
     }
     let facts = |calls| {
         Facts::compute_with_policy(format, graph, true, false, PeSwitchProfile::Bounds, calls)
     };
     let assumed = facts(FastHashMap::default());
-    let local = (!kept.is_empty()).then(|| facts(kept));
-    for (out, &(jump, registers, table)) in result.iter_mut().zip(tables) {
-        let Some((_, entries)) = dispatch_and_entries(graph, jump) else {
-            continue;
-        };
-        if registers == 0 || (guarded_entries && !entries.iter().all(|entry| is_guard(entry))) {
-            continue;
-        }
-        if local
-            .as_ref()
-            .is_some_and(|proved| entries_keep(format, &assumed, proved, &entries, registers))
-        {
-            *out = TableBasis::Proven;
-        } else if !imports.is_empty()
-            && entries.iter().any(|entry| {
-                let Some(end) = entry.instructions.len().checked_sub(2) else {
-                    return false;
-                };
-                let Some(state) = assumed.at(format, entry, end) else {
-                    return false;
-                };
-                let known = local
-                    .as_ref()
-                    .and_then(|proved| proved.at(format, entry, end));
-                // A selector alone, or a different hoisted address in scope,
-                // cannot explain preservation of this table's base.
-                state.iter().enumerate().any(|(i, fact)| {
-                    registers & (1 << i) != 0
-                        && *fact
-                            == (Fact::Address {
-                                address: table,
-                                assumed: true,
-                            })
-                        && known.as_ref().is_none_or(|s| {
-                            s[i] != (Fact::Address {
-                                address: table,
-                                assumed: false,
-                            })
-                        })
-                })
-            })
-        {
-            *out = TableBasis::ImportAbi;
-        }
-    }
-    if result.contains(&TableBasis::ImportAbi) {
-        // This pass can only reject an attribution. It cannot grant a proof.
-        let mut calls = local.map_or_else(FastHashMap::default, |facts| facts.kept);
-        calls.extend(imports.iter().copied());
-        let conventional = facts(calls);
-        for (out, &(jump, registers, _)) in result.iter_mut().zip(tables) {
-            if *out == TableBasis::ImportAbi
-                && !dispatch_and_entries(graph, jump).is_some_and(|(_, entries)| {
-                    entries_keep(format, &assumed, &conventional, &entries, registers)
-                })
-            {
-                *out = TableBasis::Unknown;
+    let checked = facts(kept);
+    // One result per dispatch, independent of the lifetime of the two states.
+    tables
+        .iter()
+        .map(|&(jump, registers, table)| {
+            let Some((_, entries)) = dispatch_and_entries(graph, jump) else {
+                return TableBasis::Unknown;
+            };
+            if registers == 0 || (guarded_entries && !entries.iter().all(|entry| is_guard(entry))) {
+                return TableBasis::Unknown;
             }
-        }
-    }
-    result
+            entries_keep(format, &assumed, &checked, &entries, registers, table)
+        })
+        .collect()
 }
 
-/// Whether, before the comparison that ends each of `entries`, every register
-/// in `registers` holds under `proved` the fact it holds under `assumed`,
-/// without the assumption `assumed` takes for it.
 /// Whether a block ends in a guard: a `cmp` and the conditional jump right
 /// after it, the only entries `infer` reads facts at (a bridging `jmp` it
 /// skips is none).
@@ -1550,27 +1528,38 @@ fn entries_keep(
     proved: &Facts,
     entries: &[&crate::analysis::Block],
     registers: u16,
-) -> bool {
-    entries.iter().all(|entry| {
+    table: u64,
+) -> super::TableBasis {
+    use super::TableBasis;
+    let mut basis = TableBasis::Proven;
+    for entry in entries {
         let Some(end) = entry.instructions.len().checked_sub(2) else {
-            return false;
+            return TableBasis::Unknown;
         };
         let (Some(conventional), Some(shown)) = (
             assumed.at(format, entry, end),
             proved.at(format, entry, end),
         ) else {
-            return false;
+            return TableBasis::Unknown;
         };
-        (0..conventional.len())
-            .filter(|&index| registers & (1 << index) != 0)
-            .all(|index| {
-                let (under, without) = (conventional[index], shown[index]);
-                under != Fact::Unknown
-                    && under.assume() == under
-                    && without.assume() == under
-                    && without != under
-            })
-    })
+        for index in (0..conventional.len()).filter(|&i| registers & (1 << i) != 0) {
+            let (under, without) = (conventional[index], shown[index]);
+            // An import crossing a selector or an unrelated live address
+            // says nothing about this base. A mixed path is still partial.
+            if matches!(without, Fact::Address { address, imported: true, .. } if address == table)
+            {
+                return TableBasis::ImportAbi;
+            }
+            if under == Fact::Unknown
+                || under.assume() != under
+                || without.assume() != under
+                || without == under
+            {
+                basis = TableBasis::Unknown;
+            }
+        }
+    }
+    basis
 }
 
 pub(super) fn replay_from_guard(graph: &FunctionGraph, table: &Dispatch) -> Option<()> {
@@ -2092,6 +2081,7 @@ mod tests {
             for (index, fact) in state.iter_mut().enumerate() {
                 *fact = Fact::Address {
                     address: 0x5000 + index as u64,
+                    imported: false,
                     assumed: false,
                 };
             }
@@ -2105,6 +2095,7 @@ mod tests {
                     state[index]
                         == Fact::Address {
                             address: 0x5000 + index as u64,
+                            imported: false,
                             assumed: true,
                         }
                 })
@@ -2151,6 +2142,7 @@ mod tests {
         let truncated = record(0x1006, &[0x45, 0x89, 0xec]); // mov r12d, r13d
         let base = Fact::Address {
             address: 0x1_0000_4320,
+            imported: false,
             assumed: true,
         };
         let mut state = [Fact::Unknown; 16];
@@ -2610,6 +2602,7 @@ mod tests {
             at_end[12],
             Fact::Address {
                 address: 0x4000,
+                imported: false,
                 assumed: false
             }
         );
@@ -2617,6 +2610,7 @@ mod tests {
             at_end[13],
             Fact::Address {
                 address: 0x4000,
+                imported: false,
                 assumed: false
             }
         );
@@ -2624,6 +2618,7 @@ mod tests {
             at_end[2],
             Fact::Address {
                 address: 0x4020,
+                imported: false,
                 assumed: false
             }
         );

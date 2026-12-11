@@ -5627,6 +5627,10 @@ mod tests {
                     twin.passes.contains(PassSet::LOADS_READ_ONCE),
                     lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_strict_tables(),
+                    lazy & STRICT_TABLES_PROFILE_OFFSET != 0
+                );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }

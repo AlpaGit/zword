@@ -358,11 +358,16 @@ pub(crate) fn proves_kept(
     format: &str,
     graph: &FunctionGraph,
     tables: &[(u64, u16, u64)],
-    kept: crate::fast_hash::FastHashMap<u64, u16>,
-    imports: &[(u64, u16)],
+    kept: crate::fast_hash::FastHashMap<u64, CallPreservation>,
     guarded_entries: bool,
 ) -> Vec<TableBasis> {
-    general::proves_kept(format, graph, tables, kept, imports, guarded_entries)
+    general::proves_kept(format, graph, tables, kept, guarded_entries)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CallPreservation {
+    Proven(u16),
+    Import,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

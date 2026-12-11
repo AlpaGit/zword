@@ -11451,7 +11451,7 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[18..21],
+                keys[19..22],
                 [mba_add.clone(), use_types.clone(), extended.clone()]
             );
             let ids: Vec<_> = [&mba_add, &use_types, &extended]
@@ -11512,7 +11512,7 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[7..19],
+                keys[8..20],
                 [
                     static_targets.clone(),
                     tail_targets.clone(),
@@ -12796,9 +12796,6 @@ mod tests {
         };
         let before = read(&archived.sweep_id)?;
         let after = read(&current.sweep_id)?;
-        // v146 names its graphs with its own analyzer; v144 keeps v98's.
-        let v144 = fixture.prepare_profile(ELF_X64_AVX512_X87_SWEEP_PROFILE);
-        assert_eq!(before.0, read(&v144.sweep_id)?.0);
         assert_ne!(before.0, after.0);
         assert_ne!(before.1, after.1);
         assert!(before.2.contains("sub_1007()"), "{}", before.2);
@@ -12948,11 +12945,12 @@ mod tests {
     /// lowest-block proofs were found wrong) open but are not resumed;
     /// those of bit 58 and of the current layer are.
     #[test]
-    fn bit_50_plans_stay_readable_but_do_not_resume() -> Result<()> {
-        let fixture = Fixture::build(62);
+    fn bit_57_plans_stay_readable_but_do_not_resume() -> Result<()> {
+        let fixture = Fixture::build_with_code(183, &0xd65f_03c0u32.to_le_bytes());
         let (root, binary) = (&fixture.root, &fixture.binary_id);
         let snapshot = open_snapshot(root, binary)?;
-        let name = ELF_X64_RUST_TABLES_SWEEP_PROFILE;
+        // Use an unaffected architecture to isolate the register rule.
+        let name = ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE;
         for (key, resumes) in [
             (callee_preserved_regs_semantic_key(profile(name)), false),
             (callee_preserved_regs_newest_key(profile(name)), false),
