@@ -41,6 +41,8 @@ The dry run writes nothing. Inspect `verification` for the file digest and image
 
 A prototype remains text rather than becoming a rendered signature when a type is unknown (`type_unknown`), every type is a placeholder (`type_placeholder`), Zword has no function there (`type_no_function`), an existing declared or debug-info signature takes precedence (`type_kept`), or the declaration cannot be parsed (`type_unparsed`). `--types text` keeps all imported prototypes as text. Generated names and unchanged names may also be skipped; inspect the dry-run counts for your file.
 
+Where Ghidra knows a function Zword's discovery did not find (`type_no_function`, or a name you cannot attach), define the start first, as Ghidra's `createFunction` does: `zword define-function <binary> --address 0x... --name NAME`, or `--from FILE` with up to 4,096 `address name` lines. Each address is checked against the image and refused with a reason when it cannot start a function; the accepted starts seed discovery and are reported with `confidence: "user"`. See [Defining function starts](cli-reference.md#defining-function-starts).
+
 ## 3. See it in `decompile`
 
 ```text

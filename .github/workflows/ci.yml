@@ -67,6 +67,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m unittest scripts/test_publication_check.py
+      - run: python -m unittest scripts/test_release_hardening.py
       - run: python scripts/publication_check.py --summary-only --report publication-report.txt
       - name: Full report on failure
         if: failure()
@@ -118,6 +119,10 @@ jobs:
           cargo clippy --all-targets --locked --message-format=short 2>&1 | tee clippy.txt
           count=$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: warning' clippy.txt || true)
           echo "clippy warnings on ${{ matrix.os }}: $count" | tee -a "$GITHUB_STEP_SUMMARY"
+      # The benchmark build (ZWORD_BENCH_* switches compiled in) must keep
+      # compiling under the same denied lints; no other job builds it.
+      - name: Clippy with the bench-switches feature
+        run: cargo clippy --all-targets --locked --features bench-switches --message-format=short
 
   msrv:
     name: MSRV (rust-version in Cargo.toml)

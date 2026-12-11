@@ -117,7 +117,8 @@ impl Detection {
 }
 
 fn decode_record(record: &InstructionRecord) -> Option<Instruction> {
-    let text = record.bytes.as_bytes();
+    let hex = record.bytes.as_str();
+    let text = hex.as_bytes();
     if text.is_empty() || text.len() > 30 || !text.len().is_multiple_of(2) {
         return None;
     }
@@ -317,7 +318,7 @@ pub(crate) fn detect(image: &Image, holder: u64, sites: &[u64]) -> Detection {
         .blocks
         .iter()
         .flat_map(|block| &block.instructions)
-        .filter_map(|record| Some((record.address, record.jump_table.as_ref()?)))
+        .filter_map(|record| Some((record.address, record.jump_table.as_deref()?)))
         .collect();
     if tables.is_empty() {
         return Detection::NotDetected("no_jump_table");

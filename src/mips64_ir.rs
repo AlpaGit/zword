@@ -1363,10 +1363,10 @@ mod tests {
         InstructionRecord {
             address,
             size: 4,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(&bytes),
             text: String::new(),
-            flow: flow.to_owned(),
-            successors,
+            flow: flow.to_owned().into(),
+            successors: successors.into(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -1379,7 +1379,7 @@ mod tests {
         Block {
             start: records[0].address,
             instructions: records,
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         }
     }
 
@@ -1537,7 +1537,7 @@ mod tests {
         );
         // Unrecognized bytes stay opaque.
         let mut bad = record(0x1000, 0, true, "next", vec![]);
-        bad.bytes = "00".into();
+        bad.bytes = crate::analysis::RecordBytes::from_hex("00").unwrap();
         assert_eq!(
             lift_block(&block(vec![bad]), BE32, 0)[0].status,
             LiftStatus::Opaque

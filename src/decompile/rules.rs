@@ -144,9 +144,10 @@ pub const COND_COMPARE_EXCHANGE: RuleId = 100;
 pub const BIT_TEST_UPDATE: RuleId = 101;
 pub const COND_AARCH64_SIGNED_ADD: RuleId = 102;
 pub const MBA_ADD: RuleId = 103;
+pub const MBA_CARRY_ADD: RuleId = 104;
 
 /// One past the largest rule identifier.
-pub const RULE_ID_LIMIT: usize = 104;
+pub const RULE_ID_LIMIT: usize = 105;
 
 macro_rules! rule {
     ($id:ident, $kind:ident, $apply:ident) => {
@@ -180,6 +181,7 @@ pub static RULES: &[Rule] = &[
     rule!(SUB_CONSTANT, Bin, sub_constant),
     rule!(ADD_ADD_CONSTANT, Bin, add_add_constant),
     rule!(MBA_ADD, Add, mba_add),
+    rule!(MBA_CARRY_ADD, Add, mba_carry_add),
     rule!(XOR_SELF, Bin, xor_self),
     rule!(XOR_ZERO, Bin, xor_zero),
     rule!(AND_SELF, Bin, and_self),
@@ -574,6 +576,60 @@ fn mba_add(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     cx.consume(left);
     cx.consume(right);
     Some(Action::Rewrite(Op::Bin(BinaryOp::Add, x, y)))
+}
+
+/// `(x ^ y) + 2 * (x & y)` is `x + y`: the XOR is the sum without carries
+/// and the AND the carries, which move one bit up. The doubled AND is
+/// written as compilers emit it: `(x & y) << 1`, `(x & y) * 2` (an x86
+/// `lea` with scale 2, in either operand order) or `(x & y) + (x & y)` (the
+/// same value added to itself). The XOR and the AND read the same two
+/// values, in either order, the addition's operands are in either order,
+/// and every value but a constant has the addition's width, so the sum
+/// wraps at that width as the original did.
+fn mba_carry_add(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let (BinaryOp::Add, left, right) = cx.bin(v)? else {
+        return None;
+    };
+    let (xor, carry) = if matches!(cx.bin(left), Some((BinaryOp::Xor, _, _))) {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let (BinaryOp::Xor, x, y) = cx.bin(xor)? else {
+        return None;
+    };
+    let (and, constant) = doubled(cx, carry)?;
+    let (BinaryOp::And, a, b) = cx.bin(and)? else {
+        return None;
+    };
+    let bits = cx.bits(v);
+    if !(1..=128).contains(&bits)
+        || [xor, carry, and, x, y, a, b]
+            .into_iter()
+            .any(|id| cx.bits(id) != bits)
+        || !((x == a && y == b) || (x == b && y == a))
+    {
+        return None;
+    }
+    cx.consume(xor);
+    cx.consume(carry);
+    cx.consume(and);
+    if let Some(constant) = constant {
+        cx.consume(constant);
+    }
+    Some(Action::Rewrite(Op::Bin(BinaryOp::Add, x, y)))
+}
+
+/// The value `v` doubles, and the constant that doubles it if one does:
+/// `u << 1`, `u * 2`, `2 * u`, or `u + u` (one value on both sides).
+fn doubled(cx: &mut Cx<'_>, v: ValueId) -> Option<(ValueId, Option<ValueId>)> {
+    match cx.bin(v)? {
+        (BinaryOp::ShiftLeft, u, count) => (cx.constant(count)? == 1).then_some((u, Some(count))),
+        (BinaryOp::Multiply, u, k) if cx.constant(k) == Some(2) => Some((u, Some(k))),
+        (BinaryOp::Multiply, k, u) if cx.constant(k) == Some(2) => Some((u, Some(k))),
+        (BinaryOp::Add, u, w) if u == w => Some((u, None)),
+        _ => None,
+    }
 }
 
 fn xor_self(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
@@ -1359,8 +1415,19 @@ fn cond_over_select(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     Some(Action::Rewrite(Op::Select { c, t, f }))
 }
 
-/// A condition on the NZCV result of an A64 floating-point compare.
+/// A condition on the NZCV result of an A64 floating-point compare, or on
+/// the APSR.NZCV an ARM32 `VMRS APSR_nzcv, FPSCR` copied from the FPSCR.NZCV
+/// of a VFP compare (`VCMP`, `VCMPE`). Both compares set NZCV alike (Arm
+/// ARM FPCompare: 0110 equal, 1000 less, 0010 greater, 0011 unordered), and
+/// the condition codes of the two sets are the same.
 fn cond_float_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    if let Op::Cond {
+        cc: CondCode::Arm32(code),
+        flags,
+    } = cx.op(v)
+    {
+        return cond_arm32_float_compare(cx, code, flags);
+    }
     let Op::Cond {
         cc: CondCode::Aarch64(code),
         flags,
@@ -1388,6 +1455,64 @@ fn cond_float_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let pred = conditions::float_recipe(code)?;
     cx.consume(flags);
     Some(Action::Rewrite(Op::FloatCmp { pred, compare: of }))
+}
+
+/// `cond_float_compare` for ARM32: the flags are the APSR.NZCV result of an
+/// `Arm32Float` `TransferFlags` intrinsic, whose one argument is the
+/// FPSCR.NZCV value of a VFP comparison (`ValueOp::Arm32Float` of a
+/// comparison's result).
+fn cond_arm32_float_compare(cx: &mut Cx<'_>, code: u8, flags: ValueId) -> Option<Action> {
+    use super::hir::ValueOp;
+    use crate::ir::Arm32FloatOp;
+    let flags = cx.find(flags);
+    let Op::Result {
+        of: transfer,
+        index,
+    } = cx.op(flags)
+    else {
+        return None;
+    };
+    let Op::Intrinsic { name, .. } = cx.op(transfer) else {
+        return None;
+    };
+    let transfers = match cx.intrinsic(name)? {
+        IntrinsicDef::Effect { effect, writes, .. } => {
+            matches!(
+                effect.as_ref(),
+                Effect::Arm32Float {
+                    op: Arm32FloatOp::TransferFlags,
+                    ..
+                }
+            ) && writes
+                .get(usize::from(index))
+                .is_some_and(|&var| cx.is_variable(var, &Variable::Nzcv))
+        }
+        IntrinsicDef::Value { .. } => false,
+    };
+    transfers.then_some(())?;
+    let [nzcv] = cx.intrinsic_args(transfer)?[..] else {
+        return None;
+    };
+    let Op::Intrinsic { name, .. } = cx.op(nzcv) else {
+        return None;
+    };
+    let compares = matches!(
+        cx.intrinsic(name)?,
+        IntrinsicDef::Value {
+            op: ValueOp::Arm32Float {
+                op,
+                exceptions: false,
+                ..
+            }
+        } if op.is_comparison()
+    );
+    compares.then_some(())?;
+    let pred = conditions::float_recipe(code)?;
+    cx.consume(flags);
+    Some(Action::Rewrite(Op::FloatCmp {
+        pred,
+        compare: cx.find(nzcv),
+    }))
 }
 
 /// The effect, the read and written variables and the arguments of the

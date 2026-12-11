@@ -54,8 +54,9 @@ The first command is a dry run: it lists every file it would change and every di
 | Claude Code | `~/.claude` or `~/.claude.json` exists | `.mcp.json` in the current directory (`--project-dir DIR` for another), with `"type": "stdio"`. Claude Code's user-scope file is its own running state, so setup prints the `claude mcp add --scope user zword -- …` command for that instead |
 | Claude Desktop | its configuration directory exists: `%APPDATA%\Claude` on Windows, `~/Library/Application Support/Claude` on macOS, `$XDG_CONFIG_HOME/Claude` or `~/.config/Claude` on Linux | `claude_desktop_config.json` there |
 | Cursor | `~/.cursor` exists | `~/.cursor/mcp.json` |
+| Pi | `~/.pi` or its agent directory exists, or `PI_CODING_AGENT_DIR` is set | `mcp.json` in the agent directory: `$PI_CODING_AGENT_DIR`, or `~/.pi/agent` when unset (the file `pi mcp add` writes). A project's own `.pi/mcp.json` is read only after Pi is granted project trust, so setup leaves it alone |
 
-`--client claude-code`, `--client claude-desktop` and `--client cursor` (repeatable) choose clients instead, whether or not they are found. With no client found and none named, setup changes no file and prints the entry to paste.
+`--client claude-code`, `--client claude-desktop`, `--client cursor` and `--client pi` (repeatable) choose clients instead, whether or not they are found. With no client found and none named, setup changes no file and prints the entry to paste.
 
 **The tool list.** An MCP client loads the name, description and argument schema of every offered tool before the first call. Setup writes `--tools compact` into new client entries by default. Nineteen analysis and evidence tools are direct, each described by a one-line summary, and three discovery and invocation tools keep the rest available when needed. The compact catalog is about 32 KB of tool definitions and 1.9 KB of server instructions; the full one is about 326 KB. To expose direct schemas instead, choose another catalog:
 
@@ -76,7 +77,7 @@ A server started by hand without `--tools` offers every tool.
 
 For example, call `discover_tools {"name":"function_coverage"}` to get its input schema. Then call `invoke_tool {"name":"function_coverage","arguments":{"path":"app.exe"}}` for the same coverage result available in the full catalog.
 
-`core` is a catalog of 32 tools. It includes `find_function`, `function_at`, `function_coverage`, `instructions_at`, `list_functions`, `preview_function_inventory`, `decompile`, `read_decompilation`, `xrefs`, `callers`, `callees`, `find_string`, `metadata`, `list_store`, `import_artifact`, `inspect_artifact`, `prepare_binary`, `preparation_status`, `start_sweep`, `sweep_job_status`, `cancel_sweep`, `find_functions`, `value_origin`, `value_uses`, `caller_args`, `search_bytes`, `search_instructions`, `search_constants`, `annotate`, `annotations`, `export_annotations` and `import_annotations`. They answer every question in section 3, including the ones about an IPSW, a kernelcache or a dyld shared cache (the `image` argument). `--tools` takes the server's own list syntax: add `apple` for the tools that walk Apple containers step by step (`--tools core,apple`), `bytecode` for .NET, DEX, JVM and WebAssembly, `console` for disc images, or single tool names. Setup checks the list before it writes anything and stores it in the entry as `--tools …`. To change the list later, run setup again with `--force`.
+`core` is a catalog of 33 tools. It includes `find_function`, `function_at`, `function_coverage`, `instructions_at`, `list_functions`, `preview_function_inventory`, `decompile`, `read_decompilation`, `xrefs`, `callers`, `callees`, `find_string`, `metadata`, `list_store`, `import_artifact`, `inspect_artifact`, `prepare_binary`, `preparation_status`, `start_sweep`, `sweep_job_status`, `cancel_sweep`, `find_functions`, `value_origin`, `value_uses`, `caller_args`, `search_bytes`, `search_instructions`, `search_constants`, `annotate`, `define_function`, `annotations`, `export_annotations` and `import_annotations`. They answer every question in section 3, including the ones about an IPSW, a kernelcache or a dyld shared cache (the `image` argument). `--tools` takes the server's own list syntax: add `apple` for the tools that walk Apple containers step by step (`--tools core,apple`), `bytecode` for .NET, DEX, JVM and WebAssembly, `console` for disc images, or single tool names. Setup checks the list before it writes anything and stores it in the entry as `--tools …`. To change the list later, run setup again with `--force`.
 
 Setup keeps every other server and setting in a file. An entry of the same name that differs is kept and reported, unless you pass `--force`; an identical entry is reported as already configured. A file that is not valid JSON, or whose `mcpServers` is not an object, is reported and left as it is. Before changing a file, setup copies it to `<file>.zword-backup`. The file is rewritten as indented JSON with its keys in sorted order. Setup uses no network. It exits with a non-zero status when a client could not be configured. Restart the client afterwards, then copy the binaries to analyze into the import root.
 
@@ -179,6 +180,23 @@ Edit `claude_desktop_config.json` (Settings, Developer, Edit Config; on macOS it
 ```
 
 For a running HTTP server use `{"mcpServers": {"zword": {"url": "http://127.0.0.1:8765/mcp", "headers": {"Authorization": "Bearer TOKEN"}}}}` instead.
+
+### Pi
+
+Pi reads user-level servers from `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DIR/mcp.json`) and project servers from `.pi/mcp.json` in the working directory. `zword-mcp setup --client pi` writes the user-level file; by hand:
+
+```json
+{
+  "mcpServers": {
+    "zword": {
+      "command": "/abs/zword-mcp",
+      "args": ["--store", "/abs/zword-store", "--import-root", "/abs/samples", "--tools", "compact"]
+    }
+  }
+}
+```
+
+Pi infers stdio from `command` (`"type": "stdio"` is accepted too). A project entry in `.pi/mcp.json` is read only after project trust is granted for that directory. `pi mcp add zword -- /abs/zword-mcp --store /abs/zword-store --import-root /abs/samples --tools compact` does the same from the command line, `pi mcp list` checks the connection, and `/reload` in a running session picks up a change.
 
 ### Codex
 

@@ -25,7 +25,7 @@ impl Detector {
         let size = record.size as usize;
         let mut bytes = [0; 15];
         if !(6..=bytes.len()).contains(&size)
-            || record.bytes.len() != 2 * size
+            || record.bytes.byte_len() != size
             || decode_hex_into(&record.bytes, &mut bytes) != Some(size)
         {
             return None;
@@ -105,10 +105,10 @@ mod tests {
         InstructionRecord {
             address,
             size: (bytes.len() / 2) as u32,
-            bytes: bytes.into(),
+            bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
             text: "mov rax, [rip+1234h]".into(),
             flow: "next".into(),
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
             jump_table: None,
             go_call: None,
             thumb_it: None,

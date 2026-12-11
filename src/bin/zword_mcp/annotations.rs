@@ -40,6 +40,50 @@ impl AnnotateRequest {
     }
 }
 
+#[derive(Deserialize, JsonSchema)]
+
+pub(crate) struct DefineFunctionRequest {
+    #[serde(flatten)]
+    pub binary: BinaryRef,
+    /// 1 to 4096 function starts, each {"address": "0x...", "name": "..."}
+    /// (name optional) or an address string. On ARM32, bit 0 of the address
+    /// selects a Thumb start. Example:
+    /// [{"address":"0xfffffff00814bfe0","name":"_thread_block"},"0x401000"].
+    pub functions: Vec<Value>,
+    /// true deletes the definitions of the listed starts instead.
+    #[serde(default)]
+    pub remove: bool,
+    /// agent (default) or user: who states these starts.
+    pub by: Option<String>,
+    /// Optional writer label (1 to 64 bytes).
+    pub author: Option<String>,
+    /// Apply only at this annotation revision; otherwise status conflict.
+    pub expected_revision: Option<u64>,
+}
+
+impl DefineFunctionRequest {
+    pub fn writer(&self) -> anyhow::Result<Writer> {
+        writer(self.by.as_deref(), &self.author, self.expected_revision)
+    }
+
+    /// The entries, bounded before any is read.
+    pub fn requests(&self) -> anyhow::Result<Vec<zword::function_definitions::Requested>> {
+        use zword::function_definitions::{MAX_BATCH, requested_of_json};
+        anyhow::ensure!(
+            (1..=MAX_BATCH).contains(&self.functions.len()),
+            "functions must hold 1 to {MAX_BATCH} entries"
+        );
+        self.functions
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                requested_of_json(row)
+                    .map_err(|error| anyhow::anyhow!("functions[{index}]: {error}"))
+            })
+            .collect()
+    }
+}
+
 fn writer(
     by: Option<&str>,
     author: &Option<String>,

@@ -1029,7 +1029,9 @@ pub(crate) fn analyze_preserved_graph(
                             written_mask |= abi.ymmh_mask();
                         }
                     }
-                    Effect::Opaque { .. }
+                    Effect::Arm32Float { .. }
+                    | Effect::Arm32System { .. }
+                    | Effect::Opaque { .. }
                     | Effect::Call { .. }
                     | Effect::Aarch64Trap { .. }
                     | Effect::SpuLocalStoreQuadword { .. }
@@ -1775,7 +1777,9 @@ fn prove_saved_and_restored(
                     | Effect::X86BitTest { update: None, .. }
                     | Effect::Aarch64Bti { .. }
                     | Effect::Aarch64ConditionalCompare { .. } => {}
-                    Effect::Opaque { .. }
+                    Effect::Arm32Float { .. }
+                    | Effect::Arm32System { .. }
+                    | Effect::Opaque { .. }
                     | Effect::Call { .. }
                     | Effect::Aarch64Trap { .. }
                     | Effect::SpuLocalStoreQuadword { .. }

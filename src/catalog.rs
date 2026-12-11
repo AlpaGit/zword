@@ -251,17 +251,26 @@ fn native_sweep_ids(root: &Path, binary_id: &str) -> Result<Vec<String>> {
 /// that did not keep a sweep ID. Ties resolve to the smallest ID.
 pub fn best_native_sweep(root: &Path, binary_id: &str) -> Result<Option<String>> {
     validate_binary_id(binary_id)?;
-    let mut best: Option<(usize, String)> = None;
+    // A sweep planned with the binary's current function definitions is
+    // preferred to one planned without them, however far either got.
+    let current = crate::function_definitions::load(root, binary_id)?
+        .digest
+        .clone();
+    let mut best: Option<(bool, usize, String)> = None;
     for sweep_id in native_sweep_ids(root, binary_id)? {
         let Ok(progress) = sweep::sweep_status_progress(root, binary_id, &sweep_id) else {
             continue;
         };
+        let matches = progress.user_definitions == current;
         let done = progress.candidate_count - progress.pending;
-        if best.as_ref().is_none_or(|(most, _)| done > *most) {
-            best = Some((done, sweep_id));
+        if best
+            .as_ref()
+            .is_none_or(|(matched, most, _)| (matches, done) > (*matched, *most))
+        {
+            best = Some((matches, done, sweep_id));
         }
     }
-    Ok(best.map(|(_, sweep_id)| sweep_id))
+    Ok(best.map(|(_, _, sweep_id)| sweep_id))
 }
 
 fn entry(root: &Path, binary_id: &str, listed: usize) -> Result<BinaryEntry> {

@@ -12,7 +12,16 @@
 //! * GCC and Clang tables whose base register was loaded outside the
 //!   dispatch block, whose selector is reloaded from the memory operand the
 //!   guard compared, or whose index is sign-extended (`movsxd`, `cdqe`) from
-//!   a value the unsigned guard bounds below 2^31.
+//!   a value the unsigned guard bounds below 2^31;
+//! * with `unoptimized` (one-function commands on ELF x86-64), the
+//!   sequences GCC emits without optimization, which form the row's
+//!   address in steps: the index scaled by `lea r, [idx*4]` or `shl`, the
+//!   row read as `mov r32, [scaled + table]` and sign-extended by `cdqe`
+//!   (`lea rdx, [rax*4]`, `lea rax, [rip+T]`, `mov eax, [rdx+rax]`,
+//!   `cdqe`, `lea rdx, [rip+T]`, `add rax, rdx`), or an absolute row's
+//!   address formed in one register (`shl rax, 3`, `add rax, T`,
+//!   `mov rax, [rax]`), and a 64-bit selector reloaded from the compared
+//!   memory operand.
 //!
 //! Register contents at the guard come from a forward data-flow pass over
 //! the function graph that tracks two facts per general-purpose register:
@@ -119,6 +128,79 @@ impl Fact {
 
 type State = [Fact; 16];
 
+/// The distinct block starts of a graph in ascending order, each with the
+/// position of the last block that starts there (the block a map collected
+/// from the blocks in order would keep).
+struct BlockIndex(Vec<(u64, usize)>);
+
+impl BlockIndex {
+    fn new(blocks: &[crate::analysis::Block]) -> Self {
+        let mut starts = blocks
+            .iter()
+            .enumerate()
+            .map(|(position, block)| (block.start, position))
+            .collect::<Vec<_>>();
+        starts.sort_unstable();
+        starts.dedup_by(|later, kept| {
+            let same = later.0 == kept.0;
+            if same {
+                kept.1 = later.1;
+            }
+            same
+        });
+        Self(starts)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The slot of a block start, an index into per-start tables.
+    fn slot(&self, start: u64) -> Option<usize> {
+        self.0.binary_search_by_key(&start, |&(key, _)| key).ok()
+    }
+
+    fn position(&self, slot: usize) -> usize {
+        self.0[slot].1
+    }
+}
+
+/// Entry states of the blocks reached so far, by block-start slot. Only a
+/// reached block holds a state, so a large graph whose dispatch is not yet
+/// resolved keeps little more than a word per block.
+struct EntryStates {
+    /// Position in `states` of each slot's state, or `u32::MAX`.
+    of_slot: Vec<u32>,
+    states: Vec<State>,
+}
+
+impl EntryStates {
+    fn new(slots: usize) -> Self {
+        Self {
+            of_slot: vec![u32::MAX; slots],
+            states: Vec::new(),
+        }
+    }
+
+    fn get(&self, slot: usize) -> Option<&State> {
+        self.states.get(self.of_slot[slot] as usize)
+    }
+
+    fn get_mut(&mut self, slot: usize) -> Option<&mut State> {
+        self.states.get_mut(self.of_slot[slot] as usize)
+    }
+
+    fn set(&mut self, slot: usize, state: State) {
+        match self.get_mut(slot) {
+            Some(known) => *known = state,
+            None => {
+                self.of_slot[slot] = self.states.len() as u32;
+                self.states.push(state);
+            }
+        }
+    }
+}
+
 fn gpr(register: Register) -> Option<usize> {
     let full = register.full_register();
     (Register::RAX..=Register::R15)
@@ -133,9 +215,10 @@ fn preserved(format: &str, index: usize) -> bool {
     matches!(index, 3 | 4 | 5 | 12..=15) || (format == "pe" && matches!(index, 6 | 7))
 }
 
-/// Register facts at the start of every block.
+/// Register facts at the start of every block, by block-start slot.
 pub(super) struct Facts {
-    entry: BTreeMap<u64, State>,
+    index: BlockIndex,
+    entry: EntryStates,
     tracks_address_copies: bool,
     reject_interior_calls: bool,
     pe_profile: PeSwitchProfile,
@@ -190,20 +273,20 @@ impl Facts {
         pe_profile: PeSwitchProfile,
         kept: FastHashMap<u64, u16>,
     ) -> Self {
-        let index: BTreeMap<u64, usize> = graph
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(position, block)| (block.start, position))
-            .collect();
-        let mut entry: BTreeMap<u64, State> = BTreeMap::new();
-        entry.insert(graph.entry, [Fact::Unknown; 16]);
+        let index = BlockIndex::new(&graph.blocks);
+        // Only block starts are ever read; an entry that starts no block
+        // is never traversed.
+        let mut entry = EntryStates::new(index.len());
+        if let Some(slot) = index.slot(graph.entry) {
+            entry.set(slot, [Fact::Unknown; 16]);
+        }
         let mut visits = vec![0usize; graph.blocks.len()];
         let mut work = vec![graph.entry];
         while let Some(start) = work.pop() {
-            let Some(&position) = index.get(&start) else {
+            let Some(slot) = index.slot(start) else {
                 continue;
             };
+            let position = index.position(slot);
             visits[position] += 1;
             if visits[position] > MAX_VISITS_PER_BLOCK {
                 // Give up on precision rather than iterate without bound:
@@ -212,10 +295,10 @@ impl Facts {
                 // fact computed from an earlier, more precise entry state.
                 // Unknown is the bottom of the meet, so the entry cannot
                 // change again and the block is not revisited.
-                entry.insert(start, [Fact::Unknown; 16]);
+                entry.set(slot, [Fact::Unknown; 16]);
             }
             let block = &graph.blocks[position];
-            let mut state = entry[&start];
+            let mut state = *entry.get(slot).expect("a queued block has an entry state");
             for record in &block.instructions {
                 transfer_kept(
                     format,
@@ -227,10 +310,10 @@ impl Facts {
                 );
             }
             for successor in &block.successors {
-                if !index.contains_key(successor) {
+                let Some(successor_slot) = index.slot(*successor) else {
                     continue;
-                }
-                let merged = match entry.get(successor) {
+                };
+                let merged = match entry.get(successor_slot) {
                     None => state,
                     Some(previous) => {
                         let mut merged = *previous;
@@ -240,15 +323,15 @@ impl Facts {
                         merged
                     }
                 };
-                if entry.get(successor) != Some(&merged) {
-                    entry.insert(*successor, merged);
+                if entry.get(successor_slot) != Some(&merged) {
+                    entry.set(successor_slot, merged);
                     work.push(*successor);
                 }
             }
         }
         // A block reached by an edge from outside the graph, such as the
         // entry of a loop that is also the function entry, keeps the meet.
-        if let Some(state) = entry.get_mut(&graph.entry)
+        if let Some(state) = index.slot(graph.entry).and_then(|slot| entry.get_mut(slot))
             && graph
                 .blocks
                 .iter()
@@ -285,7 +368,7 @@ impl Facts {
                 }
             }
             while let Some(start) = work.pop() {
-                if let Some(&position) = index.get(&start)
+                if let Some(position) = index.slot(start).map(|slot| index.position(slot))
                     && interior_call_paths.insert(start)
                 {
                     let block = &graph.blocks[position];
@@ -297,6 +380,7 @@ impl Facts {
             }
         }
         Self {
+            index,
             entry,
             tracks_address_copies,
             reject_interior_calls,
@@ -307,13 +391,17 @@ impl Facts {
         }
     }
 
+    fn entry_at(&self, start: u64) -> Option<State> {
+        self.entry.get(self.index.slot(start)?).copied()
+    }
+
     fn at(&self, format: &str, block: &crate::analysis::Block, end: usize) -> Option<State> {
         if self.reject_interior_calls
             && (self.unknown_interior_call_path || self.interior_call_paths.contains(&block.start))
         {
             return None;
         }
-        let mut state = *self.entry.get(&block.start)?;
+        let mut state = self.entry_at(block.start)?;
         if !self.reject_interior_calls && self.interior_call_paths.contains(&block.start) {
             for fact in &mut state {
                 if matches!(fact, Fact::Address { .. }) {
@@ -518,6 +606,13 @@ enum Abstract {
     /// The zero-extended byte read from the selector map.
     RemappedIndex(u64),
     Constant(u64),
+    /// `table + selector * scale` in the whole register: the address of
+    /// the selector's row in a table of `scale`-byte rows, `table` 0 for
+    /// the scaled selector alone. Only the unoptimized forms make it.
+    RowAddress {
+        table: u64,
+        scale: u8,
+    },
     Row {
         table: u64,
         bytes: u8,
@@ -539,6 +634,7 @@ pub(super) fn infer(
     block: &crate::analysis::Block,
     prospero: bool,
     pe_profile: PeSwitchProfile,
+    unoptimized: bool,
 ) -> Option<Dispatch> {
     let format = image.info.format.as_str();
     let [.., compare_record, branch_record] = block.instructions.as_slice() else {
@@ -546,6 +642,19 @@ pub(super) fn infer(
     };
     let compare = decode_any(compare_record)?;
     let branch = decode_any(branch_record)?;
+    // Clang without optimization tests `sub r32, imm` and keeps the
+    // selector in a frame slot for the dispatch (`spilled_selector`).
+    let subtracted = unoptimized
+        && matches!(
+            compare.code(),
+            Code::Sub_rm32_imm8
+                | Code::Sub_rm32_imm32
+                | Code::Sub_EAX_imm32
+                | Code::Sub_rm64_imm8
+                | Code::Sub_rm64_imm32
+                | Code::Sub_RAX_imm32
+        )
+        && compare.op0_kind() == OpKind::Register;
     let is_ja = matches!(branch.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64);
     let is_jae = !prospero && matches!(branch.code(), Code::Jae_rel8_64 | Code::Jae_rel32_64);
     let is_jbe = !prospero && matches!(branch.code(), Code::Jbe_rel8_64 | Code::Jbe_rel32_64);
@@ -554,12 +663,19 @@ pub(super) fn infer(
     let is_taken_guard = is_jbe || is_jb;
     let strict_lt = is_jae || is_jb;
     if (!is_fallthrough_guard && !is_taken_guard)
+        || (subtracted && !is_ja)
         || compare.next_ip() != branch.ip()
-        || compare.mnemonic() != iced_x86::Mnemonic::Cmp
+        || (compare.mnemonic() != iced_x86::Mnemonic::Cmp && !subtracted)
         || !plain(compare_record)
     {
         return None;
     }
+    let spill = if subtracted {
+        let before = &block.instructions[..block.instructions.len() - 2];
+        Some(spilled_selector(before, compare.op0_register())?)
+    } else {
+        None
+    };
     let immediate_count = guarded_count_for(&compare, strict_lt);
     if immediate_count.is_none()
         && (!is_fallthrough_guard
@@ -570,7 +686,11 @@ pub(super) fn infer(
     {
         return None;
     }
-    let (selector, selector_name) = compare_selector(&compare)?;
+    let (selector, selector_name) = if spill.is_some() {
+        (Selector::Memory, "memory".to_owned())
+    } else {
+        compare_selector(&compare)?
+    };
     let (default_address, dispatch_start) = if is_fallthrough_guard {
         (branch.near_branch_target(), branch.next_ip())
     } else {
@@ -753,7 +873,25 @@ pub(super) fn infer(
         signed,
         base,
         remap_address,
-    } = evaluate_dispatch(dispatch, &compare, selector, count, registers, pe_profile)?;
+    } = {
+        // The dispatch reloads the selector from the spill slot, not from
+        // anything the subtraction read.
+        let source = spill.as_ref().unwrap_or(&compare);
+        // The unoptimized forms are tried only where the others find no
+        // table, so that every table they find is found as before.
+        evaluate_dispatch(
+            dispatch, source, selector, count, registers, pe_profile, false,
+        )
+        .or_else(|| {
+            unoptimized
+                .then(|| {
+                    evaluate_dispatch(
+                        dispatch, source, selector, count, registers, pe_profile, true,
+                    )
+                })
+                .flatten()
+        })?
+    };
     let dispatch_end = jump.next_ip();
     let guarded_start = compare.ip();
     let protected_start = if is_taken_guard {
@@ -890,7 +1028,13 @@ pub(super) fn infer(
             "Prospero table bytes are invariant under the validated static fixup map".to_owned(),
         );
     }
-    if selector == Selector::Memory {
+    if spill.is_some() {
+        notes.push(
+            "the frame slot the guard's block stored the selector to holds it when the \
+             dispatch reloads it"
+                .to_owned(),
+        );
+    } else if selector == Selector::Memory {
         notes.push(
             "the compared memory operand holds the same value when the dispatch reloads it"
                 .to_owned(),
@@ -917,6 +1061,107 @@ pub(super) fn infer(
             assumptions: notes,
         },
     })
+}
+
+/// The store that keeps Clang's unoptimized selector for its dispatch. Clang
+/// without optimization guards a table with `sub r32, imm` and `ja`, which
+/// tests the register's value before the subtraction as `cmp` would, and
+/// reads the selector back from a frame slot it stored earlier in the
+/// guard's block:
+///
+/// ```text
+/// mov ecx, eax                 ; rcx = the selector, zero-extended
+/// mov qword ptr [rbp-0x10], rcx
+/// sub eax, 6
+/// ja default
+/// mov rax, qword ptr [rbp-0x10]
+/// ```
+///
+/// or, for a selector loaded at 32 bits, `mov rax, ...` stored and
+/// subtracted whole (`mov qword ptr [rbp-0x10], rax`, `sub rax, 6`).
+///
+/// `before` is the guard's block ahead of the subtraction and `register`
+/// the subtracted register. The slot holds the selector when nothing after
+/// the store writes memory, the slot's base register or `register`, or
+/// calls out, and the stored register is `register` itself (64 bits), or
+/// was last written by a 32-bit copy of `register` or, being `register`'s
+/// own, by any write of its 32-bit half (both zero-extend), with nothing
+/// writing `register` from there to the subtraction.
+fn spilled_selector(before: &[InstructionRecord], register: Register) -> Option<Instruction> {
+    if !matches!(register.size(), 4 | 8) {
+        return None;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    // Full registers written after the instruction being looked at.
+    let mut written: Vec<Register> = Vec::new();
+    let mut store: Option<Instruction> = None;
+    for record in before.iter().rev() {
+        if matches!(record.flow.as_str(), "call" | "indirect_call") || !plain(record) {
+            return None;
+        }
+        let instruction = decode_any(record)?;
+        let info = factory.info(&instruction);
+        let writes: Vec<Register> = info
+            .used_registers()
+            .iter()
+            .filter(|used| {
+                !matches!(
+                    used.access(),
+                    OpAccess::Read | OpAccess::CondRead | OpAccess::None
+                )
+            })
+            .map(|used| used.register().full_register())
+            .collect();
+        match store {
+            None if instruction.code() == Code::Mov_rm64_r64
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.op1_kind() == OpKind::Register
+                && matches!(instruction.memory_base(), Register::RBP | Register::RSP)
+                && instruction.memory_index() == Register::None
+                && instruction.segment_prefix() == Register::None
+                && !written.contains(&instruction.memory_base())
+                && !written.contains(&register.full_register()) =>
+            {
+                // A 64-bit subtraction tests the stored register whole.
+                if register.size() == 8 {
+                    return (instruction.op1_register() == register).then_some(instruction);
+                }
+                store = Some(instruction);
+            }
+            None => {
+                let writes_memory = info.used_memory().iter().any(|used| {
+                    !matches!(
+                        used.access(),
+                        OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess
+                    )
+                });
+                if writes_memory {
+                    return None;
+                }
+            }
+            Some(stored) => {
+                let source = stored.op1_register();
+                if writes.contains(&source) {
+                    // The last write of the stored register before the store.
+                    let writes_low_half = instruction.op0_kind() == OpKind::Register
+                        && instruction.op0_register().size() == 4
+                        && instruction.op0_register().full_register() == source
+                        && matches!(info.op0_access(), OpAccess::Write | OpAccess::ReadWrite);
+                    let copies =
+                        matches!(instruction.code(), Code::Mov_r32_rm32 | Code::Mov_rm32_r32)
+                            && instruction.op1_kind() == OpKind::Register
+                            && instruction.op1_register() == register;
+                    let own = source == register.full_register();
+                    return (writes_low_half
+                        && (copies || own)
+                        && !written.contains(&register.full_register()))
+                    .then_some(stored);
+                }
+            }
+        }
+        written.extend(writes);
+    }
+    None
 }
 
 fn compare_selector(compare: &Instruction) -> Option<(Selector, String)> {
@@ -972,6 +1217,7 @@ fn evaluate_dispatch(
     count: u64,
     mut registers: [Abstract; 16],
     pe_profile: PeSwitchProfile,
+    unoptimized: bool,
 ) -> Option<EvaluatedDispatch> {
     let mut expected = dispatch.start;
     let [setup @ .., jump_record] = dispatch.instructions.as_slice() else {
@@ -1003,6 +1249,7 @@ fn evaluate_dispatch(
             position,
             count,
             pe_profile,
+            unoptimized,
             &mut registers,
         )?;
     }
@@ -1028,7 +1275,7 @@ fn evaluate_dispatch(
             }
         }
         Code::Jmp_rm64 if jump.op0_kind() == OpKind::Memory => {
-            let (at, bytes, None) = row_address(&jump, &registers)? else {
+            let (at, bytes, None) = row_address(&jump, &registers, unoptimized)? else {
                 return None;
             };
             if bytes != 8 || jump.memory_size().size() != 8 {
@@ -1340,6 +1587,7 @@ pub(super) fn replay_from_guard(graph: &FunctionGraph, table: &Dispatch) -> Opti
         } else {
             PeSwitchProfile::Original
         },
+        false,
     )?;
     (jump.ip() == table.jump_address
         && address == table.evidence.table_address
@@ -1384,16 +1632,21 @@ fn plain(record: &InstructionRecord) -> bool {
 
 /// The table address and row size of a memory operand indexed by the
 /// guarded selector: `[base + index*scale + disp]` with a constant base or
-/// none.
+/// none. With `unoptimized`, also a row address formed in registers
+/// ([`unoptimized_row_address`]).
 fn row_address(
     instruction: &Instruction,
     registers: &[Abstract; 16],
+    unoptimized: bool,
 ) -> Option<(u64, u8, Option<u64>)> {
     // A DS override (the CET notrack prefix) addresses the flat segment.
     if instruction.is_ip_rel_memory_operand()
         || !matches!(instruction.segment_prefix(), Register::None | Register::DS)
     {
         return None;
+    }
+    if unoptimized && let Some((address, scale)) = unoptimized_row_address(instruction, registers) {
+        return Some((address, scale, None));
     }
     let index = gpr(instruction.memory_index())?;
     if instruction.memory_index().size() != 8 {
@@ -1417,6 +1670,38 @@ fn row_address(
     Some((address, scale as u8, remap_address))
 }
 
+/// The row a memory operand addresses through a register that holds a row
+/// address ([`Abstract::RowAddress`]): `[r + disp]`, or `[r + c*1 + disp]`
+/// and `[c + r*1 + disp]` where `c` holds a constant. Only the unoptimized
+/// forms make row addresses.
+fn unoptimized_row_address(
+    instruction: &Instruction,
+    registers: &[Abstract; 16],
+) -> Option<(u64, u8)> {
+    let value = |register: Register| match register {
+        Register::None => Some(Abstract::Constant(0)),
+        register if register.size() == 8 => gpr(register).map(|index| registers[index]),
+        _ => None,
+    };
+    if instruction.memory_index() != Register::None && instruction.memory_index_scale() != 1 {
+        return None;
+    }
+    let (table, scale, offset) = match (
+        value(instruction.memory_base())?,
+        value(instruction.memory_index())?,
+    ) {
+        (Abstract::RowAddress { table, scale }, Abstract::Constant(offset))
+        | (Abstract::Constant(offset), Abstract::RowAddress { table, scale }) => {
+            (table, scale, offset)
+        }
+        _ => return None,
+    };
+    let address = table
+        .wrapping_add(offset)
+        .wrapping_add(instruction.memory_displacement64());
+    Some((address, scale))
+}
+
 /// Apply one dispatch instruction to the abstract registers. `None` when
 /// the instruction does something this recovery does not follow.
 fn step(
@@ -1426,6 +1711,7 @@ fn step(
     position: usize,
     count: u64,
     pe_profile: PeSwitchProfile,
+    unoptimized: bool,
     registers: &mut [Abstract; 16],
 ) -> Option<()> {
     let destination = |instruction: &Instruction| {
@@ -1477,7 +1763,7 @@ fn step(
             if pe_profile >= PeSwitchProfile::Remapped
                 && instruction.op1_kind() == OpKind::Memory =>
         {
-            row_address(instruction, registers).and_then(|(address, scale, remap)| {
+            row_address(instruction, registers, false).and_then(|(address, scale, remap)| {
                 (scale == 1 && remap.is_none()).then_some(Abstract::RemappedIndex(address))
             })
         }
@@ -1497,6 +1783,30 @@ fn step(
         }
         Code::Movsx_r64_rm8 | Code::Movsx_r32_rm8 if instruction.op1_kind() == OpKind::Register => {
             (count <= 1 << 7 && index_of(source(registers), 8)).then_some(Abstract::Index)
+        }
+        // CDQE of a 32-bit row MOV read (zero-extended into RAX) is that
+        // row sign-extended, as MOVSXD would have read it.
+        Code::Cdqe
+            if unoptimized
+                && matches!(
+                    registers[0],
+                    Abstract::Row {
+                        bytes: 4,
+                        signed: false,
+                        remap_address: None,
+                        ..
+                    }
+                ) =>
+        {
+            let Abstract::Row { table, .. } = registers[0] else {
+                return None;
+            };
+            Some(Abstract::Row {
+                table,
+                bytes: 4,
+                signed: true,
+                remap_address: None,
+            })
         }
         Code::Cdqe => {
             (count <= 1 << 31 && index_of(Some(registers[0]), 32)).then_some(Abstract::Index)
@@ -1520,6 +1830,58 @@ fn step(
                 _ => None,
             }
         }
+        // The guarded selector scaled to a row offset: `lea r, [idx*s]`
+        // with no base and no displacement. The guard keeps the selector
+        // below 512, so the product is exact.
+        Code::Lea_r64_m
+            if unoptimized
+                && instruction.memory_base() == Register::None
+                && instruction.memory_index().size() == 8
+                && instruction.memory_displacement64() == 0
+                && matches!(instruction.memory_index_scale(), 2 | 4 | 8) =>
+        {
+            matches!(registers[gpr(instruction.memory_index())?], Abstract::Index).then_some(
+                Abstract::RowAddress {
+                    table: 0,
+                    scale: instruction.memory_index_scale() as u8,
+                },
+            )
+        }
+        // The same by a shift of 1 to 3 bits. A 32-bit shift of the
+        // selector's low half is exact and zero-extends; a 64-bit shift
+        // needs the whole register to be the selector.
+        Code::Shl_rm64_imm8 | Code::Shl_rm32_imm8 | Code::Shl_rm64_1 | Code::Shl_rm32_1
+            if unoptimized && instruction.op0_kind() == OpKind::Register =>
+        {
+            let shift = match instruction.code() {
+                Code::Shl_rm64_1 | Code::Shl_rm32_1 => 1,
+                _ => instruction.immediate8(),
+            };
+            let value = Some(registers[destination(instruction)?]);
+            let selector = if instruction.op0_register().size() == 8 {
+                value == Some(Abstract::Index)
+            } else {
+                index_of(value, 32)
+            };
+            (selector && (1..=3).contains(&shift)).then_some(Abstract::RowAddress {
+                table: 0,
+                scale: 1 << shift,
+            })
+        }
+        // A table address added to a row offset.
+        Code::Add_rm64_imm8 | Code::Add_rm64_imm32 | Code::Add_RAX_imm32
+            if unoptimized && instruction.op0_kind() == OpKind::Register =>
+        {
+            match registers[destination(instruction)?] {
+                Abstract::RowAddress { table, scale } => Some(Abstract::RowAddress {
+                    table: table.wrapping_add(instruction.immediate(1)),
+                    scale,
+                }),
+                _ => None,
+            }
+        }
+        // A 64-bit selector reloaded from the compared operand.
+        Code::Mov_r64_rm64 if unoptimized && reload(64) => Some(Abstract::Index),
         // A load of a table row. Any other load (a spill reloaded between
         // the guard and the jump, `mov r10, [rbp-0x60]`) is no row: it is
         // judged below like any other instruction, by what it writes.
@@ -1531,7 +1893,7 @@ fn step(
             } else {
                 4
             };
-            row_address(instruction, registers)
+            row_address(instruction, registers, unoptimized)
                 .filter(|&(_, scale, remap)| {
                     scale == bytes && (remap.is_none() || instruction.code() == Code::Mov_r32_rm32)
                 })
@@ -1569,6 +1931,15 @@ fn step(
                     signed,
                     remap_address,
                 }),
+                (Abstract::RowAddress { table, scale }, Abstract::Constant(base))
+                | (Abstract::Constant(base), Abstract::RowAddress { table, scale })
+                    if unoptimized =>
+                {
+                    Some(Abstract::RowAddress {
+                        table: table.wrapping_add(base),
+                        scale,
+                    })
+                }
                 _ => None,
             }
         }
@@ -1611,10 +1982,10 @@ mod tests {
         InstructionRecord {
             address,
             size: bytes.len() as u32,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(&bytes),
             text: String::new(),
-            flow: "next".to_owned(),
-            successors: Vec::new(),
+            flow: "next".into(),
+            successors: smallvec::SmallVec::new(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -1642,13 +2013,13 @@ mod tests {
     #[test]
     fn only_a_compare_and_its_conditional_jump_is_a_guard() {
         let mut ja = record(0x1003, &[0x77, 0x10]);
-        ja.flow = "conditional_branch".to_owned();
+        ja.flow = "conditional_branch".into();
         let mut bridge = record(0x1002, &[0xeb, 0x10]);
-        bridge.flow = "branch".to_owned();
+        bridge.flow = "branch".into();
         let block = |instructions| crate::analysis::Block {
             start: 0x1000,
             instructions,
-            successors: vec![],
+            successors: smallvec::smallvec![],
         };
         // cmp ebx, 3; ja
         assert!(is_guard(&block(vec![
@@ -1665,7 +2036,7 @@ mod tests {
     #[test]
     fn calls_keep_only_what_their_convention_preserves() {
         let mut call = record(0x1000, &[0xe8, 0, 0, 0, 0]);
-        call.flow = "call".to_owned();
+        call.flow = "call".into();
         let start = || {
             let mut state = [Fact::Unknown; 16];
             for (index, fact) in state.iter_mut().enumerate() {
@@ -1707,7 +2078,7 @@ mod tests {
         let save = record(0x1000, &[0x48, 0x63, 0xe8]); // movsxd rbp, eax
         let volatile = record(0x1003, &[0x48, 0x63, 0xc8]); // movsxd rcx, eax
         let mut call = record(0x1006, &[0xe8, 0, 0, 0, 0]);
-        call.flow = "call".to_owned();
+        call.flow = "call".into();
         let clobber = record(0x100b, &[0x40, 0xb5, 1]); // mov bpl, 1
         let mut state = [Fact::Unknown; 16];
         transfer("pe", &save, &mut state, false, PeSwitchProfile::Original);
@@ -1798,6 +2169,7 @@ mod tests {
                 position,
                 11,
                 PeSwitchProfile::Original,
+                false,
                 &mut registers,
             )
             .unwrap_or_else(|| panic!("stopped at {address:#x}"));
@@ -1825,10 +2197,179 @@ mod tests {
                 0,
                 11,
                 PeSwitchProfile::Original,
+                false,
                 &mut followed
             )
             .is_none()
         );
+    }
+
+    /// The block of `(address, bytes)` records, the last an indirect jump.
+    fn dispatch_block(records: &[(u64, &[u8])]) -> Block {
+        let mut block = Block {
+            start: records[0].0,
+            instructions: records
+                .iter()
+                .map(|(address, bytes)| record(*address, bytes))
+                .collect(),
+            successors: Default::default(),
+        };
+        block.instructions.last_mut().unwrap().flow = "indirect_branch".into();
+        block
+    }
+
+    /// GCC without optimization, as in libselinux 3.x
+    /// (`selinux_get_callback`, DecBench O0): the guard compares the
+    /// variable in memory, `cmp dword [rbp-0x14], 4` (83 7D EC 04), and the
+    /// dispatch reads it again, scales it with `lea`, reads the row with
+    /// `mov` and sign-extends it with `cdqe`. Only `unoptimized` follows it.
+    #[test]
+    fn unoptimized_gcc_rows_read_by_mov_and_cdqe_resolve_only_when_asked() {
+        let compare = decode_any(&record(0xe034, &[0x83, 0x7d, 0xec, 0x04])).unwrap();
+        let block = dispatch_block(&[
+            (0xe03a, &[0x8b, 0x45, 0xec]),                   // mov eax, [rbp-0x14]
+            (0xe03d, &[0x48, 0x8d, 0x14, 0x85, 0, 0, 0, 0]), // lea rdx, [rax*4+0]
+            (0xe045, &[0x48, 0x8d, 0x05, 0x6c, 0xe5, 0x01, 0x00]), // lea rax, [rip+0x1e56c]
+            (0xe04c, &[0x8b, 0x04, 0x02]),                   // mov eax, [rdx+rax*1]
+            (0xe04f, &[0x48, 0x98]),                         // cdqe
+            (0xe051, &[0x48, 0x8d, 0x15, 0x60, 0xe5, 0x01, 0x00]), // lea rdx, [rip+0x1e560]
+            (0xe058, &[0x48, 0x01, 0xd0]),                   // add rax, rdx
+            (0xe05b, &[0x3e, 0xff, 0xe0]),                   // notrack jmp rax
+        ]);
+        let evaluate = |unoptimized| {
+            evaluate_dispatch(
+                &block,
+                &compare,
+                Selector::Memory,
+                5,
+                [Abstract::Unknown; 16],
+                PeSwitchProfile::Original,
+                unoptimized,
+            )
+        };
+        assert!(evaluate(false).is_none());
+        let dispatch = evaluate(true).expect("the unoptimized sequence");
+        // 0xe04c + 0x1e56c and 0xe058 + 0x1e560: the table is its own base.
+        assert_eq!(dispatch.table_address, 0x2c5b8);
+        assert_eq!(dispatch.base, Some(0x2c5b8));
+        assert_eq!((dispatch.row_bytes, dispatch.signed), (4, true));
+        assert_eq!(dispatch.jump.ip(), 0xe05b);
+
+        // A guard on a register: the reload is not the selector.
+        let register = decode_any(&record(0xe034, &[0x83, 0xf8, 0x04])).unwrap();
+        assert!(
+            evaluate_dispatch(
+                &block,
+                &register,
+                Selector::Register { index: 0, bits: 32 },
+                5,
+                [Abstract::Unknown; 16],
+                PeSwitchProfile::Original,
+                true,
+            )
+            .is_none()
+        );
+    }
+
+    /// GCC without optimization and without PIE, for a 64-bit selector:
+    /// `cmp qword [rbp-8], 7` (48 83 7D F8 07), then `mov rax, [rbp-8]`,
+    /// `shl rax, 3`, `add rax, 0x4020f8`, `mov rax, [rax]`: the row's
+    /// address is formed in RAX.
+    #[test]
+    fn unoptimized_absolute_rows_addressed_in_one_register_resolve() {
+        let compare = decode_any(&record(0x40120e, &[0x48, 0x83, 0x7d, 0xf8, 0x07])).unwrap();
+        let block = dispatch_block(&[
+            (0x401215, &[0x48, 0x8b, 0x45, 0xf8]), // mov rax, [rbp-8]
+            (0x401219, &[0x48, 0xc1, 0xe0, 0x03]), // shl rax, 3
+            (0x40121d, &[0x48, 0x05, 0xf8, 0x20, 0x40, 0x00]), // add rax, 0x4020f8
+            (0x401223, &[0x48, 0x8b, 0x00]),       // mov rax, [rax]
+            (0x401226, &[0x3e, 0xff, 0xe0]),       // notrack jmp rax
+        ]);
+        let evaluate = |block: &Block, unoptimized| {
+            evaluate_dispatch(
+                block,
+                &compare,
+                Selector::Memory,
+                8,
+                [Abstract::Unknown; 16],
+                PeSwitchProfile::Original,
+                unoptimized,
+            )
+        };
+        assert!(evaluate(&block, false).is_none());
+        let dispatch = evaluate(&block, true).expect("the unoptimized sequence");
+        assert_eq!(dispatch.table_address, 0x4020f8);
+        assert_eq!((dispatch.row_bytes, dispatch.base), (8, None));
+        // A shift by 4 scales past the row: not a row address.
+        let mut wide = block.clone();
+        wide.instructions[1] = record(0x401219, &[0x48, 0xc1, 0xe0, 0x04]);
+        assert!(evaluate(&wide, true).is_none());
+        // The reload must read what the guard compared: another slot is
+        // not the selector.
+        let mut other = block;
+        other.instructions[0] = record(0x401215, &[0x48, 0x8b, 0x45, 0xf0]);
+        assert!(evaluate(&other, true).is_none());
+    }
+
+    /// Clang 18 without optimization guards with `sub` and reads the
+    /// selector back from a frame slot stored in the guard's block.
+    #[test]
+    fn clang_spilled_selectors_are_proved_from_the_guard_block() {
+        // sw(int): mov eax, [rbp-4]; mov [rbp-0x10], rax; then sub rax, 6.
+        let whole = [
+            record(0x116b, &[0x8b, 0x45, 0xfc]),
+            record(0x116e, &[0x48, 0x89, 0x45, 0xf0]),
+        ];
+        let store = spilled_selector(&whole, Register::RAX).expect("the stored selector");
+        assert_eq!(store.ip(), 0x116e);
+        // Stored whole, tested at 32 bits: the 32-bit load zero-extended it.
+        assert!(spilled_selector(&whole, Register::EAX).is_some());
+        // Another register stored: not the tested one.
+        assert!(spilled_selector(&whole, Register::RCX).is_none());
+        // sw(int x - 10): mov eax, [rbp-8]; add eax, -10; mov ecx, eax;
+        // mov [rbp-0x10], rcx; then sub eax, 7.
+        let copied = [
+            record(0x120b, &[0x8b, 0x45, 0xf8]),
+            record(0x120e, &[0x83, 0xc0, 0xf6]),
+            record(0x1211, &[0x89, 0xc1]),
+            record(0x1213, &[0x48, 0x89, 0x4d, 0xf0]),
+        ];
+        assert_eq!(
+            spilled_selector(&copied, Register::EAX).map(|store| store.ip()),
+            Some(0x1213)
+        );
+        // EAX changed after the copy: the slot holds an older value.
+        let mut changed = copied.to_vec();
+        changed.push(record(0x1217, &[0x83, 0xc0, 0x01])); // add eax, 1
+        assert!(spilled_selector(&changed, Register::EAX).is_none());
+        // A store after the spill may overwrite the slot.
+        let mut stored = copied.to_vec();
+        stored.push(record(0x1217, &[0x89, 0x45, 0xf8])); // mov [rbp-8], eax
+        assert!(spilled_selector(&stored, Register::EAX).is_none());
+        // RCX copied from EDX: not the selector.
+        let mut other = copied.to_vec();
+        other[2] = record(0x1211, &[0x89, 0xd1]); // mov ecx, edx
+        assert!(spilled_selector(&other, Register::EAX).is_none());
+        // The dispatch then reads the slot the store wrote.
+        let store = spilled_selector(&copied, Register::EAX).unwrap();
+        let block = dispatch_block(&[
+            (0x1220, &[0x48, 0x8b, 0x45, 0xf0]), // mov rax, [rbp-0x10]
+            (0x1224, &[0x48, 0x8d, 0x0d, 0xf1, 0x0d, 0x00, 0x00]), // lea rcx, [rip+0xdf1]
+            (0x122b, &[0x48, 0x63, 0x04, 0x81]), // movsxd rax, [rcx+rax*4]
+            (0x122f, &[0x48, 0x01, 0xc8]),       // add rax, rcx
+            (0x1232, &[0xff, 0xe0]),             // jmp rax
+        ]);
+        let dispatch = evaluate_dispatch(
+            &block,
+            &store,
+            Selector::Memory,
+            8,
+            [Abstract::Unknown; 16],
+            PeSwitchProfile::Original,
+            true,
+        )
+        .expect("the reloaded selector indexes the table");
+        assert_eq!(dispatch.table_address, 0x201c);
     }
 
     #[test]
@@ -1843,7 +2384,7 @@ mod tests {
                 record(0x101c, &[0x4d, 0x03, 0xca]),
                 record(0x101f, &[0x41, 0xff, 0xe1]),
             ],
-            successors: vec![],
+            successors: smallvec::smallvec![],
         };
         block.instructions.last_mut().unwrap().flow = "indirect_branch".into();
         let selector = Selector::Register { index: 8, bits: 32 };
@@ -1851,7 +2392,7 @@ mod tests {
         registers[8] = Abstract::Index;
         registers[10] = Abstract::Constant(0x180000000);
         let evaluate = |block: &Block, profile| {
-            evaluate_dispatch(block, &compare, selector, 16, registers, profile)
+            evaluate_dispatch(block, &compare, selector, 16, registers, profile, false)
         };
         assert!(evaluate(&block, PeSwitchProfile::Remapped).is_none());
         let dispatch = evaluate(&block, PeSwitchProfile::Bounds).unwrap();
@@ -1901,7 +2442,7 @@ mod tests {
         let mut blocks = vec![Block {
             start: 0x1000,
             instructions,
-            successors: vec![0x2000],
+            successors: smallvec::smallvec![0x2000],
         }];
         let mut weakening = Vec::new();
         for &n in &registers {
@@ -1918,13 +2459,13 @@ mod tests {
         blocks.push(Block {
             start: 0x2000,
             instructions: vec![record(0x2000, &[0x90])],
-            successors: starts.clone(),
+            successors: starts.clone().into(),
         });
         for (start, bytes) in starts.iter().zip(&weakening) {
             blocks.push(Block {
                 start: *start,
                 instructions: vec![record(*start, bytes)],
-                successors: vec![0x2000],
+                successors: smallvec::smallvec![0x2000],
             });
         }
         let graph = FunctionGraph {
@@ -1952,7 +2493,7 @@ mod tests {
                 .at("elf", block, block.instructions.len())
                 .expect("every block is reached");
             for successor in &block.successors {
-                let entry = facts.entry[successor];
+                let entry = facts.entry_at(*successor).expect("a successor is reached");
                 for (register, (claimed, supplied)) in entry.iter().zip(exit).enumerate() {
                     assert_eq!(
                         claimed.meet(supplied),
@@ -1966,7 +2507,10 @@ mod tests {
         }
         // Every weakening reaches the head, so nothing is known there.
         for &n in &registers {
-            assert_eq!(facts.entry[&0x2000][usize::from(n)], Fact::Unknown);
+            assert_eq!(
+                facts.entry_at(0x2000).expect("the head is reached")[usize::from(n)],
+                Fact::Unknown
+            );
         }
     }
 
@@ -1995,7 +2539,7 @@ mod tests {
                 Block {
                     start: 0x1000,
                     instructions: vec![record(0x1000, &[0x4c, 0x8d, 0x25, 0xf9, 0x2f, 0x00, 0x00])],
-                    successors: vec![0x2000],
+                    successors: smallvec::smallvec![0x2000],
                 },
                 Block {
                     start: 0x2000,
@@ -2004,7 +2548,7 @@ mod tests {
                         record(0x2003, &[0x49, 0x8d, 0x55, 0x20]),
                         record(0x2007, &[0x90]),
                     ],
-                    successors: vec![0x2000],
+                    successors: smallvec::smallvec![0x2000],
                 },
             ],
             call_targets: Vec::new(),

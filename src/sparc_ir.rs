@@ -367,7 +367,7 @@ fn decode(record: &InstructionRecord, variant: Variant) -> Option<Insn> {
     crate::sparc::decode_word(
         variant,
         record.address,
-        crate::sparc::record_word(&record.bytes)?,
+        crate::sparc::record_word(&record.bytes.as_str())?,
     )
 }
 
@@ -1639,10 +1639,10 @@ mod tests {
         InstructionRecord {
             address,
             size: 4,
-            bytes: format!("{word:08x}"),
+            bytes: crate::analysis::RecordBytes::from_hex(&format!("{word:08x}")).unwrap(),
             text: String::new(),
-            flow: flow.to_owned(),
-            successors,
+            flow: flow.to_owned().into(),
+            successors: successors.into(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -1661,7 +1661,7 @@ mod tests {
                     record(0x1000 + 4 * index as u64, *word, flow, Vec::new())
                 })
                 .collect(),
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         };
         lift_block(&block, variant)
     }

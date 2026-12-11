@@ -26,6 +26,9 @@ mod inferred;
 #[path = "emit_text_casts.rs"]
 mod casts;
 
+#[path = "emit_text_valid_c.rs"]
+mod valid_c;
+
 use serde::Serialize;
 
 use crate::ir::{
@@ -56,6 +59,14 @@ use super::{
     CallSiteEvidence, Coverage, Decompilation, DecompilationStatus, MAX_LINES, MAX_TEXT_BYTES,
     SourceLine, SourceSpan,
 };
+
+/// The statement that ends a path at a call after which the graph stopped
+/// because the bytes there are another function's (issue #24), and the note
+/// that follows it. The replay harness stops a run there
+/// (`benchmarks/replay/native-replay/translate.py`, `ZW_STOPS`).
+pub(crate) const FUNCTION_END_STATEMENT: &str = "__function_end";
+pub(crate) const FUNCTION_END_NOTE: &str =
+    "(); /* the call does not return here, or control continues outside this function */";
 
 const TOP: u8 = 0;
 const TERNARY: u8 = 2;
@@ -134,6 +145,11 @@ pub enum Piece {
         plain: Option<String>,
         integer: bool,
     },
+    /// Statements printed in a condition before its next test, as the
+    /// operands of a comma expression, in bytes `start .. end` (their
+    /// commas included): what they run is recorded before that test's
+    /// atom (the source-returns layer).
+    Comma { start: u32, end: u32 },
     /// The selector of a `switch`, printed as bytes `start .. end`.
     Sel {
         value: ValueId,
@@ -696,6 +712,7 @@ struct Printer<'a> {
     /// The readable-declarations layer and a `void` definition: a tail
     /// call prints as `f(...); return;`, as C allows in a `void` function.
     void_tail_calls: bool,
+    thunk_note: bool,
     /// What a return statement gives its value to (`Dest`).
     return_dest: Dest,
     /// Which named frame slots and globals the text printed.
@@ -729,7 +746,195 @@ struct Printer<'a> {
     /// The use-types layer (`PassSet::USE_TYPES`): signed parameters, and
     /// the exact types of the casts the text prints.
     use_types: bool,
+    /// The valid-C layer (`PassSet::VALID_C`): what the text does not know
+    /// prints as a comment, never as `?`, and multi-register intrinsics
+    /// print without member access.
+    valid_c: bool,
+    /// The source-returns layer laid this function out as an unoptimized
+    /// frame (`Tree::source_returns`): a test whose block runs statements
+    /// first prints them in its condition (`Lead`).
+    source_shape: bool,
+    /// What `decide` may still look at for the `if` being printed.
+    decisions: u32,
+    /// The label right after the `if` being printed, where an empty arm
+    /// of its own goes (`same_or_jump`).
+    follow_label: Option<BlockId>,
+    /// An assignment printed where the test after it reads the variable
+    /// (`AssignFold`).
+    assign_fold: Option<AssignFold>,
+    /// Under the source-returns layer, for each block the `goto`s naming
+    /// it, those that merged into a condition, and whether anything else
+    /// enters its label.
+    goto_counts: Vec<u32>,
+    merged_jumps: Vec<u32>,
+    entered: Vec<bool>,
 }
+
+/// A statement an unoptimized frame runs between two tests of one
+/// condition, printed in the condition before the test it belongs to (the
+/// source-returns layer): a call folded into what follows it, or a statement
+/// printed as an operand of a comma expression, `a || (p = f(), p == 0)`.
+#[derive(Debug, Clone)]
+enum Lead {
+    Folded {
+        stmt: Stmt,
+        var: VarIx,
+        value: ValueId,
+        bind: ValueId,
+    },
+    Comma(Stmt),
+}
+
+/// Under the source-returns layer, how the tests of `if`s merged into one
+/// condition combine: each leaf is the index of a test in the condition's
+/// lists, which hold the tests in the order they print.
+#[derive(Debug, Clone)]
+enum Logic {
+    Leaf(usize),
+    And(Box<Logic>, Box<Logic>),
+    Or(Box<Logic>, Box<Logic>),
+}
+
+impl Logic {
+    /// `count` tests joined by one operator, from left to right.
+    fn chain(count: usize, and: bool) -> Logic {
+        let mut logic = Logic::Leaf(0);
+        for index in 1..count {
+            logic = Logic::join(logic, Logic::Leaf(index), and);
+        }
+        logic
+    }
+
+    fn join(left: Logic, right: Logic, and: bool) -> Logic {
+        if and {
+            Logic::And(Box::new(left), Box::new(right))
+        } else {
+            Logic::Or(Box::new(left), Box::new(right))
+        }
+    }
+
+    /// The same condition over tests `by` places further on.
+    fn shifted(self, by: usize) -> Logic {
+        match self {
+            Logic::Leaf(index) => Logic::Leaf(index + by),
+            Logic::And(left, right) => Logic::join(left.shifted(by), right.shifted(by), true),
+            Logic::Or(left, right) => Logic::join(left.shifted(by), right.shifted(by), false),
+        }
+    }
+
+    /// The negated condition (De Morgan): each test negated in `conds`.
+    fn negated(self, conds: &mut [(BlockId, Cond)]) -> Logic {
+        match self {
+            Logic::Leaf(index) => {
+                conds[index].1.negate = !conds[index].1.negate;
+                Logic::Leaf(index)
+            }
+            Logic::And(left, right) => {
+                let left = left.negated(conds);
+                Logic::join(left, right.negated(conds), false)
+            }
+            Logic::Or(left, right) => {
+                let left = left.negated(conds);
+                Logic::join(left, right.negated(conds), true)
+            }
+        }
+    }
+
+    /// The test that prints first.
+    fn first(&self) -> usize {
+        match self {
+            Logic::Leaf(index) => *index,
+            Logic::And(left, _) | Logic::Or(left, _) => left.first(),
+        }
+    }
+}
+
+/// Under the source-returns layer, an `if` with the `if`s of its arms
+/// merged into its condition (`Printer::decide`): when the condition holds
+/// `then_` runs, else `else_`.
+struct Decision<'n> {
+    logic: Logic,
+    conds: Vec<(BlockId, Cond)>,
+    /// What runs without printing just before each test.
+    pre: Vec<Vec<Stmt>>,
+    /// The statements each test runs first (`Lead`).
+    leads: Vec<Vec<Lead>>,
+    then_: &'n [Node],
+    else_: &'n [Node],
+    /// Copies of an arm printed once, and what follows a merged test
+    /// without printing: no line runs them.
+    orphans: Vec<&'n [Node]>,
+    /// Labels whose `goto` merged into the condition.
+    jumps: Vec<BlockId>,
+}
+
+impl<'n> Decision<'n> {
+    /// Join the condition of `inner` (negated if `negate`) to this one by
+    /// `&&` or `||`; the caller sets the arms.
+    fn absorb(&mut self, mut inner: Decision<'n>, and: bool, negate: bool) {
+        let mut logic = inner.logic;
+        if negate {
+            logic = logic.negated(&mut inner.conds);
+        }
+        let logic = logic.shifted(self.conds.len());
+        self.conds.append(&mut inner.conds);
+        self.pre.append(&mut inner.pre);
+        self.leads.append(&mut inner.leads);
+        self.orphans.append(&mut inner.orphans);
+        self.jumps.append(&mut inner.jumps);
+        let left = std::mem::replace(&mut self.logic, Logic::Leaf(0));
+        self.logic = Logic::join(left, logic, and);
+    }
+}
+
+/// Under the source-returns layer, a test whose only statement first is
+/// an assignment `x = e` and which reads `x` once prints the assignment
+/// where it reads it, as C writes it: `(x = f(p)) == NULL`. The value of
+/// an assignment expression is `x` after the assignment, in `x`'s type, so
+/// the test means what it meant. `Count` counts the reads of `x` in a
+/// trial printing; `Print` prints the assignment at the read.
+#[derive(Debug, Clone)]
+enum AssignFold {
+    Count { target: FoldTarget, count: u32 },
+    Print { target: FoldTarget, stmt: Stmt },
+}
+
+/// What an assignment a test reads sets: a variable, a frame slot the
+/// inferred-types layer names (by its index and width), or a field of a
+/// frame object (by the object's index and the field's offset and width).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoldTarget {
+    Var(VarIx),
+    Slot(usize, u16),
+    Field(usize, u64, u16),
+}
+
+/// Whether `text` names `name` exactly once as a whole word (a frame
+/// slot or field: `local_18`, not `local_180`).
+fn named_once(text: &str, name: &str) -> bool {
+    let word =
+        |byte: Option<&u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+    let bytes = text.as_bytes();
+    text.match_indices(name)
+        .filter(|&(at, _)| {
+            !word(at.checked_sub(1).and_then(|before| bytes.get(before)))
+                && bytes.get(at.wrapping_sub(1)) != Some(&b'.')
+                && !word(bytes.get(at + name.len()))
+                && bytes.get(at + name.len()) != Some(&b'.')
+        })
+        .count()
+        == 1
+}
+
+/// How deep `Printer::decide` looks into the arms of an `if`, and how many
+/// arms it looks at for one printed `if`.
+const MAX_DECISION_DEPTH: u32 = 8;
+const MAX_DECISIONS: u32 = 512;
+/// Values `Printer::read_set` walks for one test.
+const MAX_READ_WALK: u32 = 256;
+/// Most statements a test of a condition prints before it in a comma
+/// expression: `(c = *p++, c != 0)` is three.
+const MAX_COMMA_STATEMENTS: usize = 3;
 
 /// What a value is given to, for the readable-text layer's implicit
 /// conversions.
@@ -932,8 +1137,41 @@ impl Printer<'_> {
         self.block_open[number as usize] = false;
     }
 
+    /// Under the source-returns layer, where the test being printed reads
+    /// what the assignment before it sets (`AssignFold`): count the read,
+    /// or print the assignment in its place (true).
+    fn folds_here(&mut self, line: &mut Line, target: FoldTarget, read: &[ValueId]) -> bool {
+        match &mut self.assign_fold {
+            Some(AssignFold::Count {
+                target: folded,
+                count,
+            }) if *folded == target => {
+                *count += 1;
+                false
+            }
+            Some(AssignFold::Print { target: folded, .. }) if *folded == target => {
+                if let Some(AssignFold::Print { stmt, .. }) = self.assign_fold.take() {
+                    line.text.push('(');
+                    if !self.inline_statement(line, &stmt) {
+                        self.fold_failed = true;
+                    }
+                    line.text.push(')');
+                    // The read the assignment stands for.
+                    for &id in read {
+                        self.cite(line, id);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A read of a variable, citing the value read through it.
     fn var_read(&mut self, line: &mut Line, var: VarIx, value: ValueId) {
+        if self.folds_here(line, FoldTarget::Var(var), &[value]) {
+            return;
+        }
         if let Some(position) = self.folded.iter().position(|&(folded, ..)| folded == var) {
             // The call that put the value there, printed in its place.
             let (_, effect, bind) = self.folded.remove(position);
@@ -1081,6 +1319,19 @@ impl Printer<'_> {
 
     /// A recovered call can end a block without a recorded continuation.
     /// Its transfer bytes are evidence for the call, not a trap instruction.
+    /// Whether the block ends in a call after which the graph stopped at
+    /// the function's end (`hir::Function::function_ends`).
+    fn ends_at_function_end(&self, block: BlockId) -> bool {
+        if self.function.function_ends.is_empty() {
+            return false;
+        }
+        let block = &self.function.blocks[block as usize];
+        (block.first_insn + block.insn_count)
+            .checked_sub(1)
+            .and_then(|last| self.function.insns.get(last as usize))
+            .is_some_and(|insn| self.function.function_ends.contains(&insn.address))
+    }
+
     fn ends_in_call(&self, block: BlockId) -> bool {
         let block = &self.function.blocks[block as usize];
         block.insn_count > 0
@@ -1103,7 +1354,13 @@ impl Printer<'_> {
     /// constant 0 (at least one a variable), and no exit leaves the
     /// function another way (a tail call, an unrecovered jump).
     fn struct_return(&self) -> Option<u16> {
-        if !self.use_types || !self.readable_text {
+        if !self.use_types
+            || !self.readable_text
+            || self.function.blocks.iter().any(|block| {
+                matches!(&block.term, Terminator::Return { values, .. }
+                    if emit::pair_returned(self.function, values).is_some())
+            })
+        {
             return None;
         }
         let function = self.function;
@@ -3135,6 +3392,17 @@ impl Printer<'_> {
             && let Some((index, field, low)) = self.decls.object_field(address, bits)
             && let Some(named) = self.decls.named.get(index)
         {
+            if !low
+                && !self.decls.pointer_loads.contains_key(&id)
+                && self.folds_here(
+                    line,
+                    FoldTarget::Field(index, field.offset, bits),
+                    &[address, id],
+                )
+            {
+                self.named_used[index] = true;
+                return;
+            }
             match self.decls.pointer_loads.get(&id) {
                 Some(&width) => self.cast(line, id, &format!("uint{width}_t *")),
                 None if low => self.cast(line, id, &type_name(bits)),
@@ -3196,6 +3464,12 @@ impl Printer<'_> {
                 || self.decls.named_pointers.contains(&id))
             && let Some((index, named)) = self.decls.named_access(address, bits)
         {
+            if matches!(named.place, super::inferred_types::Place::Frame(_))
+                && self.folds_here(line, FoldTarget::Slot(index, bits), &[address, id])
+            {
+                self.named_used[index] = true;
+                return;
+            }
             let name = self.decls.named_name(index);
             let (kind, entity) = match named.place {
                 super::inferred_types::Place::Frame(_) => (TokenKind::Local, None),
@@ -3274,14 +3548,21 @@ impl Printer<'_> {
     fn atom(&mut self, line: &mut Line, cond: Cond, min: u8) {
         let start = line.text.len() as u32;
         // The second printing below substitutes what the first did.
-        let before = self.record.then(|| (self.folded.clone(), self.substitute));
+        let before = self.record.then(|| {
+            (
+                self.folded.clone(),
+                self.substitute,
+                self.assign_fold.clone(),
+            )
+        });
         self.condition_at(line, cond, min);
-        if let Some((folded, substitute)) = before {
+        if let Some((folded, substitute, assign_fold)) = before {
             let stats = self.stats;
             let end = line.text.len() as u32;
             let after = (
                 std::mem::replace(&mut self.folded, folded),
                 std::mem::replace(&mut self.substitute, substitute),
+                std::mem::replace(&mut self.assign_fold, assign_fold),
             );
             let plain = cond.negate.then(|| {
                 let mut scratch = Line::new(0);
@@ -3295,7 +3576,7 @@ impl Printer<'_> {
                 );
                 scratch.text
             });
-            (self.folded, self.substitute) = after;
+            (self.folded, self.substitute, self.assign_fold) = after;
             self.stats = stats;
             let integer = matches!(self.function.value(cond.value).op, Op::Cmp { .. });
             line.pieces.push(Piece::Atom {
@@ -3325,33 +3606,463 @@ impl Printer<'_> {
         self.operand(line, cond.value, UNARY);
     }
 
-    /// Conditions joined by `&&` or `||`, each citing its own branch.
-    /// `pre` is what runs without printing before each is tested.
-    fn conditions(
+    /// Conditions joined by `&&` or `||`, each citing its own branch, with
+    /// what runs without printing before each is tested (`pre`) and the
+    /// statements each runs before its test (`Lead`): calls folded into the
+    /// test, and statements printed before it in a comma expression, `(s,
+    /// c)`, which is bracketed where other conditions are joined to it.
+    fn conditions_led(
         &mut self,
         line: &mut Line,
         conds: &[(BlockId, Cond)],
         pre: &[Vec<Stmt>],
+        leads: &[Vec<Lead>],
         joiner: &str,
     ) {
-        let min = if conds.len() > 1 { LOGICAL } else { TOP };
-        for (index, &(block, cond)) in conds.iter().enumerate() {
-            if index > 0 {
-                line.text.push(' ');
-                let origin = self.end_origin(block);
-                self.token(line, joiner, TokenKind::Operator, origin, Basis::Derived);
-                line.text.push(' ');
+        let logic = Logic::chain(conds.len(), joiner == "&&");
+        self.conditions_logic(line, conds, pre, leads, &logic);
+    }
+
+    /// As `conditions_led`, with the tests combined as `logic` says: an
+    /// operand that joins its tests by the other operator is bracketed.
+    fn conditions_logic(
+        &mut self,
+        line: &mut Line,
+        conds: &[(BlockId, Cond)],
+        pre: &[Vec<Stmt>],
+        leads: &[Vec<Lead>],
+        logic: &Logic,
+    ) {
+        self.logic_operand(line, conds, pre, leads, logic, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn logic_operand(
+        &mut self,
+        line: &mut Line,
+        conds: &[(BlockId, Cond)],
+        pre: &[Vec<Stmt>],
+        leads: &[Vec<Lead>],
+        logic: &Logic,
+        outer: Option<bool>,
+    ) {
+        let (left, right, and) = match logic {
+            Logic::Leaf(index) => {
+                self.condition_leaf(line, conds, pre, leads, *index);
+                return;
             }
-            if self.record {
-                for statement in pre.get(index).into_iter().flatten() {
-                    line.pieces.push(Piece::Stmt {
+            Logic::And(left, right) => (left, right, true),
+            Logic::Or(left, right) => (left, right, false),
+        };
+        let bracket = outer.is_some_and(|outer| outer != and);
+        if bracket {
+            line.text.push('(');
+        }
+        self.logic_operand(line, conds, pre, leads, left, Some(and));
+        line.text.push(' ');
+        let origin = self.end_origin(conds[right.first()].0);
+        let joiner = if and { "&&" } else { "||" };
+        self.token(line, joiner, TokenKind::Operator, origin, Basis::Derived);
+        line.text.push(' ');
+        self.logic_operand(line, conds, pre, leads, right, Some(and));
+        if bracket {
+            line.text.push(')');
+        }
+    }
+
+    /// One test of a condition, with what runs before it.
+    fn condition_leaf(
+        &mut self,
+        line: &mut Line,
+        conds: &[(BlockId, Cond)],
+        pre: &[Vec<Stmt>],
+        leads: &[Vec<Lead>],
+        index: usize,
+    ) {
+        let min = if conds.len() > 1 { LOGICAL } else { TOP };
+        let cond = conds[index].1;
+        if self.record {
+            for statement in pre.get(index).into_iter().flatten() {
+                line.pieces.push(Piece::Stmt {
+                    stmt: statement.clone(),
+                    prefix: false,
+                });
+            }
+        }
+        let leads = leads.get(index).map_or(&[][..], Vec::as_slice);
+        // One assignment the test reads once prints where it reads it.
+        let assigned = self.assigned_once(leads, cond, min);
+        let commas = assigned.is_none() && leads.iter().any(|lead| matches!(lead, Lead::Comma(_)));
+        let bracket = commas && conds.len() > 1;
+        if bracket {
+            line.text.push('(');
+        }
+        let start = line.text.len() as u32;
+        let mut registered = Vec::new();
+        for lead in leads {
+            match lead {
+                Lead::Folded {
+                    stmt,
+                    var,
+                    value,
+                    bind,
+                } => {
+                    // The call prints where its reader reads it.
+                    if self.record {
+                        line.pieces.push(Piece::Stmt {
+                            stmt: stmt.clone(),
+                            prefix: false,
+                        });
+                    }
+                    self.folded.push((*var, *value, *bind));
+                    registered.push(*var);
+                }
+                Lead::Comma(statement) if assigned.is_some() => {
+                    self.assign_fold = assigned.map(|target| AssignFold::Print {
+                        target,
                         stmt: statement.clone(),
-                        prefix: false,
                     });
                 }
+                Lead::Comma(statement) => {
+                    if !self.inline_statement(line, statement) {
+                        self.fold_failed = true;
+                    }
+                    line.text.push_str(", ");
+                }
             }
-            self.atom(line, cond, min);
         }
+        if commas && self.record {
+            line.pieces.push(Piece::Comma {
+                start,
+                end: line.text.len() as u32,
+            });
+        }
+        self.atom(line, cond, if commas { TOP } else { min });
+        if self.assign_fold.take().is_some() {
+            // The test did not read the variable after all.
+            self.fold_failed = true;
+        }
+        if bracket {
+            line.text.push(')');
+        }
+        // A folded call its test did not print makes the printing
+        // without folds the text.
+        for var in registered {
+            if let Some(position) = self.folded.iter().position(|&(other, ..)| other == var) {
+                self.folded.remove(position);
+                self.fold_failed = true;
+            }
+        }
+    }
+
+    /// Under the source-returns layer, what the one assignment among
+    /// `leads` sets (the others are calls folded into the test), when the
+    /// test reads it exactly once and nothing else of it: a variable, or a
+    /// frame slot stored whole and read back whole (`AssignFold`).
+    fn assigned_once(&mut self, leads: &[Lead], cond: Cond, min: u8) -> Option<FoldTarget> {
+        if !self.source_shape {
+            return None;
+        }
+        let mut commas = leads.iter().filter_map(|lead| match lead {
+            Lead::Comma(statement) => Some(statement),
+            Lead::Folded { .. } => None,
+        });
+        let (Some(statement), None) = (commas.next(), commas.next()) else {
+            return None;
+        };
+        let (target, name) = match statement {
+            Stmt::Assign { var, .. } | Stmt::Copy { var, .. } => (FoldTarget::Var(*var), None),
+            Stmt::Effect { value, .. } if self.inferred() => {
+                let Op::Store { addr, v, .. } = self.function.value(*value).op else {
+                    return None;
+                };
+                let bits = self.bits(v);
+                if let Some((index, field, false)) = self.decls.object_field(addr, bits) {
+                    let named = self.decls.named.get(index)?;
+                    let name = format!("{}.{}", named.name(), field.name());
+                    (FoldTarget::Field(index, field.offset, bits), Some(name))
+                } else {
+                    let (index, named) = self.decls.named_access(addr, bits)?;
+                    if !matches!(named.place, super::inferred_types::Place::Frame(_)) {
+                        return None;
+                    }
+                    let name = self.decls.named_name(index);
+                    (FoldTarget::Slot(index, bits), Some(name))
+                }
+            }
+            _ => return None,
+        };
+        // C does not order the operands of a comparison: the test may read
+        // no call folded into it (the comma form runs the assignment first),
+        // and where the assignment sets memory, no memory but the slot
+        // itself, which a pointer read in the test might reach.
+        let (mut vars, mut loads, mut budget) = (Vec::new(), 0, MAX_READ_WALK);
+        self.read_set(cond.value, &mut vars, &mut loads, &mut budget);
+        let folded = leads
+            .iter()
+            .any(|lead| matches!(lead, Lead::Folded { var, .. } if vars.contains(var)));
+        if folded || budget == 0 || (name.is_some() && loads != 1) {
+            return None;
+        }
+        // Trial printings, which leave no trace: the statement must be the
+        // plain assignment of the slot, and the test must read the slot
+        // once, in that form.
+        let saved = (
+            self.folded.clone(),
+            self.substitute,
+            self.stats,
+            self.bytes,
+            self.named_used.clone(),
+        );
+        let mut found = true;
+        if let Some(name) = &name {
+            let mut scratch = Line::new(0);
+            found = self.inline_statement(&mut scratch, statement)
+                && scratch.text.starts_with(&format!("{name} = "));
+        }
+        self.assign_fold = Some(AssignFold::Count { target, count: 0 });
+        let mut scratch = Line::new(0);
+        self.condition_at(&mut scratch, cond, min);
+        let count = match self.assign_fold.take() {
+            Some(AssignFold::Count { count, .. }) => count,
+            _ => 0,
+        };
+        // No other read of the slot under another form.
+        if let Some(name) = &name {
+            found &= named_once(&scratch.text, name);
+        }
+        (
+            self.folded,
+            self.substitute,
+            self.stats,
+            self.bytes,
+            self.named_used,
+        ) = saved;
+        (found && count == 1).then_some(target)
+    }
+
+    /// The variables and the loads from memory the printing of `value`
+    /// reads, within `budget` values; a call counts as a load.
+    fn read_set(&self, value: ValueId, vars: &mut Vec<VarIx>, loads: &mut u32, budget: &mut u32) {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        if let Some(var) = self.tree.var(value) {
+            vars.push(var);
+            return;
+        }
+        let op = &self.function.value(value).op;
+        if let Op::Load { addr, .. } = op {
+            *loads += 1;
+            self.read_set(*addr, vars, loads, budget);
+            return;
+        }
+        if matches!(op, Op::Call { .. }) {
+            *loads += 1;
+        }
+        let mut operands = Vec::new();
+        op.for_each_operand(|operand| operands.push(operand));
+        for operand in operands {
+            self.read_set(operand, vars, loads, budget);
+        }
+    }
+
+    /// Print `statement` into `line` without its `;`, as an operand of a
+    /// comma expression, with what it runs. False when it did not print as
+    /// one line.
+    fn inline_statement(&mut self, line: &mut Line, statement: &Stmt) -> bool {
+        let mark = self.lines.len();
+        // What waits for a line runs before the line the condition is on,
+        // not where the statement prints in it.
+        let waiting = std::mem::take(&mut self.hidden);
+        // A block of its own for what it names.
+        let number = self.block_open.len() as u32;
+        self.block_open.push(true);
+        self.open_blocks.push(number);
+        self.statement(0, statement);
+        self.open_blocks.pop();
+        self.block_open[number as usize] = false;
+        let after = std::mem::replace(&mut self.hidden, waiting);
+        if self.lines.len() != mark + 1 {
+            self.hidden.extend(after);
+            return false;
+        }
+        let body = self.lines.pop().expect("the statement line");
+        if self.record {
+            let run = self.runs.pop().unwrap_or_default();
+            line.pieces.extend(run);
+            line.pieces.extend(after);
+        }
+        let text = body.text.trim_end();
+        // `f(); /* note */` prints as `f() /* note */`: the statement's
+        // `;` goes and a comment after it stays.
+        let (code, note) = match text.rfind("; /*") {
+            Some(at) if text.ends_with("*/") => (&text[..at], &text[at + 1..]),
+            _ => (text.strip_suffix(';').unwrap_or(text), ""),
+        };
+        let offset = line.text.len() as u32;
+        line.text.push_str(code);
+        line.text.push_str(note);
+        for mut token in body.tokens {
+            let start = token.start as usize;
+            if start < code.len() {
+                token.start = token.start.saturating_add(offset);
+                line.tokens.push(token);
+            } else if !note.is_empty() && start > code.len() && start < text.len() {
+                token.start = token.start.saturating_add(offset) - 1;
+                line.tokens.push(token);
+            }
+        }
+        for site in body.call_sites {
+            line.add_call_site(site);
+        }
+        true
+    }
+
+    /// Under the source-returns layer, the statements `nodes` shows before
+    /// its first `if` that is not a statement, that `if`, and what follows
+    /// it: the rest of the list, which runs when the `if`'s test fails if
+    /// its arm never falls through. `None` when anything else stands before
+    /// the `if`, or when nothing at all does and nothing follows it.
+    fn led_if<'n>(&self, nodes: &'n [Node]) -> Option<(Vec<&'n Stmt>, &'n Node, &'n [Node])> {
+        if !self.source_shape {
+            return None;
+        }
+        let at = nodes
+            .iter()
+            .position(|node| matches!(node, Node::If { .. }))?;
+        let statements: Vec<&Stmt> = self
+            .shown(&nodes[..at])
+            .into_iter()
+            .map(|node| match node {
+                Node::Stmt(statement) => Some(statement),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let rest = &nodes[at + 1..];
+        if statements.is_empty() && self.shown(rest).is_empty() {
+            return None;
+        }
+        Some((statements, &nodes[at], rest))
+    }
+
+    /// The `Lead` each statement is, in order, or `None` when one cannot
+    /// print in a condition, or when more than `MAX_COMMA_STATEMENTS` would
+    /// print in a comma expression (a loop body unrolled into a test is no
+    /// condition a source writes).
+    fn leads_of(&mut self, statements: &[&Stmt]) -> Option<Vec<Lead>> {
+        if statements.len() > MAX_COMMA_STATEMENTS
+            && statements
+                .iter()
+                .filter(|statement| !matches!(statement, Stmt::Effect { value, .. } if self.condensed.folds(*value)))
+                .count()
+                > MAX_COMMA_STATEMENTS
+        {
+            return None;
+        }
+        let mut leads = Vec::with_capacity(statements.len());
+        let mut hoist = false;
+        for &statement in statements {
+            match statement {
+                Stmt::Effect { value, binds } if self.condensed.folds(*value) => {
+                    let (bind, var) = binds
+                        .iter()
+                        .find_map(|&bind| self.tree.var(bind).map(|var| (bind, var)))?;
+                    leads.push(Lead::Folded {
+                        stmt: statement.clone(),
+                        var,
+                        value: *value,
+                        bind,
+                    });
+                }
+                Stmt::Assign { var, .. } | Stmt::Copy { var, .. } => {
+                    if !self.declares_nothing(statement) {
+                        self.escaped[*var as usize] = true;
+                        hoist = true;
+                    }
+                    leads.push(Lead::Comma(statement.clone()));
+                }
+                Stmt::Effect { value, binds }
+                    if matches!(
+                        self.function.value(*value).op,
+                        Op::Store { .. } | Op::Call { .. }
+                    ) =>
+                {
+                    if !self.declares_nothing(statement) {
+                        for &bind in binds {
+                            if let Some(var) = self.tree.var(bind) {
+                                self.escaped[var as usize] = true;
+                            }
+                        }
+                        hoist = true;
+                    }
+                    leads.push(Lead::Comma(statement.clone()));
+                }
+                _ => return None,
+            }
+        }
+        (!hoist).then_some(leads)
+    }
+
+    /// Under the source-returns layer, a `while` body that starts with a
+    /// test leaving the loop (`s; if (c) break; rest`, with `s` statements
+    /// that print in the test), which the `while` joins to its own test:
+    /// what prints nothing before it, the statements, the test (negated)
+    /// and where the rest starts.
+    fn loop_test(&mut self, body: &[Node]) -> Option<(Vec<Stmt>, Vec<Lead>, BlockId, Cond, usize)> {
+        if !self.source_shape {
+            return None;
+        }
+        let at = body
+            .iter()
+            .position(|node| matches!(node, Node::If { .. }))?;
+        let Node::If {
+            block,
+            cond,
+            then_,
+            else_,
+        } = &body[at]
+        else {
+            return None;
+        };
+        let unnamed = |node: &Node| match node {
+            Node::Label(label) => !self.label_shown(*label),
+            _ => false,
+        };
+        if !else_.iter().all(unnamed)
+            || then_.iter().filter(|&node| !unnamed(node)).count() != 1
+            || !then_.iter().any(|node| matches!(node, Node::Break { .. }))
+        {
+            return None;
+        }
+        let mut hidden = Vec::new();
+        let mut statements = Vec::new();
+        for node in &body[..at] {
+            match node {
+                Node::Label(label) if !self.label_shown(*label) => {}
+                Node::Stmt(statement) if self.silent(statement) => hidden.push(statement.clone()),
+                Node::Stmt(statement) => statements.push(statement),
+                _ => return None,
+            }
+        }
+        let statements: Vec<Stmt> = statements.into_iter().cloned().collect();
+        // Only calls folded into the test join it (`folded_only`).
+        if !self.folded_only(&statements.iter().collect::<Vec<_>>()) {
+            return None;
+        }
+        let refs: Vec<&Stmt> = statements.iter().collect();
+        let leads = self.leads_of(&refs)?;
+        Some((
+            hidden,
+            leads,
+            *block,
+            Cond {
+                value: cond.value,
+                negate: !cond.negate,
+            },
+            at + 1,
+        ))
     }
 
     /// `name(args)` of a recovered call, or `(*target)(args)`.
@@ -3452,6 +4163,28 @@ impl Printer<'_> {
                     call.assumption,
                 );
             }
+            (None, Target::Indirect { value }) if self.valid_c => {
+                // Valid C: the target is an integer the text holds, called
+                // through a function pointer of the convention's width that
+                // C does not check the arguments of.
+                let bits = if function.value(value).bits == 32 {
+                    32
+                } else {
+                    64
+                };
+                let _ = write!(line.text, "((uint{bits}_t (*)())");
+                self.operand(line, value, UNARY);
+                line.text.push(')');
+                self.token_with(
+                    line,
+                    "(",
+                    TokenKind::Punct,
+                    site_origin,
+                    assumed,
+                    None,
+                    call.assumption,
+                );
+            }
             (None, Target::Indirect { value }) => {
                 line.text.push_str("(*");
                 self.operand(line, value, UNARY);
@@ -3476,7 +4209,9 @@ impl Printer<'_> {
             && (call.hide_arguments
                 || call.incomplete_arguments
                 || matches!(call.arity, Source::Unknown | Source::AbiDefault)
-                || (call.arity == Source::Heuristic && args.is_empty()));
+                || (call.arity == Source::Heuristic
+                    && args.is_empty()
+                    && !(self.valid_c && call.inferred_arity)));
         for (index, arg) in args.iter().enumerate() {
             if index > 0 {
                 line.text.push_str(", ");
@@ -3584,7 +4319,19 @@ impl Printer<'_> {
                 let _ = write!(line.text, " /* {} */", super::callees::c_identifier(class));
             }
         }
-        if unknown_arguments {
+        if unknown_arguments && self.valid_c {
+            // Valid C: the arguments the text does not know are a comment,
+            // and the list holds only the ones it shows.
+            if !args.is_empty() {
+                line.text.push(' ');
+            }
+            let text = match (call.hide_arguments, args.is_empty()) {
+                (true, _) => "/* ... argument count unknown */",
+                (false, true) => "/* unknown arguments */",
+                (false, false) => "/* , more arguments unknown */",
+            };
+            self.token(line, text, TokenKind::Unknown, site_origin, Basis::Unknown);
+        } else if unknown_arguments {
             if !args.is_empty() {
                 line.text.push_str(", ");
             }
@@ -3596,10 +4343,13 @@ impl Printer<'_> {
             }
         }
         let has_arguments = !args.is_empty() || unknown_arguments;
+        // Under the valid-C layer an unknown list is a comment: what
+        // follows it needs no comma unless an argument is shown.
+        let listed = !args.is_empty() || (unknown_arguments && !self.valid_c);
         // The return register is no argument of the convention: it is
         // shown under its name, after the arguments.
         if let Some(carried) = carried {
-            if has_arguments {
+            if listed {
                 line.text.push_str(", ");
             }
             if let ArgPlace::Register(var) = carried.place {
@@ -3607,7 +4357,7 @@ impl Printer<'_> {
             }
             self.operand(line, carried.value, TERNARY + 1);
         }
-        let mut first = !has_arguments && carried.is_none();
+        let mut first = !listed && carried.is_none();
         for &(bind, var) in further {
             let Op::CallResult {
                 loc: RetLoc::Live(register),
@@ -3634,7 +4384,20 @@ impl Printer<'_> {
             None,
             call.assumption,
         );
-        if self.explicit_call_arguments && call.arity == Source::Heuristic && !args.is_empty() {
+        if self.valid_c {
+            // An empty list says nothing more than the header's count of
+            // calls with inferred arguments.
+            if self.explicit_call_arguments
+                && call.inferred_arity
+                && !unknown_arguments
+                && !args.is_empty()
+            {
+                line.text.push_str(" /* arguments inferred */");
+            }
+        } else if self.explicit_call_arguments
+            && call.arity == Source::Heuristic
+            && !args.is_empty()
+        {
             line.text.push_str(" /* arguments inferred */");
         }
         // The routine the instruction calls when the name is the target it
@@ -3696,6 +4459,16 @@ impl Printer<'_> {
                         Op::Result { index, .. } if writes.get(usize::from(index)) == Some(&var))
                 })
         };
+        // The valid-C layer: a division or multiplication whose one result
+        // C computes exactly prints as the operator; any other intrinsic
+        // names its results instead of selecting them from the call.
+        let names: Vec<String> = results.iter().map(|&(bind, _)| written(bind)).collect();
+        if let [result] = names.as_slice()
+            && self.exact_x86_effect(line, effect, reads, args, result)
+        {
+            return;
+        }
+        let suffix = self.valid_c_suffix(&names);
         let mut first = true;
         if let Effect::X86BitCount {
             op,
@@ -3703,7 +4476,7 @@ impl Printer<'_> {
             source,
         } = effect.as_ref()
         {
-            first = self.x86_bit_count(line, id, *op, destination, source, reads, args);
+            first = self.x86_bit_count(line, id, *op, destination, source, reads, args, &suffix);
         } else if let Effect::SpuLocalStoreQuadword {
             address,
             lanes,
@@ -3715,7 +4488,8 @@ impl Printer<'_> {
             } else {
                 "__spu_load_quadword"
             };
-            self.token(line, name, TokenKind::Intrinsic, value.origin, value.basis);
+            let name = format!("{name}{suffix}");
+            self.token(line, &name, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             let read_of = |root: &str| {
                 reads.iter().zip(args.iter()).find_map(|(&variable, &arg)| {
@@ -3745,7 +4519,7 @@ impl Printer<'_> {
             source,
         } = effect.as_ref()
         {
-            let text = format!("__{}", label(effect.as_ref()));
+            let text = format!("__{}{suffix}", label(effect.as_ref()));
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
             // The XMM register whose low lane is the left operand and keeps
@@ -3770,6 +4544,30 @@ impl Printer<'_> {
             if self.source_operand(line, source, source_bits, reads, args, !first) {
                 first = false;
             }
+        } else if let Effect::Arm32System { op, name, .. } = effect.as_ref()
+            && let Some((intrinsic, before, after)) = op.coprocessor_call(name)
+            && results.len() <= 1
+        {
+            // An ARM32 coprocessor transfer as its ACLE intrinsic:
+            // `__arm_mcr(15, 0, value, 1, 0, 0)`, `__arm_mrc(15, 0, 1, 0, 0)`.
+            self.token(
+                line,
+                intrinsic,
+                TokenKind::Intrinsic,
+                value.origin,
+                value.basis,
+            );
+            line.text.push('(');
+            line.text.push_str(&before);
+            for (_, &arg) in reads.iter().zip(args.iter()) {
+                if function.value(arg).class != Class::Mem {
+                    self.operand(line, arg, TERNARY + 1);
+                    break;
+                }
+            }
+            line.text.push_str(&after);
+            line.text.push(')');
+            return;
         } else {
             let text = match effect.as_ref() {
                 Effect::Aarch64System {
@@ -3777,8 +4575,14 @@ impl Printer<'_> {
                     name,
                     immediate,
                     ..
-                } => op.intrinsic(name, *immediate),
-                other => format!("__{}", label(other)),
+                } => op.intrinsic(name, *immediate) + &suffix,
+                Effect::Arm32System {
+                    op,
+                    name,
+                    immediate,
+                    ..
+                } => op.intrinsic(name, *immediate) + &suffix,
+                other => format!("__{}{suffix}", label(other)),
             };
             self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
             line.text.push('(');
@@ -3814,7 +4618,18 @@ impl Printer<'_> {
                 value.basis,
             );
         }
-        if results.len() > 1 {
+        if results.len() > 1 && self.valid_c {
+            // Valid C: each result is written through a pointer, in the
+            // order the name lists them.
+            for &(bind, var) in results {
+                if !std::mem::replace(&mut first, false) {
+                    line.text.push_str(", ");
+                }
+                line.text.push('&');
+                self.var_read(line, var, bind);
+            }
+            line.text.push(')');
+        } else if results.len() > 1 {
             for &(bind, var) in results {
                 if !std::mem::replace(&mut first, false) {
                     line.text.push_str(", ");
@@ -3822,6 +4637,9 @@ impl Printer<'_> {
                 let _ = write!(line.text, "&{}=", written(bind));
                 self.var_read(line, var, bind);
             }
+            line.text.push(')');
+        } else if self.valid_c {
+            // Valid C: the one result is named in the intrinsic's name.
             line.text.push(')');
         } else {
             line.text.push(')');
@@ -3904,6 +4722,7 @@ impl Printer<'_> {
         source: &IrValue,
         reads: &[super::hir::VarId],
         args: &[ValueId],
+        suffix: &str,
     ) -> bool {
         let function = self.function;
         let value = function.value(id);
@@ -3915,7 +4734,7 @@ impl Printer<'_> {
             X86BitCountOp::LeadingZeros => "leading_zeros",
             X86BitCountOp::TrailingZeros => "trailing_zeros",
         };
-        let text = format!("__x86_bit_count_{name}_bits{bits}");
+        let text = format!("__x86_bit_count_{name}_bits{bits}{suffix}");
         self.token(line, &text, TokenKind::Intrinsic, value.origin, value.basis);
         line.text.push('(');
         // The value read before the instruction of one variable.
@@ -3959,6 +4778,21 @@ impl Printer<'_> {
         args: &[ValueId],
         separate: bool,
     ) -> bool {
+        self.source_operand_as(line, source, bits, reads, args, separate, "src=")
+    }
+
+    /// `source_operand` with `label` before the operand in place of `src=`.
+    #[allow(clippy::too_many_arguments)]
+    fn source_operand_as(
+        &mut self,
+        line: &mut Line,
+        source: &IrValue,
+        bits: u16,
+        reads: &[super::hir::VarId],
+        args: &[ValueId],
+        separate: bool,
+        label: &str,
+    ) -> bool {
         let function = self.function;
         let read_of = |variable: &Variable| {
             reads
@@ -3981,7 +4815,7 @@ impl Printer<'_> {
                         if separate {
                             line.text.push_str(", ");
                         }
-                        line.text.push_str("src=");
+                        line.text.push_str(label);
                         if bits < 64 || self.bits(arg) > bits {
                             // The register as a zero-extension printed in
                             // place: its low bits are the extended value's
@@ -4019,7 +4853,7 @@ impl Printer<'_> {
                         if separate {
                             line.text.push_str(", ");
                         }
-                        let _ = write!(line.text, "src=*({}*)", type_name(bits));
+                        let _ = write!(line.text, "{label}*({}*)", type_name(bits));
                         match address.absolute {
                             Some(absolute) => line.text.push_str(&literal(u128::from(absolute))),
                             None => {
@@ -4437,7 +5271,7 @@ impl Printer<'_> {
         // or nothing at all.
         let before = nodes[..at].iter().rev().find(|node| match node {
             Node::Stmt(statement) => !self.silent(statement),
-            Node::Label(label) => self.tree.label_used[*label as usize],
+            Node::Label(label) => self.label_shown(*label),
             _ => true,
         });
         match before {
@@ -4627,6 +5461,23 @@ impl Printer<'_> {
                         .push_str(if target.is_some() { ", " } else { " " });
                     self.float_label(line, lane, &register, origin, None);
                     self.float_operand(line, value, lane, TOP);
+                } else if let Some((low, high)) = emit::shown_pair(function, values) {
+                    // The pair-results layer: both halves of a 16-byte
+                    // result, low first (`zw_pair` in include/zword.h).
+                    line.text
+                        .push_str(if target.is_some() { ", " } else { " " });
+                    self.token(
+                        line,
+                        "zw_pair",
+                        TokenKind::Intrinsic,
+                        origin,
+                        Basis::Derived,
+                    );
+                    line.text.push('(');
+                    self.operand(line, low, TERNARY + 1);
+                    line.text.push_str(", ");
+                    self.operand(line, high, TERNARY + 1);
+                    line.text.push(')');
                 } else if let Some(value) = emit::returned(function, values) {
                     line.text
                         .push_str(if target.is_some() { ", " } else { " " });
@@ -4682,6 +5533,19 @@ impl Printer<'_> {
                     line.text.push(')');
                 }
                 line.text.push(';');
+                // The pair-results layer: a value the function left in the
+                // second integer return register, not proven a result.
+                if let Some((high, register)) = emit::unproven_second(function, values) {
+                    // Printed apart and as plain text: the comment runs
+                    // nothing, and a note the expression carries
+                    // (`/* 0x... */`) would end it early.
+                    let mut note = Line::new(0);
+                    self.operand(&mut note, high, TOP);
+                    let shown = note.text.replace("/*", "(").replace("*/", ")");
+                    line.text.push_str(&format!(
+                        " /* {register} = {shown}: may be the second half of the result */"
+                    ));
+                }
             }
             Terminator::TailCall { site, .. } => {
                 // In a `void` function (readable-declarations layer) the
@@ -4712,7 +5576,11 @@ impl Printer<'_> {
                     line.text.push_str("; ");
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
                 }
-                line.text.push_str("; /* tail call */");
+                line.text.push_str(if self.thunk_note {
+                    "; /* tail call: thunk; every register, floating-point included, passes through unchanged */"
+                } else {
+                    "; /* tail call */"
+                });
             }
             Terminator::IndirectJump {
                 target, targets, ..
@@ -4785,6 +5653,19 @@ impl Printer<'_> {
                 line.text.push(';');
                 self.notes(line, condense::NoteHost::Exit(block));
             }
+            // The graph stops after this call because the bytes there are
+            // another function's; nothing proves that the callee does not
+            // return (issue #24). The function is partial for it.
+            Terminator::NoReturn if self.ends_at_function_end(block) => {
+                self.token(
+                    line,
+                    FUNCTION_END_STATEMENT,
+                    TokenKind::Unknown,
+                    EMPTY_ORIGIN,
+                    Basis::Unknown,
+                );
+                line.text.push_str(FUNCTION_END_NOTE);
+            }
             Terminator::NoReturn if self.precise_noreturn && self.ends_in_call(block) => {
                 self.token(
                     line,
@@ -4851,7 +5732,7 @@ impl Printer<'_> {
         nodes
             .iter()
             .filter(|node| match node {
-                Node::Label(block) => self.tree.label_used[*block as usize],
+                Node::Label(block) => self.label_shown(*block),
                 Node::Stmt(statement) => !self.silent(statement),
                 _ => true,
             })
@@ -4887,7 +5768,7 @@ impl Printer<'_> {
         loop {
             match nodes.get(next) {
                 Some(Node::Stmt(statement)) if self.silent(statement) => next += 1,
-                Some(Node::Label(label)) if !self.tree.label_used[*label as usize] => next += 1,
+                Some(Node::Label(label)) if !self.label_shown(*label) => next += 1,
                 _ => break,
             }
         }
@@ -4898,7 +5779,9 @@ impl Printer<'_> {
         else {
             return None;
         };
-        if emit::pac_lr_return_target(self.function, *target).is_some() {
+        if emit::pac_lr_return_target(self.function, *target).is_some()
+            || emit::pair_returned(self.function, values).is_some()
+        {
             return None;
         }
         let value = emit::returned(self.function, values)?;
@@ -5064,6 +5947,7 @@ impl Printer<'_> {
             indent,
             &[(block, cond)],
             vec![Vec::new()],
+            vec![Vec::new()],
             "&&",
             then_,
             else_,
@@ -5072,15 +5956,33 @@ impl Printer<'_> {
 
     /// `pre` holds, for each condition, what runs without printing just
     /// before it is tested: what stood between it and the test before.
+    #[allow(clippy::too_many_arguments)]
     fn if_chain(
         &mut self,
         indent: usize,
         conds: &[(BlockId, Cond)],
         mut pre: Vec<Vec<Stmt>>,
+        mut leads: Vec<Vec<Lead>>,
         joiner: &str,
         then_: &[Node],
         else_: &[Node],
     ) {
+        if self.source_shape {
+            self.decisions = MAX_DECISIONS;
+            self.follow_label = None;
+            let decision = Decision {
+                logic: Logic::chain(conds.len(), joiner == "&&"),
+                conds: conds.to_vec(),
+                pre,
+                leads,
+                then_,
+                else_,
+                orphans: Vec::new(),
+                jumps: Vec::new(),
+            };
+            self.if_decided(indent, decision);
+            return;
+        }
         let mut conds: Vec<(BlockId, Cond)> = conds.to_vec();
         let (mut then_, mut else_) = (then_, else_);
         let mut joiner = joiner;
@@ -5105,6 +6007,33 @@ impl Printer<'_> {
                 self.orphan(other);
                 self.orphan(after);
                 pre.push(before);
+                leads.push(Vec::new());
+                conds.push((*block, *cond));
+                then_ = inner;
+                continue;
+            }
+            // Under the source-returns layer the inner test may first run
+            // statements, which print in its condition.
+            if joiner == "&&"
+                && let Some((
+                    statements,
+                    Node::If {
+                        block,
+                        cond,
+                        then_: inner,
+                        else_: other,
+                    },
+                    rest,
+                )) = self.led_if(then_)
+                && self.shown(rest).is_empty()
+                && self.same_nodes(other, else_)
+                && let Some(led) = self.leads_of(&statements)
+            {
+                let (before, after) = split_hidden(&self.condensed, then_);
+                self.orphan(other);
+                self.orphan(after);
+                pre.push(before);
+                leads.push(led);
                 conds.push((*block, *cond));
                 then_ = inner;
                 continue;
@@ -5124,13 +6053,63 @@ impl Printer<'_> {
                 self.orphan(other);
                 self.orphan(after);
                 pre.push(before);
+                leads.push(Vec::new());
                 joiner = "||";
                 conds.push((*block, *cond));
                 else_ = inner;
                 continue;
             }
+            // `if (a) X else { s; if (b) X; Y }` where X never falls
+            // through is `if (a || (s, b)) X else Y` too.
+            if (joiner == "||" || conds.len() == 1)
+                && let Some((
+                    statements,
+                    Node::If {
+                        block,
+                        cond,
+                        then_: other,
+                        else_: inner,
+                    },
+                    rest,
+                )) = self.led_if(else_)
+                && self.same_nodes(other, then_)
+                && (self.shown(rest).is_empty()
+                    || (self.shown(inner).is_empty() && self.ends_explicitly(other)))
+                && let Some(led) = self.leads_of(&statements)
+            {
+                let (before, after) = split_hidden(&self.condensed, else_);
+                self.orphan(other);
+                let carried = !self.shown(rest).is_empty();
+                if !carried {
+                    self.orphan(after);
+                }
+                pre.push(before);
+                leads.push(led);
+                joiner = "||";
+                conds.push((*block, *cond));
+                else_ = if carried { rest } else { inner };
+                continue;
+            }
             break;
         }
+        let logic = Logic::chain(conds.len(), joiner == "&&");
+        self.if_print(indent, conds, pre, leads, logic, then_, else_);
+    }
+
+    /// Print `if (conds) then_ else else_`, the tests combined as `logic`
+    /// says.
+    #[allow(clippy::too_many_arguments)]
+    fn if_print(
+        &mut self,
+        indent: usize,
+        mut conds: Vec<(BlockId, Cond)>,
+        pre: Vec<Vec<Stmt>>,
+        leads: Vec<Vec<Lead>>,
+        logic: Logic,
+        then_: &[Node],
+        else_: &[Node],
+    ) {
+        let (mut then_, mut else_) = (then_, else_);
         // `if (c) X else Y` where only Y never falls through prints as
         // `if (!c) Y` followed by X.
         if let [(block, cond)] = conds[..]
@@ -5169,7 +6148,7 @@ impl Printer<'_> {
         line.pieces = std::mem::take(&mut self.hidden);
         self.token(&mut line, "if", TokenKind::Keyword, origin, Basis::Derived);
         line.text.push_str(" (");
-        self.conditions(&mut line, &conds, &pre, joiner);
+        self.conditions_logic(&mut line, &conds, &pre, &leads, &logic);
         line.text.push(')');
         let flatten = self.ends_explicitly(then_);
         if (flatten || self.shown(else_).is_empty())
@@ -5291,6 +6270,20 @@ impl Printer<'_> {
             && !self.joins_second_test(then_, inner_else)
         {
             let origin = self.end_origin(*block);
+            if self.source_shape {
+                self.decisions = MAX_DECISIONS;
+                self.follow_label = None;
+                if let Some(mut decision) = self.decide(else_, 0, true, false)
+                    && decision.conds.len() > 1
+                {
+                    self.extend(&mut decision, 0);
+                    let mut line = Line::new(indent);
+                    line.text.push_str("} else ");
+                    self.token(&mut line, "if", TokenKind::Keyword, origin, Basis::Derived);
+                    self.else_if_decided(indent, line, decision);
+                    return;
+                }
+            }
             let mut line = Line::new(indent);
             self.else_hidden(&mut line, else_);
             line.text.push_str("} else ");
@@ -5332,14 +6325,37 @@ impl Printer<'_> {
     fn else_if(
         &mut self,
         indent: usize,
-        mut line: Line,
+        line: Line,
         block: BlockId,
         cond: Cond,
         then_: &[Node],
         else_: &[Node],
     ) {
+        let decision = Decision {
+            logic: Logic::Leaf(0),
+            conds: vec![(block, cond)],
+            pre: Vec::new(),
+            leads: Vec::new(),
+            then_,
+            else_,
+            orphans: Vec::new(),
+            jumps: Vec::new(),
+        };
+        self.else_if_decided(indent, line, decision);
+    }
+
+    /// As `else_if`, for a decision: what it merged runs on no line.
+    fn else_if_decided(&mut self, indent: usize, mut line: Line, decision: Decision<'_>) {
+        self.commit(&decision);
+        let (then_, else_) = (decision.then_, decision.else_);
         line.text.push_str(" (");
-        self.conditions(&mut line, &[(block, cond)], &[], "&&");
+        self.conditions_logic(
+            &mut line,
+            &decision.conds,
+            &decision.pre,
+            &decision.leads,
+            &decision.logic,
+        );
         line.text.push_str(") {");
         self.push(line);
         self.block(then_, indent + 1);
@@ -5359,6 +6375,20 @@ impl Printer<'_> {
             && !self.joins_second_test(then_, inner_else)
         {
             let origin = self.end_origin(*block);
+            if self.source_shape {
+                self.decisions = MAX_DECISIONS;
+                self.follow_label = None;
+                if let Some(mut decision) = self.decide(else_, 0, true, false)
+                    && decision.conds.len() > 1
+                {
+                    self.extend(&mut decision, 0);
+                    let mut line = Line::new(indent);
+                    line.text.push_str("} else ");
+                    self.token(&mut line, "if", TokenKind::Keyword, origin, Basis::Derived);
+                    self.else_if_decided(indent, line, decision);
+                    return;
+                }
+            }
             let mut line = Line::new(indent);
             self.else_hidden(&mut line, else_);
             line.text.push_str("} else ");
@@ -5378,6 +6408,326 @@ impl Printer<'_> {
             self.shown(else_)[..],
             [Node::If { then_: other, .. }] if self.same_nodes(other, then_)
         )
+    }
+
+    /// Whether a label prints: a jump names it, and not only jumps that
+    /// merged into a condition (`Decision::jumps`).
+    fn label_shown(&self, block: BlockId) -> bool {
+        let slot = block as usize;
+        self.tree.label_used[slot]
+            && !(self.merged_jumps.get(slot).is_some_and(|&merged| {
+                merged > 0 && merged >= self.goto_counts[slot] && !self.entered[slot]
+            }))
+    }
+
+    /// Under the source-returns layer, the `if` that `nodes` is, with the
+    /// `if`s of its arms merged into its condition when `deep` (`extend`).
+    /// What prints nothing may stand around the `if`, and statements before
+    /// it print in its condition. When nothing printed follows the `if`
+    /// its `else` arm is the decision's; when something does, the `if` has
+    /// no `else` and its arm never falls through, what follows is.
+    fn decide<'n>(
+        &mut self,
+        nodes: &'n [Node],
+        depth: u32,
+        deep: bool,
+        and: bool,
+    ) -> Option<Decision<'n>> {
+        if !self.source_shape || depth > MAX_DECISION_DEPTH || self.decisions == 0 {
+            return None;
+        }
+        self.decisions -= 1;
+        let at = nodes
+            .iter()
+            .position(|node| matches!(node, Node::If { .. }))?;
+        let Node::If {
+            block,
+            cond,
+            then_,
+            else_,
+        } = &nodes[at]
+        else {
+            return None;
+        };
+        let mut statements = Vec::new();
+        for node in self.shown(&nodes[..at]) {
+            match node {
+                Node::Stmt(statement) => statements.push(statement),
+                _ => return None,
+            }
+        }
+        let rest = &nodes[at + 1..];
+        let carried = !self.shown(rest).is_empty();
+        if carried && !(self.shown(else_).is_empty() && self.ends_explicitly(then_)) {
+            return None;
+        }
+        if and && !self.folded_only(&statements) {
+            return None;
+        }
+        let leads = if statements.is_empty() {
+            Vec::new()
+        } else {
+            self.leads_of(&statements)?
+        };
+        let (before, _) = split_hidden(&self.condensed, nodes);
+        let mut decision = Decision {
+            logic: Logic::Leaf(0),
+            conds: vec![(*block, *cond)],
+            pre: vec![before],
+            leads: vec![leads],
+            then_,
+            else_: if carried { rest } else { else_ },
+            orphans: if carried { Vec::new() } else { vec![rest] },
+            jumps: Vec::new(),
+        };
+        if deep {
+            self.extend(&mut decision, depth + 1);
+        }
+        Some(decision)
+    }
+
+    /// Whether the statements a test runs first may print in its condition
+    /// when it joins the test before by `&&`: only calls folded into it. An
+    /// unoptimized compiler lays out `if (a) { s; if (b) x; }` and `if (a &&
+    /// (s, b)) x;` alike, and sources mostly write the first; statements
+    /// before a test joined by `||` are proven by the layout, whose arm both
+    /// tests reach is one block: `if (p == NULL || (q = f(p), q == NULL))`.
+    fn folded_only(&self, statements: &[&Stmt]) -> bool {
+        statements.iter().all(|statement| {
+            matches!(statement, Stmt::Effect { value, .. } if self.condensed.folds(*value))
+        })
+    }
+
+    /// Merge into `decision` the `if`s its arms are, while one arm of such
+    /// an `if` prints as the decision's other arm (`same_or_jump`): `if (a)
+    /// { if (b) X else Y } else Y` is `if (a && b) X else Y`, and `if (a) X
+    /// else { if (b) X else Y }` is `if (a || b) X else Y`, with the inner
+    /// test negated where its other arm is the copy.
+    fn extend<'n>(&mut self, decision: &mut Decision<'n>, depth: u32) {
+        loop {
+            if let Some((inner, negate, jump)) =
+                self.merge_arm(decision.then_, decision.else_, depth, true)
+            {
+                let (kept, copy) = if negate {
+                    (inner.else_, inner.then_)
+                } else {
+                    (inner.then_, inner.else_)
+                };
+                decision.orphans.push(copy);
+                decision.jumps.extend(jump);
+                decision.then_ = kept;
+                decision.absorb(inner, true, negate);
+                continue;
+            }
+            if let Some((inner, negate, jump)) =
+                self.merge_arm(decision.else_, decision.then_, depth, false)
+            {
+                let (kept, copy) = if negate {
+                    (inner.then_, inner.else_)
+                } else {
+                    (inner.else_, inner.then_)
+                };
+                decision.orphans.push(copy);
+                decision.jumps.extend(jump);
+                decision.else_ = kept;
+                decision.absorb(inner, false, negate);
+                continue;
+            }
+            return;
+        }
+    }
+
+    /// The decision `arm` is when one of its arms prints as `other`: for
+    /// `&&` its `else` arm, for `||` its `then` arm, or the opposite arm
+    /// with the decision negated. Also the merged `goto`'s label.
+    #[allow(clippy::type_complexity)]
+    fn merge_arm<'n>(
+        &mut self,
+        arm: &'n [Node],
+        other: &'n [Node],
+        depth: u32,
+        and: bool,
+    ) -> Option<(Decision<'n>, bool, Option<BlockId>)> {
+        for deep in [true, false] {
+            let inner = self.decide(arm, depth, deep, and)?;
+            let (straight, crossed) = if and {
+                (inner.else_, inner.then_)
+            } else {
+                (inner.then_, inner.else_)
+            };
+            let follow = if depth == 0 { self.follow_label } else { None };
+            if let Some(jump) = self.same_or_jump(other, straight, follow) {
+                return Some((inner, false, jump));
+            }
+            if let Some(jump) = self.same_or_jump(other, crossed, follow) {
+                return Some((inner, true, jump));
+            }
+            if inner.conds.len() == 1 {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The decision an `if` after another is, where its arm prints as
+    /// `then_`, the other's (`same_arm`, or a `goto` to the label it starts
+    /// with).
+    fn sibling<'n>(
+        &mut self,
+        nodes: &'n [Node],
+        then_: &'n [Node],
+    ) -> Option<(Decision<'n>, Option<BlockId>)> {
+        for deep in [true, false] {
+            let other = self.decide(nodes, 0, deep, false)?;
+            if self.same_arm(then_, other.then_) && self.same_origin(then_, other.then_) {
+                return Some((other, None));
+            }
+            if let Some(jump) = self.same_or_jump(then_, other.then_, None) {
+                return Some((other, jump));
+            }
+            if other.conds.len() == 1 {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Whether arm `copy` prints as arm `kept`: a copy of it (`same_nodes`),
+    /// or a `goto` to the label `kept` starts with, or, where `kept` is
+    /// empty, to `follow`, the label right after the `if`. The label of
+    /// such a `goto` is returned.
+    fn same_or_jump(
+        &self,
+        kept: &[Node],
+        copy: &[Node],
+        follow: Option<BlockId>,
+    ) -> Option<Option<BlockId>> {
+        if self.same_nodes(kept, copy) && self.same_origin(kept, copy) {
+            return Some(None);
+        }
+        let [Node::Goto { target, .. }] = self.shown(copy)[..] else {
+            return None;
+        };
+        let falls = kept.is_empty() && follow == Some(*target);
+        (falls || self.starts_at(kept, *target)).then_some(Some(*target))
+    }
+
+    /// Whether two arms that print the same are copies of one block (the
+    /// first label of each, named or not, is that block's): an unoptimized
+    /// compiler never copies code, so two blocks that print the same are
+    /// two statements of the source, `if (a) return 0; if (b) return 0;`,
+    /// and one block reached from several tests is one, `if (a || b)
+    /// return 0;`.
+    fn same_origin(&self, a: &[Node], b: &[Node]) -> bool {
+        let first = |nodes: &[Node]| {
+            nodes.iter().find_map(|node| match node {
+                Node::Label(block) => Some(*block),
+                _ => None,
+            })
+        };
+        first(a) == first(b)
+    }
+
+    /// The label that `nodes` start with, if a jump names it.
+    fn label_at(&self, nodes: &[Node]) -> Option<BlockId> {
+        let start = nodes
+            .iter()
+            .find(|node| !matches!(node, Node::Label(other) if !self.label_shown(*other)));
+        match start {
+            Some(Node::Label(label)) => Some(*label),
+            _ => None,
+        }
+    }
+
+    /// Whether running `nodes` from their start is jumping to `label`: the
+    /// label is the first thing they hold, or starts the loop that is.
+    fn starts_at(&self, nodes: &[Node], label: BlockId) -> bool {
+        let start = nodes
+            .iter()
+            .find(|node| !matches!(node, Node::Label(other) if !self.label_shown(*other)));
+        match start {
+            Some(Node::Label(first)) => *first == label,
+            Some(Node::While { prelude, .. }) => self.starts_at(prelude, label),
+            Some(Node::Loop { body, .. } | Node::DoWhile { body, .. }) => {
+                self.starts_at(body, label)
+            }
+            _ => false,
+        }
+    }
+
+    /// Print a decision as one `if`: what it merged runs on no line, and
+    /// the jumps it merged name their labels no more.
+    fn if_decided(&mut self, indent: usize, mut decision: Decision<'_>) {
+        self.extend(&mut decision, 0);
+        self.commit(&decision);
+        let Decision {
+            logic,
+            conds,
+            pre,
+            leads,
+            then_,
+            else_,
+            ..
+        } = decision;
+        self.if_print(indent, conds, pre, leads, logic, then_, else_);
+    }
+
+    fn commit(&mut self, decision: &Decision<'_>) {
+        for orphan in &decision.orphans {
+            self.orphan(orphan);
+        }
+        for &label in &decision.jumps {
+            if let Some(merged) = self.merged_jumps.get_mut(label as usize) {
+                *merged += 1;
+            }
+        }
+    }
+
+    /// Under the source-returns layer, the `goto`s naming each block, and
+    /// the blocks a jump other than a `goto` enters (`label_shown`).
+    fn count_gotos(&mut self) {
+        fn walk(nodes: &[Node], counts: &mut [u32]) {
+            for node in nodes {
+                match node {
+                    Node::Goto { target, .. } => counts[*target as usize] += 1,
+                    Node::If { then_, else_, .. } => {
+                        walk(then_, counts);
+                        walk(else_, counts);
+                    }
+                    Node::While { prelude, body, .. } => {
+                        walk(prelude, counts);
+                        walk(body, counts);
+                    }
+                    Node::DoWhile { body, .. } | Node::Loop { body, .. } => walk(body, counts),
+                    Node::Switch { cases, default, .. } => {
+                        for case in cases {
+                            walk(&case.body, counts);
+                        }
+                        if let Some(default) = default {
+                            walk(default, counts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let blocks = self.function.blocks.len();
+        let mut counts = vec![0; blocks];
+        walk(&self.tree.nodes, &mut counts);
+        let mut entered = vec![false; blocks];
+        for block in &self.function.blocks {
+            if !matches!(
+                block.term,
+                Terminator::Jump(_) | Terminator::Branch { .. } | Terminator::Return { .. }
+            ) {
+                for target in block.term.successors() {
+                    entered[target as usize] = true;
+                }
+            }
+        }
+        self.goto_counts = counts;
+        self.merged_jumps = vec![0; blocks];
+        self.entered = entered;
     }
 
     /// Count the statements at the top of `nodes` that print nothing and
@@ -5433,7 +6783,7 @@ impl Printer<'_> {
                     // line of its reader, before it.
                     let reader = (index..nodes.len()).find(|&at| match &nodes[at] {
                         Node::Stmt(statement) => !self.silent(statement),
-                        Node::Label(block) => self.tree.label_used[*block as usize],
+                        Node::Label(block) => self.label_shown(*block),
                         _ => true,
                     });
                     let bound = binds
@@ -5498,7 +6848,7 @@ impl Printer<'_> {
                     }
                 }
                 Node::Label(block) => {
-                    if self.tree.label_used[*block as usize] {
+                    if self.label_shown(*block) {
                         let name = self.label_name(*block);
                         self.label(indent, &name);
                     }
@@ -5512,28 +6862,121 @@ impl Printer<'_> {
                     cond,
                     then_,
                     else_,
+                } if self.source_shape => {
+                    // `if (a) X; if (b) X;` where X never falls through is
+                    // `if (a || b) X;`, each test with the `if`s of its arms
+                    // merged into it (`decide`).
+                    self.decisions = MAX_DECISIONS;
+                    self.follow_label = self.label_at(&nodes[index..]);
+                    let mut decision = self
+                        .decide(&nodes[index - 1..index], 0, true, false)
+                        .unwrap_or(Decision {
+                            logic: Logic::Leaf(0),
+                            conds: vec![(*block, *cond)],
+                            pre: vec![Vec::new()],
+                            leads: vec![Vec::new()],
+                            then_,
+                            else_,
+                            orphans: Vec::new(),
+                            jumps: Vec::new(),
+                        });
+                    if self.shown(decision.else_).is_empty() && self.ends_explicitly(decision.then_)
+                    {
+                        let mut next = index;
+                        // What prints nothing between two tests runs just
+                        // before the second; statements between them print
+                        // in the second test's condition.
+                        let mut between = Vec::new();
+                        let mut shown_between: Vec<Stmt> = Vec::new();
+                        loop {
+                            while let Some(Node::Stmt(statement)) = nodes.get(next) {
+                                next += 1;
+                                if self.silent(statement) {
+                                    between.push(statement.clone());
+                                } else {
+                                    shown_between.push(statement.clone());
+                                }
+                            }
+                            match nodes.get(next) {
+                                Some(Node::Label(label)) if !self.label_shown(*label) => next += 1,
+                                Some(Node::If { .. }) => {
+                                    self.decisions = MAX_DECISIONS;
+                                    self.follow_label = None;
+                                    let Some((mut other, jump)) =
+                                        self.sibling(&nodes[next..next + 1], decision.then_)
+                                    else {
+                                        break;
+                                    };
+                                    let led = if shown_between.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        let refs: Vec<&Stmt> = shown_between.iter().collect();
+                                        match self.leads_of(&refs) {
+                                            Some(led) => led,
+                                            None => break,
+                                        }
+                                    };
+                                    let mut first = std::mem::take(&mut between);
+                                    first.append(&mut other.pre[0]);
+                                    other.pre[0] = first;
+                                    let mut first = led;
+                                    first.append(&mut other.leads[0]);
+                                    other.leads[0] = first;
+                                    shown_between.clear();
+                                    // The second arm prints as the first;
+                                    // what it runs without printing runs on
+                                    // no line.
+                                    decision.orphans.push(other.then_);
+                                    decision.jumps.extend(jump);
+                                    let other_else = other.else_;
+                                    decision.absorb(other, false, false);
+                                    decision.else_ = other_else;
+                                    next += 1;
+                                    index = next;
+                                    if !self.shown(other_else).is_empty() {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                    self.follow_label = self.label_at(&nodes[index..]);
+                    self.if_decided(indent, decision);
+                }
+                Node::If {
+                    block,
+                    cond,
+                    then_,
+                    else_,
                 } => {
                     // `if (a) X; if (b) X;` where X never falls through is
                     // `if (a || b) X;`.
                     let mut conds = vec![(*block, *cond)];
                     let mut pre = vec![Vec::new()];
+                    let mut leads = vec![Vec::new()];
                     let mut last_else: &[Node] = else_;
                     if self.shown(else_).is_empty() && self.ends_explicitly(then_) {
                         let mut next = index;
                         // What prints nothing between two tests runs just
                         // before the second.
                         let mut between = Vec::new();
+                        // Under the source-returns layer, statements between
+                        // them print in the second test's condition.
+                        let mut shown_between: Vec<Stmt> = Vec::new();
                         loop {
-                            while let Some(Node::Stmt(hidden)) = nodes.get(next)
-                                && self.silent(hidden)
+                            while let Some(Node::Stmt(statement)) = nodes.get(next)
+                                && (self.silent(statement) || self.source_shape)
                             {
                                 next += 1;
-                                between.push(hidden.clone());
+                                if self.silent(statement) {
+                                    between.push(statement.clone());
+                                } else {
+                                    shown_between.push(statement.clone());
+                                }
                             }
                             match nodes.get(next) {
-                                Some(Node::Label(label))
-                                    if !self.tree.label_used[*label as usize] =>
-                                {
+                                Some(Node::Label(label)) if !self.label_shown(*label) => {
                                     next += 1;
                                 }
                                 Some(Node::If {
@@ -5542,11 +6985,22 @@ impl Printer<'_> {
                                     then_: other_then,
                                     else_: other_else,
                                 }) if self.same_arm(then_, other_then) => {
+                                    let led = if shown_between.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        let refs: Vec<&Stmt> = shown_between.iter().collect();
+                                        match self.leads_of(&refs) {
+                                            Some(led) => led,
+                                            None => break,
+                                        }
+                                    };
                                     // The second arm prints as the first;
                                     // what it runs without printing runs
                                     // on no line.
                                     self.orphan(other_then);
                                     pre.push(std::mem::take(&mut between));
+                                    leads.push(led);
+                                    shown_between.clear();
                                     conds.push((*other, *other_cond));
                                     last_else = other_else;
                                     next += 1;
@@ -5560,7 +7014,7 @@ impl Printer<'_> {
                         }
                     }
                     if conds.len() > 1 {
-                        self.if_chain(indent, &conds, pre, "||", then_, last_else);
+                        self.if_chain(indent, &conds, pre, leads, "||", then_, last_else);
                     } else {
                         self.if_(indent, *block, *cond, then_, else_);
                     }
@@ -5593,10 +7047,30 @@ impl Printer<'_> {
                         Basis::Derived,
                     );
                     line.text.push_str(" (");
-                    self.condition(&mut line, *cond);
-                    line.text.push_str(") {");
-                    self.push(line);
-                    self.block(body, indent + 1);
+                    // Under the source-returns layer a body that starts by
+                    // leaving the loop on a test joins its test:
+                    // `while (a && (s, !c))`.
+                    match self.loop_test(body) {
+                        Some((hidden, led, test, inner, rest)) => {
+                            let outer = (*header, *cond);
+                            self.conditions_led(
+                                &mut line,
+                                &[outer, (test, inner)],
+                                &[Vec::new(), hidden],
+                                &[Vec::new(), led],
+                                "&&",
+                            );
+                            line.text.push_str(") {");
+                            self.push(line);
+                            self.block(&body[rest..], indent + 1);
+                        }
+                        None => {
+                            self.condition(&mut line, *cond);
+                            line.text.push_str(") {");
+                            self.push(line);
+                            self.block(body, indent + 1);
+                        }
+                    }
                     self.plain(indent, "}");
                 }
                 Node::DoWhile { latch, body, cond } => {
@@ -6114,10 +7588,16 @@ impl Printer<'_> {
         // would otherwise not have, rather than taking a line of its own.
         if let Some(unread) = self.dropped_return {
             let sites = unread.calls.len();
-            parts.push(format!(
-                "the return value is not shown: every call in the image ({sites} site{}) overwrites the result registers before reading them",
-                plural(sites)
-            ));
+            parts.push(match unread.vector {
+                Some(slot) => format!(
+                    "the return value is not shown: a Cortex-M exception handler only its vector at 0x{slot:x} names, whose R0 exception return restores"
+                ),
+                None => format!(
+                    "the return value is not shown: every call in the image ({sites} site{}) overwrites the result registers before reading them{}",
+                    plural(sites),
+                    unread.handed_on_clause()
+                ),
+            });
         }
         if !parts.is_empty() {
             let mut line = Line::new(0);
@@ -6173,6 +7653,8 @@ impl Printer<'_> {
                     | crate::ir::CallConvention::XtensaWindowed
                     | crate::ir::CallConvention::Mips32O32
                     | crate::ir::CallConvention::Mips32O32Be
+                    | crate::ir::CallConvention::Aapcs32
+                    | crate::ir::CallConvention::Aapcs32Vfp
             )
         ) {
             "uint32_t"
@@ -6192,6 +7674,10 @@ impl Printer<'_> {
                 .spelling(super::inferred_types::Decl::Struct(index))
         });
         let returns = match self.summary.returns {
+            // The pair-results layer: a return shows the second integer
+            // return register's value beside the first, the two halves of
+            // a 16-byte result.
+            Returns::Value | Returns::Sometimes if emit::returns_pair(function) => "uint128_t",
             // The readable-declarations layer: every exit leaves no value
             // or what a `void` callee left.
             _ if self.void_return.is_some() => "void",
@@ -6307,15 +7793,7 @@ impl Printer<'_> {
             // A parameter in an XMM register is the whole register, as
             // the text reads it; a library type never replaces that.
             let float = matches!(param.place, ParamPlace::Register(_))
-                && match self.summary.convention {
-                    Some(crate::ir::CallConvention::MicrosoftX64) => {
-                        super::xmm_results::argument_register(&param.name).is_some()
-                    }
-                    Some(crate::ir::CallConvention::SysvAmd64) => {
-                        super::xmm_results::sysv_argument_register(&param.name).is_some()
-                    }
-                    _ => false,
-                };
+                && float_parameter(self.summary.convention, &param.name);
             let (typed, renamed) = match (self.types, param.place) {
                 (Some(types), ParamPlace::Register(var)) if !float => {
                     (types.param_type(var), types.param_name(var))
@@ -6338,11 +7816,16 @@ impl Printer<'_> {
                 }
                 _ => None,
             };
-            line.text.push_str(if float {
-                "uint128_t"
-            } else {
-                typed.or(inferred.as_deref()).unwrap_or(scalar_type)
-            });
+            // An AAPCS32 VFP register is a 64-bit D register (S2n and
+            // S2n+1, or one double).
+            line.text
+                .push_str(if float && param.name.starts_with("arm_d") {
+                    "uint64_t"
+                } else if float {
+                    "uint128_t"
+                } else {
+                    typed.or(inferred.as_deref()).unwrap_or(scalar_type)
+                });
             if !line.text.ends_with('*') {
                 line.text.push(' ');
             }
@@ -6836,6 +8319,217 @@ fn split_hidden<'n>(plan: &condense::Plan, nodes: &'n [Node]) -> (Vec<Stmt>, &'n
     (before, nodes.get(at + 1..).unwrap_or(&[]))
 }
 
+/// Under the source-returns layer, the columns a control line's header may
+/// take before it breaks (`wrap_headers`).
+const WRAP_COLUMNS: usize = 100;
+
+/// Break each `if`, `else if` or `while` header that ends past
+/// `WRAP_COLUMNS` before the `&&` and `||` operators at the top of its
+/// condition: each continuation starts with its operator, aligned after
+/// the opening bracket. An operand that still ends past the limit on its
+/// line breaks the same way inside its bracketed groups; the arguments of
+/// a call never break. Only whitespace changes: each continuation joined
+/// to the line before with one space gives the line back, as
+/// `structure_check` reads it. A recorded line's run stays with its first
+/// line; a continuation runs nothing.
+fn wrap_headers(lines: &mut Vec<SourceLine>, mut runs: Option<&mut Vec<Vec<Piece>>>) {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut out_runs = Vec::new();
+    for (index, line) in std::mem::take(lines).into_iter().enumerate() {
+        let run = runs.as_mut().map(|runs| std::mem::take(&mut runs[index]));
+        let breaks = header_breaks(&line.text);
+        if breaks.is_empty() {
+            out.push(line);
+            out_runs.extend(run);
+            continue;
+        }
+        // The pieces of the line: from the start, then from each break.
+        let mut starts = vec![(0, 0)];
+        starts.extend(breaks);
+        for (number, &(start, column)) in starts.iter().enumerate() {
+            let end = starts
+                .get(number + 1)
+                .map_or(line.text.len(), |&(next, _)| next - 1);
+            let mut text = " ".repeat(column);
+            text.push_str(&line.text[start..end]);
+            let tokens = line
+                .tokens
+                .iter()
+                .filter(|token| (start..end).contains(&(token.start as usize)))
+                .map(|token| {
+                    let mut token = token.clone();
+                    token.start = (column + token.start as usize - start) as u32;
+                    token
+                })
+                .collect();
+            let first = number == 0;
+            out.push(SourceLine {
+                text,
+                source: if first { line.source.clone() } else { None },
+                call_sites: if first {
+                    line.call_sites.clone()
+                } else {
+                    Vec::new()
+                },
+                stack_accesses: if first {
+                    line.stack_accesses.clone()
+                } else {
+                    Vec::new()
+                },
+                tokens,
+            });
+            if let Some(run) = &run {
+                out_runs.push(if first { run.clone() } else { Vec::new() });
+            }
+        }
+    }
+    *lines = out;
+    if let Some(runs) = runs {
+        *runs = out_runs;
+    }
+}
+
+/// Where a control line breaks (`wrap_headers`): each operator's offset
+/// and the column its continuation starts at, in order.
+fn header_breaks(text: &str) -> Vec<(usize, usize)> {
+    let trimmed = text.trim_start();
+    let indent = text.len() - trimmed.len();
+    let Some(keyword) = ["if (", "} else if (", "while (", "} while ("]
+        .into_iter()
+        .find(|keyword| trimmed.starts_with(keyword))
+    else {
+        return Vec::new();
+    };
+    let open = indent + keyword.len() - 1;
+    let bytes = text.as_bytes();
+    let Some((_, groups)) = scan_condition(bytes, open, bytes.len()) else {
+        return Vec::new();
+    };
+    let Some(&(_, close)) = groups.first() else {
+        return Vec::new();
+    };
+    if close < WRAP_COLUMNS {
+        return Vec::new();
+    }
+    let mut breaks = Vec::new();
+    break_group(bytes, open, close, open, &mut breaks);
+    breaks.sort_unstable();
+    breaks
+}
+
+/// Break the bracketed group from `open` to `close`, whose `(` stands at
+/// `column`, before its top-level operators, and inside the groups of an
+/// operand that still ends past the limit.
+fn break_group(
+    bytes: &[u8],
+    open: usize,
+    close: usize,
+    column: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let Some((operators, _)) = scan_condition(bytes, open + 1, close) else {
+        return;
+    };
+    let continued = column + 1;
+    // Each operand: where it starts in the text and on its line.
+    let mut operands = vec![(open + 1, column + 1)];
+    for &operator in &operators {
+        out.push((operator, continued));
+        operands.push((operator, continued));
+    }
+    for (number, &(start, at)) in operands.iter().enumerate() {
+        let end = operands
+            .get(number + 1)
+            .map_or(close, |&(next, _)| next - 1);
+        if at + (end - start) <= WRAP_COLUMNS {
+            continue;
+        }
+        let Some((_, groups)) = scan_condition(bytes, start, end) else {
+            continue;
+        };
+        for (inner_open, inner_close) in groups {
+            // The arguments of a call stay on one line.
+            let before = bytes[start..inner_open]
+                .iter()
+                .rev()
+                .find(|byte| **byte != b' ');
+            let call = before.is_some_and(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b')' | b']')
+            });
+            if !call {
+                break_group(
+                    bytes,
+                    inner_open,
+                    inner_close,
+                    at + (inner_open - start),
+                    out,
+                );
+            }
+        }
+    }
+}
+
+/// The `&&` and `||` operators and the bracketed groups at the top level
+/// of `bytes[from..to]`, past string and character literals and comments;
+/// `None` when the brackets do not balance.
+#[allow(clippy::type_complexity)]
+fn scan_condition(
+    bytes: &[u8],
+    from: usize,
+    to: usize,
+) -> Option<(Vec<usize>, Vec<(usize, usize)>)> {
+    let mut operators = Vec::new();
+    let mut groups = Vec::new();
+    let mut depth = 0usize;
+    let mut opened = from;
+    let mut at = from;
+    while at < to {
+        match bytes[at] {
+            quote @ (b'"' | b'\'') => {
+                at += 1;
+                while at < to && bytes[at] != quote {
+                    if bytes[at] == b'\\' {
+                        at += 1;
+                    }
+                    at += 1;
+                }
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at += 2;
+                while at + 1 < to && !(bytes[at] == b'*' && bytes[at + 1] == b'/') {
+                    at += 1;
+                }
+                at += 1;
+            }
+            b'(' => {
+                if depth == 0 {
+                    opened = at;
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    groups.push((opened, at));
+                }
+            }
+            symbol @ (b'&' | b'|')
+                if depth == 0
+                    && at > from
+                    && bytes[at - 1] == b' '
+                    && bytes.get(at + 1) == Some(&symbol)
+                    && bytes.get(at + 2) == Some(&b' ') =>
+            {
+                operators.push(at);
+                at += 1;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    (depth == 0).then_some((operators, groups))
+}
+
 /// The labels of one case: runs of three or more consecutive values as a
 /// GNU C range `case a ... b:`, the others one by one.
 pub(crate) fn case_labels(values: &[u64]) -> String {
@@ -6867,6 +8561,13 @@ pub(crate) fn case_labels(values: &[u64]) -> String {
 
 /// Where a register stands among Go's further integer result registers
 /// (`ssa_build::go_further_result_registers`), on either architecture.
+fn float_parameter(convention: Option<crate::ir::CallConvention>, name: &str) -> bool {
+    convention
+        .and_then(super::xmm_results::FloatConvention::of)
+        .and_then(|abi| super::xmm_results::argument_register(abi, name))
+        .is_some()
+}
+
 fn go_result_position(register: &str) -> usize {
     use crate::ir::CallConvention;
     [
@@ -7016,8 +8717,18 @@ fn emit_with(
     types: Option<&super::library_types::Typing>,
     scratch: &mut EmitScratch,
 ) -> Result<(Emitted, Option<Recorded>), EmitError> {
-    let switches = switch::recover(function, jump_tables);
-    let tree = emit::build_with_layout_options(
+    let switches = switch::recover_with(function, jump_tables, profile.has_unoptimized_switches());
+    // The source-returns layer applies to a frame with the evidence of
+    // unoptimized code.
+    let params: Vec<&str> = summary
+        .params
+        .iter()
+        .filter(|param| matches!(param.place, ParamPlace::Register(_)))
+        .map(|param| param.name.as_str())
+        .collect();
+    let source_returns = profile.has_source_returns()
+        && emit::source_returns::unoptimized_frame(ir, summary.convention, &params);
+    let tree = emit::build_shaped(
         function,
         calls,
         summary.convention,
@@ -7026,9 +8737,12 @@ fn emit_with(
         profile.is_readable(),
         profile.has_readable_structure(),
         profile.has_readable_declarations(),
-        profile.ir_schema >= crate::ir::X86_SIMD_IR_SCHEMA_VERSION || profile.has_merged_exits(),
+        crate::ir::has_x86_simd(profile.ir_schema) || profile.has_merged_exits(),
         profile.has_merged_exits(),
         profile.has_use_types(),
+        profile.has_source_structure(),
+        source_returns,
+        profile.has_loads_read_once(),
     )?;
     let void_return = types
         .filter(|_| profile.has_readable_declarations())
@@ -7156,15 +8870,7 @@ fn emit_with(
             |register| {
                 let header = summary.params.iter().any(|param| {
                     param.place == ParamPlace::Register(register)
-                        && !match summary.convention {
-                            Some(crate::ir::CallConvention::MicrosoftX64) => {
-                                super::xmm_results::argument_register(&param.name).is_some()
-                            }
-                            Some(crate::ir::CallConvention::SysvAmd64) => {
-                                super::xmm_results::sysv_argument_register(&param.name).is_some()
-                            }
-                            _ => false,
-                        }
+                        && !float_parameter(summary.convention, &param.name)
                 });
                 !header
                     || rendered.as_ref().is_some_and(|rendered| {
@@ -7185,6 +8891,7 @@ fn emit_with(
                     typed_slot: &typed_slot,
                     slot_type: &slot_type,
                     home_space: summary.convention == Some(crate::ir::CallConvention::MicrosoftX64),
+                    arm32_stack: profile.names_arm32_frame(),
                     plain_entry: &plain_entry,
                     aggregate: &aggregate,
                 }),
@@ -7322,6 +9029,7 @@ fn emit_with(
             void_return: void_return.clone(),
             dropped_return,
             void_tail_calls,
+            thunk_note: super::xmm_results::thunk_note(profile, ir, summary.convention),
             return_dest: Dest::Other,
             pointer_ok: None,
             propagated_types: profile.has_readable_text()
@@ -7340,7 +9048,18 @@ fn emit_with(
             use_types: profile.has_exact_casts()
                 && profile.has_cast_types()
                 && profile.has_use_types(),
+            valid_c: profile.has_valid_c(),
+            source_shape: tree.source_returns,
+            decisions: 0,
+            follow_label: None,
+            assign_fold: None,
+            goto_counts: Vec::new(),
+            merged_jumps: Vec::new(),
+            entered: Vec::new(),
         };
+        if printer.source_shape {
+            printer.count_gotos();
+        }
         printer.number_all(&tree.nodes);
         printer.header();
         match printer.trailing_return(&tree.nodes) {
@@ -7403,8 +9122,9 @@ fn emit_with(
         limited,
         cited,
         stats,
-        runs,
+        mut runs,
         hidden,
+        source_shape,
         orphans,
         orphan_joins,
         names,
@@ -7436,6 +9156,11 @@ fn emit_with(
     scratch.arrays_used = arrays_used;
     scratch.struct_arrays_used = struct_arrays_used;
     scratch.stack_structs_used = stack_structs_used;
+    // Under the source-returns layer a long control line prints on several
+    // lines (`wrap_headers`).
+    if source_shape && (!record || runs.len() == lines.len()) {
+        wrap_headers(&mut lines, record.then_some(&mut runs));
+    }
     let mut library_types = rendered
         .as_ref()
         .and_then(|rendered| rendered.report(function, summary, &names));
@@ -7625,23 +9350,7 @@ fn emit_with(
             basis: "inferred".to_owned(),
             ..super::library_types::LibraryTypes::default()
         });
-        let sites = unread.calls.len();
-        report.returns = Some(super::library_types::TypedName {
-            name: "return".to_owned(),
-            kind: "return".to_owned(),
-            ty: "void".to_owned(),
-            c_type: "void".to_owned(),
-            source: "callers".to_owned(),
-            via: unread
-                .calls
-                .iter()
-                .map(|call| format!("0x{call:x}"))
-                .collect(),
-            role: format!(
-                "every call in the image ({sites} site{}) overwrites the result registers before reading them, and nothing in the image may take the function's address",
-                if sites == 1 { "" } else { "s" }
-            ),
-        });
+        report.returns = Some(super::library_types::callers_return(unread));
     }
     let recorded = record.then(|| Recorded {
         lines: lines.clone(),
@@ -8015,6 +9724,79 @@ mod tests {
     use crate::decompile::profile;
     use crate::decompile::ssa_build::tests::{instruction, read_bits, straight_line};
 
+    fn plain_line(text: &str) -> SourceLine {
+        SourceLine {
+            text: text.to_owned(),
+            source: None,
+            call_sites: Vec::new(),
+            stack_accesses: Vec::new(),
+            tokens: Vec::new(),
+        }
+    }
+
+    /// Each continuation joined to the line before with one space.
+    fn joined(lines: &[SourceLine]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for line in lines {
+            let trimmed = line.text.trim_start();
+            match out.last_mut() {
+                Some(last) if trimmed.starts_with("&& ") || trimmed.starts_with("|| ") => {
+                    last.push(' ');
+                    last.push_str(trimmed);
+                }
+                _ => out.push(line.text.clone()),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_long_header_breaks_before_its_top_level_operators() {
+        let header = concat!(
+            "    if (strcmp(name, \"a && b || c\") == 0 || (count > 0 && pointer_to_something == 0)",
+            " || flag_with_a_long_name != 0 || g(x || y, z) == 1) {",
+        );
+        let mut runs = vec![vec![Piece::Comma { start: 0, end: 1 }]];
+        let mut lines = vec![plain_line(header)];
+        wrap_headers(&mut lines, Some(&mut runs));
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "    if (strcmp(name, \"a && b || c\") == 0",
+                "        || (count > 0 && pointer_to_something == 0)",
+                "        || flag_with_a_long_name != 0",
+                "        || g(x || y, z) == 1) {",
+            ]
+        );
+        assert_eq!(joined(&lines), [header]);
+        assert_eq!(runs.len(), 4);
+        assert!(runs[1..].iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn an_operand_still_too_long_breaks_inside_its_brackets_but_a_header_that_fits_stays() {
+        let operand = concat!(
+            "(first_operand_with_a_long_name != 0 && second_operand_with_a_long_name != 0",
+            " && third_operand_with_a_long_name != 0)",
+        );
+        let header = format!("    while (stop == 0 || {operand}) {{");
+        let mut lines = vec![plain_line(&header), plain_line("    if (a || b) {")];
+        wrap_headers(&mut lines, None);
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "    while (stop == 0",
+                "           || (first_operand_with_a_long_name != 0",
+                "               && second_operand_with_a_long_name != 0",
+                "               && third_operand_with_a_long_name != 0)) {",
+                "    if (a || b) {",
+            ]
+        );
+        assert_eq!(joined(&lines), [header.as_str(), "    if (a || b) {"]);
+    }
+
     #[test]
     fn a_rendered_constant_loses_only_its_integer_cast() {
         assert_eq!(
@@ -8087,7 +9869,8 @@ mod tests {
             ),
         ]);
         ir.schema_version = profile::current().ir_schema;
-        let output = run_profile(&ir, Some(side("elf", "cell_spu")), profile::current());
+        let before = profile::without_valid_c(profile::current());
+        let output = run_profile(&ir, Some(side("elf", "cell_spu")), before);
         let listing = text(&output);
         assert!(output.fallback.is_none(), "{listing}");
         assert!(
@@ -8100,6 +9883,21 @@ mod tests {
             listing.contains("__spu_store_quadword(((0x3fff0 & spu_lslr) & 0xfffffff0), "),
             "{listing}"
         );
+        // The valid-C layer names the four results in the load's name and
+        // writes them through pointers.
+        let output = run_profile(&ir, Some(side("elf", "cell_spu")), profile::current());
+        let listing = text(&output);
+        assert!(
+            listing.contains(
+                "__spu_load_quadword__spu_r3_w0__spu_r3_w1__spu_r3_w2__spu_r3_w3((((uint32_t)"
+            ),
+            "{listing}"
+        );
+        assert!(
+            listing.contains("& 0xfffffff0), &v1, &v2, &v3, &v4);"),
+            "{listing}"
+        );
+        assert!(!listing.contains("&spu_r3_w0="), "{listing}");
     }
 
     #[test]

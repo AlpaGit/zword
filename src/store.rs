@@ -221,12 +221,195 @@ const ELF_AARCH64_STRICT_TRAP_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-aarch64-callee-effects-v4"
 );
 
+/// Linked ARM32 ELF under `AnalysisProfile::Current` (sweep profile v134
+/// and one-function commands): the function-bounds rules, with the
+/// Thumb-only core an ELF declares in its own metadata as observed mode
+/// evidence (`Image::arm32_elf_core_mode`). Sweeps v70 and earlier arrive
+/// under older profiles and keep `FUNCTION_BOUNDS_ANALYZER`.
+const ARM32_ELF_CORE_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-arm32-elf-core-v1"
+);
+
+// ---- Issue #24: the analyzer id of the no-return closure. Keep this id,
+// the sweep profiles v130 and v131 (`sweep.rs`) and the rule's switch
+// (`analysis::noreturn_closure_applies`) together when renumbering. ----
+/// ELF x86-64 and AArch64 under `AnalysisProfile::Current` (sweep profiles
+/// v130 and v131, and one-function commands): calls that do not return are
+/// settled over the image's direct-call graph, and a path ends, with the
+/// graph partial, at a call whose fallthrough is another function's
+/// (`analysis::noreturn_closure`, `analysis::FUNCTION_END_WARNING_PREFIX`).
+/// Sweeps v126, v127 and earlier arrive as
+/// `AnalysisProfile::PreXbeKernelImports` and keep the analyzer ids they
+/// were saved under.
+pub(crate) const ELF_NORETURN_CLOSURE_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-noreturn-closure-v1"
+);
+// ---- Issue #25: the analyzer id of the PLT export evidence. Keep this id
+// and the sweep profiles v132 and v133 (`sweep.rs`) together when
+// renumbering. ----
+/// ELF x86-64 and AArch64 under `AnalysisProfile::Current` (sweep profiles
+/// v132 and v133, and one-function commands): the closure analyzer's
+/// graphs, with the evidence that names a PLT stub of one of the image's
+/// own exports (`analysis::PLT_EXPORT_WARNING_PREFIX`). Sweeps v130 and
+/// v131 arrive as `AnalysisProfile::PreElfPltExports` and keep
+/// `ELF_NORETURN_CLOSURE_ANALYZER`.
+pub(crate) const ELF_PLT_EXPORTS_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-plt-exports-v1"
+);
+
+/// PE x64 under `AnalysisProfile::PeAnySizeDirectory` (sweep profile v129,
+/// and one-function commands on an image whose exception directory is
+/// larger than the readers of sweep v124 read in full): the directory is
+/// read whatever its row count. Every other PE x64 image keeps
+/// `PE_UNWIND_IN_CODE_ANALYZER`, under which those readers and this one
+/// build the same graph.
+const PE_ANY_SIZE_DIRECTORY_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-pe-any-size-directory-v1"
+);
+
+/// `Current` is two analyzers for PE x64: an image whose exception
+/// directory is larger than the readers of sweep v124 read in full is
+/// analyzed, and its graphs are named, as `PeAnySizeDirectory`. A graph the
+/// earlier readers saved for such an image (each function partial, the
+/// directory "not indexed") is therefore never served for `Current`.
+///
+/// The row count comes from the headers of the binary's snapshot in this
+/// store, which is what the analyzer reads it from. A binary this store
+/// holds no snapshot of keeps `Current`.
+fn resolved_profile(root: &Path, binary_id: &str, profile: AnalysisProfile) -> AnalysisProfile {
+    if matches!(profile, AnalysisProfile::Current)
+        && large_pe_x64_exception_directory(root, binary_id)
+    {
+        AnalysisProfile::PeAnySizeDirectory
+    } else {
+        profile
+    }
+}
+
+/// Whether the snapshot of `binary_id` is a PE32+ x64 file whose headers
+/// declare more exception rows than `image::PE_X64_LEGACY_EXCEPTION_ROWS`.
+///
+/// The snapshot is not hashed here. Its ID is the digest of its bytes, so
+/// the answer is a property of the ID and is remembered per process; and
+/// either answer names a graph that an analysis of the verified input made,
+/// so a damaged snapshot can cost a cached graph but cannot change one.
+fn large_pe_x64_exception_directory(root: &Path, binary_id: &str) -> bool {
+    type Known = std::collections::HashMap<String, bool>;
+    static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+    const MAX_KNOWN: usize = 4096;
+    if let Ok(known) = KNOWN.lock()
+        && let Some(large) = known.as_ref().and_then(|known| known.get(binary_id))
+    {
+        return *large;
+    }
+    let Some(rows) = snapshot_exception_rows(root, binary_id) else {
+        return false;
+    };
+    let large = rows.is_some_and(|rows| rows > crate::image::PE_X64_LEGACY_EXCEPTION_ROWS);
+    if let Ok(mut known) = KNOWN.lock() {
+        let known = known.get_or_insert_with(Known::new);
+        if known.len() >= MAX_KNOWN {
+            known.clear();
+        }
+        known.insert(binary_id.to_owned(), large);
+    }
+    large
+}
+
+/// The exception row count in the headers of the stored input of
+/// `binary_id`: `None` when the store holds no readable input file for it,
+/// `Some(None)` when the input is not a PE32+ x64 file.
+fn snapshot_exception_rows(root: &Path, binary_id: &str) -> Option<Option<u64>> {
+    validate_binary_id(binary_id).ok()?;
+    let dir = object_directory(root, binary_id, false).ok()?;
+    let mut candidates = Vec::from([dir.join("input.bin")]);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten().take(128) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("input-") && name.ends_with(".bin") {
+                candidates.push(entry.path());
+            }
+        }
+    }
+    candidates.into_iter().find_map(|path| {
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if is_redirect(&metadata) || !metadata.is_file() {
+            return None;
+        }
+        let mut file = File::open(&path).ok()?;
+        Some(crate::image::pe_x64_exception_directory_rows(&mut file))
+    })
+}
+/// ELF x86-64 under `AnalysisProfile::Current` (one-function commands and
+/// sweep v137):
+/// the PLT export analyzer's rules, with the jump tables of unoptimized
+/// code recovered too (`jump_table::infer_all`). Sweep v132 arrives as
+/// `PreUnoptimizedDispatch` and keeps `ELF_PLT_EXPORTS_ANALYZER`; earlier
+/// ELF x86-64 sweeps and callee reads keep the names they had.
+const ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-unoptimized-dispatch-v1"
+);
+
 fn analyzer_version(
     profile: AnalysisProfile,
     format: &str,
     architecture: &str,
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
+    // Only `Current` itself (one-function commands and sweep v137) recovers
+    // the jump tables of unoptimized ELF x86-64 code; sweep v132 arrives as
+    // `PreUnoptimizedDispatch`, which is `Current` without them, and keeps
+    // the PLT export analyzer's name.
+    if matches!(profile, AnalysisProfile::Current) && format == "elf" && architecture == "x86_64" {
+        return ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER;
+    }
+    let profile = match profile {
+        AnalysisProfile::PreUnoptimizedDispatch => AnalysisProfile::Current,
+        profile => profile,
+    };
+    // Only `Current` itself reads an ARM32 ELF's declared Thumb-only core
+    // (sweep v134, one-function commands); every other profile keeps the
+    // name its ARM32 ELF graphs were saved under, those that are `Current`
+    // only outside their own images (`PrePeUnwindInCode`,
+    // `PrePeAnySizeDirectory`, `PeAnySizeDirectory`, `PreElfPltExports`)
+    // included, so this reads the profile as it is asked.
+    if matches!(profile, AnalysisProfile::Current) && format == "elf" && architecture == "arm" {
+        return ARM32_ELF_CORE_ANALYZER;
+    }
+    let profile = match (
+        profile,
+        crate::analysis::noreturn_closure_applies(format, architecture),
+    ) {
+        (AnalysisProfile::Current, true) => return ELF_PLT_EXPORTS_ANALYZER,
+        (AnalysisProfile::PreElfPltExports, true) => return ELF_NORETURN_CLOSURE_ANALYZER,
+        // `Current` for every other format and architecture.
+        (AnalysisProfile::PreElfPltExports, false) => AnalysisProfile::Current,
+        (profile, _) => profile,
+    };
+    // Sweep v129 names its PE x64 graphs with an analyzer of their own.
+    // Sweep v124 (`PrePeAnySizeDirectory`) keeps the one `Current` has, and
+    // outside PE x64 both profiles are `Current`, except on ELF x86-64 and
+    // AArch64 (above), where like `PrePeUnwindInCode` they keep the name of
+    // the sweeps before v130.
+    let pe_x64 = format == "pe" && architecture == "x86_64";
+    let profile = match profile {
+        AnalysisProfile::PrePeAnySizeDirectory | AnalysisProfile::PeAnySizeDirectory
+            if crate::analysis::noreturn_closure_applies(format, architecture) =>
+        {
+            AnalysisProfile::PreXbeKernelImports
+        }
+        AnalysisProfile::PeAnySizeDirectory if pe_x64 => return PE_ANY_SIZE_DIRECTORY_ANALYZER,
+        AnalysisProfile::PrePeAnySizeDirectory | AnalysisProfile::PeAnySizeDirectory => {
+            AnalysisProfile::Current
+        }
+        profile => profile,
+    };
     // `Current` analyzes a PE i386 function as `I386Abi` does (one-function
     // commands; `PrePeUnwindInCode` is `Current` outside PE x64);
     // `PreXbeKernelImports` keeps the v70 graphs and their name.
@@ -244,7 +427,10 @@ fn analyzer_version(
     {
         return PE_I386_ABI_ANALYZER;
     }
-    let pe_x64 = format == "pe" && architecture == "x86_64";
+    let profile = match profile {
+        AnalysisProfile::PreElfClosure => AnalysisProfile::Current,
+        other => other,
+    };
     let elf_aarch64 = format == "elf" && crate::aarch64::is_aarch64(architecture);
     if elf_aarch64 {
         match profile {
@@ -548,6 +734,17 @@ fn validate_bounded_input(input: &File, max_bytes: u64) -> Result<()> {
     Ok(())
 }
 
+/// Where [`ImportRootAnchor::resolve_file_outside_store`] can see the
+/// store appear while it resolves an import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreExclusionStep {
+    /// The store root could not be opened.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    OpenFailed,
+    /// The import was resolved while no store existed.
+    ResolvedWithoutStore,
+}
+
 /// The configured MCP import directory kept open for the server lifetime.
 pub struct ImportRootAnchor {
     file: File,
@@ -599,35 +796,17 @@ impl ImportRootAnchor {
         requested: &Path,
         store_root: &Path,
     ) -> Result<(PathBuf, File)> {
-        self.resolve_file_outside_store_with(requested, store_root, || {})
+        self.resolve_file_outside_store_with(requested, store_root, |_| {})
     }
 
-    fn resolve_file_outside_store_with<F: FnMut()>(
+    /// `at_step` runs at each [`StoreExclusionStep`], so a test can change
+    /// the store while a resolution is in flight.
+    fn resolve_file_outside_store_with<F: FnMut(StoreExclusionStep)>(
         &self,
         requested: &Path,
         store_root: &Path,
-        after_missing_resolution: F,
+        mut at_step: F,
     ) -> Result<(PathBuf, File)> {
-        self.resolve_file_outside_store_hooked(
-            requested,
-            store_root,
-            after_missing_resolution,
-            || {},
-        )
-    }
-
-    /// [`Self::resolve_file_outside_store_with`], with `after_missed_open`
-    /// run where an open of the store root has just failed (tests use it to
-    /// create the store there, as a concurrent request does).
-    fn resolve_file_outside_store_hooked<F: FnMut(), G: FnMut()>(
-        &self,
-        requested: &Path,
-        store_root: &Path,
-        mut after_missing_resolution: F,
-        mut after_missed_open: G,
-    ) -> Result<(PathBuf, File)> {
-        #[cfg(target_os = "macos")]
-        let _ = &mut after_missed_open;
         #[cfg(target_os = "macos")]
         {
             use crate::macos_path_trust::{self, ObjectKind};
@@ -644,7 +823,7 @@ impl ImportRootAnchor {
                         )
                         .with_context(|| macos_path_trust::refusal("store root", store_root))?;
                         let resolved = self.resolve(requested, false, true, None)?;
-                        after_missing_resolution();
+                        at_step(StoreExclusionStep::ResolvedWithoutStore);
                         match fs::symlink_metadata(store_root) {
                             Err(error) if error.kind() == ErrorKind::NotFound => {
                                 return Ok(resolved);
@@ -723,7 +902,7 @@ impl ImportRootAnchor {
                     return Ok(resolved);
                 }
                 Err(error) => {
-                    after_missed_open();
+                    at_step(StoreExclusionStep::OpenFailed);
                     // The open found no store, and the store is there now: a
                     // concurrent request created it in between. Look again,
                     // through the store this time.
@@ -736,7 +915,7 @@ impl ImportRootAnchor {
                         Err(missing) if missing.kind() == ErrorKind::NotFound => {
                             ensure!(retry == 0, "snapshot store disappeared during import retry");
                             let resolved = self.resolve(requested, false, true, None)?;
-                            after_missing_resolution();
+                            at_step(StoreExclusionStep::ResolvedWithoutStore);
                             match fs::symlink_metadata(store_root) {
                                 Err(error) if error.kind() == ErrorKind::NotFound => {
                                     return Ok(resolved);
@@ -3345,6 +3524,11 @@ fn current_manifest(
                     | ELF_X64_RUST_TABLES_ANALYZER
                     | ELF_X64_ROW_BOUNDS_ANALYZER
                     | ELF_AARCH64_STRICT_TRAP_ANALYZER
+                    | ELF_NORETURN_CLOSURE_ANALYZER
+                    | ELF_PLT_EXPORTS_ANALYZER
+                    | PE_ANY_SIZE_DIRECTORY_ANALYZER
+                    | ARM32_ELF_CORE_ANALYZER
+                    | ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
                     | PE_DISPATCH_REENTRY_ANALYZER
@@ -3357,9 +3541,28 @@ fn current_manifest(
                         &manifest.architecture,
                         manifest.arm_mode,
                     )
+                    || (matches!(profile, AnalysisProfile::Current)
+                        && resolves_every_dispatch(manifest))
             },
         )
         && manifest.loader_profile == executable_loader_profile(&manifest.format)
+}
+
+/// Whether an ELF x86-64 graph of the PLT export analyzer (sweep v132) is
+/// also the graph `Current` makes: every indirect jump it met was resolved,
+/// so the unoptimized dispatch forms `Current` adds, which are tried only
+/// at a jump the other rules leave unresolved, find nothing more.
+/// One-function commands then reuse a swept function's graph and its pins
+/// as before.
+fn resolves_every_dispatch(manifest: &Manifest) -> bool {
+    manifest.format == "elf"
+        && manifest.architecture == "x86_64"
+        && manifest.analyzer_version == ELF_PLT_EXPORTS_ANALYZER
+        && !manifest.warnings_truncated
+        && !manifest
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("unresolved indirect branch at "))
 }
 
 fn read_lookup(path: &Path) -> Result<LookupRecord> {
@@ -3466,6 +3669,11 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreStrictTraps
             | AnalysisProfile::PreRustTables
             | AnalysisProfile::PreRowBounds
+            | AnalysisProfile::PreElfClosure
+            | AnalysisProfile::PreElfPltExports
+            | AnalysisProfile::PreUnoptimizedDispatch
+            | AnalysisProfile::PrePeAnySizeDirectory
+            | AnalysisProfile::PeAnySizeDirectory
             | AnalysisProfile::Current,
         ) => MACHO_CLEANUP_ANALYZER,
         None => concat!(identity_version!(), "+reachable-disassembly-unpinned-v17"),
@@ -3622,6 +3830,7 @@ pub(crate) fn cached_graph_with_profile(
     limits: Limits,
     profile: AnalysisProfile,
 ) -> Result<Option<StoredGraph>> {
+    let profile = resolved_profile(root, binary_id, profile);
     let dir = function_dir(root, binary_id, address)?;
     Ok(
         best_manifest_with_limits(&dir, binary_id, address, Some(limits), Some(profile), false)?
@@ -3638,6 +3847,7 @@ pub(crate) fn cached_graph_with_exact_limits(
     limits: Limits,
     profile: AnalysisProfile,
 ) -> Result<Option<StoredGraph>> {
+    let profile = resolved_profile(root, binary_id, profile);
     let dir = function_dir(root, binary_id, address)?;
     // Under the recompute policy a graph of a store this installation did
     // not produce is a miss unless this process computed it: the caller
@@ -3834,6 +4044,7 @@ pub(crate) fn stage_function_unflushed(
     graph: &FunctionGraph,
     profile: AnalysisProfile,
 ) -> Result<UnflushedFunction> {
+    let profile = resolved_profile(root, binary_id, profile);
     validate_graph_metadata(graph)?;
     let dir = function_dir(root, binary_id, graph.entry)?;
     io_stats::timed(Op::Mkdir, || ensure_store_directory(root, &dir))?;
@@ -3889,6 +4100,7 @@ pub(crate) fn stage_function_in_batch(
     profile: AnalysisProfile,
     check_published: bool,
 ) -> Result<(String, Option<batch_pack::Staged>)> {
+    let profile = resolved_profile(root, binary_id, profile);
     validate_graph_metadata(graph)?;
     // Graphs of the function-bounds profile (sweeps v46 and later) are
     // stored in the compact encoding of `graph_codec`, from which a reader
@@ -4394,6 +4606,31 @@ fn pinned_selection(
     graph: &crate::analysis::FunctionGraph,
 ) -> Result<&'static crate::decompile::profile::SemanticProfile> {
     use crate::decompile::profile;
+    // The current dispatcher selects row 83 for this graph (the System V
+    // AMD64 and AAPCS64 floating-point presentation, or an AArch64 row it
+    // supersedes): its full twin is the answer. The caller's layers are
+    // already set, so its replay of them is a no-op. A Mach-O graph with an
+    // ARC or stack-check callee candidate is selected with the image's
+    // callees, as a fresh decompile selects it: without them a call-bearing
+    // Mach-O AArch64 graph reaches row 83 and would lose its ARC or
+    // stack-check row.
+    let current = if profile::has_macho_callee_candidates(graph) {
+        let callees = crate::decompile::callees::for_binary(root, binary_id, None);
+        profile::for_graph_with_callees(profile::current(), graph, callees.as_ref())
+    } else {
+        profile::for_graph(profile::current(), graph)
+    };
+    if matches!(
+        profile::base_profile_id(current.id),
+        profile::SYSTEM_FLOAT_VALUES_PROFILE
+            | profile::X86_SIMD_PROFILE
+            | profile::X86_AVX512_X87_PROFILE
+            | profile::AARCH64_BOUNDED_OPAQUE_PROFILE
+            | profile::ARM32_INDIRECT_PROFILE
+            | profile::PE_I386_IMPORT_THUNKS_PROFILE
+    ) {
+        return Ok(current);
+    }
     let precise_noreturn = profile::graph_has_terminal_call(&graph);
     let precise = |base| {
         if precise_noreturn {
@@ -5089,6 +5326,103 @@ pub fn saved_function_count(root: &Path, binary_id: &str, max: usize) -> Result<
 /// damaged (or that the external decoder of the encoding's instruction
 /// model now spells an instruction differently, which a test of that model
 /// guards); it is reported, never served.
+/// A stored graph an earlier Zword release made, which this build does not
+/// read.
+///
+/// A graph's artifact ID is the digest of its manifest, which names the
+/// analyzer with the package version, so a graph of another release does
+/// not reproduce its pin under this build's analyzer names. Where it does
+/// under an earlier release's name, the graph is intact and the answer is
+/// this explicit state rather than a damaged container; the stored graph is
+/// left as it is, and analyzing the function again makes one of this build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactFromOtherVersion {
+    /// The release whose analyzer name reproduces the pin.
+    pub made_by: String,
+    pub artifact_id: String,
+    pub address: u64,
+}
+
+impl std::fmt::Display for ArtifactFromOtherVersion {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the graph {} at 0x{:x} was made by an older Zword version ({}) than this one \
+             ({}), which does not read it; analyze the function again (`decompile`, \
+             `analyze` or a new sweep) for a graph of this version. The stored graph is left \
+             as it is",
+            self.artifact_id,
+            self.address,
+            self.made_by,
+            identity_version!()
+        )
+    }
+}
+
+impl std::error::Error for ArtifactFromOtherVersion {}
+
+/// The artifact of an earlier release an error reports, if it reports one.
+pub fn other_version_artifact(error: &anyhow::Error) -> Option<&ArtifactFromOtherVersion> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ArtifactFromOtherVersion>())
+}
+
+/// The major, minor and patch numbers of a package version.
+pub(crate) fn release_number(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version.split('-').next()?;
+    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+    let number = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(number)
+}
+
+/// Every release number below this build's, with at most 64 minor and 64
+/// patch releases under each major and minor one, newest first.
+fn earlier_releases() -> Vec<String> {
+    let Some((major, minor, patch)) = release_number(identity_version!()) else {
+        return Vec::new();
+    };
+    let mut releases = Vec::new();
+    for earlier_major in (0..=major).rev() {
+        let minors = if earlier_major == major { minor } else { 63 };
+        for earlier_minor in (0..=minors).rev() {
+            let patches = if (earlier_major, earlier_minor) == (major, minor) {
+                patch
+            } else {
+                64
+            };
+            for earlier_patch in (0..patches).rev() {
+                releases.push(format!("{earlier_major}.{earlier_minor}.{earlier_patch}"));
+            }
+        }
+    }
+    releases
+}
+
+/// The earlier release under whose name for one of the `tried` analyzers
+/// `manifest` has the digest `artifact_id`.
+fn earlier_release_of(
+    manifest: &mut Manifest,
+    tried: &[String],
+    artifact_id: &str,
+) -> Result<Option<String>> {
+    let ours = concat!(identity_version!(), "+");
+    for release in earlier_releases() {
+        for analyzer in tried {
+            let Some(suffix) = analyzer.strip_prefix(ours) else {
+                continue;
+            };
+            manifest.analyzer_version = format!("{release}+{suffix}");
+            if fast_sha256_hex(Sha256::new().chain_update(serde_json::to_vec(manifest)?))
+                == artifact_id
+            {
+                return Ok(Some(release));
+            }
+        }
+    }
+    Ok(None)
+}
+
 mod derived {
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -5274,18 +5608,36 @@ mod derived {
                 | ELF_X64_RUST_TABLES_ANALYZER
                 | ELF_X64_ROW_BOUNDS_ANALYZER
                 | ELF_AARCH64_STRICT_TRAP_ANALYZER
+                // `Current` names an ELF x86-64 or AArch64 graph with the
+                // PLT export analyzer; a graph of sweeps v130 and v131 keeps
+                // the closure analyzer's name (`PreElfPltExports`), and one
+                // of an earlier sweep the name `PreXbeKernelImports` and the
+                // profiles before it give.
+                // `Current` names an ELF x86-64 graph with the
+                // unoptimized-dispatch analyzer; a graph of sweep v132 keeps
+                // the PLT export analyzer's name (`PreUnoptimizedDispatch`).
+                | ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER
+                | ELF_NORETURN_CLOSURE_ANALYZER
+                | ELF_PLT_EXPORTS_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
                 | PE_DISPATCH_REENTRY_ANALYZER
+                // `Current` names an ARM32 ELF graph with its own analyzer;
+                // a v70 graph of it keeps the function-bounds name.
+                | ARM32_ELF_CORE_ANALYZER
                 // `Current` names a PE i386 graph with the i386 ABI analyzer;
                 // a v70 graph of it keeps the function-bounds name.
                 | PE_I386_ABI_ANALYZER => &[
+                    AnalysisProfile::PreElfClosure,
                     AnalysisProfile::PreRowBounds,
                     AnalysisProfile::PreRustTables,
                     AnalysisProfile::PreStrictTraps,
                     AnalysisProfile::PreTrapNoReturn,
                     AnalysisProfile::PreAarch64CalleeEffectsV2,
                     AnalysisProfile::PreAarch64CalleeEffects,
+                    AnalysisProfile::PreUnoptimizedDispatch,
+                    AnalysisProfile::PreElfPltExports,
+                    AnalysisProfile::PeAnySizeDirectory,
                     AnalysisProfile::PrePeUnwindInCode,
                     AnalysisProfile::I386Abi,
                     AnalysisProfile::PreAarch64CalleeWrites,
@@ -5306,18 +5658,34 @@ mod derived {
                 ],
                 _ => &[],
             };
+            let mut tried = vec![encoded.manifest.analyzer_version.clone()];
             for &profile in alternatives {
                 let version =
                     analyzer_version(profile, &graph.format, &graph.architecture, graph.arm_mode);
                 if encoded.manifest.analyzer_version == version {
                     continue;
                 }
+                tried.push(version.to_owned());
                 encoded.manifest.analyzer_version = version.to_owned();
                 encoded.encoded_manifest = serde_json::to_vec(&encoded.manifest)?;
                 encoded.manifest_digest = sha256_hex(&encoded.encoded_manifest);
                 if encoded.manifest_digest == artifact_id {
                     break;
                 }
+            }
+            // An intact graph an earlier release stored: its pin is the
+            // digest of the same manifest under that release's analyzer
+            // name, which this build does not read.
+            if encoded.manifest_digest != artifact_id
+                && let Some(made_by) =
+                    earlier_release_of(&mut encoded.manifest, &tried, artifact_id)?
+            {
+                return Err(ArtifactFromOtherVersion {
+                    made_by,
+                    artifact_id: artifact_id.to_owned(),
+                    address,
+                }
+                .into());
             }
         }
         ensure!(
@@ -5742,7 +6110,7 @@ mod tests {
                 .map(|i| Block {
                     start: 0x1000 + i,
                     instructions: Vec::new(),
-                    successors: Vec::new(),
+                    successors: smallvec::SmallVec::new(),
                 })
                 .collect(),
             call_targets: vec![0x2000],
@@ -5821,7 +6189,7 @@ mod tests {
         richer.blocks.push(Block {
             start: 0x1003,
             instructions: Vec::new(),
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         });
         let newer = save_function(&root, &binary_id, &richer)?;
         let generation = fs::read(lookup.join("generation"))?;
@@ -5956,7 +6324,7 @@ mod tests {
                 .map(|start| Block {
                     start,
                     instructions: Vec::new(),
-                    successors: Vec::new(),
+                    successors: smallvec::SmallVec::new(),
                 })
                 .collect(),
             call_targets: Vec::new(),
@@ -6281,7 +6649,7 @@ mod tests {
             blocks: vec![Block {
                 start: 0x2000,
                 instructions: Vec::new(),
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             }],
             call_targets: Vec::new(),
             warnings: Vec::new(),
@@ -6446,6 +6814,25 @@ mod tests {
 
         let damaged_pin = "f".repeat(64);
         publish(derived::stage(&graph, &damaged_pin)?.context("missing staged wrong-pin graph")?)?;
+        // The same graph as an earlier release stored it: the pin is the
+        // manifest's digest under that release's analyzer name.
+        let mut earlier = encode_graph(
+            &mut Vec::new(),
+            &binary_id,
+            &graph,
+            AnalysisProfile::Current,
+        )?
+        .manifest;
+        earlier.analyzer_version =
+            earlier
+                .analyzer_version
+                .replacen(concat!(identity_version!(), "+"), "0.0.9+", 1);
+        let earlier_pin =
+            fast_sha256_hex(Sha256::new().chain_update(serde_json::to_vec(&earlier)?));
+        publish(
+            derived::stage(&graph, &earlier_pin)?
+                .context("missing staged earlier-release graph")?,
+        )?;
         let mut permissions = fs::metadata(&snapshot)?.permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
@@ -6469,6 +6856,125 @@ mod tests {
                 .err()
                 .context("a compact entry with the wrong pin must be rejected")?;
         assert!(format!("{error:#}").contains("does not reproduce its pinned artifact ID"));
+        assert!(other_version_artifact(&error).is_none());
+        // A graph of an earlier release is no damaged container: it is
+        // answered with the release that made it.
+        let error =
+            read_function_page_artifact(&root.0, &binary_id, ENTRY, 0, 1, Some(&earlier_pin))
+                .err()
+                .context("a graph of an earlier release must not be served")?;
+        assert_eq!(
+            other_version_artifact(&error),
+            Some(&ArtifactFromOtherVersion {
+                made_by: "0.0.9".to_owned(),
+                artifact_id: earlier_pin.clone(),
+                address: ENTRY,
+            })
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("made by an older Zword version (0.0.9) than this one (0.1.0)"),
+            "{error:#}"
+        );
+        assert_eq!(
+            earlier_releases().first().map(String::as_str),
+            Some("0.0.63")
+        );
+        assert!(!earlier_releases().iter().any(|release| release == "0.1.0"));
+        Ok(())
+    }
+
+    /// ARM32 ELF graphs under `Current` (sweep v134, one-function commands),
+    /// which read an ELF's declared Thumb-only core, have their own analyzer
+    /// id; v70's (`PreXbeKernelImports`) and every older profile keep the
+    /// name they were saved under, and so does every other format and
+    /// architecture. Both compact pins of one graph are reproduced from the
+    /// container alone.
+    #[test]
+    fn arm32_elf_core_has_its_own_analyzer_and_v70_pins_still_read() -> Result<()> {
+        use crate::arm32::ArmMode;
+        use crate::strings::{fixtures, import_fixture};
+        const ENTRY: u64 = 0x0800_0038;
+        for mode in [None, Some(ArmMode::Thumb), Some(ArmMode::Arm)] {
+            assert_eq!(
+                analyzer_version(AnalysisProfile::Current, "elf", "arm", mode),
+                ARM32_ELF_CORE_ANALYZER
+            );
+            for profile in [
+                AnalysisProfile::PreXbeKernelImports,
+                AnalysisProfile::PrePeUnwindInCode,
+                AnalysisProfile::PreBoundedDispatch,
+                AnalysisProfile::PreMachoCleanup,
+            ] {
+                assert_eq!(
+                    analyzer_version(profile, "elf", "arm", mode),
+                    FUNCTION_BOUNDS_ANALYZER
+                );
+            }
+            assert_eq!(
+                analyzer_version(AnalysisProfile::Current, "raw_firmware", "arm", mode),
+                FUNCTION_BOUNDS_ANALYZER
+            );
+        }
+        for (format, architecture) in [
+            ("elf", "x86_64"),
+            ("elf", "aarch64"),
+            ("pe", "x86_64"),
+            ("pe", "i386"),
+            ("macho", "aarch64"),
+            ("macho", "arm"),
+        ] {
+            assert_ne!(
+                analyzer_version(AnalysisProfile::Current, format, architecture, None),
+                ARM32_ELF_CORE_ANALYZER
+            );
+        }
+
+        let root = fixtures::Scratch::new("compact-arm32-elf-core-profiles");
+        let separate = fixtures::Scratch::new("compact-arm32-elf-core-reference");
+        let binary_id = import_fixture(
+            &root.0,
+            include_bytes!("../tests/fixtures/arm32_modes/cortex-m.elf"),
+        );
+        let snapshot = open_snapshot(&root.0, &binary_id)?;
+        let image =
+            crate::native_view::ImageSource::resolve_in_store(&root.0, &snapshot)?.open()?;
+        let graph = crate::analysis::analyze_function_with_profile(
+            &image,
+            ENTRY,
+            Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            AnalysisProfile::Current,
+            None,
+        )?;
+        assert_eq!(graph.arm_mode, Some(ArmMode::Thumb));
+        drop(image);
+        let mut rows = Vec::new();
+        for (profile, version) in [
+            (AnalysisProfile::Current, ARM32_ELF_CORE_ANALYZER),
+            (
+                AnalysisProfile::PreXbeKernelImports,
+                FUNCTION_BOUNDS_ANALYZER,
+            ),
+        ] {
+            let (pin, planned) = stage_function_batch(&root.0, &binary_id, &graph, profile)?;
+            let mut writer = batch_pack::BatchWriter::new(&root.0, &binary_id)?;
+            writer.append(planned.context("missing staged compact graph")?)?;
+            writer.commit()?;
+            let expected = stage_function(&separate.0, &binary_id, &graph, profile)?.publish()?;
+            assert_eq!(pin, expected.artifact_id);
+            rows.push((pin, version));
+        }
+        assert_ne!(rows[0].0, rows[1].0);
+        batch_pack::clear_caches();
+        for (pin, version) in rows {
+            let page = read_function_page_artifact(&root.0, &binary_id, ENTRY, 0, 1, Some(&pin))?;
+            assert_eq!(page.artifact_id, pin);
+            assert_eq!(page.analyzer_version, version);
+        }
         Ok(())
     }
 
@@ -6489,10 +6995,53 @@ mod tests {
             analyzer_version(AnalysisProfile::Current, "pe", "x86_64", None),
             PE_UNWIND_IN_CODE_ANALYZER
         );
+        // ELF x86-64 and AArch64 name `Current` graphs with the analyzer
+        // that adds the PLT export evidence (issue #25), and the graphs of
+        // sweeps v130 and v131 with the one that settles calls that do not
+        // return (issue #24); the profile of earlier sweeps keeps the ids
+        // it had. On ELF x86-64, one-function graphs (`Current`) also
+        // recover the jump tables of unoptimized code under an analyzer of
+        // their own, and sweep v132 (`PreUnoptimizedDispatch`) keeps the
+        // PLT export analyzer.
+        assert_eq!(
+            analyzer_version(AnalysisProfile::Current, "elf", "x86_64", None),
+            ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER
+        );
+        assert_eq!(
+            analyzer_version(AnalysisProfile::Current, "elf", "aarch64", None),
+            ELF_PLT_EXPORTS_ANALYZER
+        );
+        for (architecture, earlier) in [
+            ("x86_64", EXTENDED_DISPATCH_ANALYZER),
+            ("aarch64", GO_PANIC_RECOVERY_ANALYZER),
+        ] {
+            assert_eq!(
+                analyzer_version(
+                    AnalysisProfile::PreUnoptimizedDispatch,
+                    "elf",
+                    architecture,
+                    None
+                ),
+                ELF_PLT_EXPORTS_ANALYZER
+            );
+            assert_eq!(
+                analyzer_version(AnalysisProfile::PreElfPltExports, "elf", architecture, None),
+                ELF_NORETURN_CLOSURE_ANALYZER
+            );
+            for profile in [
+                AnalysisProfile::PrePeUnwindInCode,
+                AnalysisProfile::PreXbeKernelImports,
+            ] {
+                assert_eq!(
+                    analyzer_version(profile, "elf", architecture, None),
+                    earlier,
+                    "{architecture}"
+                );
+            }
+        }
         for (format, architecture) in [
             ("pe", "aarch64"),
             ("pe", "i386"),
-            ("elf", "x86_64"),
             ("macho", "aarch64"),
             ("macho", "x86_64"),
             ("xbe", "i386"),
@@ -6505,6 +7054,17 @@ mod tests {
                     None
                 ),
                 analyzer_version(AnalysisProfile::PreTrapNoReturn, format, architecture, None),
+                "{format} {architecture}"
+            );
+            // `PreElfPltExports` is `Current` outside ELF x86-64 and AArch64.
+            assert_eq!(
+                analyzer_version(
+                    AnalysisProfile::PreElfPltExports,
+                    format,
+                    architecture,
+                    None
+                ),
+                analyzer_version(AnalysisProfile::Current, format, architecture, None),
                 "{format} {architecture}"
             );
         }
@@ -6547,6 +7107,188 @@ mod tests {
             assert_eq!(page.artifact_id, pin);
             assert_eq!(page.analyzer_version, version);
         }
+        Ok(())
+    }
+
+    /// The headers of a PE32+ x64 file that declare `rows` exception rows.
+    fn pe_x64_headers(rows: u32) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 0x200];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        bytes[0x80..0x86].copy_from_slice(b"PE\0\0\x64\x86");
+        bytes[0x94..0x96].copy_from_slice(&240_u16.to_le_bytes());
+        bytes[0x98..0x9a].copy_from_slice(&0x20b_u16.to_le_bytes());
+        bytes[0x98 + 108..0x98 + 112].copy_from_slice(&16_u32.to_le_bytes());
+        bytes[0x98 + 112 + 28..0x98 + 112 + 32].copy_from_slice(&(rows * 12).to_le_bytes());
+        bytes
+    }
+
+    /// `Current` names two analyzers for PE x64. The graphs of an image
+    /// whose exception directory is larger than the readers of sweep v124
+    /// read in full are saved and looked up under an analyzer of their own,
+    /// so a graph one of those readers saved for it (partial: "the exception
+    /// directory is not indexed") is not served to a one-function command or
+    /// a v129 sweep, while a v124 plan still reads it. Every other PE x64
+    /// image keeps the analyzer, and so the graph ids, it had.
+    #[test]
+    fn a_large_pe_x64_exception_directory_has_its_own_analyzer() -> Result<()> {
+        use crate::strings::{fixtures, import_fixture};
+        const ENTRY: u64 = 0x400100;
+        let limits = Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        };
+        assert_eq!(
+            analyzer_version(AnalysisProfile::PeAnySizeDirectory, "pe", "x86_64", None),
+            PE_ANY_SIZE_DIRECTORY_ANALYZER
+        );
+        assert_eq!(
+            analyzer_version(AnalysisProfile::PrePeAnySizeDirectory, "pe", "x86_64", None),
+            PE_UNWIND_IN_CODE_ANALYZER
+        );
+        assert_eq!(
+            analyzer_version(AnalysisProfile::Current, "pe", "x86_64", None),
+            PE_UNWIND_IN_CODE_ANALYZER
+        );
+        for (format, architecture) in [
+            ("pe", "aarch64"),
+            ("pe", "i386"),
+            ("macho", "aarch64"),
+            ("macho", "x86_64"),
+            ("xbe", "i386"),
+        ] {
+            for profile in [
+                AnalysisProfile::PrePeAnySizeDirectory,
+                AnalysisProfile::PeAnySizeDirectory,
+            ] {
+                assert_eq!(
+                    analyzer_version(profile, format, architecture, None),
+                    analyzer_version(AnalysisProfile::Current, format, architecture, None),
+                    "{format} {architecture}"
+                );
+            }
+        }
+        // On ELF x86-64 and AArch64 `Current` adds the no-return closure and
+        // the PLT export evidence (sweeps v130 to v133); the two profiles,
+        // like `PrePeUnwindInCode`, keep the name of the sweeps before them.
+        for (architecture, earlier) in [
+            ("x86_64", EXTENDED_DISPATCH_ANALYZER),
+            ("aarch64", GO_PANIC_RECOVERY_ANALYZER),
+        ] {
+            for profile in [
+                AnalysisProfile::PrePeAnySizeDirectory,
+                AnalysisProfile::PeAnySizeDirectory,
+            ] {
+                assert_eq!(
+                    analyzer_version(profile, "elf", architecture, None),
+                    earlier,
+                    "{architecture}"
+                );
+            }
+        }
+
+        let root = fixtures::Scratch::new("pe-any-size-directory");
+        let limit = u32::try_from(crate::image::PE_X64_LEGACY_EXCEPTION_ROWS)?;
+        let large = import_fixture(&root.0, &pe_x64_headers(limit + 1));
+        let small = import_fixture(&root.0, &pe_x64_headers(limit));
+        let elf = import_fixture(&root.0, &fixtures::elf64());
+        let unknown = "ab".repeat(32);
+        let resolved = |binary_id: &str, profile| {
+            std::mem::discriminant(&resolved_profile(&root.0, binary_id, profile))
+        };
+        let any_size = std::mem::discriminant(&AnalysisProfile::PeAnySizeDirectory);
+        let current = std::mem::discriminant(&AnalysisProfile::Current);
+        assert!(resolved(&large, AnalysisProfile::Current) == any_size);
+        assert!(resolved(&small, AnalysisProfile::Current) == current);
+        assert!(resolved(&elf, AnalysisProfile::Current) == current);
+        assert!(resolved(&unknown, AnalysisProfile::Current) == current);
+        // Only `Current` is resolved: a sweep's profile names its analyzer.
+        assert!(
+            resolved(&large, AnalysisProfile::PrePeAnySizeDirectory)
+                == std::mem::discriminant(&AnalysisProfile::PrePeAnySizeDirectory)
+        );
+
+        // A graph to save: any complete graph, named as a PE x64 one.
+        let snapshot = open_snapshot(&root.0, &elf)?;
+        let image =
+            crate::native_view::ImageSource::resolve_in_store(&root.0, &snapshot)?.open()?;
+        let mut graph = crate::analysis::analyze_function_with_profile(
+            &image,
+            ENTRY,
+            limits,
+            AnalysisProfile::Current,
+            None,
+        )?;
+        drop(image);
+        graph.format = "pe".to_owned();
+        let cached = |binary_id: &str, profile| -> Result<Option<(String, String)>> {
+            Ok(
+                cached_graph_with_profile(&root.0, binary_id, ENTRY, limits, profile)?
+                    .map(|saved| (saved.artifact_id, saved.manifest.analyzer_version.clone())),
+            )
+        };
+
+        // The large image. What sweep v124 saved for it is its own graph.
+        let earlier = stage_function(
+            &root.0,
+            &large,
+            &graph,
+            AnalysisProfile::PrePeAnySizeDirectory,
+        )?
+        .publish()?;
+        assert_eq!(
+            cached(&large, AnalysisProfile::PrePeAnySizeDirectory)?,
+            Some((
+                earlier.artifact_id.clone(),
+                PE_UNWIND_IN_CODE_ANALYZER.to_owned()
+            ))
+        );
+        // It is not an answer for `Current` or for sweep v129.
+        assert_eq!(cached(&large, AnalysisProfile::Current)?, None);
+        assert_eq!(cached(&large, AnalysisProfile::PeAnySizeDirectory)?, None);
+        assert_eq!(
+            cached_function(&root.0, &large, ENTRY, limits)?.map(|_| ()),
+            None
+        );
+        // A one-function command saves under the any-size analyzer, and that
+        // graph is what `Current` and sweep v129 both find.
+        let saved = save_function(&root.0, &large, &graph)?;
+        assert_ne!(saved.artifact_id, earlier.artifact_id);
+        let any_size_graph = Some((
+            saved.artifact_id.clone(),
+            PE_ANY_SIZE_DIRECTORY_ANALYZER.to_owned(),
+        ));
+        assert_eq!(cached(&large, AnalysisProfile::Current)?, any_size_graph);
+        assert_eq!(
+            cached(&large, AnalysisProfile::PeAnySizeDirectory)?,
+            any_size_graph
+        );
+        assert_eq!(
+            cached(&large, AnalysisProfile::PrePeAnySizeDirectory)?
+                .map(|(artifact_id, _)| artifact_id),
+            Some(earlier.artifact_id)
+        );
+
+        // The image the earlier readers read in full: one analyzer, one
+        // graph, whichever of the three profiles asks.
+        let saved = save_function(&root.0, &small, &graph)?;
+        let one_graph = Some((
+            saved.artifact_id.clone(),
+            PE_UNWIND_IN_CODE_ANALYZER.to_owned(),
+        ));
+        assert_eq!(cached(&small, AnalysisProfile::Current)?, one_graph);
+        assert_eq!(
+            cached(&small, AnalysisProfile::PrePeAnySizeDirectory)?,
+            one_graph
+        );
+        let again = stage_function(
+            &root.0,
+            &small,
+            &graph,
+            AnalysisProfile::PrePeAnySizeDirectory,
+        )?
+        .publish()?;
+        assert_eq!(again.artifact_id, saved.artifact_id);
         Ok(())
     }
 
@@ -6889,9 +7631,16 @@ mod tests {
                 EXTENDED_DISPATCH_ANALYZER,
             ),
             (
-                AnalysisProfile::PreAarch64CalleeEffects,
+                AnalysisProfile::PreXbeKernelImports,
                 GO_PANIC_RECOVERY_ANALYZER,
             ),
+            // Sweeps v130 and v131: the analyzer that settles calls that do
+            // not return (issue #24).
+            (
+                AnalysisProfile::PreElfPltExports,
+                ELF_NORETURN_CLOSURE_ANALYZER,
+            ),
+            // `Current`: with the PLT export evidence (issue #25).
             (
                 AnalysisProfile::PreAarch64CalleeEffectsV2,
                 ELF_AARCH64_CALLEE_EFFECTS_ANALYZER,
@@ -6904,7 +7653,11 @@ mod tests {
                 AnalysisProfile::PreStrictTraps,
                 ELF_AARCH64_TRAP_NORETURN_ANALYZER,
             ),
-            (AnalysisProfile::Current, ELF_AARCH64_STRICT_TRAP_ANALYZER),
+            (
+                AnalysisProfile::PreElfClosure,
+                ELF_AARCH64_STRICT_TRAP_ANALYZER,
+            ),
+            (AnalysisProfile::Current, ELF_PLT_EXPORTS_ANALYZER),
         ] {
             let (pin, staged) = stage_function_batch(&scratch.0, &id, &graph, profile)?;
             let mut writer = batch_pack::BatchWriter::new(&scratch.0, &id)?;
@@ -7089,7 +7842,7 @@ mod tests {
                 .map(|i| Block {
                     start: entry + i,
                     instructions: Vec::new(),
-                    successors: Vec::new(),
+                    successors: smallvec::SmallVec::new(),
                 })
                 .collect(),
             call_targets: vec![call_target],
@@ -7626,31 +8379,47 @@ mod tests {
         fs::create_dir(&imports)?;
         let source = imports.join("sample.bin");
         fs::write(&source, b"input")?;
-        let store = imports.join("store");
-        let private = store.join("private.bin");
         let anchor = ImportRootAnchor::new(&imports)?;
-        let mut appearances = 0;
-        let (resolved, _) = anchor.resolve_file_outside_store_with(&source, &store, || {
-            appearances += 1;
-            fs::create_dir(&store).expect("create the store during resolution");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&store, fs::Permissions::from_mode(0o700))
-                    .expect("make the store private");
-            }
-            fs::write(&private, b"stored").expect("write a store file");
-        })?;
-        assert_eq!(appearances, 1);
-        assert_eq!(resolved, source);
-        let refusal = anchor
-            .resolve_file_outside_store(&private, &store)
-            .err()
-            .context("store content was admitted after the retry")?;
-        assert!(
-            format!("{refusal:#}").contains("snapshot store"),
-            "{refusal:#}"
-        );
+        // A concurrent request's first write creates the store, either after
+        // this resolution failed to open it or after it resolved without one.
+        let steps = [
+            #[cfg(not(target_os = "macos"))]
+            StoreExclusionStep::OpenFailed,
+            StoreExclusionStep::ResolvedWithoutStore,
+        ];
+        for (index, appears_at) in steps.into_iter().enumerate() {
+            let store = imports.join(format!("store-{index}"));
+            let private = store.join("private.bin");
+            let mut appearances = 0;
+            let (resolved, _) = anchor
+                .resolve_file_outside_store_with(&source, &store, |step| {
+                    if step != appears_at || appearances > 0 {
+                        return;
+                    }
+                    appearances += 1;
+                    fs::create_dir(&store).expect("create the store during resolution");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&store, fs::Permissions::from_mode(0o700))
+                            .expect("make the store private");
+                    }
+                    fs::write(&private, b"stored").expect("write a store file");
+                })
+                .with_context(|| format!("store created at {appears_at:?}"))?;
+            assert_eq!(appearances, 1, "{appears_at:?}");
+            assert_eq!(resolved, source, "{appears_at:?}");
+            let refusal = anchor
+                .resolve_file_outside_store(&private, &store)
+                .err()
+                .with_context(|| {
+                    format!("store content was admitted after the retry ({appears_at:?})")
+                })?;
+            assert!(
+                format!("{refusal:#}").contains("snapshot store"),
+                "{appears_at:?}: {refusal:#}"
+            );
+        }
         drop(anchor);
         fs::remove_dir_all(scratch)?;
         Ok(())
@@ -7674,19 +8443,17 @@ mod tests {
         let store = imports.join("store");
         let anchor = ImportRootAnchor::new(&imports)?;
         let mut missed = 0;
-        let (resolved, _) = anchor.resolve_file_outside_store_hooked(
-            &source,
-            &store,
-            || {},
-            || {
-                missed += 1;
-                if !store.exists() {
-                    fs::create_dir(&store).expect("create the store after the missed open");
-                    fs::set_permissions(&store, fs::Permissions::from_mode(0o700))
-                        .expect("make the store private");
-                }
-            },
-        )?;
+        let (resolved, _) = anchor.resolve_file_outside_store_with(&source, &store, |step| {
+            if !matches!(step, StoreExclusionStep::OpenFailed) {
+                return;
+            }
+            missed += 1;
+            if !store.exists() {
+                fs::create_dir(&store).expect("create the store after the missed open");
+                fs::set_permissions(&store, fs::Permissions::from_mode(0o700))
+                    .expect("make the store private");
+            }
+        })?;
         assert_eq!(missed, 1);
         assert_eq!(resolved, source);
         fs::write(store.join("private.bin"), b"stored")?;
@@ -7719,8 +8486,10 @@ mod tests {
         let store = imports.join("store");
         let anchor = ImportRootAnchor::new(&imports)?;
         anchor
-            .resolve_file_outside_store_with(&source, &store, || {
-                fs::rename(&slot, &store).expect("move the resolved file under the store");
+            .resolve_file_outside_store_with(&source, &store, |step| {
+                if step == StoreExclusionStep::ResolvedWithoutStore {
+                    fs::rename(&slot, &store).expect("move the resolved file under the store");
+                }
             })
             .err()
             .context("a file moved into the store was admitted")?;
@@ -7756,7 +8525,7 @@ mod tests {
         let store = imports.join("store");
         let private = store.join("private.bin");
         let mut appearances = 0;
-        anchor.resolve_file_outside_store_with(&source, &spelled_store, || {
+        anchor.resolve_file_outside_store_with(&source, &spelled_store, |_| {
             appearances += 1;
             fs::create_dir(&store).expect("create the store through the alias");
             fs::set_permissions(&store, fs::Permissions::from_mode(0o700))
@@ -7895,6 +8664,102 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_macho_graph_with_an_arc_callee_keeps_its_arc_row() -> Result<()> {
+        use crate::analysis::InstructionRecord;
+        use crate::decompile::profile;
+
+        let root = std::env::temp_dir().join(format!(
+            "zword-store-arc-pin-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        let binary_id = "c".repeat(64);
+        let record =
+            |address: u64, bytes: &str, text: &str, flow: &str, next: &[u64]| InstructionRecord {
+                address,
+                size: 4,
+                bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
+                text: text.to_owned(),
+                flow: flow.to_owned().into(),
+                successors: next.into(),
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            };
+        let graph = FunctionGraph {
+            schema_version: 1,
+            exception_cleanup: None,
+            stage: "reachable_disassembly".to_owned(),
+            format: "macho".to_owned(),
+            architecture: "aarch64".to_owned(),
+            arm_mode: None,
+            entry: 0x1000,
+            limits: Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Verified,
+            instruction_count: 2,
+            blocks: vec![Block {
+                start: 0x1000,
+                instructions: vec![
+                    record(0x1000, "00200094", "bl 0x9000", "call", &[0x1004]),
+                    record(0x1004, "c0035fd6", "ret", "return", &[]),
+                ],
+                successors: smallvec::SmallVec::new(),
+            }],
+            call_targets: vec![0x9000],
+            warnings: Vec::new(),
+        };
+        crate::decompile::callees::prime_macho_arc_stub_for_tests(
+            &root,
+            &binary_id,
+            0x9000,
+            "_objc_retain_x2",
+        );
+        let callees = crate::decompile::callees::for_binary(&root, &binary_id, None);
+        let fresh = profile::with_objc_messages_for_graph(
+            profile::for_graph_with_callees(profile::current(), &graph, callees.as_ref()),
+            &graph,
+        );
+        // Without callees the call-bearing Mach-O graph reaches row 83.
+        assert_eq!(
+            profile::base_profile_id(profile::for_graph(profile::current(), &graph).id),
+            profile::SYSTEM_FLOAT_VALUES_PROFILE
+        );
+        assert!(
+            profile::has_objc_arc_register_profile(fresh.id),
+            "{}",
+            fresh.id
+        );
+        let saved = save_function(&root, &binary_id, &graph)?;
+        for complete_base in [false, true] {
+            let pinned = pinned_graph_semantic_profile(
+                &root,
+                &binary_id,
+                0x1000,
+                &saved.artifact_id,
+                complete_base,
+            )?;
+            assert!(
+                profile::has_objc_arc_register_profile(pinned.id),
+                "complete base {complete_base}: {:#x} selected, {:#x} fresh",
+                pinned.id,
+                fresh.id
+            );
+            assert_eq!(
+                profile::base_profile_id(pinned.id),
+                profile::base_profile_id(fresh.id)
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
     fn stores_and_reads_back_over_1024_distinct_call_targets() -> Result<()> {
         let scratch = trust::tests::scratch("many-call-targets");
         let root = scratch.join("store");
@@ -7988,17 +8853,17 @@ mod tests {
                 instructions: vec![crate::analysis::InstructionRecord {
                     address: addr,
                     size: 1,
-                    bytes: "c3".to_owned(),
+                    bytes: crate::analysis::RecordBytes::from_hex("c3").unwrap(),
                     text: "ret".to_owned(),
-                    flow: "return".to_owned(),
-                    successors: Vec::new(),
+                    flow: "return".into(),
+                    successors: smallvec::SmallVec::new(),
                     jump_table: None,
                     thumb_it: None,
                     go_call: None,
                     pe_import: None,
                     xbe_kernel_import: None,
                 }],
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             });
         }
         large_eh.instruction_count = 260;

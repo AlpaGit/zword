@@ -8,7 +8,7 @@ use yaxpeax_arm::armv8::a64::{Instruction, Opcode, Operand};
 
 use super::{
     Block, DecodedInstruction, FunctionGraph, GoFunctionRow, GoImageFunctions, GoPclnLayout, Image,
-    InstructionDecoder, InstructionRecord, InstructionSet, aarch64, hex,
+    InstructionDecoder, InstructionRecord, InstructionSet, aarch64,
 };
 use crate::go_pclntab::GoFunction;
 
@@ -218,7 +218,7 @@ fn build_block(start: u64, instructions: Vec<(u32, Instruction)>) -> Block {
             InstructionRecord {
                 address,
                 size: WORD_BYTES as u32,
-                bytes: hex(&word.to_le_bytes()),
+                bytes: crate::analysis::RecordBytes::new(&word.to_le_bytes()),
                 text: instruction.to_string(),
                 flow: if last {
                     "return"
@@ -227,11 +227,11 @@ fn build_block(start: u64, instructions: Vec<(u32, Instruction)>) -> Block {
                 } else {
                     "next"
                 }
-                .to_owned(),
+                .into(),
                 successors: if last {
-                    Vec::new()
+                    crate::analysis::Successors::new()
                 } else {
-                    vec![address + WORD_BYTES as u64]
+                    smallvec::smallvec![address + WORD_BYTES as u64]
                 },
                 thumb_it: None,
                 jump_table: None,
@@ -244,7 +244,7 @@ fn build_block(start: u64, instructions: Vec<(u32, Instruction)>) -> Block {
     Block {
         start,
         instructions,
-        successors: Vec::new(),
+        successors: crate::analysis::Successors::new(),
     }
 }
 
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(block.start, 0x1000);
         assert_eq!(block.instructions.len(), 6);
         assert_eq!(block.instructions[0].bytes, "c0ffff97");
-        assert_eq!(block.instructions[0].successors, [0x1004]);
+        assert_eq!(block.instructions[0].successors[..], [0x1004]);
         assert_eq!(block.instructions[5].flow, "return");
         assert!(block.instructions[5].successors.is_empty() && block.successors.is_empty());
     }

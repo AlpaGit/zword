@@ -4,12 +4,16 @@
 //! protocol_t, category_t) and `<mach-o/loader.h>`. Expected values are the
 //! values written into the fixture, not output of the parser.
 
+mod common;
 #[path = "objc_builder.rs"]
 mod objc_builder;
 
 use objc_builder::*;
+use zword::discovery::{self, CandidateConfidence, CandidateEvidence, DiscoveryLimits};
+use zword::image::Image;
 use zword::macho_meta::{MachoMeta, MetaStatus, PlainPointers, pointer_source};
 use zword::objc::{self, ClassTarget};
+use zword::{store, sweep};
 
 const CODE: u32 = S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS;
 
@@ -401,6 +405,79 @@ fn method_functions_are_named_by_runtime_conventions() {
     ];
     let got: Vec<(u64, &str)> = functions.iter().map(|(a, n)| (*a, n.as_str())).collect();
     assert_eq!(got, expected);
+}
+
+/// A new sweep's discovery (sweep v136) starts a function at every method
+/// implementation and selector stub the metadata lists. The fixture has no
+/// `LC_FUNCTION_STARTS`, no symbol table and no call between its methods,
+/// so no other evidence reaches them. The discovery the function index and
+/// the code index read takes no such start: those indexes keep their
+/// candidates.
+#[test]
+fn sweep_discovery_starts_functions_at_the_methods_the_metadata_lists() {
+    const RET: u32 = 0xd65f_03c0;
+    let mut m = fixture(CPU_TYPE_ARM64);
+    for imp in [0x1000, 0x1010, 0x1020, 0x1030, 0x1040] {
+        m.u32(a(imp), RET);
+    }
+    let scratch = common::Scratch::new("objc-metadata-starts");
+    let source = scratch.file("objc.macho", &m.finish());
+    let image = Image::open(&source).unwrap();
+    let index = discovery::discover(&image, DiscoveryLimits::default());
+    assert!(
+        index.candidates.iter().all(|candidate| {
+            !candidate.evidence.iter().any(|evidence| {
+                matches!(
+                    evidence,
+                    CandidateEvidence::MachoObjcMetadata | CandidateEvidence::MachoSwiftMetadata
+                )
+            })
+        }),
+        "{:?}",
+        index.candidates
+    );
+    let root = scratch.path().join("store");
+    let binary = store::snapshot_input(&source, &root, 1 << 20)
+        .unwrap()
+        .binary_id;
+    let prepared = sweep::prepare_sweep(&root, &binary, DiscoveryLimits::default()).unwrap();
+    assert!(
+        !prepared
+            .discovery_warnings
+            .iter()
+            .any(|warning| warning.contains("runtime metadata")),
+        "{:?}",
+        prepared.discovery_warnings
+    );
+    assert!(prepared.candidate_count > index.candidates.len());
+    let page = sweep::read_sweep_page(&root, &binary, &prepared.sweep_id, 0, 64).unwrap();
+    assert_eq!(page.entries.len(), prepared.candidate_count);
+    for (address, name) in [
+        (a(0x1000), "-[Base init]"),
+        (a(0x1010), "-[Foo doThing:with:]"),
+        (a(0x1020), "+[Foo create]"),
+        (a(0x1030), "-[Foo(Extra) extra]"),
+        (a(0x1040), "+[Foo(Extra) shared]"),
+        (a(0x1800), "objc_msgSend$doThing:with:"),
+    ] {
+        let candidate = page
+            .entries
+            .iter()
+            .map(|entry| &entry.candidate)
+            .find(|candidate| candidate.address == address)
+            .unwrap_or_else(|| panic!("{name} at {address:#x} is no candidate"));
+        assert_eq!(
+            candidate.confidence,
+            CandidateConfidence::RuntimeTable,
+            "{name}"
+        );
+        assert_eq!(
+            candidate.evidence,
+            [CandidateEvidence::MachoObjcMetadata],
+            "{name}"
+        );
+        assert_eq!(candidate.name.as_deref(), Some(name));
+    }
 }
 
 #[test]

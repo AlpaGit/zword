@@ -82,6 +82,10 @@ class CallRule2(unittest.TestCase):
         self.assertEqual(count("uint64_t sub_2400(uint64_t rdx) {"), (0, 0, 0))
         self.assertEqual(count("((uint32_t (*)(void))(*(uint32_t*)(a2 + 0x24)))();"), (1, 0, 0))
         self.assertEqual(count("x = sizeof(struct foo);"), (0, 0, 0))
+        # GNU C's 128-bit integer type casts like the language's own words.
+        self.assertEqual(
+            count("v2 = (uint64_t)(((unsigned __int128)(uint64_t)a * (unsigned __int128)(uint64_t)(b)) >> 64);"),
+            (0, 0, 0))
 
     def test_names_that_look_like_types_are_calls(self):
         # Review of rule 2 (batch 6): `\w+_t` and all-caps spellings were taken

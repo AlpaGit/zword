@@ -489,11 +489,8 @@ fn a_binary_without_imports_gets_no_import_fields() {
     );
 }
 
-/// A struct type applied to a pointer variable whose stored declaration is
-/// the fork's inferred structure (the field-types layer gives the loaded
-/// pointer `struct s_1000_1 *`, where upstream's text reads `uint32_t *`):
-/// the type is stored, and the reply says the text does not show it, since
-/// the rule re-types only a `uintN_t *` declaration (left for 23C).
+/// Applying a type to an inferred pointer rewrites its declaration and
+/// accesses when the member has the same offset and width.
 #[test]
 fn an_applied_struct_type_reaches_a_pointer_variable() {
     let scratch = fixtures::Scratch::new("interop-types-pointer");
@@ -510,7 +507,7 @@ fn an_applied_struct_type_reaches_a_pointer_variable() {
     let id = plain["binary_id"].as_str().unwrap().to_owned();
     let text = plain["pseudocode"].as_str().unwrap();
     assert!(
-        text.contains("struct s_1000_1 *v1 = (struct s_1000_1 *)sub_2000(?)"),
+        text.contains("struct s_1000_1 *v1 = (struct s_1000_1 *)sub_2000(/* unknown arguments */)"),
         "{text}"
     );
     assert!(text.contains("v1->field_38 + v1->field_38"), "{text}");
@@ -537,12 +534,53 @@ fn an_applied_struct_type_reaches_a_pointer_variable() {
             "struct account *",
         ],
     );
-    assert_eq!(applied["status"], "partial", "{applied}");
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let typed = run(&store, &["decompile", &id, "0x1000"]);
+    let text = typed["pseudocode"].as_str().unwrap();
     assert!(
-        applied["message"]
+        text.contains("struct account *v1 = (struct account *)sub_2000(/* unknown arguments */)"),
+        "{text}"
+    );
+    assert!(text.contains("return v1->balance + v1->balance;"), "{text}");
+    let shown = &typed["types"];
+    assert_eq!(shown["applied"], true, "{typed:#}");
+    assert_eq!(
+        shown["variables_used"],
+        serde_json::json!(["v1"]),
+        "{typed:#}"
+    );
+    assert!(
+        shown["substitutions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["kind"] == "field" && row["shown"] == "v1->balance"),
+        "{typed:#}"
+    );
+
+    // A type the pseudocode cannot show is stored, but not reported
+    // applied: nothing decompile prints changes.
+    let unmatched = run(
+        &store,
+        &[
+            "types-apply",
+            &id,
+            "--address",
+            "0x1000",
+            "--variable",
+            "rsp-0x20",
+            "--type",
+            "struct account *",
+        ],
+    );
+    assert_eq!(unmatched["status"], "partial", "{unmatched}");
+    assert_eq!(unmatched["stored"], true, "{unmatched}");
+    assert!(
+        unmatched["message"]
             .as_str()
-            .is_some_and(|message| message.contains("whose element type is known")),
-        "{applied}"
+            .unwrap()
+            .contains("no access through the stack slot"),
+        "{unmatched}"
     );
 }
 

@@ -284,15 +284,31 @@ def load_upgrade(path, target, revision, checksum, build_record, baseline_run):
     if baseline_run is not None:
         require(result.get("baseline_run_id") == baseline_run,
                 f"{path.name} identifies a different baseline run")
-    for field in ("fixture_sha256", "sweep_id", "previous_graph_and_pseudocode_sha256"):
+    for field in ("fixture_sha256", "sweep_id", "new_sweep_id",
+                  "previous_graph_and_pseudocode_sha256"):
         value = result.get(field)
         require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value),
                 f"{path.name} lacks a valid {field}")
     require(result["fixture_sha256"] == build_record["offline_replay"].get("fixture_sha256"),
             f"{path.name} used a different smoke fixture")
-    for field in ("preserved_rows", "resumed_rows", "snapshot_count_removed"):
+    require(result["new_sweep_id"] != result["sweep_id"],
+            f"{path.name} reports the earlier sweep as the new one")
+    # The newer release answers the earlier sweep and graph as unsupported,
+    # changes none of the earlier files, and finishes a sweep of its own.
+    for field in ("preserved_rows", "unchanged_store_files", "new_sweep_rows",
+                  "snapshot_count_removed"):
         value = result.get(field)
         require(type(value) is int and value > 0, f"{path.name} lacks positive {field}")
+    versions = (result.get("old_version"), result.get("new_version"))
+    require(all(isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+                for version in versions)
+            and tuple(map(int, versions[0].split("."))) < tuple(map(int, versions[1].split("."))),
+            f"{path.name} does not identify an earlier and a later release")
+    require(result.get("earlier_graph_pin") == "unsupported"
+            and result.get("earlier_decompilation_pin") in ("unsupported", "served_as_stored")
+            and isinstance(result.get("unsupported_sweep_tools"), list)
+            and "run_sweep_slice" in result["unsupported_sweep_tools"],
+            f"{path.name} lacks the earlier release's unsupported states")
     return old_revision
 
 

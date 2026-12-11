@@ -173,6 +173,12 @@ pub enum IssueKind {
     /// reaches a call or a jump out of the function and the pseudocode does
     /// not show it (`xmm_results`).
     FloatCallArgumentNotRendered,
+    /// The return at the address leaves a value the function wrote in X1,
+    /// the AAPCS64 register of the second half of a 16-byte result, and no
+    /// evidence says whether it is one (`pair_results`).
+    SecondResultInX1,
+    /// The same for RDX under System V AMD64 (`pair_results`).
+    SecondResultInRdx,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -436,6 +442,22 @@ pub enum ValueOp {
     X86Intrinsic { op: X86IntrinsicOp },
     /// `Value::ReadMemoryLanes`: arguments are the memory state and address.
     LoadLanes { lane_bits: u16 },
+    /// An `Effect::Arm32Float` other than `TransferFlags` (IR schema 61):
+    /// arguments are its operands in order, then FPSCR's controls
+    /// (`arm_fpscr`). The value is the operation's result (`exceptions`
+    /// false: the destination's bits, or for a comparison the FPSCR word
+    /// with NZCV in bits 31:28 and zeros elsewhere), or the FPSCR
+    /// cumulative exception bits it raises (`exceptions` true).
+    Arm32Float {
+        op: crate::ir::Arm32FloatOp,
+        bits: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed_bits: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fraction_bits: Option<u8>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exceptions: bool,
+    },
 }
 
 /// An exact operation without a first-class `Op`.
@@ -539,6 +561,10 @@ pub enum RetLoc {
     /// Any other tracked state, observed because the continuation is
     /// outside the recovered function.
     Live(VarId),
+    /// The second integer return register (RDX, X1) at a return of a
+    /// function that leaves a value it wrote there (the pair-results
+    /// layer, `pair_results`): the high half of a pair result.
+    Second(VarId),
 }
 
 impl RetLoc {
@@ -548,7 +574,8 @@ impl RetLoc {
             | Self::Vector(var)
             | Self::Memory(var)
             | Self::Preserved(var)
-            | Self::Live(var) => var,
+            | Self::Live(var)
+            | Self::Second(var) => var,
         }
     }
 }
@@ -1027,6 +1054,13 @@ pub struct Function {
     /// Each ends a block as an `Unrecovered` exit to its known target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragment_exits: Vec<u64>,
+    /// Calls (by instruction address) after which the graph does not go on
+    /// because the bytes there are another function's, while nothing proves
+    /// that the callee does not return (graph evidence
+    /// `analysis::FUNCTION_END_WARNING_PREFIX`). Each ends its block
+    /// without a successor, and the text says what is not known there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub function_ends: Vec<u64>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -1053,6 +1087,7 @@ impl Function {
         self.assumptions = Vec::new();
         self.issues = Vec::new();
         self.fragment_exits = Vec::new();
+        self.function_ends = Vec::new();
     }
 
     pub fn var_name(&self, var: VarId) -> String {

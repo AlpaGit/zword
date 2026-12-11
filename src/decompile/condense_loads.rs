@@ -49,6 +49,16 @@
 //! of them in the function's own unescaped frame and the other not relative
 //! to the stack pointer. A call, any other memory effect and either half of
 //! a read-modify-write instruction still stop it.
+//!
+//! Under the loads-read-once layer (`read_once`, issue #46) a load with
+//! more than one reader is not read again at each of them when one reader
+//! is a folded tree that `emit` writes out to a temporary: its own reader
+//! comes after a memory write that may write the loaded bytes, so the tree
+//! is assigned before that write. The text would then hold the load's
+//! value in a variable and still read memory again at the other readers
+//! (`uint64_t v1 = r8->field_4; rdx[1] = r8->field_4; return v1;` for one
+//! `mov eax, [r8+4]`). The load keeps its variable and every reader reads
+//! it (`uint32_t v1 = r8->field_4; rdx[1] = v1; return v1;`).
 
 use super::calls::CallTable;
 use super::condense_alias::Aliasing;
@@ -79,6 +89,7 @@ pub(crate) fn rematerialize(
     var_of: &mut [u32],
     vars: &[VarInfo],
     aliasing: Option<&Aliasing>,
+    read_once: bool,
     budget: &mut Budget,
 ) -> Result<(), LimitHit> {
     let count = function.values.len();
@@ -170,7 +181,7 @@ pub(crate) fn rematerialize(
             state_at[id as usize] = state;
             if writes_memory(function, id) || function.value(id).class == Class::Mem {
                 fresh += 1;
-                if aliasing.is_some() {
+                if aliasing.is_some() || read_once {
                     made_by.insert(fresh, (id, state));
                 }
                 state = fresh;
@@ -187,6 +198,11 @@ pub(crate) fn rematerialize(
     // its readers, is not reread.
     let mut readers: Vec<Option<Vec<u64>>> = vec![Some(Vec::new()); candidates.len()];
     let mut flat_only = vec![false; candidates.len()];
+    let mut once = read_once.then(|| ReadOnce::new(count, candidates.len()));
+    // The loads-read-once layer's name for the end of a block, where its
+    // terminator and the copies into the joins after it read their values:
+    // above every value's id.
+    let end_of = |block: u32| NONE - 1 - block;
     let mut operands = Vec::new();
     let note = |operand: ValueId,
                 state: u64,
@@ -221,6 +237,10 @@ pub(crate) fn rematerialize(
                         for &(pred, input) in inputs.iter() {
                             let state = state_out.get(pred as usize).copied().unwrap_or(0);
                             note(input, state, Access::Any, &mut readers, &mut flat_only);
+                            if let Some(once) = &mut once {
+                                // Copied into the join at the end of `pred`.
+                                once.read(&number, kind, input, id, end_of(pred));
+                            }
                         }
                     }
                     continue;
@@ -269,6 +289,9 @@ pub(crate) fn rematerialize(
                     Access::Any
                 };
                 note(operand, state, access, &mut readers, &mut flat_only);
+                if let Some(once) = &mut once {
+                    once.read(&number, kind, operand, id, id);
+                }
             }
         }
         match switches.get(&(index as u32)) {
@@ -306,6 +329,10 @@ pub(crate) fn rematerialize(
                 &mut readers,
                 &mut flat_only,
             );
+            if let Some(once) = &mut once {
+                let end = end_of(index as u32);
+                once.read(&number, kind, operand, end, end);
+            }
         }
     }
 
@@ -352,6 +379,18 @@ pub(crate) fn rematerialize(
         {
             continue;
         }
+        // The loads-read-once layer: a reader written out to a temporary
+        // would hold the value while the other readers read memory again.
+        if let Some(once) = &once
+            && once.readers[candidate].1 > 1
+            && once.folded[candidate].iter().any(|&reader| {
+                once.written_out(
+                    function, kind, &state_at, &state_out, &made_by, aliasing, reader, id,
+                )
+            })
+        {
+            continue;
+        }
         for part in parts {
             kind[part as usize] = Kind::Trivial;
             var_of[part as usize] = NONE;
@@ -360,6 +399,119 @@ pub(crate) fn rematerialize(
         var_of[id as usize] = NONE;
     }
     Ok(())
+}
+
+/// Folded trees nested in one another that `ReadOnce::written_out`
+/// follows to the statement that prints them.
+const MAX_FOLD_CHAIN: usize = 64;
+
+/// What the loads-read-once layer needs of the readers: where each folded
+/// tree is read, and each candidate's readers.
+struct ReadOnce {
+    /// Where each folded value is read: the value whose statement or tree
+    /// reads it, or the end of a block (`NONE - 1 - block`) for a
+    /// terminator or a copy into a join; `NONE` where nothing reads it.
+    read_by: Vec<u32>,
+    /// Each candidate's last reader and how many distinct readers it has.
+    readers: Vec<(u32, u32)>,
+    /// Each candidate's readers that are folded trees.
+    folded: Vec<Vec<ValueId>>,
+}
+
+impl ReadOnce {
+    fn new(values: usize, candidates: usize) -> Self {
+        Self {
+            read_by: vec![NONE; values],
+            readers: vec![(NONE, 0); candidates],
+            folded: vec![Vec::new(); candidates],
+        }
+    }
+
+    /// `reader` (a value, or the end of a block) reads `operand` at
+    /// `place`: the reader itself, or for a copy into a join the end of
+    /// the block it is copied at.
+    fn read(&mut self, number: &[u32], kind: &[Kind], operand: ValueId, reader: u32, place: u32) {
+        if kind.get(operand as usize) == Some(&Kind::Fold) {
+            self.read_by[operand as usize] = place;
+        }
+        let candidate = number.get(operand as usize).copied().unwrap_or(NONE);
+        if candidate == NONE {
+            return;
+        }
+        let entry = &mut self.readers[candidate as usize];
+        if entry.0 == reader {
+            return;
+        }
+        *entry = (reader, entry.1 + 1);
+        if kind.get(reader as usize) == Some(&Kind::Fold) {
+            self.folded[candidate as usize].push(reader);
+        }
+    }
+
+    /// Whether `emit` writes the folded tree `reader` of `load` out to a
+    /// temporary: a memory write that may write the loaded bytes comes
+    /// between the tree and the statement that prints it, and `emit`
+    /// assigns every pending tree that reads those bytes before such a
+    /// write (`emit::clobbered`). Where the statement is not found the
+    /// tree is taken to be written out.
+    #[allow(clippy::too_many_arguments)]
+    fn written_out(
+        &self,
+        function: &Function,
+        kind: &[Kind],
+        state_at: &[u64],
+        state_out: &[u64],
+        made_by: &crate::fast_hash::FastHashMap<u64, (ValueId, u64)>,
+        aliasing: Option<&Aliasing>,
+        reader: ValueId,
+        load: ValueId,
+    ) -> bool {
+        // The memory state where the statement that prints the tree runs.
+        let mut at = reader;
+        let mut printed = None;
+        for _ in 0..MAX_FOLD_CHAIN {
+            let by = self.read_by[at as usize];
+            if by == NONE {
+                break;
+            }
+            if by as usize >= kind.len() {
+                printed = state_out.get((NONE - 1 - by) as usize).copied();
+                break;
+            }
+            if kind[by as usize] != Kind::Fold {
+                printed = Some(state_at[by as usize]);
+                break;
+            }
+            at = by;
+        }
+        let Some(mut state) = printed else {
+            return true;
+        };
+        let start = state_at[reader as usize];
+        while state != start {
+            let Some(&(writer, before)) = made_by.get(&state) else {
+                return true;
+            };
+            if before >= state {
+                return true;
+            }
+            let misses = || {
+                aliasing.is_some_and(|aliasing| aliasing.store_misses_load(function, writer, load))
+            };
+            let clobbers = match kind[writer as usize] {
+                Kind::HiddenSave => !misses(),
+                Kind::Effect if writes_memory(function, writer) => {
+                    !matches!(function.value(writer).op, Op::Store { .. }) || !misses()
+                }
+                _ => false,
+            };
+            if clobbers {
+                return true;
+            }
+            state = before;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -20,9 +20,32 @@ use super::hir::{Function, Op, Terminator};
 /// Statements the moved rest may hold before its jump.
 const MAX_REST_STATEMENTS: usize = 4;
 
-/// Rewrite every sequence of the tree.
-pub(crate) fn guard_clauses(function: &Function, nodes: &mut Vec<Node>, label_used: &[bool]) {
-    rewrite(function, nodes, label_used, 0);
+/// Rewrite every sequence of the tree. Under the source-structure layer
+/// (`source`) an arm that ends in a call that does not return keeps its
+/// place, as a source writes an error path: `if (bad) { report(); exit(1); }
+/// return x;`.
+pub(crate) fn guard_clauses(
+    function: &Function,
+    nodes: &mut Vec<Node>,
+    label_used: &[bool],
+    source: bool,
+) {
+    rewrite(function, nodes, label_used, source, 0);
+}
+
+/// Whether the last node of the list is the exit of a block that ends in a
+/// call that does not return.
+fn stops(function: &Function, nodes: &[Node]) -> bool {
+    let last = nodes.iter().rev().find(|node| {
+        !matches!(
+            node,
+            Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. } | Stmt::HiddenSave { .. })
+        )
+    });
+    let Some(Node::Exit { block }) = last else {
+        return false;
+    };
+    matches!(function.blocks[*block as usize].term, Terminator::NoReturn)
 }
 
 fn ends_explicitly(nodes: &[Node]) -> bool {
@@ -66,29 +89,35 @@ fn is_short_exit(function: &Function, nodes: &[Node]) -> bool {
         })
 }
 
-fn rewrite(function: &Function, nodes: &mut Vec<Node>, label_used: &[bool], depth: usize) {
+fn rewrite(
+    function: &Function,
+    nodes: &mut Vec<Node>,
+    label_used: &[bool],
+    source: bool,
+    depth: usize,
+) {
     if depth > MAX_NESTING * 2 {
         return;
     }
     for node in nodes.iter_mut() {
         match node {
             Node::If { then_, else_, .. } => {
-                rewrite(function, then_, label_used, depth + 1);
-                rewrite(function, else_, label_used, depth + 1);
+                rewrite(function, then_, label_used, source, depth + 1);
+                rewrite(function, else_, label_used, source, depth + 1);
             }
             Node::While { prelude, body, .. } => {
-                rewrite(function, prelude, label_used, depth + 1);
-                rewrite(function, body, label_used, depth + 1);
+                rewrite(function, prelude, label_used, source, depth + 1);
+                rewrite(function, body, label_used, source, depth + 1);
             }
             Node::DoWhile { body, .. } | Node::Loop { body, .. } => {
-                rewrite(function, body, label_used, depth + 1)
+                rewrite(function, body, label_used, source, depth + 1)
             }
             Node::Switch { cases, default, .. } => {
                 for case in cases {
-                    rewrite(function, &mut case.body, label_used, depth + 1);
+                    rewrite(function, &mut case.body, label_used, source, depth + 1);
                 }
                 if let Some(default) = default {
-                    rewrite(function, default, label_used, depth + 1);
+                    rewrite(function, default, label_used, source, depth + 1);
                 }
             }
             _ => {}
@@ -117,6 +146,9 @@ fn rewrite(function: &Function, nodes: &mut Vec<Node>, label_used: &[bool], dept
     };
     // The arm must leave, hold more than the rest, and the `else` be empty.
     if !else_.is_empty() || !ends_explicitly(then_) || is_short_exit(function, then_) {
+        return;
+    }
+    if source && stops(function, then_) {
         return;
     }
     let Node::If {

@@ -54,22 +54,9 @@ const K_ROOTS: [&str; 8] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"];
 /// Fast pre-filter over the hex bytes of an instruction record: every
 /// instruction lifted here is VEX (`C4`/`C5`), EVEX (`62`), or has a `0F`
 /// opcode escape within its first five bytes.
-pub(super) fn candidate_hex(hex: &[u8]) -> bool {
-    if hex.len() < 6 {
-        return false;
-    }
-    let first = &hex[..2];
-    if first.eq_ignore_ascii_case(b"c4")
-        || first.eq_ignore_ascii_case(b"c5")
-        || first.eq_ignore_ascii_case(b"62")
-    {
-        return true;
-    }
-    hex.as_chunks::<2>()
-        .0
-        .iter()
-        .take(5)
-        .any(|byte| byte.eq_ignore_ascii_case(b"0f"))
+pub(super) fn candidate(bytes: &[u8]) -> bool {
+    bytes.len() >= 3
+        && (matches!(bytes[0], 0xc4 | 0xc5 | 0x62) || bytes.iter().take(6).any(|&b| b == 0x0f))
 }
 
 /// Lift one SSE/SSSE3/SSE4/AVX/AVX2/FMA3/AVX-512 instruction under IR schema 50,

@@ -623,7 +623,7 @@ impl PublishedDecompilation {
 }
 
 /// The native profile whose rules wrote a manifest's output: the profile it
-/// claims, or for a bit-45 artifact of Iteration 23D the recorded-answers
+/// claims, or for a bit-52 artifact of Iteration 23D the recorded-answers
 /// twin that keeps that build's rules (`callees::rendering_profile`).
 fn stored_profile(manifest: &Manifest) -> Option<&'static SemanticProfile> {
     let callee_sources = manifest
@@ -4208,7 +4208,7 @@ mod compact_manifest {
             diagnostics_omitted_from_payload: flags & FLAG_DIAGNOSTICS_OMITTED != 0,
         };
         let mut actual = encode_sha256_hex(&hash_manifest(&manifest)?);
-        // Iteration 23D (`c2cda87`) wrote its bit-45 artifacts under another
+        // Iteration 23D (`c2cda87`) wrote its bit-52 artifacts under another
         // callee digest than the profile has now: the one its recorded
         // answers took (`callees::recorded_answers_digest_on_float_results`).
         // Such an artifact proves that digest by its identifier.
@@ -4538,6 +4538,7 @@ mod callee_log {
     use crate::decompile::library_types::BodySignature;
     use crate::decompile::literals::{ImportPointer, LiteralSource, StringWindow};
     use crate::decompile::names::AddressName;
+    use crate::decompile::pair_results::SecondResult;
     use crate::decompile::return_uses::UnreadResult;
     use crate::ir::CallConvention;
 
@@ -4591,6 +4592,9 @@ mod callee_log {
     // optional `callee_preserved` section appended to `Extension`.
     const CALLEE_PRESERVED_VERSION: u8 = 16;
     const DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION: u8 = 17;
+    // Sections after preserved masks hold second-register and closed-body answers.
+    const CALL_EVIDENCE_VERSION: u8 = 18;
+    const DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION: u8 = 19;
     const MAX_CONVENTION_TAG: u8 = 35;
     /// The last shown-arity tag (`shown_arity_tag`).
     const MAX_SHOWN_ARITY_TAG: u8 = 38;
@@ -4633,6 +4637,8 @@ mod callee_log {
             CallConvention::GoMorestackArm64 => 28,
             CallConvention::GoWriteBarrierAmd64 => 29,
             CallConvention::GoWriteBarrierArm64 => 30,
+            CallConvention::Aapcs32 => 39,
+            CallConvention::Aapcs32Vfp => 40,
             CallConvention::I386(call) => match call.kind {
                 crate::ir::I386Kind::Cdecl => 31,
                 crate::ir::I386Kind::Stdcall => 32,
@@ -4675,6 +4681,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION
                     | CALLEE_PRESERVED_VERSION
                     | DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION
+                    | CALL_EVIDENCE_VERSION
+                    | DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION
             )
         })
     }
@@ -5348,9 +5356,30 @@ mod callee_log {
         /// Proved callee-preserved register bitmasks (`(address, abi_wire_tag) -> mask`,
         /// non-zero masks only), recorded under `PassSet::CALLEE_PRESERVED_REGS`.
         callee_preserved: BTreeMap<(u64, u8), u64>,
+        /// `CalleeSource::second_result` answers (the pair-results layer),
+        /// by function entry, as JSON. Encoded after the run-time routines,
+        /// which are then written even when empty, only when there is one.
+        second_results: BTreeMap<u64, String>,
+        /// `CalleeSource::closed_argument_reads` answers (the valid-C
+        /// layer), by callee entry. Encoded after the second results, which
+        /// are then written even when empty, only when there is one.
+        closed_argument_reads: BTreeMap<u64, u32>,
     }
 
     impl Extension {
+        fn has_call_evidence(&self) -> bool {
+            !self.second_results.is_empty()
+                || !self.closed_argument_reads.is_empty()
+                || self
+                    .unread_results
+                    .values()
+                    .any(|r| r.vector.is_some() || !r.handed_on.is_empty())
+                || self
+                    .callee_arities
+                    .keys()
+                    .any(|&(_, tag)| tag > MAX_SHOWN_ARITY_TAG)
+        }
+
         /// Whether the arity table holds a shown-arity answer.
         fn has_shown_arity(&self) -> bool {
             self.callee_arities
@@ -5374,6 +5403,8 @@ mod callee_log {
                 && self.msvc_x64_helpers.is_empty()
                 && self.pe32_thunks.is_empty()
                 && self.callee_preserved.is_empty()
+                && self.second_results.is_empty()
+                && self.closed_argument_reads.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -5396,7 +5427,9 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let has_preserved = !self.callee_preserved.is_empty();
+            let closed = !self.closed_argument_reads.is_empty();
+            let second = !self.second_results.is_empty() || closed;
+            let has_preserved = !self.callee_preserved.is_empty() || second;
             let has_thunks = !self.pe32_thunks.is_empty() || has_preserved;
             let has_helpers = !self.msvc_x64_helpers.is_empty() || has_thunks;
             let has_slot_local = !self.slot_local_targets.is_empty() || has_helpers;
@@ -5522,6 +5555,18 @@ mod callee_log {
                     previous = address;
                 }
             }
+            if second {
+                push_names(out, &self.second_results, entry);
+            }
+            if closed {
+                push_varint(out, self.closed_argument_reads.len() as u64);
+                let mut previous = entry;
+                for (&address, &mask) in &self.closed_argument_reads {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    push_varint(out, u64::from(mask));
+                    previous = address;
+                }
+            }
         }
 
         fn decode(
@@ -5530,6 +5575,7 @@ mod callee_log {
             binary_sigs: bool,
             shown_arity: bool,
             allow_preserved: bool,
+            allow_call_evidence: bool,
         ) -> Result<Self> {
             let defined_names = read_keyed(input, entry, Reader::string)?;
             let name_evidence = read_keyed(input, entry, Reader::string)?;
@@ -5640,7 +5686,7 @@ mod callee_log {
                             "callee answer unread result is too long"
                         );
                         let raw = input.take(len)?;
-                        decode_unread_result_binary(raw, address)
+                        decode_unread_result_binary(raw, address, allow_call_evidence)
                             .context("callee answer has an invalid binary unread result")?
                     } else {
                         let json = input.string()?;
@@ -5667,7 +5713,9 @@ mod callee_log {
                     let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
                     let flags = input.byte()?;
                     let conv_tag = flags >> 2;
-                    let max_tag = if shown_arity {
+                    let max_tag = if allow_call_evidence {
+                        40
+                    } else if shown_arity {
                         MAX_SHOWN_ARITY_TAG
                     } else {
                         MAX_CONVENTION_TAG
@@ -5787,8 +5835,40 @@ mod callee_log {
                     previous_key = Some(key);
                 }
                 ensure!(
-                    !answers.is_empty(),
+                    !answers.is_empty() || (allow_call_evidence && !input.0.is_empty()),
                     "callee answers have an empty preserved-register section"
+                );
+                answers
+            };
+            let second_results = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                ensure!(
+                    allow_call_evidence,
+                    "call evidence in an earlier callee log"
+                );
+                let answers = read_keyed(input, entry, |input| {
+                    let json = input.string()?;
+                    serde_json::from_str::<SecondResult>(&json)
+                        .context("callee answer has an invalid second result")?;
+                    Ok(json)
+                })?;
+                // Empty only when closed argument reads follow: one encoding.
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty second result section"
+                );
+                answers
+            };
+            let closed_argument_reads = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    u32::try_from(input.varint()?).context("argument read mask is too large")
+                })?;
+                ensure!(
+                    !answers.is_empty(),
+                    "callee answers have an empty closed argument read section"
                 );
                 answers
             };
@@ -5808,6 +5888,8 @@ mod callee_log {
                 msvc_x64_helpers,
                 pe32_thunks,
                 callee_preserved,
+                second_results,
+                closed_argument_reads,
             };
             ensure!(
                 !extension.is_empty(),
@@ -6006,8 +6088,23 @@ mod callee_log {
             calls,
             jumps,
             float_handed_on,
+            vector,
+            handed_on,
         } = unread;
-        out.push(u8::from(*float_handed_on));
+        out.push(
+            u8::from(*float_handed_on)
+                | (u8::from(vector.is_some()) << 1)
+                | (u8::from(!handed_on.is_empty()) << 2),
+        );
+        if let Some(slot) = vector {
+            push_varint(out, *slot);
+        }
+        if !handed_on.is_empty() {
+            push_varint(out, handed_on.len() as u64);
+            for &address in handed_on {
+                push_varint(out, zigzag(address.wrapping_sub(base) as i64));
+            }
+        }
         push_varint(out, calls.len() as u64);
         let mut previous = base;
         for &address in calls {
@@ -6022,13 +6119,33 @@ mod callee_log {
         }
     }
 
-    fn decode_unread_result_binary(bytes: &[u8], base: u64) -> Result<UnreadResult> {
+    fn decode_unread_result_binary(
+        bytes: &[u8],
+        base: u64,
+        extended: bool,
+    ) -> Result<UnreadResult> {
         let mut input = Reader(bytes);
-        let float_handed_on = match input.byte()? {
-            0 => false,
-            1 => true,
-            _ => bail!("invalid binary unread result float flag"),
+        let flags = input.byte()?;
+        ensure!(
+            flags <= if extended { 7 } else { 1 },
+            "invalid binary unread result float flag"
+        );
+        let float_handed_on = flags & 1 != 0;
+        let vector = if flags & 2 != 0 {
+            Some(input.varint()?)
+        } else {
+            None
         };
+        // These addresses outlive the encoded slice. Reserve only the validated count.
+        let mut handed_on = Vec::new();
+        if flags & 4 != 0 {
+            let count = input.count()?;
+            ensure!(count > 0, "empty handed-on result section");
+            handed_on.try_reserve_exact(count)?;
+            for _ in 0..count {
+                handed_on.push(base.wrapping_add(unzigzag(input.varint()?) as u64));
+            }
+        }
         let call_count = input.count()?;
         let mut calls = Vec::new();
         calls
@@ -6059,6 +6176,8 @@ mod callee_log {
             calls,
             jumps,
             float_handed_on,
+            vector,
+            handed_on,
         })
     }
 
@@ -6178,6 +6297,7 @@ mod callee_log {
         /// as one, so that no earlier layout ever holds it.
         fn has_late_sections(&self) -> bool {
             self.has_declared_starts()
+                || self.extension.has_call_evidence()
                 || !self.extension.msvc_x64_helpers.is_empty()
                 || !self.extension.pe32_thunks.is_empty()
                 || !self.extension.callee_preserved.is_empty()
@@ -6244,6 +6364,10 @@ mod callee_log {
             let preserved = late && !self.extension.callee_preserved.is_empty();
             let shown = late && self.extension.has_shown_arity();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if self.extension.has_call_evidence() => CALL_EVIDENCE_VERSION,
+                (true, false) if self.extension.has_call_evidence() => {
+                    DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION
+                }
                 (false, true) => RENDER_ANSWERS_VERSION,
                 (false, false) => DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION,
                 (true, true) if preserved => CALLEE_PRESERVED_VERSION,
@@ -6286,10 +6410,15 @@ mod callee_log {
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
             let mut input = Reader(bytes);
             let version = input.byte()?;
-            let allow_preserved = matches!(
+            let allow_call_evidence = matches!(
                 version,
-                CALLEE_PRESERVED_VERSION | DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION
+                CALL_EVIDENCE_VERSION | DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION
             );
+            let allow_preserved = allow_call_evidence
+                || matches!(
+                    version,
+                    CALLEE_PRESERVED_VERSION | DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION
+                );
             let shown_arity = allow_preserved
                 || matches!(
                     version,
@@ -6317,14 +6446,16 @@ mod callee_log {
                 | RENDER_ANSWERS_VERSION
                 | LATE_SECTIONS_VERSION
                 | SHOWN_ARITY_VERSION
-                | CALLEE_PRESERVED_VERSION => BTreeMap::new(),
+                | CALLEE_PRESERVED_VERSION
+                | CALL_EVIDENCE_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
                 | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
                 | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
                 | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION
                 | DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION
-                | DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION => {
+                | DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION
+                | DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
                     slots
@@ -6385,6 +6516,7 @@ mod callee_log {
                         true,
                         shown_arity,
                         allow_preserved,
+                        allow_call_evidence,
                     )?;
                     ensure!(
                         ext_reader.0.is_empty(),
@@ -6417,7 +6549,7 @@ mod callee_log {
                 let extension = if input.0.is_empty() {
                     Extension::default()
                 } else {
-                    Extension::decode(&mut input, entry, binary_sigs, false, false)?
+                    Extension::decode(&mut input, entry, binary_sigs, false, false, false)?
                 };
                 (inferred_names, extension, RenderAnswers::default())
             };
@@ -6434,10 +6566,13 @@ mod callee_log {
                     "callee answers declare arity version with empty arity tables"
                 );
             }
-            // One encoding per log: preserved-register answers take version 16
-            // (17), and without them shown-arity answers take version 14 (15).
+            // The last nonempty section determines the canonical version.
             ensure!(
-                allow_preserved == !extension.callee_preserved.is_empty(),
+                allow_call_evidence == extension.has_call_evidence(),
+                "callee answers declare a call evidence version without call evidence"
+            );
+            ensure!(
+                allow_preserved == (allow_call_evidence || !extension.callee_preserved.is_empty()),
                 "callee answers declare preserved-register version without preserved-register answers"
             );
             if !allow_preserved {
@@ -6617,6 +6752,10 @@ mod callee_log {
             self.shown_arity(address, convention)
         }
 
+        fn closed_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+            self.extension.closed_argument_reads.get(&address).copied()
+        }
+
         fn resource_note(&self, query: u64) -> Option<String> {
             self.extension.resource_notes.get(&query).cloned()
         }
@@ -6632,6 +6771,11 @@ mod callee_log {
 
         fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
             self.extension.unread_results.get(&address).map(Arc::clone)
+        }
+
+        fn second_result(&self, address: u64) -> Option<Arc<SecondResult>> {
+            let json = self.extension.second_results.get(&address)?;
+            serde_json::from_str(json).ok().map(Arc::new)
         }
 
         fn function_start(&self, address: u64) -> Option<(String, bool)> {
@@ -7284,6 +7428,18 @@ mod callee_log {
             answer
         }
 
+        fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            let answer = self.inner.closed_argument_reads(address, convention);
+            if let Some(mask) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .closed_argument_reads
+                    .insert(address, mask);
+            }
+            answer
+        }
+
         fn resource_note(&self, query: u64) -> Option<String> {
             let answer = self.inner.resource_note(query);
             if let Some(note) = &answer {
@@ -7322,6 +7478,22 @@ mod callee_log {
                     .extension
                     .unread_results
                     .insert(address, Arc::clone(unread));
+            }
+            answer
+        }
+
+        /// The callers' second-register evidence, as this run's indexes
+        /// gave it.
+        fn second_result(&self, address: u64) -> Option<Arc<SecondResult>> {
+            let answer = self.inner.second_result(address);
+            if let Some(second) = &answer
+                && let Ok(json) = serde_json::to_string(&**second)
+            {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .second_results
+                    .insert(address, json);
             }
             answer
         }
@@ -9726,12 +9898,12 @@ mod tests {
         {
             let mut record = template.clone();
             record.address = entry + 4 * index as u64;
-            record.bytes = (*bytes).to_owned();
-            record.flow = if index == 3 { "return" } else { "next" }.to_owned();
+            record.bytes = crate::analysis::RecordBytes::from_hex(*bytes).unwrap();
+            record.flow = if index == 3 { "return" } else { "next" }.into();
             record.successors = if index == 3 {
-                Vec::new()
+                smallvec::SmallVec::new()
             } else {
-                vec![record.address + 4]
+                smallvec::smallvec![record.address + 4]
             };
             instructions.push(record);
         }
@@ -9941,10 +10113,10 @@ mod tests {
             crate::analysis::InstructionRecord {
                 address: entry,
                 size: 4,
-                bytes: "a0423bd5".to_owned(),
+                bytes: crate::analysis::RecordBytes::from_hex("a0423bd5").unwrap(),
                 text: "mrs x0, dit".to_owned(),
-                flow: "next".to_owned(),
-                successors: vec![entry + 4],
+                flow: "next".into(),
+                successors: smallvec::smallvec![entry + 4],
                 thumb_it: None,
                 jump_table: None,
                 go_call: None,
@@ -9963,7 +10135,7 @@ mod tests {
         let new = pipeline::run(&graph, &pipeline::Context::current());
         assert_eq!(
             profile::base_profile_id(new.profile.id),
-            profile::AARCH64_DIT_PROFILE
+            profile::SYSTEM_FLOAT_VALUES_PROFILE
         );
         assert!(new.profile.has_call_site_evidence());
         assert_eq!(new.ir.opaque_count, 0);
@@ -10264,7 +10436,10 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_static_jump_targets(profile::with_indirect_tail_targets(
+            profile::with_loads_read_once(profile::with_mba_carry_add(
+                profile::with_unoptimized_switches(profile::with_source_returns(
+                    profile::with_source_structure(profile::with_valid_c(
+                        profile::with_pair_results(profile::with_static_jump_targets(profile::with_indirect_tail_targets(
                 profile::with_strict_callee_proofs(profile::with_callee_saved_table_bases(
                     profile::with_callee_preserved_regs(profile::with_unread_unknown_bits(
                         profile::with_strict_shown_arity(profile::with_shown_arity(
@@ -10283,7 +10458,7 @@ mod tests {
                                     ))
                                 ))
                             ))
-                        ))
+                        )))))))))
                     ))
                 ))
             )),
@@ -11029,10 +11204,10 @@ mod tests {
                     InstructionRecord {
                         address: ENTRY,
                         size: 2,
-                        bytes: "89f8".to_owned(),
+                        bytes: crate::analysis::RecordBytes::from_hex("89f8").unwrap(),
                         text: "mov eax,edi".to_owned(),
-                        flow: "next".to_owned(),
-                        successors: vec![ENTRY + 2],
+                        flow: "next".into(),
+                        successors: smallvec::smallvec![ENTRY + 2],
                         thumb_it: None,
                         jump_table: None,
                         go_call: None,
@@ -11042,10 +11217,10 @@ mod tests {
                     InstructionRecord {
                         address: ENTRY + 2,
                         size: 3,
-                        bytes: "83c001".to_owned(),
+                        bytes: crate::analysis::RecordBytes::from_hex("83c001").unwrap(),
                         text: "add eax,1".to_owned(),
-                        flow: "next".to_owned(),
-                        successors: vec![ENTRY + 5],
+                        flow: "next".into(),
+                        successors: smallvec::smallvec![ENTRY + 5],
                         thumb_it: None,
                         jump_table: None,
                         go_call: None,
@@ -11055,10 +11230,10 @@ mod tests {
                     InstructionRecord {
                         address: ENTRY + 5,
                         size: 1,
-                        bytes: "c3".to_owned(),
+                        bytes: crate::analysis::RecordBytes::from_hex("c3").unwrap(),
                         text: "ret".to_owned(),
-                        flow: "return".to_owned(),
-                        successors: Vec::new(),
+                        flow: "return".into(),
+                        successors: smallvec::SmallVec::new(),
                         thumb_it: None,
                         jump_table: None,
                         go_call: None,
@@ -11066,7 +11241,7 @@ mod tests {
                         xbe_kernel_import: None,
                     },
                 ],
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             }],
             call_targets: Vec::new(),
             warnings: Vec::new(),
@@ -11264,7 +11439,7 @@ mod tests {
     /// recorded-answers twin (bit 53) renders and replays. Any other digest
     /// is refused (audit B1 of 016cc11).
     #[test]
-    fn bit_45_artifacts_of_iterations_23c_and_23d_read_back() -> Result<()> {
+    fn bit_52_artifacts_with_either_callee_digest_read_back() -> Result<()> {
         use crate::decompile::{callees, pipeline};
 
         let graph = compact_manifest_test_graph();
@@ -11621,6 +11796,8 @@ mod tests {
             calls: vec![0x401010, 0x401050],
             jumps: vec![0x401090],
             float_handed_on: true,
+            vector: None,
+            handed_on: Vec::new(),
         };
         struct SigSource(BodySignature, UnreadResult);
         impl crate::decompile::calls::CalleeSource for SigSource {
@@ -11652,6 +11829,22 @@ mod tests {
             Some(&sig)
         );
         assert_eq!(decoded.unread_result(0x401000).as_deref(), Some(&unread));
+
+        let mut extended = source;
+        extended.1.vector = Some(3);
+        extended.1.handed_on = vec![0x400ff0, 0x401020];
+        let recording = callee_log::Recording::new(&extended);
+        assert_eq!(
+            recording.unread_result(0x401000).as_deref(),
+            Some(&extended.1)
+        );
+        let mut bytes = recording.into_log().encode(0x401000)?;
+        assert_eq!(bytes[0], 18);
+        let replay = callee_log::CalleeLog::decode(&bytes, 0x401000)?;
+        assert_eq!(replay.unread_result(0x401000).as_deref(), Some(&extended.1));
+        assert!(callee_log::CalleeLog::decode(&bytes[..bytes.len() - 1], 0x401000).is_err());
+        bytes[0] = 8;
+        assert!(callee_log::CalleeLog::decode(&bytes, 0x401000).is_err());
         // Hostile: binary SharedType exceeding nesting depth limit is rejected.
         let mut deep = vec![0u8, 1, 1]; // empty name, 1 param, Some
         for _ in 0..40 {

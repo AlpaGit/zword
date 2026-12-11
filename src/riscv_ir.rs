@@ -514,10 +514,10 @@ mod tests {
         InstructionRecord {
             address,
             size: bytes.len() as u32,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(&bytes),
             text: String::new(),
-            flow: flow.to_owned(),
-            successors: Vec::new(),
+            flow: flow.to_owned().into(),
+            successors: smallvec::SmallVec::new(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -530,7 +530,7 @@ mod tests {
         let block = Block {
             start: address,
             instructions: vec![record(address, bytes, flow)],
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         };
         lift_block(&block, Xlen::Rv64).remove(0)
     }
@@ -633,7 +633,7 @@ mod tests {
                 record(0x1000, &0x0000_1097_u32.to_le_bytes(), "next"),
                 record(0x1004, &0xff00_80e7_u32.to_le_bytes(), "call"),
             ],
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         };
         let lifted = lift_block(&block, Xlen::Rv64);
         assert!(matches!(
@@ -666,7 +666,7 @@ mod tests {
         let block = Block {
             start: 0x1000,
             instructions: vec![record(0x1000, &0x0000_0513_u32.to_le_bytes(), "next")],
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         };
         assert_eq!(lift_block(&block, Xlen::Rv32)[0].status, LiftStatus::Opaque);
         // Bytes that do not match the record are opaque, not guessed.
@@ -675,7 +675,7 @@ mod tests {
         let block = Block {
             start: 0x1000,
             instructions: vec![bad],
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         };
         assert_eq!(lift_block(&block, Xlen::Rv64)[0].status, LiftStatus::Opaque);
     }

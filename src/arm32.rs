@@ -21,7 +21,23 @@ pub(crate) enum DecodeProfile {
     Legacy,
     Transfers,
     Parallel,
+    /// `Parallel`, and the A32 encodings the instruction decoder rejects as
+    /// a class (`a32_system`): coprocessor transfers (`MCR`, `MRC`, `MCRR`,
+    /// `MRRC`, `CDP`, `LDC`, `STC`), `SVC`, and the media instructions.
+    /// ARM32 ELF analysis under the current profile (one-function commands,
+    /// sweep v134) and v134 discovery only, so earlier graphs and plans stay
+    /// as they were saved.
+    System,
 }
+
+impl DecodeProfile {
+    fn parallel(self) -> bool {
+        matches!(self, Self::Parallel | Self::System)
+    }
+}
+
+#[path = "arm32_a32_system.rs"]
+mod a32_system;
 
 #[derive(Debug, Clone, Copy)]
 struct Direct {
@@ -63,6 +79,8 @@ enum Extension {
     VfpStack(VfpStack),
     Vfp(VfpOperation, u32, Option<u8>),
     Parallel(ParallelOperation, [u8; 3], Option<u8>),
+    /// An A32 encoding of `DecodeProfile::System`, with its flow.
+    A32System(a32_system::Kind, u32, FlowControl),
     Unsupported,
 }
 
@@ -95,6 +113,9 @@ enum VfpOperation {
     MultiplyAccumulate,
     ReadStatus,
     Memory,
+    /// Another VFP instruction IR schema 61 lifts (`DecodeProfile::System`
+    /// only).
+    Lifted,
 }
 
 impl Decoded {
@@ -136,6 +157,11 @@ impl Decoded {
             Some(Extension::Vfp(operation, word, condition)) => {
                 return operation.text(*word, *condition);
             }
+            Some(Extension::A32System(kind, word, _)) => {
+                if let Some(text) = kind.text(*word) {
+                    return text;
+                }
+            }
             Some(Extension::VfpStack(stack)) => {
                 let operation = if stack.load { "vpop" } else { "vpush" };
                 let prefix = if stack.double { "d" } else { "s" };
@@ -172,6 +198,47 @@ impl Decoded {
 
     pub(crate) fn unknown_flow(&self) -> bool {
         self.len != 0 && self.flow.is_none()
+    }
+
+    /// For an A32 return with a condition (`DecodeProfile::System`), the
+    /// same return without the condition: the word whose execution is the
+    /// conditional return's taken path.
+    pub(crate) fn a32_return_word(&self) -> Option<u32> {
+        match self.extension {
+            Some(Extension::A32System(a32_system::Kind::ConditionalReturn, word, _)) => {
+                Some(word & 0x0fff_ffff | 0xe000_0000)
+            }
+            _ => None,
+        }
+    }
+
+    /// An unconditional pop of LR, without the PC, from the stack with
+    /// write-back: `POP {..., lr}`, `LDMIA sp!, {..., lr}` or
+    /// `LDR lr, [sp], #4`. Control continues at the next instruction with
+    /// the caller's return address back in LR.
+    pub(crate) fn restores_link_register(&self) -> bool {
+        const LR: u16 = 1 << 14;
+        const PC: u16 = 1 << 15;
+        let Ok(instruction) = &self.instruction else {
+            return false;
+        };
+        if instruction.condition != ConditionCode::AL || self.flow != Some(FlowControl::Next) {
+            return false;
+        }
+        let [first, second, ..] = instruction.operands;
+        let list = |operand| matches!(operand, Operand::RegList(mask) if mask & (LR | PC) == LR);
+        match instruction.opcode {
+            Opcode::POP => list(first),
+            Opcode::LDM(true, false, _, false) => {
+                matches!(first, Operand::RegWBack(reg, true) if reg.number() == 13) && list(second)
+            }
+            Opcode::LDR => {
+                is_reg(first, 14)
+                    && matches!(second, Operand::RegDerefPostindexOffset(reg, 4, true, _)
+                        if reg.number() == 13)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -231,6 +298,7 @@ pub(crate) fn decode_with_profile(
         .map(|branch| branch.flow)
         .or_else(|| match extension {
             Some(Extension::Unsupported) => None,
+            Some(Extension::A32System(_, _, flow)) => Some(flow),
             Some(_) => Some(FlowControl::Next),
             None => {
                 let instruction = instruction.as_ref().ok()?;
@@ -238,6 +306,12 @@ pub(crate) fn decode_with_profile(
                     return None;
                 }
                 if mode == ArmMode::Arm && a32_stack_return_adjustment(bytes).is_some() {
+                    return Some(FlowControl::Return);
+                }
+                if profile == DecodeProfile::System
+                    && mode == ArmMode::Thumb
+                    && t32_stack_return_adjustment(bytes).is_some()
+                {
                     return Some(FlowControl::Return);
                 }
                 decoded_flow(instruction)
@@ -261,7 +335,7 @@ fn condition_suffix(condition: Option<u8>) -> &'static str {
 }
 
 fn decode_extension(mode: ArmMode, word: u32, profile: DecodeProfile) -> Option<Extension> {
-    if profile == DecodeProfile::Parallel {
+    if profile.parallel() {
         if let Some(instruction) = decode_parallel(mode, word) {
             return Some(instruction);
         }
@@ -270,6 +344,9 @@ fn decode_extension(mode: ArmMode, word: u32, profile: DecodeProfile) -> Option<
         return Some(hint);
     }
     if word & 0x0c00_0e00 != 0x0c00_0a00 {
+        if profile == DecodeProfile::System && mode == ArmMode::Arm {
+            return a32_system::decode(word);
+        }
         return None;
     }
     let condition = (word >> 28) as u8;
@@ -281,7 +358,15 @@ fn decode_extension(mode: ArmMode, word: u32, profile: DecodeProfile) -> Option<
     let load = match word & 0x0fbf_0e00 {
         0x0d2d_0a00 => false,
         0x0cbd_0a00 => true,
-        _ => return decode_vfp(word, condition),
+        // The current ARM32 ELF analysis also continues after every other
+        // VFP instruction IR schema 61 lifts (`crate::ir::arm32_vfp_modeled`):
+        // arithmetic, comparisons, conversions and register transfers.
+        _ => {
+            return decode_vfp(word, condition).or_else(|| {
+                (profile == DecodeProfile::System && crate::ir::arm32_vfp_modeled(mode, word))
+                    .then_some(Extension::Vfp(VfpOperation::Lifted, word, condition))
+            });
+        }
     };
     let vd = ((word >> 12) & 15) as u8;
     let high = ((word >> 22) & 1) as u8;
@@ -584,7 +669,154 @@ impl VfpOperation {
                     core_register(vn)
                 )
             }
+            Self::Lifted => lifted_vfp_text(word, suffix),
         }
+    }
+}
+
+/// The text of a `VfpOperation::Lifted` word (one `crate::ir::
+/// arm32_vfp_modeled` accepts), in the GNU assembler's syntax.
+fn lifted_vfp_text(word: u32, suffix: &str) -> String {
+    let double = word & 0x100 != 0;
+    let precision = if double { "f64" } else { "f32" };
+    let field = |shift: u32, width: u32| ((word >> shift) & ((1 << width) - 1)) as u8;
+    let (vd, d, vn, n, vm, m) = (
+        field(12, 4),
+        field(22, 1),
+        field(16, 4),
+        field(7, 1),
+        field(0, 4),
+        field(5, 1),
+    );
+    let op = word & 0x40 != 0;
+    let high = word & 0x80 != 0;
+    if word & 0x0e00_0000 == 0x0c00_0000 && word & 0x0fe0_0000 != 0x0c40_0000 {
+        // VLDM or VSTM: `cond 110P UDWL Rn Vd 101 sz imm8`.
+        let mnemonic = if word & 0x0010_0000 != 0 {
+            "vldm"
+        } else {
+            "vstm"
+        };
+        let mode = if word & 0x0100_0000 != 0 { "db" } else { "ia" };
+        let writeback = if word & 0x0020_0000 != 0 { "!" } else { "" };
+        let count = (word & 0xff) as u8 / if double { 2 } else { 1 };
+        let first = vfp_register(vd, d, double);
+        let registers = if count > 1 {
+            let last = if double {
+                format!("d{}", d * 16 + vd + count - 1)
+            } else {
+                format!("s{}", vd * 2 + d + count - 1)
+            };
+            format!("{first}-{last}")
+        } else {
+            first
+        };
+        return format!(
+            "{mnemonic}{mode}{suffix} {}{writeback}, {{{registers}}}",
+            core_register(vn)
+        );
+    }
+    if word & 0x0e00_0000 == 0x0c00_0000 {
+        // VMOV of two core registers: `cond 1100 010 op Rt2 Rt 101 C 00 M 1 Vm`.
+        let (rt, rt2) = (core_register(vd), core_register(vn));
+        let extension = if double {
+            vfp_register(vm, m, true)
+        } else {
+            let first = vm * 2 + m;
+            format!("s{first}, s{}", first + 1)
+        };
+        return if word & 0x0010_0000 != 0 {
+            format!("vmov{suffix} {rt}, {rt2}, {extension}")
+        } else {
+            format!("vmov{suffix} {extension}, {rt}, {rt2}")
+        };
+    }
+    if word & 0x10 != 0 {
+        return match word & 0x0ff0_0f7f {
+            0x0ee0_0a10 => format!("vmsr{suffix} fpscr, {}", core_register(vd)),
+            0x0ef0_0a10 if vd == 15 => format!("vmrs{suffix} APSR_nzcv, fpscr"),
+            0x0ef0_0a10 => format!("vmrs{suffix} {}, fpscr", core_register(vd)),
+            _ => {
+                let (arm, vfp) = (core_register(vd), vfp_register(vn, n, false));
+                if word & 0x0010_0000 != 0 {
+                    format!("vmov{suffix} {arm}, {vfp}")
+                } else {
+                    format!("vmov{suffix} {vfp}, {arm}")
+                }
+            }
+        };
+    }
+    let rd = vfp_register(vd, d, double);
+    let rm = vfp_register(vm, m, double);
+    let three = |mnemonic: &str| {
+        format!(
+            "{mnemonic}{suffix}.{precision} {rd}, {}, {rm}",
+            vfp_register(vn, n, double)
+        )
+    };
+    match (word >> 20) & 0xb {
+        0x0 => three(if op { "vmls" } else { "vmla" }),
+        0x1 => three(if op { "vnmla" } else { "vnmls" }),
+        0x2 => three(if op { "vnmul" } else { "vmul" }),
+        0x3 => three(if op { "vsub" } else { "vadd" }),
+        0x8 => three("vdiv"),
+        0x9 => three(if op { "vfnma" } else { "vfnms" }),
+        0xa => three(if op { "vfms" } else { "vfma" }),
+        _ if !op => {
+            let exponent = if vn & 4 == 0 { 1 } else { -3 } + i32::from(vn & 3);
+            let sign = if vn & 8 == 0 { 1.0 } else { -1.0 };
+            let value = sign * (1.0 + f64::from(vm) / 16.0) * 2_f64.powi(exponent);
+            format!("vmov{suffix}.{precision} {rd}, #{value:?}")
+        }
+        _ => match vn {
+            0b0000 if high => format!("vabs{suffix}.{precision} {rd}, {rm}"),
+            0b0000 => format!("vmov{suffix}.{precision} {rd}, {rm}"),
+            0b0001 if high => format!("vsqrt{suffix}.{precision} {rd}, {rm}"),
+            0b0001 => format!("vneg{suffix}.{precision} {rd}, {rm}"),
+            0b0100 | 0b0101 => {
+                let mnemonic = if high { "vcmpe" } else { "vcmp" };
+                let right = if vn == 0b0101 { "#0.0".to_owned() } else { rm };
+                format!("{mnemonic}{suffix}.{precision} {rd}, {right}")
+            }
+            0b0111 => {
+                let (to, from) = if double {
+                    ("f32", "f64")
+                } else {
+                    ("f64", "f32")
+                };
+                format!(
+                    "vcvt{suffix}.{to}.{from} {}, {rm}",
+                    vfp_register(vd, d, !double)
+                )
+            }
+            0b1000 => {
+                let int = if high { "s32" } else { "u32" };
+                format!(
+                    "vcvt{suffix}.{precision}.{int} {rd}, {}",
+                    vfp_register(vm, m, false)
+                )
+            }
+            0b1100 | 0b1101 => {
+                let mnemonic = if high { "vcvt" } else { "vcvtr" };
+                let int = if vn & 1 != 0 { "s32" } else { "u32" };
+                format!(
+                    "{mnemonic}{suffix}.{int}.{precision} {}, {rm}",
+                    vfp_register(vd, d, false)
+                )
+            }
+            _ => {
+                // VCVT between floating point and fixed point, in place.
+                let size = if high { 32 } else { 16 };
+                let fraction = size - (i32::from(vm) << 1 | i32::from(m));
+                let fixed = format!("{}{size}", if vn & 1 != 0 { 'u' } else { 's' });
+                let (to, from) = if vn & 4 != 0 {
+                    (fixed.as_str(), precision)
+                } else {
+                    (precision, fixed.as_str())
+                };
+                format!("vcvt{suffix}.{to}.{from} {rd}, {rd}, #{fraction}")
+            }
+        },
     }
 }
 
@@ -602,6 +834,25 @@ pub(crate) fn a32_stack_return_adjustment(bytes: &[u8]) -> Option<u32> {
     // post-indexing writes back the adjusted SP.
     let offset = word & 0xfff;
     (word & 0xffff_f000 == 0xe49d_f000 && offset != 0).then_some(offset)
+}
+
+/// `LDR PC, [SP], #+imm8` (T32 `LDR` immediate, encoding T4, post-indexed
+/// with write-back), the single-register `POP.W {pc}` that GCC emits after
+/// `PUSH {lr}`: the return address is the word at the old SP, and SP moves
+/// up by the offset. The load is an interworking branch (`LoadWritePC`), so
+/// bit 0 of the word selects the state the caller resumes in.
+///
+/// The instruction decoder gives it no write-back and the earlier decode
+/// profiles an indirect branch; `DecodeProfile::System` (ARM32 ELF analysis
+/// under the current profile, sweep v134) reads it as the return it is.
+pub(crate) fn t32_stack_return_adjustment(bytes: &[u8]) -> Option<u32> {
+    let [b0, b1, b2, b3] = *bytes else {
+        return None;
+    };
+    // 1111 1000 0101 1101 | 1111 1 P=0 U=1 W=1 imm8.
+    let (first, second) = (u16::from_le_bytes([b0, b1]), u16::from_le_bytes([b2, b3]));
+    let offset = u32::from(second & 0xff);
+    (first == 0xf85d && second & 0xff00 == 0xfb00 && offset != 0).then_some(offset)
 }
 
 fn sign_extend(value: u32, bits: u32) -> i32 {
@@ -1244,5 +1495,48 @@ mod tests {
         assert!(thumb(&[0xbf08], 0).unknown_flow());
         assert_eq!(thumb(&[0xf000], 0).len(), 0);
         assert_eq!(thumb(&[0x4770], 1).len(), 0);
+    }
+
+    /// `LDR PC, [SP], #4` (`f85d fb04`, the `POP.W {pc}` GCC emits after
+    /// `PUSH {lr}`) returns under `DecodeProfile::System` only; earlier
+    /// profiles keep the indirect branch their graphs were saved with.
+    /// Other loads of PC from the stack stay indirect branches.
+    #[test]
+    fn t32_stack_return_is_a_return_under_the_system_profile() {
+        let system = |first: u16, second: u16| {
+            let bytes: Vec<u8> = [first, second]
+                .iter()
+                .flat_map(|half| half.to_le_bytes())
+                .collect();
+            decode_with_profile(ArmMode::Thumb, &bytes, 0x800, DecodeProfile::System).flow()
+        };
+        assert_eq!(system(0xf85d, 0xfb04), Some(FlowControl::Return));
+        assert_eq!(system(0xf85d, 0xfb0c), Some(FlowControl::Return));
+        assert_eq!(
+            t32_stack_return_adjustment(&[0x5d, 0xf8, 0x04, 0xfb]),
+            Some(4)
+        );
+        for (first, second) in [
+            (0xf85d, 0xfb00), // post-indexed by zero
+            (0xf85d, 0xf904), // post-indexed down
+            (0xf85d, 0xff04), // pre-indexed with write-back
+            (0xf85c, 0xfb04), // a base other than SP
+            (0xf85d, 0xeb04), // LDR LR, [SP], #4
+        ] {
+            assert_ne!(
+                system(first, second),
+                Some(FlowControl::Return),
+                "{second:x}"
+            );
+        }
+        for profile in [
+            DecodeProfile::Legacy,
+            DecodeProfile::Transfers,
+            DecodeProfile::Parallel,
+        ] {
+            let decoded =
+                decode_with_profile(ArmMode::Thumb, &[0x5d, 0xf8, 0x04, 0xfb], 0x800, profile);
+            assert_eq!(decoded.flow(), Some(FlowControl::IndirectBranch));
+        }
     }
 }

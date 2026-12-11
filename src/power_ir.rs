@@ -216,7 +216,7 @@ fn decode(record: &InstructionRecord, variant: Variant) -> Option<Insn> {
     if !record.address.is_multiple_of(4) || record.flow == "invalid" {
         return None;
     }
-    let (word, next) = record_words(variant, &record.bytes)?;
+    let (word, next) = record_words(variant, &record.bytes.as_str())?;
     let instruction = decode_words(word, next, record.address, variant.wide())?;
     (u32::from(instruction.len) == record.size).then_some(instruction)
 }
@@ -1926,10 +1926,10 @@ mod tests {
         InstructionRecord {
             address,
             size: 4,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(&bytes),
             text: String::new(),
-            flow: flow.to_owned(),
-            successors: Vec::new(),
+            flow: flow.to_owned().into(),
+            successors: smallvec::SmallVec::new(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -1948,7 +1948,7 @@ mod tests {
                     record(0x1000 + 4 * index as u64, *word, variant, flow)
                 })
                 .collect(),
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         };
         lift_block(&block, variant, 0x1000)
     }

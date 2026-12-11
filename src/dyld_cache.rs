@@ -236,6 +236,25 @@ pub fn has_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(b"dyld_v")
 }
 
+/// The architecture name of the arm64e.x1 cache family, as `lipo` names
+/// the matching Mach-O slices (`CPU_SUBTYPE` 0x8000000c).
+pub const ARM64E_X1: &str = "arm64e.x1";
+
+/// Why an arm64e.x1 cache is not inspected.
+pub const ARM64E_X1_UNSUPPORTED: &str = "arm64e.x1 dyld cache (macOS 27 / iOS 27 \
+     pointer-authentication ABI): not supported yet. Its signature is recognized, but its \
+     header, mapping and pointer formats have not been checked against the arm64e layout, so \
+     nothing in it is read";
+
+/// Whether the architecture field of a `dyld_v1` signature names the
+/// arm64e.x1 family. The 16-byte signature holds 15 characters and a NUL,
+/// right-aligned like `dyld_v1arm64_32`, so a nine-character name cannot
+/// fit: the observed signature is `dyld_v1arm64ex1`. The dotted and
+/// underscored spellings of the cache file names are accepted as well.
+pub fn is_arm64e_x1_architecture(architecture: &str) -> bool {
+    matches!(architecture, "arm64ex1" | "arm64e.x1" | "arm64e_x1")
+}
+
 /// Inspect a single cache file. All reported file offsets are relative to this file.
 /// A zero image limit returns metadata without visiting image records.
 pub fn inspect(path: &Path, image_offset: u64, image_limit: usize) -> Result<DyldCacheInspection> {
@@ -387,6 +406,14 @@ fn inspect_reader<R: Read + Seek>(
             DyldCacheStatus::Unsupported,
             "unsupported dyld cache signature version",
         );
+        return Ok(inspection);
+    }
+    if is_arm64e_x1_architecture(architecture) {
+        // Named, then refused: no header layout of this cache type has been
+        // checked against a sample or a published dyld header, so reading
+        // it with the arm64e rules would claim more than is verified.
+        inspection.architecture = Some(ARM64E_X1.to_owned());
+        inspection.issue(DyldCacheStatus::Unsupported, ARM64E_X1_UNSUPPORTED);
         return Ok(inspection);
     }
     if !matches!(
@@ -2465,6 +2492,64 @@ mod tests {
         let report = parse_image(bytes, 0);
         assert_eq!(report.status, DyldCacheStatus::Partial);
         assert!(report.load_commands.is_empty());
+    }
+
+    /// Issue #11: a macOS 27 arm64e.x1 cache is named and refused with its
+    /// own message, before any header field after the signature is read.
+    #[test]
+    fn arm64e_x1_cache_is_named_and_unsupported() {
+        for signature in [&b"dyld_v1arm64ex1\0"[..], b"dyld_v1arm64e.x1"] {
+            // An otherwise valid arm64 cache: only the signature differs,
+            // so nothing but the signature decides the answer.
+            let mut bytes = fixture(112, true);
+            bytes[..16].copy_from_slice(signature);
+            let len = bytes.len() as u64;
+            let inspection = inspect_reader(&mut Cursor::new(bytes), len, 0, 8).unwrap();
+            let shown = String::from_utf8_lossy(signature);
+            assert_eq!(inspection.status, DyldCacheStatus::Unsupported, "{shown}");
+            assert_eq!(inspection.architecture.as_deref(), Some(ARM64E_X1));
+            assert_eq!(inspection.issues, [ARM64E_X1_UNSUPPORTED], "{shown}");
+            assert!(inspection.header.is_none() && inspection.images.is_empty());
+            assert!(inspection.mappings.is_empty());
+        }
+        assert!(ARM64E_X1_UNSUPPORTED.starts_with(
+            "arm64e.x1 dyld cache (macOS 27 / iOS 27 pointer-authentication ABI): not \
+                 supported yet"
+        ));
+        // The signatures the generic architecture check accepts are unchanged.
+        let mut arm64e = fixture(112, true);
+        arm64e[..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        let len = arm64e.len() as u64;
+        let inspection = inspect_reader(&mut Cursor::new(arm64e), len, 0, 8).unwrap();
+        assert_eq!(inspection.architecture.as_deref(), Some("arm64e"));
+        assert_ne!(inspection.status, DyldCacheStatus::Unsupported);
+    }
+
+    /// The reader the dyld-cache commands open refuses the x1 cache as an
+    /// unsupported state (status unsupported in the CLI), not a failed read.
+    #[test]
+    fn opening_an_arm64e_x1_cache_is_an_unsupported_error() {
+        let mut bytes = fixture(112, true);
+        bytes[..16].copy_from_slice(b"dyld_v1arm64ex1\0");
+        let path = std::env::temp_dir().join(format!(
+            "zword-dyld-x1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let error = crate::dyld_reader::DyldFiles::open_explicit(&path, &[], None)
+            .err()
+            .expect("an arm64e.x1 cache is refused");
+        std::fs::remove_file(&path).unwrap();
+        let io = error
+            .downcast_ref::<std::io::Error>()
+            .expect("an io::Error of kind Unsupported");
+        assert_eq!(io.kind(), std::io::ErrorKind::Unsupported);
+        let message = format!("{error:#}");
+        assert!(message.contains(ARM64E_X1_UNSUPPORTED), "{message}");
     }
 
     #[test]

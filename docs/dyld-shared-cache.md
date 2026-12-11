@@ -7,6 +7,14 @@ so memory follows the image being analyzed, never the cache size. Layouts
 follow Apple's [dyld_cache_format.h], [loader.h], and objc4's
 [objc-shared-cache.h] and [objc-runtime-new.h].
 
+A macOS 27 / iOS 27 arm64e.x1 cache (`dyld_shared_cache_arm64e_x1`,
+signature `dyld_v1arm64ex1`) is recognized and answered `unsupported`:
+"arm64e.x1 dyld cache (macOS 27 / iOS 27 pointer-authentication ABI): not
+supported yet". No sample of that cache type or published header for it
+was available, so its header, mapping and pointer formats have not been
+checked against arm64e, and nothing after the signature is read. Caches
+with the arm64e signature (`dyld_v1  arm64e`) are read as before.
+
 ## Asking about a cache
 
 ```

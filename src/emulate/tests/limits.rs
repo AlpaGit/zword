@@ -149,9 +149,20 @@ fn built_in_work_is_charged_to_the_instruction_budget() {
     let right = left + (64 << 20);
     let started = Instant::now();
 
+    // This test asserts the instruction budget alone, so the host-dependent
+    // wall-clock bound is raised out of the way: a loaded host can pass the
+    // 10 s default before the millionth step, and the stop it reports then
+    // depends on the host's speed, not on the work charged (see
+    // `Limits::wall_ms`). The bound itself is covered below.
+    let budgeted = |args: &[&str]| {
+        let mut request = request(CODE, args);
+        request.limits.max_wall_ms = MAX_WALL_MS;
+        request
+    };
+
     // One call needs 2 * 64 MiB / 64 = 2,097,152 steps: more than are left
     // after the call instruction.
-    let comparing = request(CODE, &[&hex64(left), &hex64(right), "0x4000000"]);
+    let comparing = budgeted(&[&hex64(left), &hex64(right), "0x4000000"]);
     let (status, body) = run_with(&fixture, &comparing, &names, Render::default());
     assert_eq!(status, "partial");
     assert_eq!(reason(&body), "instruction_limit", "{:?}", body["stop"]);
@@ -167,7 +178,7 @@ fn built_in_work_is_charged_to_the_instruction_budget() {
     // 64 KiB a call: 2 * 65536 / 64 = 2048 steps and two instructions an
     // iteration. 487 iterations use 998,350 of the million; the 488th call
     // instruction leaves 1,649 steps, fewer than its compare needs.
-    let comparing = request(CODE, &[&hex64(left), &hex64(right), "0x10000"]);
+    let comparing = budgeted(&[&hex64(left), &hex64(right), "0x10000"]);
     let (_, body) = run_with(&fixture, &comparing, &names, Render::default());
     assert_eq!(reason(&body), "instruction_limit", "{:?}", body["stop"]);
     assert_eq!(body["stop"]["in_builtin"], "memcmp");
@@ -182,7 +193,7 @@ fn built_in_work_is_charged_to_the_instruction_budget() {
     // A small compare is one step: 8 bytes a call, so 3 steps an iteration.
     // 333,333 iterations use 999,999; the next call instruction is the
     // millionth step and its compare has none.
-    let comparing = request(CODE, &[&hex64(left), &hex64(right), "4"]);
+    let comparing = budgeted(&[&hex64(left), &hex64(right), "4"]);
     let (_, body) = run_with(&fixture, &comparing, &names, Render::default());
     assert_eq!(reason(&body), "instruction_limit", "{:?}", body["stop"]);
     assert_eq!(body["stop"]["in_builtin"], "memcmp");

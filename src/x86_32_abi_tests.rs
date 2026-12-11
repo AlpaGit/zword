@@ -43,10 +43,10 @@ pub(crate) fn block(start: u64, code: &[u8], successors: &[u64]) -> Block {
         instructions.push(InstructionRecord {
             address: instruction.ip(),
             size: instruction.len() as u32,
-            bytes: hex(bytes),
+            bytes: crate::analysis::RecordBytes::from_hex(&hex(bytes)).unwrap(),
             text: instruction.to_string(),
-            flow: flow(&instruction).to_owned(),
-            successors: targets,
+            flow: flow(&instruction).into(),
+            successors: targets.into(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -57,7 +57,7 @@ pub(crate) fn block(start: u64, code: &[u8], successors: &[u64]) -> Block {
     Block {
         start,
         instructions,
-        successors: successors.to_vec(),
+        successors: successors.into(),
     }
 }
 

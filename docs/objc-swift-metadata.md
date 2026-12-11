@@ -26,6 +26,8 @@ Sections copied: at most 32 MiB each and 192 MiB together, and only when the ima
 
 Method IMPs are named `-[Class selector]`, `+[Class selector]` and `-[Class(Category) selector]`; `__objc_stubs` entries are named `objc_msgSend$selector`. A symbol table name at the same address wins. Metadata cannot name a category whose methods the compiler merged into the class's own list. In the function index these names carry the evidence `objc_metadata`. Swift type metadata access functions (`type metadata accessor for Module.Type`) and the `__swift5_entry` function (`main`) are named the same way where no symbol names them, with the evidence `swift_metadata`. A relative method list's name offset is read only when it points into `__objc_selrefs` (objc4 off the shared cache); a list flagged with shared-cache selector offsets (`0x40000000`) is reported as a problem, not read. Swift symbols are demangled wherever symbol names are shown (`symbols::demangle`); a name with a production the demangler does not cover keeps its raw form.
 
+From sweep v136, the discovery of a Mach-O arm64 sweep starts a function at each of these addresses, as the function index does: a method implementation or metadata access function that no decoded call, symbol or `LC_FUNCTION_STARTS` entry reaches is still a sweep candidate, with the evidence `macho_objc_metadata` or `macho_swift_metadata`. Plans made before v136 keep their candidates and sweep ids. The discovery the function index and the code index are built from does not seed these starts (the function index adds them from its own read of the metadata), so those indexes are unchanged.
+
 ## Message sends
 
 See "Objective-C message sends" in `docs/pseudocode-semantics.md`.

@@ -864,7 +864,7 @@ mod tests {
                 .iter()
                 .filter_map(|block| block.instructions.last())
                 .find(|record| record.address == jump)
-                .and_then(|record| record.jump_table.clone()))
+                .and_then(|record| record.jump_table.as_deref().cloned()))
         })();
         std::fs::remove_file(&path)?;
         result

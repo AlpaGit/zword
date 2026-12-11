@@ -5,6 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use crate::image::PeUnwindRule;
+
 use anyhow::{Context, Result};
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
@@ -400,7 +402,7 @@ pub(super) fn append_by_kind(
     graph: &mut FunctionGraph,
     profile: AnalysisProfile,
     prove_rethrows: bool,
-    unwind_in_code: bool,
+    unwind_in_code: PeUnwindRule,
 ) {
     use crate::image::PeOwnerEvidence;
     let table =
@@ -682,7 +684,11 @@ pub(super) fn append_by_kind(
     // Callbacks outside the owner. A funclet with an unwind row of its own is
     // a separate function. One without may be a frameless veneer, or the
     // thunk of an imported routine (`__std_terminate` at a noexcept boundary).
-    let separate = |address: u64| image.pe_x64_unwind_row_end(address).is_some();
+    let separate = |address: u64| {
+        image
+            .pe_x64_unwind_row_end(address, unwind_in_code)
+            .is_some()
+    };
     let imported = |address: u64| {
         let Ok(thunk) = image.read_code(address, 6) else {
             return false;
@@ -815,7 +821,7 @@ fn decode_veneers(
     blocks: &mut Vec<super::Block>,
     entries: &BTreeSet<u64>,
     owner: &Range<u64>,
-    unwind_in_code: bool,
+    unwind_in_code: PeUnwindRule,
 ) -> BTreeMap<u64, u64> {
     let mut occupied: BTreeMap<u64, u64> = graph
         .blocks
@@ -910,7 +916,7 @@ fn fh4_leaf(
     entry: u64,
     next_action: Option<u64>,
     max_instructions: usize,
-    owner: Option<(&Range<u64>, bool)>,
+    owner: Option<(&Range<u64>, PeUnwindRule)>,
 ) -> Option<(Range<u64>, BTreeMap<u64, String>, usize)> {
     const MAX_LEAF_INSTRUCTIONS: usize = 8;
     let any_operand = owner.is_some();
@@ -981,7 +987,10 @@ fn fh4_leaf(
         position = insn.next_ip();
         if let Some(tail) = tail {
             let extent = entry..position;
-            if image.pe_x64_overlaps_unwind_owner(extent.clone()) {
+            // The plain reader has no rule: its rows are those of every
+            // profile before directories of any size were read.
+            let rule = owner.map_or(PeUnwindRule::from(false), |(_, rule)| rule);
+            if image.pe_x64_overlaps_unwind_owner(extent.clone(), rule) {
                 return None;
             }
             return Some((extent, tail, index + 1));
@@ -1127,7 +1136,7 @@ mod tests {
         assert_eq!(graph.status, AnalysisStatus::Complete);
         assert_eq!(graph.instruction_count, 14);
         let block = graph.blocks.last().unwrap();
-        assert_eq!(block.successors, [JOIN]);
+        assert_eq!(block.successors[..], [JOIN]);
         assert_eq!(block.instructions.last().unwrap().address, JOIN - 1);
         Ok(())
     }

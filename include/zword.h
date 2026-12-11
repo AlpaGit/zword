@@ -21,7 +21,7 @@
  *  - zw_effect(), the IR effects zword prints as `__kind_fields(reg=value,
  *    ...)` with results read as `.reg` or written to `&reg=var`;
  *  - stops for what zword marks as not expressible: `__opaque`,
- *    `__unknown_continuation`, `__int2c`, `__jump_indirect`, unknown values. Reaching
+ *    `__unknown_continuation`, `__int2c`, `__jump_indirect`, `__function_end`, unknown values. Reaching
  *    one ends the run with that reason: the text claims nothing there.
  *
  * It is written for the freestanding replay runtime (zr_runtime.h) but uses
@@ -877,6 +877,15 @@ static zw_state zw_effect(const char *name, zw_state s) {
 }
 
 #define zw_unknown(name) (zr_stop("unknown value " name), (uint64_t)0)
+
+/* A 16-byte result returned in a register pair (pair-results layer,
+ * docs/pseudocode-semantics.md "Pair results"): `low` in the integer return
+ * register (rax, x0), `high` in the next (rdx, x1). System V AMD64 and
+ * AAPCS64 return an unsigned __int128 in the same two registers, low half
+ * first, so a function declared `uint128_t` returning this value leaves
+ * both halves where the original code does. */
+#define zw_pair(low, high) \
+    ((uint128_t)(uint64_t)(low) | (uint128_t)(uint64_t)(high) << 64)
 
 /* ------------------------------------------ arm64e pointer authentication */
 /* The modifier an arm64e signed pointer from a Mach-O chained fixup is

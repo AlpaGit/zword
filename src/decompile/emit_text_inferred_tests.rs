@@ -32,8 +32,8 @@ fn block(instructions: &[&[u8]]) -> FunctionGraph {
         let mut record = template.clone();
         record.address = address;
         record.size = bytes.len() as u32;
-        record.bytes = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        record.flow = "next".to_owned();
+        record.bytes = crate::analysis::RecordBytes::new(&bytes);
+        record.flow = "next".into();
         record.text = String::new();
         record.successors.clear();
         address += bytes.len() as u64;
@@ -43,7 +43,7 @@ fn block(instructions: &[&[u8]]) -> FunctionGraph {
     graph.blocks = vec![Block {
         start: ENTRY,
         instructions: records,
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     }];
     graph.limits.max_instructions = 4096;
     graph.limits.max_blocks = 256;
@@ -156,6 +156,95 @@ fn mixed_boolean_add_keeps_the_native_sum_and_its_citations() {
                 .map(|&index| provenance.instructions[index as usize].0)
                 .collect();
             for offset in [3, 6, 9] {
+                assert!(addresses.contains(&(ENTRY + offset)), "{addresses:x?}");
+            }
+        } else {
+            assert_eq!(simplified, original);
+        }
+        assert_eq!(
+            check(&after.ir, &after, 1..65),
+            TextCheck::Passed { compared: 64 }
+        );
+    }
+}
+
+#[test]
+fn xor_and_doubled_carry_becomes_a_sum_with_native_provenance() {
+    use super::pipeline::{Context, run};
+    use super::structure_check::{TextCheck, check};
+
+    // mov rax, rcx; xor rax, rdx; and rcx, rdx; shl rcx, 1; add rax, rcx; ret
+    let mov = [0x48, 0x89, 0xc8];
+    let xor = [0x48, 0x31, 0xd0];
+    let and = [0x48, 0x21, 0xd1];
+    let shift = [0x48, 0xd1, 0xe1];
+    let add = [0x48, 0x01, 0xc8];
+    let reverse_add = [0x48, 0x01, 0xc1]; // add rcx, rax
+    let move_result = [0x48, 0x89, 0xc8]; // mov rax, rcx
+    let shift_two = [0x48, 0xc1, 0xe1, 0x02]; // shl rcx, 2
+    // The forms compilers emit for the doubled AND: `lea` with scale 2, and
+    // the AND added to itself.
+    let lea = [0x48, 0x8d, 0x04, 0x48]; // lea rax, [rax + rcx*2]
+    let lea_four = [0x48, 0x8d, 0x04, 0x88]; // lea rax, [rax + rcx*4]
+    let double = [0x48, 0x01, 0xc9]; // add rcx, rcx
+    let shifted: &[u64] = &[3, 6, 9, 12];
+    for (instructions, cited) in [
+        (
+            &[&mov[..], &xor, &and, &shift, &add, RET][..],
+            Some(shifted),
+        ),
+        (
+            &[
+                &mov[..],
+                &xor,
+                &and,
+                &shift,
+                &reverse_add,
+                &move_result,
+                RET,
+            ][..],
+            Some(shifted),
+        ),
+        (&[&mov[..], &xor, &and, &lea, RET][..], Some(&[3, 6, 9][..])),
+        (
+            &[&mov[..], &xor, &and, &double, &add, RET][..],
+            Some(shifted),
+        ),
+        (&[&mov[..], &xor, &and, &shift_two, &add, RET][..], None),
+        (&[&mov[..], &xor, &and, &lea_four, RET][..], None),
+    ] {
+        let graph = block(instructions);
+        let before = run(
+            &graph,
+            &Context::for_profile(profile::before_mba_carry_add()),
+        );
+        let after = run(&graph, &Context::for_profile(profile::current()));
+        let original = before.decompilation.text();
+        let simplified = after.decompilation.text();
+        assert!(
+            original.contains(" ^ ") && original.contains(" & "),
+            "{original}"
+        );
+        if let Some(cited) = cited {
+            has(&simplified, "return rcx + rdx;");
+            let provenance = after.provenance.as_ref().unwrap();
+            let plus = after
+                .decompilation
+                .lines
+                .iter()
+                .find_map(|line| {
+                    line.tokens.iter().find(|token| {
+                        let start = token.start as usize;
+                        line.text.get(start..start + usize::from(token.len)) == Some("+")
+                    })
+                })
+                .expect("the simplified addition cites its inputs");
+            let addresses: Vec<_> = provenance
+                .members(plus.origin)
+                .iter()
+                .map(|&index| provenance.instructions[index as usize].0)
+                .collect();
+            for offset in cited {
                 assert!(addresses.contains(&(ENTRY + offset)), "{addresses:x?}");
             }
         } else {

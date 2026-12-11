@@ -627,6 +627,36 @@ fn pe_chained_parents(snapshot: &Path, image: &Image, index: &FunctionIndex) -> 
         .map(|ordinal| index.function(ordinal))
         .filter(|function| function.has_evidence(FRAGMENT))
         .collect();
+    chained_parents_of(snapshot, index, fragments)
+}
+
+/// The primary function of one x86-64 PE unwind fragment: the function the
+/// fragment's chained unwind records name, read as [`pe_chained_parents`]
+/// reads them (at most `MAX_UNWIND_CHAIN` records), when that function is
+/// not itself a fragment. `None` for a function that is not a fragment, an
+/// image that is not PE, and a chain that is malformed, cyclic, or ends at
+/// another fragment.
+pub(crate) fn pe_chained_primary(
+    snapshot: &Path,
+    image: &Image,
+    index: &FunctionIndex,
+    fragment: &Function,
+) -> Option<Function> {
+    use crate::function_index::evidence::FRAGMENT;
+    if image.info.format != "pe" || !fragment.has_evidence(FRAGMENT) {
+        return None;
+    }
+    let (_, parent) = *chained_parents_of(snapshot, index, vec![*fragment]).first()?;
+    let parent = index.function(parent as usize);
+    (!parent.has_evidence(FRAGMENT)).then_some(parent)
+}
+
+/// [`pe_chained_parents`] for the given fragments of a PE image.
+fn chained_parents_of(
+    snapshot: &Path,
+    index: &FunctionIndex,
+    fragments: Vec<Function>,
+) -> Vec<(u32, u32)> {
     if fragments.is_empty() {
         return Vec::new();
     }
@@ -3598,6 +3628,17 @@ pub(crate) mod tests {
                 (0x1_4000_1040, 0x1_4000_1000)
             ]
         );
+        // One fragment's primary function, as decompile resolves an address
+        // inside it: the cycle and a function that is no fragment have none.
+        let primary = |address: u64| {
+            let function = built.index.at_entry(address).unwrap();
+            pe_chained_primary(&built.snapshot, &built.image, &built.index, &function)
+                .map(|parent| parent.address)
+        };
+        assert_eq!(primary(0x1_4000_1020), Some(0x1_4000_1000));
+        assert_eq!(primary(0x1_4000_1040), Some(0x1_4000_1000));
+        assert_eq!(primary(0x1_4000_1030), None);
+        assert_eq!(primary(0x1_4000_1000), None);
         // The table is persisted and read back through the reference source.
         let refs = ready(&built);
         let fragment = built.index.at_entry(0x1_4000_1020).unwrap().ordinal as u32;

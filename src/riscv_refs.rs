@@ -158,10 +158,10 @@ mod tests {
                 let record = InstructionRecord {
                     address,
                     size: 4,
-                    bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+                    bytes: crate::analysis::RecordBytes::new(&bytes),
                     text: String::new(),
                     flow: "next".into(),
-                    successors: vec![address + 4],
+                    successors: smallvec::smallvec![address + 4],
                     jump_table: None,
                     go_call: None,
                     thumb_it: None,
@@ -175,7 +175,7 @@ mod tests {
         Block {
             start,
             instructions,
-            successors: vec![address],
+            successors: smallvec::smallvec![address],
         }
     }
 

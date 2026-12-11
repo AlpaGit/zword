@@ -89,6 +89,14 @@ fn decode_t16(halfword: u16) -> Option<StackOp> {
 
 fn decode_t32(first: u16, second: u16) -> Option<StackOp> {
     let rt = u32::from(second >> 12);
+    // `LDR PC, [SP], #imm8` (`POP.W {pc}`): a return wherever the graph
+    // recorded one (`DecodeProfile::System`); the flow check below keeps
+    // an indirect-branch record of an earlier graph unlifted.
+    let [lo, hi] = first.to_le_bytes();
+    let [lo2, hi2] = second.to_le_bytes();
+    if let Some(offset) = arm32::t32_stack_return_adjustment(&[lo, hi, lo2, hi2]) {
+        return Some(StackOp::LoadReturn(offset));
+    }
     match first {
         0xe92d => Some(multiple(second, (1 << SP) | (1 << PC), 2, StackOp::Push)),
         0xe8bd if second & ((1 << LR) | (1 << PC)) == (1 << LR) | (1 << PC) => {
@@ -96,7 +104,6 @@ fn decode_t32(first: u16, second: u16) -> Option<StackOp> {
         }
         0xe8bd => Some(multiple(second, 1 << SP, 2, StackOp::Pop)),
         0xf84d if second & 0xfff == 0x0d04 && rt != SP && rt != PC => Some(StackOp::Push(1 << rt)),
-        // The current graph classifies Thumb LDR-to-PC as an indirect branch.
         0xf85d if second & 0xfff == 0x0b04 && rt != SP && rt != PC => Some(StackOp::Pop(1 << rt)),
         _ => None,
     }
@@ -284,7 +291,26 @@ mod tests {
                 ))
             );
         }
-        assert!(lift_bytes(ArmMode::Thumb, &[0x5d, 0xf8, 0x04, 0xfb]).is_none());
+        // T32 `LDR PC, [SP], #4` is an indirect branch in the earlier
+        // decode profiles' graphs and stays unlifted there; decoded as
+        // the current ARM32 ELF analysis decodes it, it is the same
+        // post-indexed return as A32 `LDR PC, [SP], #4`.
+        let bytes = [0x5d, 0xf8, 0x04, 0xfb];
+        assert!(lift_bytes(ArmMode::Thumb, &bytes).is_none());
+        let decoded =
+            arm32::decode_with_profile(ArmMode::Thumb, &bytes, 0x800, arm32::DecodeProfile::System);
+        assert_eq!(
+            lift(ArmMode::Thumb, &bytes, &decoded),
+            Some((
+                LiftStatus::Exact,
+                vec![
+                    stack_writeback(BinaryOp::Add, 4),
+                    Effect::Arm32Return {
+                        target: read_location(memory(SP, 0))
+                    },
+                ]
+            ))
+        );
     }
 
     #[test]

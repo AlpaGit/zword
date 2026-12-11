@@ -74,7 +74,7 @@ DISPATCHER = re.compile(r"_?_guard_(?:xfg_)?dispatch_icall(?:_fptr)?")
 NOT_CALLEE = {"if", "while", "for", "switch", "sizeof", "catch", "alignof", "_Alignof", "typeof",
               "__typeof__", "defined", "static_assert", "_Static_assert"}
 PASS_THROUGH = {"return", "else", "do", "case"}  # may precede a parenthesised callee
-TYPE_WORD = r"(?:u?int\d+_t|u?intptr_t|s?size_t|ptrdiff_t|float|double|void|char|bool|_Bool|short|int|long|\w+_t)"
+TYPE_WORD = r"(?:u?int\d+_t|u?intptr_t|s?size_t|ptrdiff_t|float|double|void|char|bool|_Bool|short|int|long|__int128|\w+_t)"
 CAST_TYPE = re.compile(
     r"\s*(?:(?:const|volatile|signed|unsigned|struct|union|enum)\s+)*"
     r"(?:" + TYPE_WORD + r"|[A-Z][A-Z0-9_]*)"
@@ -93,7 +93,7 @@ NOT_A_TYPE_STAR = re.compile(r"\s*(?:return|case|else|do|goto)\b.*")
 # function-pointer declarator follows it (`DWORD (*)(...)`, `PFN (*name)(...)`).
 BUILTIN_TYPE = re.compile(
     r"u?int\d+_t|u?intptr_t|s?size_t|ptrdiff_t|float|double|void|char|bool|_Bool|short|int|long"
-    r"|signed|unsigned|const|volatile|struct|union|enum")
+    r"|__int128|signed|unsigned|const|volatile|struct|union|enum")
 POINTER_DECLARATOR = re.compile(r"\s*\*+\s*(?:const\s*)?\w*\s*")
 # A qualified callee: a Go function or method spelled with its package path,
 # as Borer prints them (`go/printer.(*printer).print`,

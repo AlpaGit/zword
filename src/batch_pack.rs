@@ -1369,6 +1369,11 @@ impl BatchWriter {
             }
             self.state = WriterState::Durable;
             forget_listing(&self.directory);
+            // What the published name holds is what this writer put in it.
+            remember_held(
+                &destination,
+                self.entries.iter().map(|entry| entry.address).collect(),
+            );
             fault_at(PublicationStep::DirectorySynced);
         }
         Ok(self.destination.as_deref())
@@ -2057,6 +2062,66 @@ fn list(directory: &Path, fresh: bool) -> Result<Arc<Listing>> {
     Ok(listing)
 }
 
+/// The addresses each container this process has loaded or published
+/// holds, sorted, by path: a container's name is the digest of its index,
+/// so what a name holds never changes. [`find`] passes over a container
+/// whose range covers an address it does not hold without opening it. A
+/// sweep that publishes rows out of address order writes containers whose
+/// ranges cover much of the binary; without this, each later candidate's
+/// lookup of its cached graph and text would open, verify and keep the
+/// index of every one of them.
+struct HeldAddresses {
+    by_path: std::collections::HashMap<PathBuf, Arc<[u64]>>,
+    addresses: usize,
+}
+
+/// Addresses [`HeldAddresses`] keeps in all; past it, containers are
+/// opened as before.
+const MAX_HELD_ADDRESSES: usize = 1 << 18;
+
+fn held_addresses() -> &'static Mutex<HeldAddresses> {
+    static HELD: std::sync::OnceLock<Mutex<HeldAddresses>> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| {
+        Mutex::new(HeldAddresses {
+            by_path: std::collections::HashMap::new(),
+            addresses: 0,
+        })
+    })
+}
+
+/// Whether the container at `path` holds an entry at `address`, when this
+/// process has loaded its index.
+fn holds(path: &Path, address: u64) -> Option<bool> {
+    let held = held_addresses().lock().ok()?;
+    let addresses = held.by_path.get(path)?;
+    Some(addresses.binary_search(&address).is_ok())
+}
+
+fn remember_addresses(index: &ContainerIndex) {
+    remember_held(
+        &index.path,
+        index.entries.iter().map(|entry| entry.address).collect(),
+    );
+}
+
+/// Remember the addresses the container at `path` holds: those of its
+/// loaded index, or of the entries this process wrote into it.
+fn remember_held(path: &Path, mut addresses: Vec<u64>) {
+    let Ok(mut held) = held_addresses().lock() else {
+        return;
+    };
+    if held.by_path.contains_key(path) {
+        return;
+    }
+    addresses.sort_unstable();
+    addresses.dedup();
+    if held.addresses + addresses.len() > MAX_HELD_ADDRESSES {
+        return;
+    }
+    held.addresses += addresses.len();
+    held.by_path.insert(path.to_owned(), addresses.into());
+}
+
 fn index(path: PathBuf) -> Result<Arc<ContainerIndex>> {
     let hit = INDEXES.lock().ok().and_then(|mut indexes| {
         let position = indexes.iter().position(|index| index.path == path)?;
@@ -2076,6 +2141,7 @@ fn index(path: PathBuf) -> Result<Arc<ContainerIndex>> {
         return Ok(hit);
     }
     let loaded = Arc::new(ContainerIndex::load(&path)?);
+    remember_addresses(&loaded);
     if let Ok(mut indexes) = INDEXES.lock() {
         cache_index(
             &mut indexes,
@@ -2663,7 +2729,13 @@ pub(crate) fn find(
             if name.last < address {
                 continue;
             }
-            let index = match index(directory.join(&name.file_name)) {
+            let path = directory.join(&name.file_name);
+            // A container this process has read whose entries hold another
+            // address: it holds nothing for this one.
+            if holds(&path, address) == Some(false) {
+                continue;
+            }
+            let index = match index(path) {
                 Ok(index) => index,
                 Err(error) => {
                     damaged.get_or_insert(error);

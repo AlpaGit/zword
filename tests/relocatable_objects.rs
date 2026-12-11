@@ -428,6 +428,22 @@ fn zword(arguments: &[&str]) -> serde_json::Value {
     serde_json::from_str(text.lines().last().unwrap()).unwrap()
 }
 
+/// As [`zword`], for a command whose reply says nothing was produced
+/// (status unsupported or failed), which exits non-zero.
+fn zword_refused(arguments: &[&str]) -> serde_json::Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "{arguments:?} must exit non-zero: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    serde_json::from_str(text.lines().last().unwrap()).unwrap()
+}
+
 /// End to end through a store: import, sweep, names and decompilation of
 /// every fixture object. Function names and call targets come from the
 /// objects' symbol tables (readelf -s, llvm-objdump -t) and relocations.
@@ -598,12 +614,15 @@ fn macho_objects_are_unsupported_not_analyzed() {
         let path = fixture(object);
         let imported = zword(&["import", path.to_str().unwrap(), "--store", store]);
         let id = imported["binary_id"].as_str().unwrap().to_owned();
-        let plan = zword(&["sweep-prepare", &id, "--store", store]);
+        // Nothing can be analyzed, so these commands exit non-zero with
+        // status unsupported (issue #11).
+        let plan = zword_refused(&["sweep-prepare", &id, "--store", store]);
+        assert_eq!(plan["status"], "unsupported", "{object}: {plan}");
         assert_eq!(plan["discovery_status"], "unsupported", "{object}: {plan}");
         assert_eq!(plan["candidate_count"], 0, "{object}: {plan}");
         let warnings = plan["discovery_warnings"].to_string();
         assert!(warnings.contains("MH_OBJECT"), "{object}: {warnings}");
-        let decompiled = zword(&["decompile", &id, "_greeting", "--store", store]);
+        let decompiled = zword_refused(&["decompile", &id, "_greeting", "--store", store]);
         assert_eq!(
             decompiled["status"], "unsupported",
             "{object}: {decompiled}"
@@ -612,7 +631,7 @@ fn macho_objects_are_unsupported_not_analyzed() {
             decompiled.to_string().contains("MH_OBJECT"),
             "{object}: {decompiled}"
         );
-        let found = zword(&["find-function", &id, "_greeting", "--store", store]);
+        let found = zword_refused(&["find-function", &id, "_greeting", "--store", store]);
         assert_eq!(found["status"], "unsupported", "{object}: {found}");
         let symbols = zword(&["symbols", &id, "--store", store]);
         assert!(

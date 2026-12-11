@@ -61,6 +61,7 @@ fn padding_starts(bytes: &[u8], strict: bool) -> Vec<u64> {
         DiscoveryLimits::default(),
         DiscoveryPolicy {
             stub_sections_and_padding: strict,
+            user_starts: Vec::new(),
             ..DiscoveryPolicy::CURRENT
         },
     );

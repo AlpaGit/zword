@@ -321,10 +321,10 @@ fn single_destination(word: u32) -> Option<bool> {
 /// write. Unclassified instructions stop the search.
 fn upper_half_is_zero(before: &[InstructionRecord], register: usize) -> bool {
     for record in before.iter().rev() {
-        if record.size != 4 || record.bytes.len() != 8 {
+        if record.size != 4 || record.bytes.byte_len() != 4 {
             return false;
         }
-        let Ok(word) = u32::from_str_radix(&record.bytes, 16).map(u32::swap_bytes) else {
+        let Ok(word) = u32::from_str_radix(&record.bytes.as_str(), 16).map(u32::swap_bytes) else {
             return false;
         };
         if is_plain_store(word) {
@@ -1081,11 +1081,18 @@ enum Encoding {
 }
 
 fn word(record: &InstructionRecord, address: u64) -> Option<u32> {
-    if record.address != address || address % 4 != 0 || record.size != 4 || record.bytes.len() != 8
+    if record.address != address
+        || address % 4 != 0
+        || record.size != 4
+        || record.bytes.byte_len() != 4
     {
         return None;
     }
-    Some(u32::from_str_radix(&record.bytes, 16).ok()?.swap_bytes())
+    Some(
+        u32::from_str_radix(&record.bytes.as_str(), 16)
+            .ok()?
+            .swap_bytes(),
+    )
 }
 
 fn register(bits: u32) -> Option<usize> {
@@ -1132,14 +1139,18 @@ mod bounded_absolute_tests {
             .map(|(index, word)| InstructionRecord {
                 address: address + index as u64 * 4,
                 size: 4,
-                bytes: format!("{:08x}", word.swap_bytes()),
+                bytes: crate::analysis::RecordBytes::from_hex(&format!(
+                    "{:08x}",
+                    word.swap_bytes()
+                ))
+                .unwrap(),
                 text: String::new(),
                 flow: if index == 4 {
-                    "indirect_branch".to_owned()
+                    "indirect_branch".into()
                 } else {
-                    String::new()
+                    Default::default()
                 },
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
                 thumb_it: None,
                 jump_table: None,
                 go_call: None,
@@ -1291,7 +1302,7 @@ mod block_lookup_tests {
         Block {
             start,
             instructions: Vec::new(),
-            successors: vec![tag],
+            successors: smallvec::smallvec![tag],
         }
     }
 

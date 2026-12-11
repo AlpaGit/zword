@@ -623,14 +623,10 @@ mod tests {
         let record = InstructionRecord {
             address: pc,
             size: 4,
-            bytes: word
-                .to_le_bytes()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            bytes: crate::analysis::RecordBytes::new(&word.to_le_bytes()),
             text: text(word),
-            flow: "next".to_owned(),
-            successors: Vec::new(),
+            flow: "next".into(),
+            successors: smallvec::SmallVec::new(),
             thumb_it: None,
             jump_table: None,
             go_call: None,

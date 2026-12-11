@@ -57,8 +57,8 @@ fn graph(blocks: &[(&[&[u8]], &[usize])]) -> FunctionGraph {
             let mut record = template.clone();
             record.address = address;
             record.size = bytes.len() as u32;
-            record.bytes = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            record.flow = "next".to_owned();
+            record.bytes = crate::analysis::RecordBytes::new(&bytes);
+            record.flow = "next".into();
             record.text = String::new();
             record.successors.clear();
             address += bytes.len() as u64;
@@ -860,7 +860,10 @@ mod native {
                 // The default MXCSR: round to nearest, exceptions masked.
                 "mxcsr" => 0x1f80,
                 "mxcsr_status" => 0,
-                root => match super::super::xmm_results::argument_register(root) {
+                root => match super::super::xmm_results::argument_register(
+                    crate::decompile::xmm_results::FloatConvention::MicrosoftX64,
+                    root,
+                ) {
                     Some(index) => self.input.xmm[usize::from(index)],
                     None => panic!("the case reads {root} at entry"),
                 },
@@ -1131,8 +1134,10 @@ mod native {
                 let ArgPlace::Register(var) = arg.place else {
                     return None;
                 };
-                let register =
-                    super::super::xmm_results::argument_register(&function.var_name(var))?;
+                let register = super::super::xmm_results::argument_register(
+                    crate::decompile::xmm_results::FloatConvention::MicrosoftX64,
+                    &function.var_name(var),
+                )?;
                 // The argument of a position is in that position's register.
                 assert_eq!(usize::from(register), position, "{}", run.text());
                 Some((position, arg.float?, arg.value))
@@ -1331,7 +1336,10 @@ fn sysv_amd64_renders_floating_point_call_arguments_and_xmm0_return() {
         RET,
     ]);
     sysv_graph.format = "elf".to_owned();
-    let res = run_with(&sysv_graph, profile::current());
+    let res = run_with(
+        &sysv_graph,
+        profile::for_graph(profile::current(), &sysv_graph),
+    );
     assert_eq!(
         res.status(),
         DecompilationStatus::Complete,

@@ -222,7 +222,7 @@ fn bit(abi: PreservedAbi, reg: &str) -> u64 {
 }
 
 #[test]
-fn vex_callee_preserves_gpr_and_vector_regs_and_completes_caller_under_bit_50() {
+fn vex_callee_preserves_gpr_and_vector_regs_and_completes_caller_under_bit_57() {
     // Caller at 0x1000:
     //   mov r9, rdi            ; 49 89 f9
     //   vmovdqu xmm1, [rsi]    ; c5 fa 6f 0e
@@ -281,8 +281,17 @@ fn vex_callee_preserves_gpr_and_vector_regs_and_completes_caller_under_bit_50() 
         },
     )
     .unwrap();
-    struct ProvedCallee(u64);
+    use crate::decompile::callee_reads::{CalleeArity, analyze_arity, resolve_arity};
+    use crate::ir::CallConvention;
+    struct ProvedCallee(u64, Option<CalleeArity>);
     impl CalleeSource for ProvedCallee {
+        fn callee_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
+            if address == 0x1020 && convention == CallConvention::SysvAmd64 {
+                self.1
+            } else {
+                None
+            }
+        }
         fn callee_preserved(&self, address: u64, req_abi: PreservedAbi, wanted: u64) -> u64 {
             if address == 0x1020 && req_abi.strict() == PreservedAbi::SysvAmd64.strict() {
                 self.0 & wanted
@@ -291,7 +300,17 @@ fn vex_callee_preserves_gpr_and_vector_regs_and_completes_caller_under_bit_50() 
             }
         }
     }
-    let source = ProvedCallee(mask);
+    let source = ProvedCallee(mask, None);
+    let unproved = pipeline::run_with(&graph, &pipeline::Context::current(), &source);
+    assert_eq!(
+        unproved.decompilation.status,
+        crate::decompile::DecompilationStatus::Partial
+    );
+    let proof = resolve_arity(0x1020, |address| {
+        analyze_arity(&image, address, CallConvention::SysvAmd64)
+    });
+    assert!(proof.is_some_and(|p| p.exact_extended), "{proof:?}");
+    let source = ProvedCallee(mask, proof);
     let before = pipeline::run_with(
         &graph,
         &pipeline::Context::for_profile(profile::before_callee_preserved_regs()),
@@ -340,7 +359,8 @@ fn vex_callee_preserves_gpr_and_vector_regs_and_completes_caller_under_bit_50() 
     assert_eq!(
         after.decompilation.status,
         crate::decompile::DecompilationStatus::Complete,
-        "with bit 57, caller must be complete:\n{after_text}"
+        "with bit 57, caller must be complete:\n{after_text}\n{:?}",
+        after.decompilation.unknowns
     );
 
     drop(image);
@@ -670,11 +690,11 @@ fn verified_jump_table_succeeds_while_unexplained_partial_and_unresolved_jump_fa
         InstructionRecord {
             address,
             size: (bytes.len() / 2) as u32,
-            bytes: bytes.to_owned(),
+            bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
             text: String::new(),
-            flow: flow.to_owned(),
-            successors,
-            jump_table: jt,
+            flow: flow.to_owned().into(),
+            successors: successors.into(),
+            jump_table: jt.map(Box::new),
             go_call: None,
             thumb_it: None,
             pe_import: None,
@@ -722,7 +742,7 @@ fn verified_jump_table_succeeds_while_unexplained_partial_and_unresolved_jump_fa
                     vec![0x1010, 0x1020],
                     Some(jt),
                 )],
-                successors: vec![0x1010, 0x1020],
+                successors: smallvec::smallvec![0x1010, 0x1020],
             },
             Block {
                 start: 0x1010,
@@ -730,12 +750,12 @@ fn verified_jump_table_succeeds_while_unexplained_partial_and_unresolved_jump_fa
                     insn(0x1010, "41ba01000000", "next", vec![0x1016], None), // mov r10d, 1
                     insn(0x1016, "c3", "return", vec![], None),
                 ],
-                successors: vec![],
+                successors: smallvec::smallvec![],
             },
             Block {
                 start: 0x1020,
                 instructions: vec![insn(0x1020, "c3", "return", vec![], None)],
-                successors: vec![],
+                successors: smallvec::smallvec![],
             },
         ],
         exception_cleanup: None,
@@ -790,7 +810,7 @@ fn verified_jump_table_succeeds_while_unexplained_partial_and_unresolved_jump_fa
         blocks: vec![Block {
             start: 0x1000,
             instructions: vec![insn(0x1000, "90", "next", vec![], None)],
-            successors: vec![],
+            successors: smallvec::smallvec![],
         }],
         exception_cleanup: None,
         call_targets: vec![],
@@ -1270,10 +1290,10 @@ fn a_callee_table_taking_its_rows_for_granted_proves_nothing_under_the_strict_ru
     let insn = |address: u64, bytes: &str, flow: &str, successors: Vec<u64>| InstructionRecord {
         address,
         size: (bytes.len() / 2) as u32,
-        bytes: bytes.to_owned(),
+        bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
         text: String::new(),
-        flow: flow.to_owned(),
-        successors,
+        flow: flow.to_owned().into(),
+        successors: successors.into(),
         jump_table: None,
         go_call: None,
         thumb_it: None,
@@ -1281,7 +1301,7 @@ fn a_callee_table_taking_its_rows_for_granted_proves_nothing_under_the_strict_ru
         xbe_kernel_import: None,
     };
     let mut dispatch = insn(0x1000, "ffe0", "indirect_branch", vec![0x1010, 0x1020]);
-    dispatch.jump_table = Some(JumpTableEvidence {
+    dispatch.jump_table = Some(Box::new(JumpTableEvidence {
         encoding: "x86_64_rip_relative_i32".to_owned(),
         selector: "rax".to_owned(),
         guard_address: 0x0ff0,
@@ -1301,7 +1321,7 @@ fn a_callee_table_taking_its_rows_for_granted_proves_nothing_under_the_strict_ru
             up to another table the function addresses"
                 .to_owned(),
         ],
-    });
+    }));
     // Two cases, neither writing r9: a third, cut off with the rows the
     // table took for granted, may.
     let graph = FunctionGraph {
@@ -1322,17 +1342,17 @@ fn a_callee_table_taking_its_rows_for_granted_proves_nothing_under_the_strict_ru
             Block {
                 start: 0x1000,
                 instructions: vec![dispatch],
-                successors: vec![0x1010, 0x1020],
+                successors: smallvec::smallvec![0x1010, 0x1020],
             },
             Block {
                 start: 0x1010,
                 instructions: vec![insn(0x1010, "c3", "return", vec![])],
-                successors: vec![],
+                successors: smallvec::smallvec![],
             },
             Block {
                 start: 0x1020,
                 instructions: vec![insn(0x1020, "c3", "return", vec![])],
-                successors: vec![],
+                successors: smallvec::smallvec![],
             },
         ],
         exception_cleanup: None,

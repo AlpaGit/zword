@@ -122,7 +122,7 @@ impl ControlEvidence {
                     SourceSpan {
                         address: instruction.address,
                         size: instruction.size,
-                        bytes: instruction.bytes,
+                        bytes: instruction.bytes.to_hex(),
                     },
                 );
             }
@@ -1188,8 +1188,11 @@ impl<'a> Session<'a> {
         if let Some(index) = self.loaded.get() {
             return Ok(Ok(index.clone()));
         }
+        // A kept index is reused while the user's function definitions are
+        // the ones it was built with (another process may have changed them).
         if let Some(cache) = self.cache
             && let Some(index) = IndexCache::get(&cache.functions, self.binary_id)
+            && function_index::definitions_current(self.root, self.binary_id, &index.header)?
         {
             return Ok(Ok(index));
         }
@@ -1258,6 +1261,18 @@ impl<'a> Session<'a> {
             IndexCache::put(&cache.functions, self.binary_id, index.clone());
         }
         Ok(Ok(index))
+    }
+
+    /// Drop the function index this process keeps for the binary after the
+    /// user's function definitions changed: the next use loads or rebuilds
+    /// it. (A kept reference index names the function index it was built
+    /// on and is not reused with another.)
+    pub(crate) fn forget_function_index(&self) {
+        if let Some(cache) = self.cache
+            && let Ok(mut functions) = cache.functions.lock()
+        {
+            functions.remove(self.binary_id);
+        }
     }
 
     /// The image, opened for this caller alone, when no function index is
@@ -3341,6 +3356,101 @@ fn row_json(index: &FunctionIndex, refs: Option<&dyn ReferenceSource>, row: &Row
     value
 }
 
+/// A PLT stub of one of an ELF image's own exports (issue #25): the stub
+/// jumps through a slot whose relocation names a symbol the image itself
+/// defines. A shared object calls its own default-visibility functions
+/// this way, so that another object's definition of the symbol can answer
+/// the call at run time.
+struct OwnPltStub {
+    stub: u64,
+    slot: u64,
+    name: String,
+    definition: u64,
+    interposable: bool,
+}
+
+/// Longest function, in bytes, that is decoded as a possible PLT stub.
+const MAX_PLT_STUB_BYTES: u64 = 64;
+
+/// The PLT stubs of the image's own exports, in stub order: the indexed
+/// functions whose first instructions jump through a slot that
+/// `Image::elf_slot_definitions` lists. The stub's jump is decoded and the
+/// slot's relocation and symbol row are read; nothing is taken from names.
+fn own_plt_stubs(session: &Session<'_>, index: &FunctionIndex) -> Vec<OwnPltStub> {
+    if index.header.format != "elf" {
+        return Vec::new();
+    }
+    let Some((_, image)) = session.image().ok().and_then(|opened| opened.as_ref().ok()) else {
+        return Vec::new();
+    };
+    let definitions = image.elf_slot_definitions();
+    if definitions.is_empty() {
+        return Vec::new();
+    }
+    let mut stubs = Vec::new();
+    for ordinal in 0..index.len() {
+        let function = index.function(ordinal);
+        if function.end.saturating_sub(function.address) > MAX_PLT_STUB_BYTES {
+            continue;
+        }
+        let Some(slot) = crate::analysis::import_stub_slot(image, function.address) else {
+            continue;
+        };
+        if let Some(definition) = definitions.get(&slot) {
+            stubs.push(OwnPltStub {
+                stub: function.address,
+                slot,
+                name: definition.name.clone(),
+                definition: definition.address,
+                interposable: definition.interposable,
+            });
+        }
+    }
+    stubs.sort_unstable_by_key(|stub| stub.stub);
+    stubs
+}
+
+/// The stubs of `stubs` that reach the subject: those of the symbol the
+/// subject's function defines, when the subject is that function's entry.
+fn stubs_of_subject<'a>(stubs: &'a [OwnPltStub], resolved: &Resolved) -> Vec<&'a OwnPltStub> {
+    let Some(function) = resolved.function else {
+        return Vec::new();
+    };
+    if resolved.address_match == Some("unresolved")
+        || !matches!(resolved.address_match, None | Some("entry"))
+    {
+        return Vec::new();
+    }
+    stubs
+        .iter()
+        .filter(|stub| stub.definition == function.address)
+        .collect()
+}
+
+/// What an answer says about the PLT stubs it followed to the subject.
+fn plt_json(stubs: &[&OwnPltStub]) -> Value {
+    let interposable = stubs.iter().any(|stub| stub.interposable);
+    json!({
+        "symbol": stubs[0].name,
+        "stubs": stubs
+            .iter()
+            .map(|stub| json!({"stub": hex(stub.stub), "slot": hex(stub.slot)}))
+            .collect::<Vec<_>>(),
+        "interposable": interposable,
+        "note": if interposable {
+            "Rows through the PLT call a stub that jumps through a slot whose relocation \
+             names this symbol. The image defines the symbol at the subject's address, and \
+             the symbol has default visibility: the dynamic linker binds the slot to the \
+             first definition in its search order, so these are calls to the symbol, not \
+             provably to this definition."
+        } else {
+            "Rows through the PLT call a stub that jumps through a slot whose relocation \
+             names this symbol. The image defines the symbol at the subject's address, and \
+             the symbol's visibility binds the slot to that definition."
+        },
+    })
+}
+
 /// Collect the references to every target of a subject, merged in target
 /// then source order.
 fn rows_to(refs: &dyn ReferenceSource, targets: &[(u64, NameKind)]) -> Vec<Row> {
@@ -3421,6 +3531,20 @@ pub fn xrefs(
         Resolution::Response(response) => return Ok(response),
     };
     check_reference_subject(session, &mut resolved)?;
+    // Calls a shared object makes to its own export go through the PLT
+    // stub of the symbol: references to the stub are references to the
+    // function, marked as such (issue #25).
+    let plt_stubs = own_plt_stubs(session, &index);
+    let through_plt = stubs_of_subject(&plt_stubs, &resolved);
+    for stub in &through_plt {
+        if !resolved
+            .targets
+            .iter()
+            .any(|(address, _)| *address == stub.stub)
+        {
+            resolved.targets.push((stub.stub, NameKind::ImportThunk));
+        }
+    }
     let xbe_import = match subject {
         Subject::Address(address) if index.header.format == crate::xbe::FORMAT => session
             .image()
@@ -3507,6 +3631,9 @@ pub fn xrefs(
             .iter()
             .map(|row| {
                 let mut value = row_json(&index, Some(refs.as_ref()), row);
+                if let Some(stub) = through_plt.iter().find(|stub| stub.stub == row.target) {
+                    value["through_plt"] = json!({"stub": hex(stub.stub), "slot": hex(stub.slot)});
+                }
                 if let Some((image, slot)) = xbe_import
                     && row.kind.is_slot_transfer()
                     && row.target == slot.address
@@ -3526,6 +3653,9 @@ pub fn xrefs(
                  references[].function.address to decompile, or use callers for one row per \
                  calling function.",
     });
+    if !through_plt.is_empty() {
+        result["plt"] = plt_json(&through_plt);
+    }
     result["note"] = json!(if total == 0 {
         "No statically encoded reference to this target was found. Register calls, jump \
          tables, and pointer arithmetic are not covered, so this is not evidence that nothing \
@@ -3662,12 +3792,21 @@ pub fn call_graph(
         kinds: BTreeMap<&'static str, usize>,
     }
     let mut groups: Vec<Group> = Vec::new();
-    let mut positions: HashMap<(u64, bool), usize> = HashMap::new();
+    // A group is a function on the other end and how it is reached:
+    // directly (0), through a pointer slot (1), or through the PLT stub of
+    // the subject's symbol (2).
+    let mut positions: HashMap<(u64, u8), usize> = HashMap::new();
+    let plt_stubs = own_plt_stubs(session, &index);
+    let through_plt = if callees {
+        Vec::new()
+    } else {
+        stubs_of_subject(&plt_stubs, &resolved)
+    };
     // Objective-C message sends per caller, and how they were found.
     let mut objc_sends: HashMap<u64, Vec<Value>> = HashMap::new();
     let mut objc: Option<objc_callers::Edges> = None;
-    let mut add = |key: u64, slot: bool, via: &'static str, row: &dyn Fn() -> Value, site: u64| {
-        let position = *positions.entry((key, slot)).or_insert_with(|| {
+    let mut add = |key: u64, class: u8, via: &'static str, row: &dyn Fn() -> Value, site: u64| {
+        let position = *positions.entry((key, class)).or_insert_with(|| {
             groups.push(Group {
                 key,
                 row: row(),
@@ -3705,9 +3844,13 @@ pub fn call_graph(
                         RefKind::Jump => "tail_jump",
                         _ => "conditional_branch",
                     };
+                    let own = plt_stubs
+                        .binary_search_by_key(&row.target, |stub| stub.stub)
+                        .ok()
+                        .map(|found| &plt_stubs[found]);
                     add(
                         row.target,
-                        false,
+                        0,
                         via,
                         &|| {
                             let mut value = match &target {
@@ -3717,6 +3860,21 @@ pub fn call_graph(
                             value["via"] = json!(via);
                             if target.is_none() {
                                 value["note"] = json!("not an indexed function start");
+                            }
+                            if let Some(own) = own {
+                                // The PLT stub of one of the image's own
+                                // exports (issue #25): the call is a call
+                                // to the symbol the stub's slot names.
+                                if value.get("name").is_none() {
+                                    value["name"] = json!(format!("{}@plt", own.name));
+                                    value["named_by"] = json!(["import_table"]);
+                                }
+                                value["plt_stub_of"] = json!({
+                                    "name": own.name,
+                                    "address": hex(own.definition),
+                                    "slot": hex(own.slot),
+                                    "interposable": own.interposable,
+                                });
                             }
                             value
                         },
@@ -3732,7 +3890,7 @@ pub fn call_graph(
                     };
                     add(
                         row.target,
-                        true,
+                        1,
                         via,
                         &|| {
                             let mut value = json!({
@@ -3765,18 +3923,28 @@ pub fn call_graph(
     } else {
         // An address inside a function asks for the callers of that
         // function, so the references wanted are those to its start.
-        let targets = match (subject, resolved.function) {
+        let mut targets = match (subject, resolved.function) {
             (Subject::Address(_), Some(function)) => vec![(function.address, NameKind::Function)],
             _ => resolved.targets.clone(),
         };
+        // Calls to the PLT stub of the subject's symbol are calls of the
+        // subject through the PLT (issue #25).
+        for stub in &through_plt {
+            if !targets.iter().any(|(address, _)| *address == stub.stub) {
+                targets.push((stub.stub, NameKind::ImportThunk));
+            }
+        }
         for row in rows_to(refs.as_ref(), &targets) {
-            let via = match row.kind {
-                RefKind::Call => "call",
-                RefKind::Jump => "tail_jump",
+            let stub = through_plt.iter().find(|stub| stub.stub == row.target);
+            let via = match (row.kind, stub.is_some()) {
+                (RefKind::Call, false) => "call",
+                (RefKind::Jump, false) => "tail_jump",
                 // The branch of a function into a block split out of it.
-                RefKind::ConditionalBranch => "conditional_branch",
-                RefKind::IndirectCallSlot => "call_through_slot",
-                RefKind::IndirectJumpSlot => "jump_through_slot",
+                (RefKind::ConditionalBranch, false) => "conditional_branch",
+                (RefKind::Call, true) => "call_through_plt",
+                (RefKind::Jump | RefKind::ConditionalBranch, true) => "jump_through_plt",
+                (RefKind::IndirectCallSlot, _) => "call_through_slot",
+                (RefKind::IndirectJumpSlot, _) => "jump_through_slot",
                 _ => continue,
             };
             let caller = row.function.map(|ordinal| index.function(ordinal as usize));
@@ -3791,7 +3959,7 @@ pub fn call_graph(
             let key = caller.map_or(row.source, |caller| caller.address);
             add(
                 key,
-                false,
+                if stub.is_some() { 2 } else { 0 },
                 via,
                 &|| {
                     let mut value = match &caller {
@@ -3799,6 +3967,9 @@ pub fn call_graph(
                         None => json!({"address": Value::Null}),
                     };
                     value["via"] = json!(via);
+                    if let Some(stub) = stub {
+                        value["plt_stub"] = json!(hex(stub.stub));
+                    }
                     if let Some(caller) = &caller
                         && let Some((parent, basis)) =
                             fragment_parent_with_basis(&index, refs.as_ref(), caller)
@@ -3823,7 +3994,7 @@ pub fn call_graph(
                     .map(|ordinal| index.function(ordinal as usize));
                 add(
                     edge.key,
-                    false,
+                    0,
                     "objc_message_send",
                     &|| {
                         let mut value = match &caller {
@@ -3883,6 +4054,9 @@ pub fn call_graph(
     result["total"] = json!(total);
     result["next_offset"] = json!((end < total).then_some(end));
     result[direction] = json!(rows);
+    if !through_plt.is_empty() {
+        result["plt"] = plt_json(&through_plt);
+    }
     if let Some(objc) = objc {
         if !objc.complete {
             result["status"] = json!("partial");
@@ -5742,6 +5916,14 @@ fn decompile_function(
     let address_match;
     let mut index_row = Value::Null;
     let mut body_address = None;
+    // An x86-64 PE unwind fragment that holds the address, with its row,
+    // when the answer is for the primary function its chained unwind record
+    // names (issue #48).
+    let mut fragment: Option<(Function, Value)> = None;
+    // The ARM32 mode the index inferred for the function it resolved (a
+    // direct call's encoding from code of a known mode), as a sweep passes
+    // its candidate's mode to the analysis.
+    let mut index_arm_mode = None;
     // An image opened to find a declared start, handed to the analysis.
     let mut declared = match (subject, options.assume_entry, options.tables_first) {
         (Subject::Address(address), false, true) => session.table_entry(*address)?,
@@ -5808,9 +5990,26 @@ fn decompile_function(
             };
             index_row = index_summary(&index);
             match resolved.function {
-                Some(function) => {
+                Some(mut function) => {
                     address_match = resolved.address_match;
+                    // Inside a fragment that MSVC split from a function
+                    // (UNW_FLAG_CHAININFO), the address belongs to the
+                    // function whose primary RUNTIME_FUNCTION the chain
+                    // names: observed metadata, so the whole function is
+                    // decompiled. Its graph must still reach the address
+                    // (below); otherwise the fragment is answered as before.
+                    if let Subject::Address(address) = subject
+                        && *address != function.address
+                        && function.has_evidence(function_index::evidence::FRAGMENT)
+                        && let Ok((snapshot, image)) = session.image()?
+                        && let Some(primary) =
+                            quick_refs::pe_chained_primary(snapshot, image, &index, &function)
+                    {
+                        fragment = Some((function, function_json(&index, &function)));
+                        function = primary;
+                    }
                     function_row = function_json(&index, &function);
+                    index_arm_mode = function.arm_mode();
                     if let Subject::Address(address) = subject
                         && *address != function.address
                     {
@@ -5846,9 +6045,9 @@ fn decompile_function(
     }
     // Reuse this request's verified image, with its original view and mappings.
     let decompile_at = if check_saved_entry {
-        lookup::decompile_entry_at_keeping
+        lookup::decompile_entry_at_keeping_in_mode
     } else {
-        lookup::decompile_at_keeping
+        lookup::decompile_at_keeping_in_mode
     };
     let timeout_token = options.timeout_ms.map(|ms| {
         crate::decompile::cancel::CancelToken::with_deadline(
@@ -5859,70 +6058,86 @@ fn decompile_function(
         .as_ref()
         .map(crate::decompile::cancel::CancelToken::id)
         .or_else(crate::decompile::cancel::ambient);
-    let (outcome, _) = crate::decompile::cancel::with_ambient(ambient_id, || {
-        decompile_at(
-            session.root,
-            session.binary_id,
-            entry,
-            decomp_store::MAX_DECOMPILATION_PAGE_LINES,
-            || {
-                if let Some(image) = declared.take() {
-                    return Ok(Ok(Arc::from(image)));
+    let mut entry = entry;
+    let quick = loop {
+        let mut declared = declared.take();
+        let (outcome, _) = crate::decompile::cancel::with_ambient(ambient_id, || {
+            decompile_at(
+                session.root,
+                session.binary_id,
+                entry,
+                decomp_store::MAX_DECOMPILATION_PAGE_LINES,
+                index_arm_mode,
+                move || {
+                    if let Some(image) = declared.take() {
+                        return Ok(Ok(Arc::from(image)));
+                    }
+                    Ok(match session.image()? {
+                        Ok((_, image)) => Ok(Arc::clone(image)),
+                        Err(message) => Err(message.clone()),
+                    })
+                },
+            )
+        })?;
+        let quick = match outcome {
+            QuickOutcome::Decompiled(quick) => *quick,
+            QuickOutcome::TimedOut { address } => {
+                let timeout_ms = options.timeout_ms.unwrap_or(0);
+                let mut answer = json!({
+                    "status": "timeout",
+                    "binary_id": session.binary_id,
+                    "address": hex(address),
+                    "function": function_row,
+                    "timeout_ms": timeout_ms,
+                    "message": format!(
+                        "decompilation of function {} exceeded the {} ms timeout",
+                        hex(address),
+                        timeout_ms
+                    ),
+                    "next": "Retry with a larger timeout_ms or inspect the function instructions directly with instructions_at.",
+                });
+                if !index_row.is_null() {
+                    answer["index"] = index_row;
                 }
-                Ok(match session.image()? {
-                    Ok((_, image)) => Ok(Arc::clone(image)),
-                    Err(message) => Err(message.clone()),
-                })
-            },
-        )
-    })?;
-    let quick = match outcome {
-        QuickOutcome::Decompiled(quick) => *quick,
-        QuickOutcome::Unsupported { message, .. } => return Ok(session.unsupported(&message)),
-        QuickOutcome::TimedOut { address } => {
-            let timeout_ms = options.timeout_ms.unwrap_or(0);
-            let mut answer = json!({
-                "status": "timeout",
+                return Ok(answer);
+            }
+            QuickOutcome::Unsupported { message, .. } => {
+                return Ok(session.unsupported(&message));
+            }
+        };
+        if let Some(address) = body_address
+            && lookup::body_hit(
+                session.root,
+                session.binary_id,
+                quick.address,
+                &quick.graph.artifact_id,
+                address,
+            )?
+            .is_none()
+        {
+            // The primary function's graph does not reach the address:
+            // answer for the fragment that holds it, as without the chain.
+            if let Some((held, row)) = fragment.take() {
+                entry = held.address;
+                function_row = row;
+                index_arm_mode = held.arm_mode();
+                continue;
+            }
+            return Ok(json!({
+                "status": "partial",
                 "binary_id": session.binary_id,
                 "address": hex(address),
-                "function": function_row,
-                "timeout_ms": timeout_ms,
-                "message": format!(
-                    "decompilation of function {} exceeded the {} ms timeout",
-                    hex(address),
-                    timeout_ms
-                ),
-                "next": "Retry with a larger timeout_ms or inspect the function instructions directly with instructions_at.",
-            });
-            if !index_row.is_null() {
-                answer["index"] = index_row;
-            }
-            return Ok(answer);
+                "address_match": "unresolved",
+                "function": Value::Null,
+                "candidate_function": function_row,
+                "index": index_row,
+                "message": UNRESOLVED_BODY,
+                "next": KNOWN_START,
+            }));
         }
+        break quick;
     };
     let entry = quick.address;
-    if let Some(address) = body_address
-        && lookup::body_hit(
-            session.root,
-            session.binary_id,
-            entry,
-            &quick.graph.artifact_id,
-            address,
-        )?
-        .is_none()
-    {
-        return Ok(json!({
-            "status": "partial",
-            "binary_id": session.binary_id,
-            "address": hex(address),
-            "address_match": "unresolved",
-            "function": Value::Null,
-            "candidate_function": function_row,
-            "index": index_row,
-            "message": UNRESOLVED_BODY,
-            "next": KNOWN_START,
-        }));
-    }
     let artifact = quick.decompilation.artifact.clone();
     let line_count = artifact.line_count;
     ensure!(
@@ -5951,6 +6166,8 @@ fn decompile_function(
     let mut control_attempted = false;
     // The returned lines, kept for the read-time layers.
     let mut returned = Vec::new();
+    // Returned lines that end a path at the function's end (issue #24).
+    let mut function_ends = 0_usize;
     'pages: loop {
         for line in std::mem::take(&mut page.lines) {
             if with_evidence && !control_attempted && ControlEvidence::origin(&line).is_some() {
@@ -6042,6 +6259,11 @@ fn decompile_function(
                 text.push_str(&line.text);
                 text.push('\n');
             }
+            function_ends += usize::from(
+                line.text
+                    .trim_start()
+                    .starts_with(crate::decompile::emit_text::FUNCTION_END_STATEMENT),
+            );
             returned.push(line);
             at += 1;
         }
@@ -6109,6 +6331,15 @@ fn decompile_function(
             );
         }
     }
+    // Paths that end at the function's end without proof that the call
+    // there does not return (issue #24): the reply names the reason the
+    // function is partial, beside the statement the text carries.
+    if function_ends > 0 {
+        result["decompilation"]["function_end"] = json!({
+            "paths": function_ends,
+            "note": "A path ends at a call whose fallthrough is another function's by the image's own tables (a symbol or unwind row starts there, the declared range ends with the call, or no executable byte follows). Nothing proves that the callee does not return: the call does not return there, or control continues outside this function. The function is partial for it.",
+        });
+    }
     // The return-types layer dropped the function's result because every
     // caller in the image overwrites it: the reply says so, rather than
     // returning pseudocode whose missing result nothing explains.
@@ -6159,6 +6390,13 @@ fn decompile_function(
     }
     if let Some(matched) = address_match {
         result["address_match"] = json!(matched);
+    }
+    if let Some((held, _)) = &fragment {
+        result["unwind_fragment"] = json!({
+            "address": hex(held.address),
+            "basis": "pe_chained_unwind",
+            "note": "The address lies in an x64 unwind fragment (UNW_FLAG_CHAININFO) whose chained unwind record names this function's primary entry, so the whole function is decompiled. Pass the fragment's own address to decompile the fragment alone.",
+        });
     }
     if !index_row.is_null() {
         result["index"] = index_row;
@@ -6547,6 +6785,7 @@ mod brief {
                 "instruction_evidence",
                 "fragment_of",
                 "via_fragment",
+                "unwind_fragment",
                 "at_uses",
             ],
         );
@@ -6599,6 +6838,7 @@ mod brief {
                         "confidence",
                         "note",
                         "returns",
+                        "function_end",
                         "unmodeled_instructions",
                         "unmodeled_instruction_count",
                     ],
@@ -6904,6 +7144,8 @@ mod brief {
                 "name_inferred_from",
                 "via",
                 "via_counts",
+                "plt_stub",
+                "plt_stub_of",
                 "call_sites",
                 "call_sites_truncated",
                 "call_sites_listed",
@@ -6963,6 +7205,21 @@ mod brief {
                 {
                     reasons.insert(source.into(), completeness.clone());
                 }
+            }
+            if partial.contains(&"decompilation")
+                && let Some(ends) = full["decompilation"].get("function_end")
+            {
+                reasons.insert(
+                    "decompilation".into(),
+                    json!({
+                        "state": "incomplete",
+                        "reasons": [{
+                            "reason": "function_end",
+                            "paths": ends["paths"],
+                            "why": ends["note"],
+                        }],
+                    }),
+                );
             }
             if !reasons.is_empty() {
                 out.insert("partial_reasons".into(), Value::Object(reasons));
@@ -7031,14 +7288,20 @@ mod brief {
             }
             Tool::Xrefs => {
                 paging(&mut out);
-                out.extend(pick(&full, &["by_kind"]));
+                out.extend(pick(&full, &["by_kind", "plt"]));
                 let subject = subject(&full["subject"]);
                 let keep_target = subject.get("targets").is_some();
                 out.insert("subject".into(), subject);
                 out.insert(
                     "references".into(),
                     rows(&full, "references", |row| {
-                        let mut keys = vec!["source", "kind", "function", "function_ownership"];
+                        let mut keys = vec![
+                            "source",
+                            "kind",
+                            "function",
+                            "function_ownership",
+                            "through_plt",
+                        ];
                         if keep_target {
                             keys.push("target");
                         }
@@ -7068,6 +7331,7 @@ mod brief {
                     out.extend(pick(&full, &["message", "next"]));
                 }
                 out.insert(key.into(), rows(&full, key, graph_row));
+                out.extend(pick(&full, &["plt"]));
                 if out[key].as_array().is_some_and(|rows| {
                     rows.iter()
                         .any(|row| row.get("call_sites_truncated").is_some())
@@ -9407,6 +9671,79 @@ mod tests {
         .unwrap();
         assert_eq!(inside["address"], "0x1000");
         assert_eq!(inside["address_match"], "body");
+    }
+
+    /// Issue #48: an address inside an x64 unwind fragment
+    /// (`UNW_FLAG_CHAININFO`) is decompiled as the function its chained
+    /// record names, from that function's entry, and the answer names the
+    /// fragment. The fragment's own start still answers for the fragment.
+    #[test]
+    fn an_address_in_a_chained_unwind_fragment_decompiles_the_primary_function() {
+        let mut pe = fixtures::pe64();
+        let put32 = |bytes: &mut Vec<u8>, at: usize, value: u32| {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        // .text (section header 0 at 0x188) grows to 0x20 bytes and .rdata
+        // (header 1 at 0x1b0) to 0x200, so RVA 0x2100 is file offset 0x500.
+        put32(&mut pe, 0x188 + 8, 0x20);
+        put32(&mut pe, 0x1b0 + 8, 0x200);
+        // Primary 0x1000..0x1006: mov eax, ecx; test edx, edx; je 0x100c.
+        // Fragment 0x1006..0x100d: add eax, edx; imul eax, edx; nop; ret.
+        pe[0x200..0x20d].copy_from_slice(&[
+            0x89, 0xc8, 0x85, 0xd2, 0x74, 0x06, 0x01, 0xd0, 0x0f, 0xaf, 0xc2, 0x90, 0xc3,
+        ]);
+        // UNWIND_INFO version 1 without codes. The fragment's has flag 4
+        // (UNW_FLAG_CHAININFO) in bits 3..8, and the primary's
+        // RUNTIME_FUNCTION (begin, end, unwind RVA) follows it.
+        pe[0x500..0x504].copy_from_slice(&[0x01, 0, 0, 0]);
+        pe[0x510..0x514].copy_from_slice(&[0x01 | (4 << 3), 0, 0, 0]);
+        for (at, value) in [(0x514, 0x1000), (0x518, 0x1006), (0x51c, 0x2100)] {
+            put32(&mut pe, at, value);
+        }
+        // .pdata at RVA 0x2180 (data directory 3) with the two rows.
+        for (at, value) in [
+            (0x580, 0x1000),
+            (0x584, 0x1006),
+            (0x588, 0x2100),
+            (0x58c, 0x1006),
+            (0x590, 0x100d),
+            (0x594, 0x2110),
+        ] {
+            put32(&mut pe, at, value);
+        }
+        put32(&mut pe, 0x98 + 112 + 24, 0x2180);
+        put32(&mut pe, 0x98 + 112 + 28, 24);
+        let scratch = fixtures::Scratch::new("onecall-chained-fragment");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &pe);
+        let open = opener(root, &binary_id);
+        let session = || Session::new(root, &binary_id, &open);
+        let decompiled = |address| {
+            decompile(
+                &session(),
+                &Subject::Address(address),
+                DecompileOptions::default(),
+            )
+            .unwrap()
+        };
+        let inside = decompiled(0x1_4000_1008);
+        assert_eq!(inside["address"], "0x140001000", "{inside}");
+        assert_eq!(inside["address_match"], "body", "{inside}");
+        assert_eq!(inside["function"]["address"], "0x140001000", "{inside}");
+        assert_eq!(inside["unwind_fragment"]["address"], "0x140001006");
+        assert_eq!(inside["unwind_fragment"]["basis"], "pe_chained_unwind");
+        // The brief answer keeps why the address moved.
+        let brief = shaped(Tool::Decompile, Detail::Brief, inside.clone(), false);
+        assert_eq!(brief["unwind_fragment"], inside["unwind_fragment"]);
+        // The fragment's start is its own entry: it is decompiled alone.
+        let start = decompiled(0x1_4000_1006);
+        assert_eq!(start["address"], "0x140001006", "{start}");
+        assert_eq!(start["address_match"], "entry", "{start}");
+        assert!(start.get("unwind_fragment").is_none(), "{start}");
+        // An address in the primary function is unchanged.
+        let primary = decompiled(0x1_4000_1002);
+        assert_eq!(primary["address"], "0x140001000", "{primary}");
+        assert!(primary.get("unwind_fragment").is_none(), "{primary}");
     }
 
     #[test]

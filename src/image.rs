@@ -42,8 +42,10 @@ mod ps3_ppu;
 pub(crate) mod r5900_unwind;
 use input::ImageInput;
 pub(crate) use pe_eh::{
-    GsRoutine, OwnerEvidence as PeOwnerEvidence, ScopeEvidence as PeScopeByteEvidence,
-    ScopeTable as PeScopeTable,
+    GsRoutine, LEGACY_DIRECTORY_ROWS as PE_X64_LEGACY_EXCEPTION_ROWS,
+    OwnerEvidence as PeOwnerEvidence, ScopeEvidence as PeScopeByteEvidence,
+    ScopeTable as PeScopeTable, UnwindRule as PeUnwindRule,
+    exception_directory_rows as pe_x64_exception_directory_rows,
 };
 pub use ps3_ppu::{PpuDescriptor, PpuElfPage};
 
@@ -157,6 +159,9 @@ struct ImageTables {
     extents: OnceLock<BTreeMap<u64, Option<u64>>>,
     /// Exact x86-64 PE owner starts eligible for a larger sweep budget.
     pe_x64_unwind_owners: OnceLock<BTreeMap<u64, u64>>,
+    /// The same owners of an exception directory of any size
+    /// (`Image::pe_x64_unwind_owner_extent_under`).
+    pe_x64_unwind_owners_any_size: OnceLock<BTreeMap<u64, u64>>,
     pe_x64_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_verified_scope_targets: OnceLock<pe_eh::ScopeIndex>,
     pe_x64_fh4_scope_targets: OnceLock<pe_eh::ScopeIndex>,
@@ -165,8 +170,20 @@ struct ImageTables {
     /// The same index with unwind records also read from read-only code
     /// (`AnalysisProfile::Current`; sweep v124 and later PE x64 plans).
     pe_x64_handler_kinds_unwind_in_code: OnceLock<Result<pe_eh::KindIndex, &'static str>>,
+    /// The index of an exception directory of any size
+    /// (`PeUnwindRule::any_size`; sweep v129), which the two above leave
+    /// unindexed past 65,536 rows as their saved plans expect.
+    pe_x64_handler_kinds_any_size: OnceLock<Result<pe_eh::KindIndex, &'static str>>,
+    /// The any-size index with unwind records read only from read-only data.
+    /// No profile asks for it; it keeps the two rules independent.
+    pe_x64_handler_kinds_any_size_data_only: OnceLock<Result<pe_eh::KindIndex, &'static str>>,
     /// All original PE x64 .pdata extents, including chained and unclassified rows.
     pe_x64_declared_unwind_ranges: OnceLock<BTreeMap<u64, u64>>,
+    /// The same extents as the any-size index read them.
+    pe_x64_declared_unwind_ranges_any_size: OnceLock<BTreeMap<u64, u64>>,
+    /// Rows the headers declare for the exception directory of a PE32+ x64
+    /// file (`pe_eh::exception_directory_rows`).
+    pe_x64_exception_rows: OnceLock<Option<u64>>,
     noreturn: OnceLock<NoreturnNames>,
     /// ELF function symbols as `(address, size, well-known noreturn name)`,
     /// read once for both tables above.
@@ -188,6 +205,12 @@ struct ImageTables {
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
     unwind_fragments: OnceLock<crate::unwind_fragments::UnwindFacts>,
+    /// See [`Image::unwind_cover`].
+    unwind_cover: OnceLock<Option<crate::unwind_fragments::UnwindCover>>,
+    /// See [`Image::noreturn_closure_proof`].
+    noreturn_closure: Mutex<NoReturnClosure>,
+    /// See [`Image::elf_slot_definitions`].
+    elf_slot_definitions: OnceLock<BTreeMap<u64, ElfSlotDefinition>>,
     /// The Go function table and the PE import index, parsed by the first
     /// handle that asks; each handle keeps its own reference to them.
     go_calls: GoCallIndex,
@@ -317,6 +340,34 @@ pub(crate) struct ImportSlot {
     pub local_target: Option<u64>,
 }
 
+/// The definition, in the image itself, of the symbol an ELF import slot is
+/// bound to (see [`Image::elf_slot_definitions`]): the dynamic symbol table
+/// row has a section, is a function or an indirect function, and its value
+/// is an executable address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ElfSlotDefinition {
+    /// The symbol's name (observed).
+    pub name: String,
+    /// The symbol's value: where this image defines it (observed).
+    pub address: u64,
+    /// The symbol has default visibility, so the dynamic linker binds the
+    /// slot to the first definition in its search order, which need not be
+    /// this one.
+    pub interposable: bool,
+}
+
+/// What the no-return closure has settled for an image
+/// (`analysis::noreturn_closure`): for each function, whether every path of
+/// it ends in a call that does not return. An answer is a function of the
+/// image and the address alone, whatever was asked first, so every handle
+/// on the image shares them.
+#[derive(Default)]
+struct NoReturnClosure {
+    proofs: std::collections::HashMap<u64, Option<crate::analysis::NoReturnProof>>,
+    /// A bound was reached: no further answer is settled or remembered.
+    closed: bool,
+}
+
 /// Addresses whose well-known name says control does not come back.
 #[derive(Default)]
 pub(crate) struct NoreturnNames {
@@ -418,6 +469,9 @@ struct ElfMetadata {
     /// every executable address runs in Thumb mode.
     arm32_thumb_only: bool,
     arm32_modes: ArmModeCache,
+    /// A linked ARM ELF whose own metadata says its core runs Thumb only
+    /// (see `Image::arm32_elf_core_mode`), read on first use.
+    arm32_elf_thumb_only: OnceLock<bool>,
     r5900_elf_flags: Option<u32>,
     r5900_code_ranges: Option<Vec<Range<u64>>>,
     cell_isa: Option<CellIsa>,
@@ -498,6 +552,133 @@ pub(crate) type ArmModeCache = OnceLock<Result<Arc<ArmModeIndex>, String>>;
 pub(crate) struct ArmModeIndex {
     ranges: Vec<ArmModeRange>,
     symbols: BTreeMap<u64, Option<ArmMode>>,
+    /// The file-scope `aeabi` build attributes of `.ARM.attributes`, when
+    /// the section is present and well formed. Read for the mode evidence
+    /// of `AnalysisProfile::Current` only; earlier profiles never look.
+    attributes: Option<Arm32BuildAttributes>,
+    /// Starts named by an `R_ARM_RELATIVE` word with bit 0 set (an
+    /// interworking T32 function pointer) that lie in an executable section.
+    /// Read for one-function commands and v134 discovery only
+    /// (`Image::arm32_relocated_pointer_mode`).
+    /// The lowest slot naming each.
+    thumb_pointers: BTreeMap<u64, u64>,
+    /// Starts named by an `R_ARM_RELATIVE` word with bit 0 clear, stored
+    /// outside every executable section, that lie in an executable section
+    /// (`Image::arm32_relocated_pointer_mode`), with the lowest slot naming
+    /// each. Read under the current profile and by v134 discovery only.
+    arm_pointers: BTreeMap<u64, u64>,
+    /// The image declares the hard-float AAPCS32: `EF_ARM_ABI_FLOAT_HARD`
+    /// (0x400) in `e_flags`, or `Tag_ABI_VFP_args` 1 (VFP registers).
+    /// Read by the current ARM32 decompilation only
+    /// (`Image::arm32_vfp_arguments`).
+    vfp_arguments: bool,
+    /// The executable sections, sorted and disjoint. Read by v134 discovery
+    /// only (`Image::arm32_code_section`).
+    code_sections: Vec<Range<u64>>,
+}
+
+/// The `aeabi` file-scope build attributes of a linked ARM ELF that bear on
+/// which instruction sets its code may use (ARM IHI 0045, section 3.3).
+/// An absent tag has the value 0.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Arm32BuildAttributes {
+    /// `Tag_CPU_arch_profile` (7): `b'A'`, `b'R'`, `b'M'`, `b'S'` or 0.
+    pub cpu_arch_profile: u64,
+    /// `Tag_ARM_ISA_use` (8): 0 means the A32 instruction set is not used.
+    pub arm_isa_use: u64,
+    /// `Tag_THUMB_ISA_use` (9): 0 means the T32 instruction set is not used.
+    pub thumb_isa_use: u64,
+    /// `Tag_ABI_VFP_args` (28): 1 means floating-point arguments and
+    /// results are passed in VFP registers (the hard-float AAPCS32).
+    pub abi_vfp_args: u64,
+}
+
+const MAX_ARM_ATTRIBUTE_BYTES: u64 = 64 * 1024;
+
+/// Read the file-scope (`Tag_File`) attributes of the `aeabi` subsection of
+/// an `.ARM.attributes` section. `None` when the bytes are not a well-formed
+/// version-A attributes section, or when a file-scope tag cannot be parsed.
+pub(crate) fn parse_arm32_build_attributes(bytes: &[u8]) -> Option<Arm32BuildAttributes> {
+    fn uleb(bytes: &[u8], at: &mut usize) -> Option<u64> {
+        let mut value = 0_u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *bytes.get(*at)?;
+            *at += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    fn ntbs(bytes: &[u8], at: &mut usize) -> Option<()> {
+        let length = bytes.get(*at..)?.iter().position(|&byte| byte == 0)?;
+        *at += length + 1;
+        Some(())
+    }
+    fn word(bytes: &[u8], at: usize) -> Option<usize> {
+        let raw = bytes.get(at..at.checked_add(4)?)?;
+        usize::try_from(u32::from_le_bytes(raw.try_into().ok()?)).ok()
+    }
+    let (&b'A', mut rest) = bytes.split_first()? else {
+        return None;
+    };
+    let mut found = None;
+    while !rest.is_empty() {
+        let length = word(rest, 0)?;
+        if length < 4 || length > rest.len() {
+            return None;
+        }
+        let (section, tail) = rest.split_at(length);
+        rest = tail;
+        let vendor_end = 4 + section.get(4..)?.iter().position(|&byte| byte == 0)?;
+        if &section[4..vendor_end] != b"aeabi" {
+            continue;
+        }
+        let mut sub = &section[vendor_end + 1..];
+        while !sub.is_empty() {
+            let tag = sub[0];
+            let length = word(sub, 1)?;
+            if length < 5 || length > sub.len() {
+                return None;
+            }
+            let (body, tail) = sub.split_at(length);
+            sub = tail;
+            // 1 is Tag_File; section- and symbol-scoped attributes do not
+            // describe the whole file.
+            if tag != 1 || found.is_some() {
+                continue;
+            }
+            let mut attributes = Arm32BuildAttributes::default();
+            let mut at = 5;
+            while at < body.len() {
+                let tag = uleb(body, &mut at)?;
+                match tag {
+                    // Tag_CPU_raw_name and Tag_CPU_name are strings.
+                    4 | 5 => ntbs(body, &mut at)?,
+                    // Tag_compatibility: a flag, then a vendor name.
+                    32 => {
+                        uleb(body, &mut at)?;
+                        ntbs(body, &mut at)?;
+                    }
+                    // Above 32, odd tags are strings and even tags numbers.
+                    tag if tag > 32 && tag % 2 == 1 => ntbs(body, &mut at)?,
+                    tag => {
+                        let value = uleb(body, &mut at)?;
+                        match tag {
+                            7 => attributes.cpu_arch_profile = value,
+                            8 => attributes.arm_isa_use = value,
+                            9 => attributes.thumb_isa_use = value,
+                            28 => attributes.abi_vfp_args = value,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            found = Some(attributes);
+        }
+    }
+    found
 }
 
 struct ArmModeRange {
@@ -531,6 +712,13 @@ pub(crate) struct RuntimeStarts {
     pub entries: Vec<RuntimeStart>,
     pub truncated: bool,
     pub skipped_entries: usize,
+    /// Rows left out because their end is not after their start: the
+    /// system's lookup never returns such a row (`FragmentsAnySize` only).
+    pub skipped_empty: usize,
+    /// Rows left out because they start where such a row does, so which of
+    /// the two the system's lookup finds is not determined
+    /// (`FragmentsAnySize` only).
+    pub skipped_shared_start: usize,
 }
 
 pub(crate) struct RuntimeStart {
@@ -544,6 +732,37 @@ enum RuntimeUnwindRead {
     Ranges,
     Fragments,
     VerifiedPeOwners,
+    /// `VerifiedPeOwners` for an exception directory of any size: the rows
+    /// and their unwind records are read through file windows
+    /// (`pe_eh::Windows`) and not against the per-image count of metadata
+    /// reads, which two reads per row exhaust past about 32,000 rows.
+    VerifiedPeOwnersAnySize,
+    /// `Fragments` for an exception directory of any size (discovery under
+    /// sweep v129): the directory and unwind records are read through file
+    /// windows, not one 8 MiB metadata read, and a row whose end is not
+    /// after its start, or that starts where such a row does, is left out
+    /// and counted instead of refusing the whole table.
+    FragmentsAnySize,
+}
+
+/// A PE file read through [`pe_eh::Windows`].
+struct WindowedRead<'a> {
+    cache: &'a object::read::ReadCache<ImageInput>,
+    windows: pe_eh::Windows,
+}
+
+impl<'a> ReadRef<'a> for &'a WindowedRead<'a> {
+    fn len(self) -> Result<u64, ()> {
+        self.cache.len()
+    }
+
+    fn read_bytes_at(self, offset: u64, size: u64) -> Result<&'a [u8], ()> {
+        self.windows.read(self.cache, offset, size).ok_or(())
+    }
+
+    fn read_bytes_at_until(self, range: Range<u64>, delimiter: u8) -> Result<&'a [u8], ()> {
+        self.cache.read_bytes_at_until(range, delimiter)
+    }
 }
 
 pub(crate) fn xbe_image_info(header: &xbe::XbeInfo) -> ImageInfo {
@@ -842,6 +1061,11 @@ impl Image {
     pub fn open_macho_slice(path: &Path, index: usize) -> Result<(Self, FatSlice)> {
         let mut source = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let slice = artifact::read_macho_slice(&mut source, index)?;
+        if let Some(reason) = unsupported_macho_subtype(slice.cpu_type, slice.cpu_subtype) {
+            return Err(
+                UnsupportedMachoArchitecture(format!("universal slice {index}: {reason}")).into(),
+            );
+        }
         let end = slice
             .offset
             .checked_add(slice.size)
@@ -1963,6 +2187,66 @@ impl Image {
         }
     }
 
+    /// A settled answer of the no-return closure for the function at
+    /// `target`: `Some(Some(proof))` when it was proved not to return.
+    pub(crate) fn noreturn_closure_proof(
+        &self,
+        target: u64,
+    ) -> Option<Option<crate::analysis::NoReturnProof>> {
+        self.function_evidence
+            .noreturn_closure
+            .lock()
+            .ok()
+            .and_then(|closure| closure.proofs.get(&target).copied())
+    }
+
+    /// Remember the settled answers of one component of the no-return
+    /// closure, and say whether they were taken. Each must be a function of
+    /// the image and its target alone. They are taken together, so that
+    /// another handle sees all the answers of a component or none. A
+    /// closure that would hold more than its bound of answers closes, and a
+    /// closed one takes no more: an answer settled after a search stopped
+    /// looking is not such a function.
+    pub(crate) fn record_noreturn_closure_proofs(
+        &self,
+        proofs: &[(u64, Option<crate::analysis::NoReturnProof>)],
+    ) -> bool {
+        const MAX_PROOFS: usize = 1 << 20;
+        let Ok(mut closure) = self.function_evidence.noreturn_closure.lock() else {
+            return false;
+        };
+        if closure.closed {
+            return false;
+        }
+        let new = proofs
+            .iter()
+            .filter(|(target, _)| !closure.proofs.contains_key(target))
+            .count();
+        if closure.proofs.len() + new > MAX_PROOFS {
+            closure.closed = true;
+            return false;
+        }
+        closure.proofs.extend(proofs.iter().copied());
+        true
+    }
+
+    /// Stop settling answers of the no-return closure for this image: a
+    /// search reached its bound.
+    pub(crate) fn close_noreturn_closure(&self) {
+        if let Ok(mut closure) = self.function_evidence.noreturn_closure.lock() {
+            closure.closed = true;
+        }
+    }
+
+    /// Whether the no-return closure of this image settles no more answers.
+    /// A lock that cannot be taken counts as closed.
+    pub(crate) fn noreturn_closure_closed(&self) -> bool {
+        self.function_evidence
+            .noreturn_closure
+            .lock()
+            .map_or(true, |closure| closure.closed)
+    }
+
     /// Address ranges that hold the image's own linking tables rather than
     /// program data: ELF dynamic relocation and symbol tables, and the
     /// Mach-O `__LINKEDIT` segment. An address stored there describes a
@@ -2618,6 +2902,55 @@ impl Image {
         Ok(slots)
     }
 
+    /// The import slots of an ELF image whose relocation names a dynamic
+    /// symbol that the same object defines: see [`ElfSlotDefinition`]. Such
+    /// a slot belongs to a call the object makes to its own export through
+    /// the PLT. Read once from the slots of [`Image::import_slots`] and the
+    /// symbol row each names.
+    pub(crate) fn elf_slot_definitions(&self) -> &BTreeMap<u64, ElfSlotDefinition> {
+        const SYMBOL_BYTES: usize = 24;
+        const STT_FUNC: u8 = 2;
+        const STT_GNU_IFUNC: u8 = 10;
+        self.function_evidence.elf_slot_definitions.get_or_init(|| {
+            let mut found = BTreeMap::new();
+            if self.info.format != "elf" || !self.elf_metadata.little_endian_elf64 {
+                return found;
+            }
+            for (&slot, bound) in self.import_slots() {
+                let (Some((name, _)), Some(symbol)) =
+                    (bound.name.as_ref(), bound.symbol_file_offset)
+                else {
+                    continue;
+                };
+                let mut row = [0_u8; SYMBOL_BYTES];
+                if self.read_source(0, symbol, &mut row).is_err() {
+                    continue;
+                }
+                let kind = row[4] & 0xf;
+                let section = u16::from_le_bytes([row[6], row[7]]);
+                let address = u64::from_le_bytes(row[8..16].try_into().expect("eight bytes"));
+                if section == 0
+                    || !matches!(kind, STT_FUNC | STT_GNU_IFUNC)
+                    || address == 0
+                    || !self.is_executable_address(address)
+                {
+                    continue;
+                }
+                found.insert(
+                    slot,
+                    ElfSlotDefinition {
+                        name: name.clone(),
+                        address,
+                        // STV_DEFAULT: another object's definition of the
+                        // symbol may come first at run time.
+                        interposable: row[5] & 3 == 0,
+                    },
+                );
+            }
+            found
+        })
+    }
+
     fn macho_import_slots(&self) -> Result<(BTreeMap<u64, ImportSlot>, Vec<(u64, u64)>)> {
         if self.fileset_header.is_some() || self.dyld.is_some() {
             return Ok((BTreeMap::new(), Vec::new()));
@@ -2973,6 +3306,156 @@ impl Image {
             && address.is_multiple_of(2)
             && self.is_executable_address(address))
         .then_some(ArmMode::Thumb)
+    }
+
+    /// Thumb at any halfword-aligned executable address of a linked ARM ELF
+    /// whose own metadata says its core executes Thumb only; `None`
+    /// otherwise. The evidence, all observed in the file:
+    ///
+    /// - `.ARM.attributes` declares the microcontroller profile
+    ///   (`Tag_CPU_arch_profile` 'M'), no A32 code (`Tag_ARM_ISA_use` 0) and
+    ///   T32 code (`Tag_THUMB_ISA_use` not 0);
+    /// - no symbol or `$a` mapping symbol places A32 code in an executable
+    ///   section;
+    /// - the entry point has bit 0 set, or the Cortex-M vector table at the
+    ///   start of the first executable segment has an odd reset handler
+    ///   that is an executable address.
+    ///
+    /// Any conflict or missing piece leaves the mode unverified. Only
+    /// `AnalysisProfile::Current` analyses and v134 discovery ask.
+    /// Whether a linked ARM ELF declares the hard-float AAPCS32, which
+    /// passes floating-point arguments in S0-S15 (D0-D7) and returns a
+    /// floating-point result in S0 or D0: `EF_ARM_ABI_FLOAT_HARD` in
+    /// `e_flags`, or `Tag_ABI_VFP_args` 1 in `.ARM.attributes`. Both are
+    /// observed in the file. Only the current ARM32 decompilation asks.
+    pub(crate) fn arm32_vfp_arguments(&self) -> bool {
+        self.info.format == "elf"
+            && self.elf_metadata.arm32
+            && self
+                .arm32_mode_index()
+                .is_ok_and(|index| index.vfp_arguments)
+    }
+
+    pub(crate) fn arm32_elf_core_mode(&self, address: u64) -> Option<ArmMode> {
+        (address.is_multiple_of(2)
+            && self.is_executable_address(address)
+            && *self
+                .elf_metadata
+                .arm32_elf_thumb_only
+                .get_or_init(|| self.read_arm32_elf_thumb_only()))
+        .then_some(ArmMode::Thumb)
+    }
+
+    fn read_arm32_elf_thumb_only(&self) -> bool {
+        if self.info.format != "elf" || !self.elf_metadata.arm32 {
+            return false;
+        }
+        let Ok(index) = self.arm32_mode_index() else {
+            return false;
+        };
+        let Some(attributes) = index.attributes else {
+            return false;
+        };
+        if attributes.cpu_arch_profile != u64::from(b'M')
+            || attributes.arm_isa_use != 0
+            || attributes.thumb_isa_use == 0
+            || index
+                .symbols
+                .values()
+                .any(|mode| *mode == Some(ArmMode::Arm))
+            || index
+                .ranges
+                .iter()
+                .any(|range| range.location == ArmLocation::Code(ArmMode::Arm))
+        {
+            return false;
+        }
+        self.arm32_entry_mode() == Some(ArmMode::Thumb) || self.arm32_thumb_reset_vector()
+    }
+
+    /// The second word of the first executable segment, read as the reset
+    /// handler of a Cortex-M vector table, is odd and names an executable
+    /// address.
+    fn arm32_thumb_reset_vector(&self) -> bool {
+        let Some(segment) = self
+            .info
+            .segments
+            .iter()
+            .filter(|segment| segment.executable && segment.file_size >= 8)
+            .min_by_key(|segment| segment.address)
+        else {
+            return false;
+        };
+        let Ok(bytes) = self.read_mapped_bytes(segment.address, 8) else {
+            return false;
+        };
+        let reset = u64::from(u32::from_le_bytes(
+            bytes.bytes[4..8].try_into().expect("four bytes"),
+        ));
+        reset & 1 == 1 && self.is_executable_address(reset & !1)
+    }
+
+    /// The mode an interworking code pointer to `address` selects, where
+    /// the image holds one in a relocated word (`R_ARM_RELATIVE`) of a
+    /// linked ARM ELF: Thumb for a word with bit 0 set that names an
+    /// executable section (an interworking T32 function pointer); A32 for a
+    /// word with bit 0
+    /// clear that is stored outside every executable section, when
+    /// `.ARM.attributes` declares a core that runs A32 (`Tag_ARM_ISA_use`
+    /// not 0, `Tag_CPU_arch_profile` not 'M'). The word and its relocation
+    /// are observed; that the start is a function entered through it is
+    /// inferred. A word stored in code (a literal pool or a switch table)
+    /// may name a label inside a function, so it is no evidence of A32, and
+    /// pointers of both kinds to one start are a conflict (`None`).
+    pub(crate) fn arm32_relocated_pointer_mode(&self, address: u64) -> Option<ArmMode> {
+        if self.info.format != "elf" || !self.elf_metadata.arm32 {
+            return None;
+        }
+        let index = self.arm32_mode_index().ok()?;
+        let thumb = index.thumb_pointers.contains_key(&address);
+        let arm = index.arm_pointers.contains_key(&address)
+            && index.attributes.is_some_and(|attributes| {
+                attributes.arm_isa_use != 0 && attributes.cpu_arch_profile != u64::from(b'M')
+            });
+        match (thumb, arm) {
+            (true, false) => Some(ArmMode::Thumb),
+            (false, true) => Some(ArmMode::Arm),
+            _ => None,
+        }
+    }
+
+    /// The starts [`Image::arm32_relocated_pointer_mode`] gives a mode, in
+    /// address order, with the lowest slot naming each: function seeds of
+    /// v134 discovery.
+    pub(crate) fn arm32_relocated_pointer_starts(&self) -> Vec<(u64, ArmMode, u64)> {
+        let Ok(index) = self.arm32_mode_index() else {
+            return Vec::new();
+        };
+        let mut starts = index.thumb_pointers.clone();
+        starts.extend(&index.arm_pointers);
+        starts
+            .into_iter()
+            .filter_map(|(address, _)| {
+                let mode = self.arm32_relocated_pointer_mode(address)?;
+                let slots = match mode {
+                    ArmMode::Thumb => &index.thumb_pointers,
+                    ArmMode::Arm => &index.arm_pointers,
+                };
+                Some((address, mode, *slots.get(&address)?))
+            })
+            .collect()
+    }
+
+    /// The executable section of a linked ARM ELF that holds `address`
+    /// (`SHF_ALLOC` and `SHF_EXECINSTR`, file-backed), as the mode index
+    /// read it. v134 discovery bounds the extent of a function by it.
+    pub(crate) fn arm32_code_section(&self, address: u64) -> Option<Range<u64>> {
+        let index = self.arm32_mode_index().ok()?;
+        let split = index
+            .code_sections
+            .partition_point(|section| section.start <= address);
+        let section = index.code_sections.get(split.checked_sub(1)?)?;
+        section.contains(&address).then(|| section.clone())
     }
 
     pub(crate) fn arm32_location(&self, address: u64) -> Option<ArmLocation> {
@@ -3738,6 +4221,21 @@ impl Image {
         self.runtime_function_rows(limit, RuntimeUnwindRead::Fragments)
     }
 
+    /// [`Self::runtime_function_starts`] under `PeUnwindRule::any_size`, for
+    /// discovery of a PE32+ x64 image whose exception directory is larger
+    /// than the readers of sweep v124 read in full
+    /// ([`Self::pe_x64_large_exception_directory`]). Every other image reads
+    /// its rows as `runtime_function_starts` does.
+    pub(crate) fn runtime_function_starts_any_size(
+        &self,
+        limit: usize,
+    ) -> Result<Option<RuntimeStarts>> {
+        if !self.pe_x64_large_exception_directory() {
+            return self.runtime_function_starts(limit);
+        }
+        self.runtime_function_rows(limit, RuntimeUnwindRead::FragmentsAnySize)
+    }
+
     /// The original file-backed range of a unique, unchained AMD64 PE
     /// runtime-function row, queried at its exact entry. Ambiguous or
     /// truncated tables and malformed unwind rows cannot authorize larger
@@ -3769,10 +4267,78 @@ impl Image {
             .map(|&end| address..end)
     }
 
-    pub(crate) fn pe_x64_overlaps_unwind_owner(&self, range: Range<u64>) -> bool {
+    /// Whether the headers of this PE32+ x64 image declare more exception
+    /// rows than the readers of sweep v124 and earlier read in full
+    /// (`pe_eh::LEGACY_DIRECTORY_ROWS`). Such an image is analyzed under
+    /// `PeUnwindRule::any_size` by `AnalysisProfile::Current`, and its graphs
+    /// are saved under an analyzer of their own.
+    pub(crate) fn pe_x64_large_exception_directory(&self) -> bool {
+        if self.info.format != "pe" || self.info.architecture != "x86_64" {
+            return false;
+        }
         self.function_evidence
-            .pe_x64_declared_unwind_ranges
-            .get()
+            .pe_x64_exception_rows
+            .get_or_init(|| {
+                let guard = self.file.lock().ok()?;
+                let mut file = guard.try_clone().ok()?;
+                pe_x64_exception_directory_rows(&mut file)
+            })
+            .is_some_and(|rows| rows > PE_X64_LEGACY_EXCEPTION_ROWS)
+    }
+
+    fn pe_x64_declared_unwind_ranges(&self, rule: PeUnwindRule) -> Option<&BTreeMap<u64, u64>> {
+        if rule.any_size {
+            self.function_evidence
+                .pe_x64_declared_unwind_ranges_any_size
+                .get()
+        } else {
+            self.function_evidence.pe_x64_declared_unwind_ranges.get()
+        }
+    }
+
+    /// [`Self::pe_x64_unwind_owner_extent`] under a reader's rule. Under
+    /// `PeUnwindRule::any_size` the owners of a directory of any size are
+    /// read, with the same checks of each row and its unwind record; the
+    /// earlier rule gives no function of an image with more than about
+    /// 32,000 rows an extent, as its saved plans expect.
+    pub(crate) fn pe_x64_unwind_owner_extent_under(
+        &self,
+        address: u64,
+        rule: PeUnwindRule,
+    ) -> Option<Range<u64>> {
+        if !rule.any_size {
+            return self.pe_x64_unwind_owner_extent(address);
+        }
+        if self.info.format != "pe" || self.info.architecture != "x86_64" {
+            return None;
+        }
+        self.function_evidence
+            .pe_x64_unwind_owners_any_size
+            .get_or_init(|| {
+                let Ok(Some(rows)) = self.runtime_function_rows(
+                    pe_eh::MAX_DIRECTORY_ROWS,
+                    RuntimeUnwindRead::VerifiedPeOwnersAnySize,
+                ) else {
+                    return BTreeMap::new();
+                };
+                if rows.truncated {
+                    return BTreeMap::new();
+                }
+                rows.entries
+                    .into_iter()
+                    .filter_map(|row| Some((row.address, row.address.checked_add(row.size?)?)))
+                    .collect()
+            })
+            .get(&address)
+            .map(|&end| address..end)
+    }
+
+    pub(crate) fn pe_x64_overlaps_unwind_owner(
+        &self,
+        range: Range<u64>,
+        rule: impl Into<PeUnwindRule>,
+    ) -> bool {
+        self.pe_x64_declared_unwind_ranges(rule.into())
             .is_none_or(|owners| {
                 owners.is_empty()
                     || owners
@@ -3803,17 +4369,21 @@ impl Image {
         &self,
         address: u64,
         prove_rethrows: bool,
-        unwind_in_code: bool,
+        rule: impl Into<PeUnwindRule>,
     ) -> Result<PeOwnerEvidence, String> {
-        pe_eh::scope_table_by_kind_with_rethrows(self, address, prove_rethrows, unwind_in_code)
+        pe_eh::scope_table_by_kind_with_rethrows(self, address, prove_rethrows, rule.into())
     }
 
     /// The entry of the PE x64 owner whose language handler covers `address`:
     /// the owner the address lies in, or the one its chained fragment
     /// belongs to. `unwind_in_code` as for
     /// [`Self::pe_x64_exception_scopes_by_kind`].
-    pub(crate) fn pe_x64_handler_owner(&self, address: u64, unwind_in_code: bool) -> Option<u64> {
-        pe_eh::handler_owner(self, address, unwind_in_code)
+    pub(crate) fn pe_x64_handler_owner(
+        &self,
+        address: u64,
+        rule: impl Into<PeUnwindRule>,
+    ) -> Option<u64> {
+        pe_eh::handler_owner(self, address, rule.into())
     }
 
     /// The routines of the stack-cookie language handlers a PE x64 image's
@@ -3826,10 +4396,12 @@ impl Image {
 
     /// The end of the `.pdata` row that starts exactly at `address`, chained
     /// rows included: the address has unwind information of its own.
-    pub(crate) fn pe_x64_unwind_row_end(&self, address: u64) -> Option<u64> {
-        self.function_evidence
-            .pe_x64_declared_unwind_ranges
-            .get()?
+    pub(crate) fn pe_x64_unwind_row_end(
+        &self,
+        address: u64,
+        rule: impl Into<PeUnwindRule>,
+    ) -> Option<u64> {
+        self.pe_x64_declared_unwind_ranges(rule.into())?
             .get(&address)
             .copied()
     }
@@ -3873,7 +4445,11 @@ impl Image {
                 limit,
             ),
             object::File::Pe64(file) => {
-                if read == RuntimeUnwindRead::VerifiedPeOwners {
+                if matches!(
+                    read,
+                    RuntimeUnwindRead::VerifiedPeOwners
+                        | RuntimeUnwindRead::VerifiedPeOwnersAnySize
+                ) {
                     let length = bounded.len().ok().context("reading the PE file length")?;
                     verify_pe_x64_owner_layout(file, length)?;
                 }
@@ -3881,6 +4457,33 @@ impl Image {
                 else {
                     return Ok(None);
                 };
+                if matches!(
+                    read,
+                    RuntimeUnwindRead::VerifiedPeOwnersAnySize
+                        | RuntimeUnwindRead::FragmentsAnySize
+                ) {
+                    let windowed = WindowedRead {
+                        cache: &cache,
+                        windows: pe_eh::Windows::new(
+                            cache.len().ok().context("reading the PE file length")?,
+                        ),
+                    };
+                    let starts = pe_function_starts(
+                        &windowed,
+                        &self.info.segments,
+                        file.relative_address_base(),
+                        u64::from(directory.virtual_address.get(object::LittleEndian)),
+                        u64::from(directory.size.get(object::LittleEndian)),
+                        self.info.architecture.as_str(),
+                        limit,
+                        read,
+                    )?;
+                    // A refused read made its row look like no owner.
+                    if windowed.windows.refused() {
+                        bail!("{}", pe_eh::WINDOW_BUDGET_REFUSAL);
+                    }
+                    return Ok(starts);
+                }
                 // Attribute only refusals made by the owner reads below.
                 if read == RuntimeUnwindRead::VerifiedPeOwners {
                     bounded.clear_budget_refused();
@@ -4231,6 +4834,33 @@ impl Image {
                 Err(_) => Default::default(),
             }
         })
+    }
+
+    /// The address ranges the frame description entries of the ELF unwind
+    /// index cover, and which of them may hold a handler: see
+    /// [`crate::unwind_fragments::UnwindCover`]. None when the image has no
+    /// unwind index program header (frame descriptions may exist that this
+    /// reader does not see), when the index was not read, or for an image
+    /// that is not a little-endian x86-64 or AArch64 ELF. Read once.
+    pub(crate) fn unwind_cover(&self) -> Option<&crate::unwind_fragments::UnwindCover> {
+        self.function_evidence
+            .unwind_cover
+            .get_or_init(|| {
+                if self.info.format != "elf"
+                    || !matches!(self.info.architecture.as_str(), "x86_64" | "aarch64")
+                    || !self.elf_metadata.little_endian_elf64
+                    || self.elf_metadata.unwind_headers.is_empty()
+                {
+                    return None;
+                }
+                let rows = self.unwind_index_rows().ok()?;
+                Some(crate::unwind_fragments::cover(&rows, |address, limit| {
+                    self.read_mapped_prefix(address, limit)
+                        .ok()
+                        .map(|mapped| mapped.bytes)
+                }))
+            })
+            .as_ref()
     }
 
     /// Returns DT_PLTGOT when an ELF64 dynamic table also describes a valid
@@ -5199,6 +5829,50 @@ impl Image {
     }
 
     pub(crate) fn read_code_evidence(&self, address: u64, max_len: usize) -> Result<MappedBytes> {
+        let (source_index, offset, available) = self.code_read_range(address, max_len)?;
+        let mut bytes = vec![0; available];
+        self.read_source(source_index, offset, &mut bytes)
+            .with_context(|| format!("reading {} at 0x{address:x}", self.path.display()))?;
+        Ok(MappedBytes {
+            address,
+            source_index,
+            file_offset: offset,
+            bytes,
+        })
+    }
+
+    /// [`Self::read_code`] into the caller's buffer, without an allocation:
+    /// at most `buffer.len()` bytes, the ones it returns.
+    pub(crate) fn read_code_into<'a>(
+        &self,
+        address: u64,
+        buffer: &'a mut [u8],
+    ) -> Result<&'a [u8]> {
+        let (source_index, offset, available) = self.code_read_range(address, buffer.len())?;
+        let bytes = &mut buffer[..available];
+        self.read_source(source_index, offset, bytes)
+            .with_context(|| format!("reading {} at 0x{address:x}", self.path.display()))?;
+        Ok(bytes)
+    }
+
+    /// [`Self::read_code`] into `bytes`, reusing its allocation.
+    pub(crate) fn read_code_reusing(
+        &self,
+        address: u64,
+        max_len: usize,
+        mut bytes: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let (source_index, offset, available) = self.code_read_range(address, max_len)?;
+        bytes.clear();
+        bytes.resize(available, 0);
+        self.read_source(source_index, offset, &mut bytes)
+            .with_context(|| format!("reading {} at 0x{address:x}", self.path.display()))?;
+        Ok(bytes)
+    }
+
+    /// The source file, file offset and length of a code read of at most
+    /// `max_len` bytes at `address`, or why there is none.
+    fn code_read_range(&self, address: u64, max_len: usize) -> Result<(u32, u64, usize)> {
         if max_len == 0 || max_len > 64 * 1024 {
             bail!("code read size must be between 1 and 65536 bytes");
         }
@@ -5256,7 +5930,6 @@ impl Image {
             .next_encrypted_address(address)
             .and_then(|next| usize::try_from(next - address).ok())
             .map_or(available, |clear| available.min(clear));
-        let mut bytes = vec![0; available];
         let source_index = match &self.dyld {
             Some(dyld) => dyld
                 .segments
@@ -5265,14 +5938,7 @@ impl Image {
                 .context("dyld executable segment has no source file")?,
             None => 0,
         };
-        self.read_source(source_index, offset, &mut bytes)
-            .with_context(|| format!("reading {} at 0x{address:x}", self.path.display()))?;
-        Ok(MappedBytes {
-            address,
-            source_index,
-            file_offset: offset,
-            bytes,
-        })
+        Ok((source_index, offset, available))
     }
 
     /// Read file-backed bytes of one readable, non-executable segment for a
@@ -5608,31 +6274,36 @@ fn verify_pe_static_table<'data, R: ReadRef<'data>>(
 /// relocation's target, the import and delay-import address tables and
 /// module handle slots, the TLS index slot, and every in-image pointer slot
 /// of the load configuration (the security cookie and the control-flow
-/// guard function pointers among them). Bounded by `MAX_LOADER_WRITES`.
+/// guard function pointers among them). Bounded by `MAX_PE_LOADER_WRITES`.
 #[cfg(test)]
 fn pe_loader_writes<'data, R: ReadRef<'data>>(
     image: &object::read::pe::PeFile64<'data, R>,
     data: R,
 ) -> Result<Vec<Range<u64>>> {
-    pe_loader_write_ranges(image, data, true)
+    pe_loader_write_ranges(image, data, true, 4 << 20)
 }
+
+/// Loader writes every reader up to sweep v124 collects before it gives up
+/// on the image's loader metadata.
+const MAX_PE_LOADER_WRITES: usize = 1 << 20;
 
 fn pe_loader_write_ranges<'data, R: ReadRef<'data>>(
     image: &object::read::pe::PeFile64<'data, R>,
     data: R,
     reserve_exception_directory: bool,
+    max_writes: usize,
 ) -> Result<Vec<Range<u64>>> {
-    pe_loader_write_ranges_split(image, data, reserve_exception_directory).map(|(all, _)| all)
+    pe_loader_write_ranges_split(image, data, reserve_exception_directory, max_writes)
+        .map(|(all, _)| all)
 }
 
 fn pe_loader_write_ranges_split<'data, R: ReadRef<'data>>(
     image: &object::read::pe::PeFile64<'data, R>,
     data: R,
     reserve_exception_directory: bool,
+    max_writes: usize,
 ) -> Result<PeLoaderWriteSplit> {
-    const MAX_LOADER_WRITES: usize = 4 << 20;
     const MAX_THUNKS: usize = 1 << 16;
-    const MAX_IMPORT_DESCRIPTORS: u32 = 1 << 16;
     let endian = object::LittleEndian;
     let optional = &image.nt_headers().optional_header;
     let image_base = optional.image_base.get(endian);
@@ -5651,7 +6322,7 @@ fn pe_loader_write_ranges_split<'data, R: ReadRef<'data>>(
     let mut writes = Vec::new();
     let mut non_dir64_writes = Vec::new();
     let push = |writes: &mut Vec<Range<u64>>, start: u64, len: u64| -> Result<()> {
-        if writes.len() >= MAX_LOADER_WRITES {
+        if writes.len() >= max_writes {
             bail!("PE loader metadata exceeds static table limits");
         }
         writes.push(start..start.saturating_add(len));
@@ -5723,25 +6394,47 @@ fn pe_loader_write_ranges_split<'data, R: ReadRef<'data>>(
         }
         Ok(slots)
     };
-    // Each import descriptor is read on its own, like the delay-load ones
-    // below: the object crate's import table reads the rest of the section
-    // from the directory, more than one metadata read in a large image.
-    let imports = directories
-        .get(pe::IMAGE_DIRECTORY_ENTRY_IMPORT)
-        .map(|directory| directory.virtual_address.get(endian))
-        .filter(|&start| start != 0);
-    if let Some(start) = imports {
-        for index in 0..MAX_IMPORT_DESCRIPTORS {
-            let fields = start
-                .checked_add(index * 20)
-                .and_then(|descriptor| read(descriptor, 20))
-                .context("PE import descriptor is outside section data")?;
-            if fields.iter().all(|&byte| byte == 0) {
-                break;
+    if max_writes > MAX_PE_LOADER_WRITES {
+        // The reader of an image of any size. `import_table` reads the whole
+        // section that holds the import directory, which in a large image is
+        // an `.rdata` of more than one metadata read (8 MiB), and so refuses
+        // every such image. Read each 20-byte descriptor on its own, with
+        // the same end (a descriptor of zeros) and the same refusal of a
+        // table that has none.
+        const MAX_DESCRIPTORS: u32 = 4096;
+        let imports = directories
+            .get(pe::IMAGE_DIRECTORY_ENTRY_IMPORT)
+            .map(|imports| imports.virtual_address.get(endian))
+            .filter(|rva| *rva != 0);
+        if let Some(start) = imports {
+            let mut ended = false;
+            for index in 0..MAX_DESCRIPTORS {
+                let fields = start
+                    .checked_add(index * 20)
+                    .and_then(|descriptor| read(descriptor, 20))
+                    .context("PE import descriptor outside section data")?;
+                if fields.iter().all(|byte| *byte == 0) {
+                    ended = true;
+                    break;
+                }
+                let first = u64::from(u32::from_le_bytes(
+                    fields[16..20].try_into().expect("four bytes"),
+                ));
+                if first != 0 {
+                    for slot in pointer_slots(first)? {
+                        push(&mut writes, slot, 8)?;
+                        push(&mut non_dir64_writes, slot, 8)?;
+                    }
+                }
             }
-            let first = u64::from(u32::from_le_bytes(
-                fields[16..20].try_into().expect("four bytes"),
-            ));
+            if !ended {
+                bail!("PE import directory has no end within {MAX_DESCRIPTORS} descriptors");
+            }
+        }
+    } else if let Some(imports) = image.import_table()? {
+        let mut descriptors = imports.descriptors()?;
+        while let Some(descriptor) = descriptors.next()? {
+            let first = u64::from(descriptor.first_thunk.get(endian));
             if first != 0 {
                 for slot in pointer_slots(first)? {
                     push(&mut writes, slot, 8)?;
@@ -5888,7 +6581,7 @@ impl PeDispatchTableLayout {
         {
             bail!("static PE tables require a linked x86-64 or ARM64 image");
         }
-        let (writes, non_dir64) = pe_loader_write_ranges_split(image, data, true)?;
+        let (writes, non_dir64) = pe_loader_write_ranges_split(image, data, true, 4 << 20)?;
         let loader_writes = coalesce_rva_ranges(writes);
         let non_dir64_writes = coalesce_rva_ranges(non_dir64);
         let excluded = pe::IMAGE_SCN_MEM_WRITE
@@ -6256,7 +6949,25 @@ fn arm32_mode_index<'data, R: ReadRef<'data>>(
         bail!("overlapping ARM ELF executable sections");
     }
 
-    let mut index = ArmModeIndex::default();
+    let attributes = arm32_elf_attributes(object);
+    const EF_ARM_ABI_FLOAT_HARD: u32 = 0x400;
+    // `e_flags`, at offset 36 of the ELF32 header (little-endian here).
+    let e_flags = object
+        .data()
+        .read_bytes_at(36, 4)
+        .ok()
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        .map_or(0, u32::from_le_bytes);
+    let vfp_arguments = e_flags & EF_ARM_ABI_FLOAT_HARD != 0
+        || attributes.is_some_and(|attributes| attributes.abi_vfp_args == 1);
+    let mut index = ArmModeIndex {
+        attributes,
+        vfp_arguments,
+        code_sections: extents.iter().map(|extent| (*extent).clone()).collect(),
+        ..ArmModeIndex::default()
+    };
+    (index.thumb_pointers, index.arm_pointers) =
+        arm32_relocated_pointers(object, segments, &extents);
     let mut markers = BTreeMap::new();
     if symtab.len().saturating_add(dynsym.len()) > MAX_SYMBOLS {
         bail!("ARM ELF symbol tables exceed mode metadata limits");
@@ -6332,6 +7043,88 @@ fn arm32_mode_index<'data, R: ReadRef<'data>>(
         });
     }
     Ok(index)
+}
+
+/// The starts that `R_ARM_RELATIVE` relocations of a linked ARM ELF name,
+/// as (T32, A32): each relocated word is a link-time address, and one with
+/// bit 0 set that lands in an executable section is an interworking T32
+/// function pointer. One with bit 0 clear is kept apart, and only when the
+/// word is stored outside every executable section: in code it may be a
+/// switch table row or a literal naming a label inside a function. Whether
+/// an even word is evidence of A32 is for the reader to decide
+/// (`Image::arm32_relocated_pointer_mode`). Bounded; anything unreadable is
+/// skipped, never an error, since earlier profiles read the rest of the
+/// mode index.
+fn arm32_relocated_pointers<'data, R: ReadRef<'data>>(
+    object: &object::read::elf::ElfFile32<'data, object::LittleEndian, R>,
+    segments: &[Segment],
+    extents: &[&Range<u64>],
+) -> (BTreeMap<u64, u64>, BTreeMap<u64, u64>) {
+    use object::read::elf::{Rel, SectionHeader};
+    const MAX_RELOCATIONS: usize = 1 << 20;
+    let endian = object.endian();
+    let data = object.data();
+    let mut pointers = BTreeMap::new();
+    let mut arm = BTreeMap::new();
+    let mut seen = 0_usize;
+    let in_code = |address: u64| extents.iter().any(|extent| extent.contains(&address));
+    for (_, section) in object.elf_section_table().enumerate() {
+        if section.sh_type(endian) != elf::SHT_REL {
+            continue;
+        }
+        let Ok(Some((rows, _))) = section.rel(endian, data) else {
+            continue;
+        };
+        seen = seen.saturating_add(rows.len());
+        if seen > MAX_RELOCATIONS {
+            return (BTreeMap::new(), BTreeMap::new());
+        }
+        for row in rows {
+            if row.r_type(endian) != elf::R_ARM_RELATIVE {
+                continue;
+            }
+            let slot = u64::from(row.r_offset(endian));
+            let Some(offset) = mapped_file_offset(segments, slot, 4, false) else {
+                continue;
+            };
+            let Ok(word) = data.read_bytes_at(offset, 4) else {
+                continue;
+            };
+            let value = u64::from(u32::from_le_bytes(word.try_into().expect("four bytes")));
+            let start = value & !1;
+            let table = if value & 1 == 1 && in_code(start) {
+                &mut pointers
+            } else if value & 3 == 0 && in_code(start) && !in_code(slot) {
+                &mut arm
+            } else {
+                continue;
+            };
+            let lowest = table.entry(start).or_insert(slot);
+            *lowest = (*lowest).min(slot);
+        }
+    }
+    (pointers, arm)
+}
+
+/// The build attributes of the one well-formed `.ARM.attributes` section of
+/// a linked ARM ELF. A missing, repeated, oversized or malformed section is
+/// no evidence (`None`); it never fails the mode index, whose other rows
+/// earlier profiles read.
+fn arm32_elf_attributes<'data, R: ReadRef<'data>>(
+    object: &object::read::elf::ElfFile32<'data, object::LittleEndian, R>,
+) -> Option<Arm32BuildAttributes> {
+    use object::read::elf::SectionHeader;
+    let endian = object.endian();
+    let mut sections = object
+        .elf_section_table()
+        .enumerate()
+        .filter(|(_, section)| section.sh_type(endian) == elf::SHT_ARM_ATTRIBUTES);
+    let (index, section) = sections.next()?;
+    if sections.next().is_some() || u64::from(section.sh_size(endian)) > MAX_ARM_ATTRIBUTE_BYTES {
+        return None;
+    }
+    let bytes = object.section_by_index(index).ok()?.data().ok()?;
+    parse_arm32_build_attributes(bytes)
 }
 
 fn arm32_pointer_mode(value: u64) -> ArmMode {
@@ -8330,6 +9123,8 @@ fn collect_macho_starts(
         entries: Vec::new(),
         truncated: false,
         skipped_entries: 0,
+        skipped_empty: 0,
+        skipped_shared_start: 0,
     };
     while let Some(address) = starts.next()? {
         if result.entries.len() == limit {
@@ -8369,7 +9164,14 @@ fn pe_function_starts<'data>(
     if directory_rva == 0 || !size.is_multiple_of(stride) {
         bail!("invalid PE exception directory dimensions");
     }
-    let strict = read == RuntimeUnwindRead::VerifiedPeOwners;
+    let any_size = matches!(
+        read,
+        RuntimeUnwindRead::VerifiedPeOwnersAnySize | RuntimeUnwindRead::FragmentsAnySize
+    );
+    let strict = matches!(
+        read,
+        RuntimeUnwindRead::VerifiedPeOwners | RuntimeUnwindRead::VerifiedPeOwnersAnySize
+    );
     if strict && (stride != 12 || !directory_rva.is_multiple_of(4)) {
         bail!("invalid AMD64 PE exception directory alignment");
     }
@@ -8396,6 +9198,8 @@ fn pe_function_starts<'data>(
         entries: Vec::with_capacity((read_size / stride) as usize),
         truncated: row_count > limit as u64,
         skipped_entries: 0,
+        skipped_empty: 0,
+        skipped_shared_start: 0,
     };
     // One small read per row spends the reader's operation budget on a large
     // image (one row per function), so the fragment check and the owner check
@@ -8439,8 +9243,31 @@ fn pe_function_starts<'data>(
             .get(at..at + 4)
             .context("PE unwind record is truncated")
     };
+    // The owners of a directory of any size leave out a row whose end is not
+    // after its start, which the system's lookup never takes, and a row that
+    // starts where such a row does, which it may not find
+    // (`pe_eh::kinds::build`). Neither is an owner.
+    let empty_starts: std::collections::HashSet<u32> = if any_size && stride == 12 {
+        rows.chunks_exact(12)
+            .filter_map(|row| {
+                let begin = u32::from_le_bytes(row[..4].try_into().ok()?);
+                let end = u32::from_le_bytes(row[4..8].try_into().ok()?);
+                (begin >= end).then_some(begin)
+            })
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     for row in rows.chunks_exact(stride as usize) {
         let begin_rva = u64::from(u32_at(row, 0, 1)?);
+        if any_size && empty_starts.contains(&(begin_rva as u32)) {
+            if u64::from(u32_at(row, 4, 1)?) <= begin_rva {
+                result.skipped_empty += 1;
+            } else {
+                result.skipped_shared_start += 1;
+            }
+            continue;
+        }
         if begin_rva == 0 {
             result.skipped_entries += 1;
             continue;
@@ -8452,14 +9279,23 @@ fn pe_function_starts<'data>(
         let (size, fragment) = if stride == 12 {
             let end_rva = u64::from(u32_at(row, 4, 1)?);
             let unwind_rva = u64::from(u32_at(row, 8, 1)?);
+            if matches!(read, RuntimeUnwindRead::Fragments) && end_rva < begin_rva {
+                bail!("PE exception function range is reversed");
+            }
             let Some(length) = end_rva.checked_sub(begin_rva).filter(|&len| len > 0) else {
                 result.skipped_entries += 1;
                 continue;
             };
             let fragment = match read {
-                RuntimeUnwindRead::Ranges | RuntimeUnwindRead::VerifiedPeOwners => false,
-                RuntimeUnwindRead::Fragments if unwind_rva & 1 != 0 => true,
-                RuntimeUnwindRead::Fragments => {
+                RuntimeUnwindRead::Ranges
+                | RuntimeUnwindRead::VerifiedPeOwners
+                | RuntimeUnwindRead::VerifiedPeOwnersAnySize => false,
+                RuntimeUnwindRead::Fragments | RuntimeUnwindRead::FragmentsAnySize
+                    if unwind_rva & 1 != 0 =>
+                {
+                    true
+                }
+                RuntimeUnwindRead::Fragments | RuntimeUnwindRead::FragmentsAnySize => {
                     // CHAININFO describes a secondary portion of an unwind range.
                     if unwind_rva == 0 {
                         result.skipped_entries += 1;
@@ -8923,6 +9759,46 @@ pub fn unsupported_native_layout(error: &anyhow::Error) -> bool {
             error.downcast_ref::<xbe::ParseError>(),
             Some(xbe::ParseError::Unsupported(_))
         )
+        || error
+            .downcast_ref::<UnsupportedMachoArchitecture>()
+            .is_some()
+}
+
+/// A Mach-O image (or universal slice) whose CPU subtype zword recognizes
+/// but does not analyze: an explicit unsupported state, not a failure. The
+/// message names the architecture and the reason.
+#[derive(Debug, Clone)]
+pub struct UnsupportedMachoArchitecture(pub String);
+
+impl std::fmt::Display for UnsupportedMachoArchitecture {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedMachoArchitecture {}
+
+/// The CPU subtype ID (the low 24 bits of `cpusubtype`) of the arm64e.x1
+/// slices of macOS 27 universal binaries, whose full `cpusubtype` is
+/// 0x8000000c (the versioned pointer-authentication ABI flag and ID 12).
+pub const CPU_SUBTYPE_ARM64E_X1_ID: u32 = 12;
+
+/// Why a Mach-O CPU type and subtype is not analyzed, or `None` when it
+/// may be. arm64e.x1 is refused: <mach/machine.h> as zword models it
+/// defines arm64e as subtype ID 2 and nothing for ID 12, and no x1 header,
+/// load command, chained-fixup or pointer-authentication format has been
+/// checked against a sample, so analyzing it with the arm64 or arm64e
+/// rules would claim more than is verified.
+pub fn unsupported_macho_subtype(cpu_type: u32, cpu_subtype: u32) -> Option<String> {
+    (cpu_type == macho::CPU_TYPE_ARM64.0 && cpu_subtype & 0x00ff_ffff == CPU_SUBTYPE_ARM64E_X1_ID)
+        .then(|| {
+            format!(
+                "arm64e.x1 (cpu_subtype {cpu_subtype:#x}, the macOS 27 / iOS 27 \
+                 pointer-authentication ABI) is not supported yet: its fixup and \
+                 pointer-authentication formats have not been checked against arm64e, so its \
+                 code is not analyzed"
+            )
+        })
 }
 
 /// The message of an [`UnsupportedObject`] error.
@@ -9297,6 +10173,15 @@ fn parse_object_info<'data, R: ReadRef<'data>>(
         object::File::MachO64(file) => macho_encryption(file)?,
         _ => None,
     };
+    if let object::File::MachO64(file) = object {
+        let header = file.macho_header();
+        let endian = file.endian();
+        if let Some(reason) =
+            unsupported_macho_subtype(header.cputype(endian).0, header.cpusubtype(endian).0)
+        {
+            return Err(UnsupportedMachoArchitecture(reason).into());
+        }
+    }
     let architecture_variant = match object {
         object::File::MachO64(file) => {
             let header = file.macho_header();
@@ -10481,6 +11366,223 @@ fn u64_at(data: &[u8], offset: usize, endian: u8) -> Result<u64> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    const CORTEX_M: &[u8] = include_bytes!("../tests/fixtures/arm32_modes/cortex-m.elf");
+    const CORTEX_A: &[u8] = include_bytes!("../tests/fixtures/arm32_modes/cortex-a.elf");
+
+    fn arm32_fixture(name: &str, bytes: &[u8]) -> Image {
+        Image::open_snapshot_bytes(Path::new(name), Arc::from(bytes)).unwrap()
+    }
+
+    /// The executable section that bounds a function's extent for v134
+    /// discovery: `.text` of the stripped branches fixture spans
+    /// 0x10054..0x100ec (its readelf dump); the bytes after it, and every
+    /// address of a non-ARM image, are in none.
+    #[test]
+    fn arm32_code_section_is_the_executable_section_holding_an_address() {
+        let image = arm32_fixture(
+            "cortex-a-branches.elf",
+            include_bytes!("../tests/fixtures/arm32_modes/cortex-a-branches.elf"),
+        );
+        for address in [0x10054, 0x10098, 0x100eb] {
+            assert_eq!(
+                image.arm32_code_section(address),
+                Some(0x10054..0x100ec),
+                "{address:#x}"
+            );
+        }
+        for address in [0x10053, 0x100ec, 0] {
+            assert_eq!(image.arm32_code_section(address), None, "{address:#x}");
+        }
+        let elf64 = Image::open_snapshot_bytes(
+            Path::new("elf64"),
+            Arc::from(&crate::strings::fixtures::elf64()[..]),
+        )
+        .unwrap();
+        assert_eq!(elf64.arm32_code_section(elf64.info.entry.unwrap()), None);
+    }
+
+    /// The hard-float AAPCS32 as `readelf -h -A` reports it: the GCC
+    /// ARMv7-A link and the Cortex-M4F `-mfloat-abi=hard` image carry
+    /// `EF_ARM_ABI_FLOAT_HARD` and `Tag_ABI_VFP_args: VFP registers`; the
+    /// clang Cortex-M3 link and the `-mfloat-abi=softfp` image are
+    /// soft-float (flags 0x5000200, no `Tag_ABI_VFP_args`).
+    #[test]
+    fn arm32_vfp_arguments_follow_the_elf_float_abi() {
+        let gcc = |name: &str| {
+            std::fs::read(format!(
+                "{}/tests/fixtures/arm32_gcc/{name}.elf",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+        };
+        for (name, bytes, hard) in [
+            ("cortex-a.elf", CORTEX_A.to_vec(), true),
+            ("cortex-m.elf", CORTEX_M.to_vec(), false),
+            ("m4-hard-O2.elf", gcc("m4-hard-O2"), true),
+            ("m4-softfp-O2.elf", gcc("m4-softfp-O2"), false),
+        ] {
+            assert_eq!(
+                arm32_fixture(name, &bytes).arm32_vfp_arguments(),
+                hard,
+                "{name}"
+            );
+        }
+    }
+
+    /// The file-scope `aeabi` attributes of the clang Cortex-M3 and GCC
+    /// ARMv7-A links (clang writes `Tag_conformance`, a string tag above 32,
+    /// first), and the forms the reader refuses rather than misreads.
+    #[test]
+    fn arm32_build_attributes_read_the_file_scope_isa_tags() {
+        let section = |bytes: &[u8]| {
+            let object =
+                object::read::elf::ElfFile32::<object::LittleEndian, _>::parse(bytes).unwrap();
+            arm32_elf_attributes(&object)
+        };
+        assert_eq!(
+            section(CORTEX_M),
+            Some(Arm32BuildAttributes {
+                cpu_arch_profile: u64::from(b'M'),
+                arm_isa_use: 0,
+                thumb_isa_use: 2,
+                abi_vfp_args: 0,
+            })
+        );
+        assert_eq!(
+            section(CORTEX_A),
+            Some(Arm32BuildAttributes {
+                cpu_arch_profile: u64::from(b'A'),
+                arm_isa_use: 1,
+                thumb_isa_use: 2,
+                abi_vfp_args: 1,
+            })
+        );
+        // Version 'A', one "aeabi" subsection, one Tag_File sub-subsection:
+        // Tag_CPU_name "x", Tag_CPU_arch_profile 'M', Tag_THUMB_ISA_use 2;
+        // Tag_ARM_ISA_use is absent and so 0.
+        let file = [5, b'x', 0, 7, b'M', 9, 2];
+        let mut sub = vec![1];
+        sub.extend((5 + file.len() as u32).to_le_bytes());
+        sub.extend(file);
+        let mut bytes = vec![b'A'];
+        bytes.extend((4 + 6 + sub.len() as u32).to_le_bytes());
+        bytes.extend(b"aeabi\0");
+        bytes.extend(&sub);
+        let thumb_only = Arm32BuildAttributes {
+            cpu_arch_profile: u64::from(b'M'),
+            arm_isa_use: 0,
+            thumb_isa_use: 2,
+            abi_vfp_args: 0,
+        };
+        assert_eq!(parse_arm32_build_attributes(&bytes), Some(thumb_only));
+        // Another vendor's subsection is skipped.
+        let mut vendor = vec![b'A'];
+        vendor.extend(12_u32.to_le_bytes());
+        vendor.extend(b"gnu\0\x01\x02\x03\x04");
+        vendor.extend(&bytes[1..]);
+        assert_eq!(parse_arm32_build_attributes(&vendor), Some(thumb_only));
+        // Another format version, a length past the end, an unterminated
+        // string and a truncated ULEB128 are no evidence.
+        let mut version = bytes.clone();
+        version[0] = b'B';
+        assert_eq!(parse_arm32_build_attributes(&version), None);
+        let mut long = bytes.clone();
+        long[1] = long[1].wrapping_add(1);
+        assert_eq!(parse_arm32_build_attributes(&long), None);
+        assert_eq!(
+            parse_arm32_build_attributes(&bytes[..bytes.len() - 5]),
+            None
+        );
+        let mut uleb = bytes.clone();
+        *uleb.last_mut().unwrap() = 0x82;
+        assert_eq!(parse_arm32_build_attributes(&uleb), None);
+        assert_eq!(parse_arm32_build_attributes(b"A"), None);
+    }
+
+    /// The stripped Cortex-M3 fixture declares a Thumb-only core; the
+    /// ARMv7-A one, an 'A' profile copy of the Cortex-M3 one, and a copy
+    /// whose entry and reset vector are both even, do not. The raw-view
+    /// core mode (`arm32_core_mode`) of every ELF stays `None`.
+    #[test]
+    fn a_stripped_cortex_m_elf_declares_a_thumb_only_core() {
+        let image = arm32_fixture("cortex-m.elf", CORTEX_M);
+        for address in [0x0800_0010, 0x0800_0038, 0x0800_0048] {
+            assert_eq!(image.arm32_elf_core_mode(address), Some(ArmMode::Thumb));
+            assert_eq!(image.arm32_core_mode(address), None);
+        }
+        // Odd addresses, the bss and unmapped addresses have no mode.
+        for address in [0x0800_0049, 0x2000_0000, 0x0900_0000] {
+            assert_eq!(image.arm32_elf_core_mode(address), None);
+        }
+        let image = arm32_fixture("cortex-a.elf", CORTEX_A);
+        assert_eq!(image.arm32_elf_core_mode(0x10094), None);
+        assert_eq!(image.arm32_relocated_pointer_mode(0x100a0), None);
+        // The PIE fixture's table in .data holds R_ARM_RELATIVE words 0x16d
+        // (T32 via_pointer) and 0x174 (A32 arm_pointed); its literal pool in
+        // .text holds two more, which name data.
+        let pie = include_bytes!("../tests/fixtures/arm32_modes/cortex-a-pie.elf");
+        let image = arm32_fixture("cortex-a-pie.elf", pie);
+        assert_eq!(
+            image.arm32_relocated_pointer_mode(0x16c),
+            Some(ArmMode::Thumb)
+        );
+        assert_eq!(
+            image.arm32_relocated_pointer_mode(0x174),
+            Some(ArmMode::Arm)
+        );
+        for address in [0x16d, 0x175, 0x17c] {
+            assert_eq!(
+                image.arm32_relocated_pointer_mode(address),
+                None,
+                "{address:#x}"
+            );
+        }
+        assert_eq!(
+            image.arm32_relocated_pointer_starts(),
+            [
+                (0x16c, ArmMode::Thumb, 0x1254),
+                (0x174, ArmMode::Arm, 0x1258)
+            ]
+        );
+        // A core that declares no A32 code makes an even word no evidence.
+        // Tag_CPU_arch_profile (7) 'A', Tag_ARM_ISA_use (8) 1.
+        let mut thumb_only = pie.to_vec();
+        let at = thumb_only
+            .windows(4)
+            .position(|window| window == [7, b'A', 8, 1])
+            .unwrap();
+        thumb_only[at + 3] = 0;
+        let image = arm32_fixture("pie-thumb-only.elf", &thumb_only);
+        assert_eq!(image.arm32_relocated_pointer_mode(0x174), None);
+        assert_eq!(
+            image.arm32_relocated_pointer_mode(0x16c),
+            Some(ArmMode::Thumb)
+        );
+
+        let mut profile_a = CORTEX_M.to_vec();
+        let at = profile_a
+            .windows(6)
+            .position(|window| window == [7, b'M', 8, 0, 9, 2])
+            .unwrap();
+        profile_a[at + 1] = b'A';
+        let image = arm32_fixture("profile-a.elf", &profile_a);
+        assert_eq!(image.arm32_elf_core_mode(0x0800_0048), None);
+
+        let reset = 0x0800_0011_u32.to_le_bytes();
+        let mut even = CORTEX_M.to_vec();
+        even[24..28].copy_from_slice(&0x0800_0010_u32.to_le_bytes());
+        let image = arm32_fixture("even-entry.elf", &even);
+        assert_eq!(image.arm32_elf_core_mode(0x0800_0048), Some(ArmMode::Thumb));
+        let at = 28
+            + even[28..]
+                .windows(4)
+                .position(|window| window == reset)
+                .unwrap();
+        even[at] &= !1;
+        let image = arm32_fixture("even-vector.elf", &even);
+        assert_eq!(image.arm32_elf_core_mode(0x0800_0048), None);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -11873,10 +12975,11 @@ mod tests {
             5 * 12,
             "x86_64",
             16,
-            RuntimeUnwindRead::Fragments,
+            RuntimeUnwindRead::FragmentsAnySize,
         )?
         .context("missing x86-64 entries")?;
-        assert_eq!(starts.skipped_entries, 3);
+        assert_eq!(starts.skipped_entries, 1);
+        assert_eq!(starts.skipped_empty, 2);
         let addrs: Vec<(u64, Option<u64>)> = starts
             .entries
             .iter()

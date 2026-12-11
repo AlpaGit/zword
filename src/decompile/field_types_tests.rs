@@ -125,10 +125,10 @@ fn graph_with(
             instructions.push(InstructionRecord {
                 address: instruction.ip(),
                 size: instruction.len() as u32,
-                bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+                bytes: crate::analysis::RecordBytes::new(&bytes),
                 text: instruction.to_string(),
-                flow: flow.to_owned(),
-                successors: targets,
+                flow: flow.into(),
+                successors: targets.into(),
                 thumb_it: None,
                 jump_table: None,
                 go_call: None,
@@ -139,7 +139,7 @@ fn graph_with(
         decoded.push(Block {
             start,
             instructions,
-            successors: successors.to_vec(),
+            successors: successors.into(),
         });
     }
     FunctionGraph {

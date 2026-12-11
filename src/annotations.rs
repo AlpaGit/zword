@@ -133,6 +133,10 @@ pub const VARIABLE_NAME: &str = "variable_name";
 pub const NOTE: &str = "note";
 /// A label on the binary. The key is the label, the value is `true`.
 pub const TAG: &str = "tag";
+/// A function start the user defined (crate::function_definitions). Key the
+/// instruction address, value `{}` or `{"arm_mode": "arm" | "thumb"}`.
+/// Written by define-function, which checks the address against the image.
+pub const FUNCTION_DEFINITION: &str = "function_definition";
 
 pub const FORMAT_VERSION: u32 = 1;
 const REVISION_FORMAT: &str = "zword-annotations-revision";
@@ -659,7 +663,7 @@ fn validate_key(kind: &str, key: &str) -> std::result::Result<(), String> {
         ));
     }
     match kind {
-        FUNCTION_NAME | FUNCTION_COMMENT | ADDRESS_COMMENT | GLOBAL_NAME => {
+        FUNCTION_NAME | FUNCTION_COMMENT | ADDRESS_COMMENT | GLOBAL_NAME | FUNCTION_DEFINITION => {
             if parse_address_key(key).is_none() {
                 return Err(format!(
                     "the key of {kind} is an address: 0x and lowercase hexadecimal digits without leading zeros"
@@ -723,6 +727,19 @@ fn validate_value(kind: &str, value: &Value) -> std::result::Result<(), String> 
                 Err("the value of a tag is true".to_owned())
             }
         }
+        FUNCTION_DEFINITION => match value.as_object() {
+            Some(object)
+                if object.iter().all(|(key, mode)| {
+                    key == "arm_mode" && matches!(mode.as_str(), Some("arm" | "thumb"))
+                }) =>
+            {
+                Ok(())
+            }
+            _ => Err(
+                "the value of function_definition is {} or {\"arm_mode\": \"arm\" | \"thumb\"}"
+                    .to_owned(),
+            ),
+        },
         VARIABLE_NAME => {
             let object = value
                 .as_object()

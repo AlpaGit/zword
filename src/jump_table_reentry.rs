@@ -51,13 +51,13 @@ pub(crate) fn prove(
     let [steps @ .., last] = bridge.instructions.as_slice() else {
         return None;
     };
-    if steps.len() >= MAX_BRIDGE_INSTRUCTIONS || bridge.successors != [reentry_destination] {
+    if steps.len() >= MAX_BRIDGE_INSTRUCTIONS || bridge.successors[..] != [reentry_destination] {
         return None;
     }
     let reentry = decode(last)?;
     if !matches!(reentry.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64)
         || reentry.near_branch_target() != reentry_destination
-        || last.successors != [reentry_destination]
+        || last.successors[..] != [reentry_destination]
     {
         return None;
     }
@@ -75,7 +75,7 @@ pub(crate) fn prove(
     for record in steps {
         let instruction = decode(record)?;
         if instruction.ip() != next
-            || record.successors != [instruction.next_ip()]
+            || record.successors[..] != [instruction.next_ip()]
             || !preserves_selector(&instruction, selector, &mut used)
         {
             return None;
@@ -163,7 +163,7 @@ fn decode_guard(block: &Block, default: u64) -> Option<(Instruction, Instruction
     ) || compare.op0_kind() != OpKind::Register
         || !matches!(branch.code(), Code::Ja_rel8_64 | Code::Ja_rel32_64)
         || compare.next_ip() != branch.ip()
-        || compare_record.successors != [branch.ip()]
+        || compare_record.successors[..] != [branch.ip()]
         || branch.near_branch_target() != default
         || branch.next_ip() == default
         || !two_edges(&branch_record.successors, default, branch.next_ip())
@@ -240,10 +240,10 @@ mod tests {
         InstructionRecord {
             address,
             size: bytes.len() as u32,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(&bytes),
             text: String::new(),
-            flow: String::new(),
-            successors: successors.to_vec(),
+            flow: Default::default(),
+            successors: successors.into(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -346,7 +346,8 @@ mod tests {
     fn rejects_a_bridge_that_writes_the_selector_or_calls_out() {
         for (index, bytes) in [(0, "4088c1"), (2, "8bc8"), (2, "ffd0")] {
             let (mut graph, dispatch) = fixture();
-            graph.blocks[3].instructions[index].bytes = bytes.to_owned();
+            graph.blocks[3].instructions[index].bytes =
+                crate::analysis::RecordBytes::from_hex(bytes).unwrap();
             assert_eq!(prove(&graph, &dispatch, REENTRY, DISPATCH), None, "{bytes}");
         }
     }
@@ -355,11 +356,13 @@ mod tests {
     fn rejects_non_equivalent_guard_or_a_hidden_ingress() {
         for bytes in ["83f91e", "83fa1f"] {
             let (mut graph, dispatch) = fixture();
-            graph.blocks[2].instructions[0].bytes = bytes.to_owned();
+            graph.blocks[2].instructions[0].bytes =
+                crate::analysis::RecordBytes::from_hex(bytes).unwrap();
             assert_eq!(prove(&graph, &dispatch, REENTRY, DISPATCH), None);
         }
         let (mut graph, dispatch) = fixture();
-        graph.blocks[2].instructions[1].bytes = "7f1b".to_owned(); // signed jg
+        graph.blocks[2].instructions[1].bytes =
+            crate::analysis::RecordBytes::from_hex("7f1b").unwrap(); // signed jg
         assert_eq!(prove(&graph, &dispatch, REENTRY, DISPATCH), None);
 
         for hidden in [ALTERNATE + 3, BRIDGE, BRIDGE + 1, BRIDGE + 3] {

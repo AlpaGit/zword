@@ -16,6 +16,17 @@
 //!   records for that entry, and that destination starts one of the
 //!   jump's inferred successors.
 //!
+//! Unoptimized code keeps the selector in memory: the guard compares the
+//! variable there and the dispatch reads it again. Under the
+//! unoptimized-switches layer (`PassSet::UNOPTIMIZED_SWITCHES`) a load of
+//! the guard's selector, at the same width, from an address computed the
+//! same way and in the same memory state (no store or call in between), is
+//! the selector too: both loads read the same bytes. A load whose memory
+//! state is a store of its width to an address computed the same way reads
+//! the stored value (Clang keeps the selector in a frame slot it stores in
+//! the guard's block). The dispatch's own read of the selector is then the
+//! one the switch shows.
+//!
 //! The case labels are then exactly the values the guard admits, so the
 //! switch needs no default: no other value reaches it. What the switch
 //! takes for granted is what the jump table evidence does: memory at the
@@ -186,6 +197,15 @@ fn insert_bytes(
 struct Evaluate<'a> {
     function: &'a Function,
     sel: ValueId,
+    /// With the unoptimized-switches layer, the memory state and address of
+    /// the selector when it is a load: another load of the same address in
+    /// the same memory state reads the selector again.
+    reload: Option<(ValueId, ValueId)>,
+    /// The first load that read the selector again.
+    reloaded: Option<ValueId>,
+    /// With the layer, a load from the store that made its memory state
+    /// reads the stored value.
+    forward: bool,
     value: u128,
     table: &'a FastHashMap<u64, u8>,
     /// The table bytes read so far, by address.
@@ -194,10 +214,122 @@ struct Evaluate<'a> {
     memo: FastHashMap<ValueId, u128>,
 }
 
+/// Most operations compared when two address expressions are matched.
+const MAX_SAME_NODES: usize = 16;
+
+/// Whether `a` and `b` compute the same value: the same value, or the same
+/// pure operation on operands that are the same, within `budget`
+/// operations.
+fn same_value(function: &Function, a: ValueId, b: ValueId, budget: &mut usize) -> bool {
+    if a == b {
+        return true;
+    }
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let (Some(x), Some(y)) = (
+        function.values.get(a as usize),
+        function.values.get(b as usize),
+    ) else {
+        return false;
+    };
+    if x.bits != y.bits {
+        return false;
+    }
+    match (&x.op, &y.op) {
+        (Op::Const(p), Op::Const(q)) => p == q,
+        (Op::Bin(p, a1, b1), Op::Bin(q, a2, b2)) => {
+            p == q
+                && same_value(function, *a1, *a2, budget)
+                && same_value(function, *b1, *b2, budget)
+        }
+        (Op::Ext { signed: p, v: u }, Op::Ext { signed: q, v: w }) => {
+            p == q && same_value(function, *u, *w, budget)
+        }
+        (Op::Extract { lo: p, v: u }, Op::Extract { lo: q, v: w }) => {
+            p == q && same_value(function, *u, *w, budget)
+        }
+        (Op::SlotAddr(p), Op::SlotAddr(q)) => p == q,
+        // The same bytes: one memory state, one address.
+        (Op::Load { mem: p, addr: u }, Op::Load { mem: q, addr: w }) => {
+            p == q && same_value(function, *u, *w, budget)
+        }
+        _ => false,
+    }
+}
+
 impl Evaluate<'_> {
+    /// Whether `id` reads the selector again: a load of the selector's
+    /// width from the address the selector was loaded from, in the memory
+    /// state it was loaded in, so that nothing the function does can have
+    /// changed the bytes between the two.
+    fn reloads(&self, id: ValueId) -> bool {
+        let Some((mem, addr)) = self.reload else {
+            return false;
+        };
+        let Some(value) = self.function.values.get(id as usize) else {
+            return false;
+        };
+        let Op::Load {
+            mem: at,
+            addr: from,
+        } = value.op
+        else {
+            return false;
+        };
+        at == mem
+            && value.bits == self.function.value(self.sel).bits
+            && same_value(self.function, from, addr, &mut { MAX_SAME_NODES })
+    }
+
+    /// With the layer, the value a load reads straight from the store that
+    /// made its memory state: a store of the load's width to an address
+    /// computed the same way. Unoptimized code keeps the selector in a frame
+    /// slot it stored just before the guard (Clang's `mov [rbp-0x10], rcx`).
+    fn stored(&self, mem: ValueId, addr: ValueId, bits: u16) -> Option<ValueId> {
+        if !self.forward {
+            return None;
+        }
+        let Op::Store { addr: to, v, .. } = self.function.values.get(mem as usize)?.op else {
+            return None;
+        };
+        (self.function.value(v).bits == bits
+            && same_value(self.function, addr, to, &mut { MAX_SAME_NODES }))
+        .then_some(v)
+    }
+
+    /// With the layer, the value of `id` when the selector fixes it: `id`
+    /// computes the selector, or what the selector extends (a zero or sign
+    /// extension keeps its operand in its low bits).
+    fn fixed(&self, id: ValueId) -> Option<u128> {
+        if !self.forward {
+            return None;
+        }
+        let bits = self.function.values.get(id as usize)?.bits;
+        let mut at = self.sel;
+        for _ in 0..4 {
+            if same_value(self.function, at, id, &mut { MAX_SAME_NODES }) {
+                return Some(self.value & mask(bits));
+            }
+            let Op::Ext { v, .. } = self.function.values.get(at as usize)?.op else {
+                return None;
+            };
+            at = v;
+        }
+        None
+    }
+
     fn eval(&mut self, id: ValueId) -> Option<u128> {
         if id == self.sel {
             return Some(self.value & mask(self.function.value(id).bits));
+        }
+        if self.reloads(id) {
+            self.reloaded.get_or_insert(id);
+            return Some(self.value & mask(self.function.value(id).bits));
+        }
+        if let Some(value) = self.fixed(id) {
+            return Some(value);
         }
         if let Some(&known) = self.memo.get(&id) {
             return Some(known);
@@ -251,6 +383,10 @@ impl Evaluate<'_> {
                 }
             }
             Op::Extract { lo, v } => self.eval(*v)?.checked_shr(u32::from(*lo))?,
+            Op::Load { mem, addr } if self.stored(*mem, *addr, bits).is_some() => {
+                let stored = self.stored(*mem, *addr, bits)?;
+                self.eval(stored)?
+            }
             Op::Load { addr, .. } => {
                 let address = u64::try_from(self.eval(*addr)?).ok()?;
                 let size = u64::from(bits / 8);
@@ -369,10 +505,14 @@ fn find_unguarded_selector(
 }
 
 /// The switch of one dispatch block, if it is shown as described above.
+/// With `reloads`, a load of the guard's selector from the same address in
+/// the same memory state is the selector too: unoptimized code compares a
+/// variable in memory and reads it again for the dispatch.
 fn recover_one(
     function: &Function,
     dispatch: BlockId,
     evidence: &JumpTableEvidence,
+    reloads: bool,
 ) -> Option<Switch> {
     let block = function.blocks.get(dispatch as usize)?;
     let Terminator::IndirectJump {
@@ -432,7 +572,12 @@ fn recover_one(
         .map(|entry| (u64::from(entry.index), entry.target_address))
         .collect();
     let table = table_bytes(evidence)?;
+    let reload = match function.value(sel).op {
+        Op::Load { mem, addr } if reloads => Some((mem, addr)),
+        _ => None,
+    };
     let mut read = BTreeMap::new();
+    let mut reloaded = None;
     let mut cases = Vec::new();
     for value in 0..=high {
         let row = match rounded {
@@ -445,6 +590,9 @@ fn recover_one(
         let mut evaluate = Evaluate {
             function,
             sel,
+            reload,
+            reloaded,
+            forward: reloads,
             value: u128::from(value),
             table: &table,
             read: std::mem::take(&mut read),
@@ -453,6 +601,7 @@ fn recover_one(
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
+        reloaded = evaluate.reloaded;
         if address != u128::from(expected) {
             return None;
         }
@@ -463,7 +612,10 @@ fn recover_one(
         cases.push((value, next));
     }
     Some(Switch {
-        sel,
+        // The dispatch's own read of the selector, which the dispatch shows
+        // and nothing else reads: printed where the switch is, as the
+        // source's `switch (x)` reads `x` there.
+        sel: reloaded.unwrap_or(sel),
         guard,
         cases,
         image: read.into_iter().collect(),
@@ -474,6 +626,16 @@ fn recover_one(
 
 /// The switches of a function from the jump tables of its graph.
 pub fn recover(function: &Function, jump_tables: &[(u64, JumpTableEvidence)]) -> Switches {
+    recover_with(function, jump_tables, false)
+}
+
+/// [`recover`], with `reloads` (the unoptimized-switches layer) also
+/// accepting a dispatch that loads the guard's selector again.
+pub fn recover_with(
+    function: &Function,
+    jump_tables: &[(u64, JumpTableEvidence)],
+    reloads: bool,
+) -> Switches {
     let mut switches = Switches::default();
     if jump_tables.is_empty() {
         return switches;
@@ -491,7 +653,7 @@ pub fn recover(function: &Function, jump_tables: &[(u64, JumpTableEvidence)]) ->
         let Some((_, evidence)) = jump_tables.iter().find(|(jump, _)| *jump == address) else {
             continue;
         };
-        if let Some(switch) = recover_one(function, index as BlockId, evidence) {
+        if let Some(switch) = recover_one(function, index as BlockId, evidence, reloads) {
             switches.insert(index as BlockId, switch);
         }
     }

@@ -20,21 +20,17 @@ fn decode(bytes: &[u8]) -> Instruction {
     instruction
 }
 
-fn hex_of(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn record_at(address: u64, bytes: &[u8], flow: &str) -> InstructionRecord {
     InstructionRecord {
         address,
         size: bytes.len() as u32,
-        bytes: hex_of(bytes),
+        bytes: crate::analysis::RecordBytes::new(bytes),
         text: String::new(),
-        flow: flow.to_owned(),
+        flow: flow.to_owned().into(),
         successors: if flow == "next" {
-            vec![address + bytes.len() as u64]
+            smallvec::smallvec![address + bytes.len() as u64]
         } else {
-            Vec::new()
+            smallvec::SmallVec::new()
         },
         thumb_it: None,
         jump_table: None,
@@ -68,7 +64,7 @@ fn graph_from_insns(format: &str, insns: &[(&[u8], &str)]) -> FunctionGraph {
         blocks: vec![Block {
             start: 0x140001000,
             instructions: records,
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         }],
         call_targets: Vec::new(),
         exception_cleanup: None,
@@ -133,11 +129,7 @@ fn lifts_sse_avx_avx2_fma_and_ptest_to_exact_effects() {
         ("vcvtdq2pd xmm0, xmm1", &[0xc5, 0xfa, 0xe6, 0xc1]),
     ];
     for &(label, bytes) in cases {
-        let hex = hex_of(bytes);
-        assert!(
-            candidate_hex(hex.as_bytes()),
-            "candidate_hex rejected {label}"
-        );
+        assert!(candidate(bytes), "candidate rejected {label}");
         let insn = decode(bytes);
         let effects = lift(&insn).unwrap_or_else(|| panic!("not lifted: {label}"));
         assert!(!effects.is_empty(), "empty effects for {label}");

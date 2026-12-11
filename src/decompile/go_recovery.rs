@@ -113,7 +113,7 @@ pub(super) fn build(graph: &FunctionGraph, ir_schema: u32) -> Option<GoRecoveryD
     };
     if instruction.opcode != Opcode::BL
         || call.flow != "call"
-        || call.successors != [link_address]
+        || call.successors[..] != [link_address]
         || call.address.checked_add_signed(displacement)
             != Some(evidence.runtime_deferreturn.address)
         || !post_call_records(post_call, link_address)
@@ -137,7 +137,7 @@ pub(super) fn build(graph: &FunctionGraph, ir_schema: u32) -> Option<GoRecoveryD
         blocks: vec![Block {
             start: link_address,
             instructions: post_call.to_vec(),
-            successors: Vec::new(),
+            successors: crate::analysis::Successors::new(),
         }],
         exception_cleanup: None,
         call_targets: Vec::new(),
@@ -207,7 +207,7 @@ fn recorded_word(record: &InstructionRecord) -> Option<[u8; INSTRUCTION_BYTES]> 
     if u64::from(record.size) != WORD_BYTES || !record.address.is_multiple_of(WORD_BYTES) {
         return None;
     }
-    decode_word(&record.bytes)
+    decode_word(&record.bytes.as_str())
 }
 
 fn post_call_records(records: &[InstructionRecord], start: u64) -> bool {
@@ -223,7 +223,7 @@ fn post_call_records(records: &[InstructionRecord], start: u64) -> bool {
                     && u32::from_le_bytes(bytes) == RET_X30
             } else {
                 record.flow == "next"
-                    && record.successors == [address + WORD_BYTES]
+                    && record.successors[..] == [address + WORD_BYTES]
                     && aarch64::decode(&bytes)
                         .ok()
                         .and_then(|instruction| aarch64::flow(&instruction))
@@ -257,13 +257,13 @@ pub(crate) mod tests {
             InstructionRecord {
                 address,
                 size: WORD_BYTES as u32,
-                bytes: bytes.to_owned(),
+                bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
                 text: text.to_owned(),
-                flow: flow.to_owned(),
+                flow: flow.to_owned().into(),
                 successors: if flow == "return" {
-                    Vec::new()
+                    smallvec::SmallVec::new()
                 } else {
-                    vec![address + WORD_BYTES]
+                    smallvec::smallvec![address + WORD_BYTES]
                 },
                 thumb_it: None,
                 jump_table: None,
@@ -293,7 +293,7 @@ pub(crate) mod tests {
                     address: 0x1000,
                     ..instructions.last().unwrap().clone()
                 }],
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             }],
             exception_cleanup: Some(Box::new(ExceptionCleanup {
                 evidence: ExceptionCleanupEvidence {
@@ -326,7 +326,7 @@ pub(crate) mod tests {
                 blocks: vec![Block {
                     start: entry,
                     instructions,
-                    successors: Vec::new(),
+                    successors: smallvec::SmallVec::new(),
                 }],
             })),
             call_targets: Vec::new(),
@@ -402,11 +402,14 @@ pub(crate) mod tests {
     fn recovery_rejects_a_mismatched_target_and_disguised_post_call_transfer() {
         let mut graph = fixture();
         let cleanup = graph.exception_cleanup.as_mut().unwrap();
-        cleanup.blocks[0].instructions[0].bytes = "31000094".to_owned();
+        cleanup.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("31000094").unwrap();
         assert!(build(&graph, IR_SCHEMA_VERSION).is_none());
         let cleanup = graph.exception_cleanup.as_mut().unwrap();
-        cleanup.blocks[0].instructions[0].bytes = "30000094".to_owned();
-        cleanup.blocks[0].instructions[1].bytes = "30000094".to_owned();
+        cleanup.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("30000094").unwrap();
+        cleanup.blocks[0].instructions[1].bytes =
+            crate::analysis::RecordBytes::from_hex("30000094").unwrap();
         assert!(build(&graph, IR_SCHEMA_VERSION).is_none());
     }
 }

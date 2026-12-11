@@ -307,10 +307,10 @@ mod tests {
         let record = InstructionRecord {
             address: 0xd0,
             size: 4,
-            bytes: "43ffe808".to_owned(),
+            bytes: crate::analysis::RecordBytes::from_hex("43ffe808").unwrap(),
             text: "ila $8,262096".to_owned(),
-            flow: "next".to_owned(),
-            successors: vec![0xd4],
+            flow: "next".into(),
+            successors: smallvec::smallvec![0xd4],
             thumb_it: None,
             jump_table: None,
             go_call: None,

@@ -800,7 +800,8 @@ fn six_tasks_answer_in_one_call_from_a_cold_store_on_macho() {
         }])
     );
 
-    // A universal file needs a slice first, and every task says so.
+    // A universal file is analyzed through its default slice (issue #11),
+    // and every task says which slice that was and how to name another.
     let fat = Cold::new("onecall-fat", &fixtures::fat_macho());
     let store = fat.store("store");
     for args in [
@@ -810,14 +811,23 @@ fn six_tasks_answer_in_one_call_from_a_cold_store_on_macho() {
         vec!["decompile", fat.path.as_str(), "0x100000300"],
     ] {
         let result = ok(&store, &args);
-        assert_eq!(result["status"], "unsupported", "{result}");
+        assert_ne!(result["status"], "unsupported", "{result}");
+        let selection = &result["image_selection"];
+        assert_eq!(selection["container"], "universal_macho", "{result}");
+        assert_eq!(selection["selected_by"], "default");
+        assert_eq!(selection["slice_index"], 0);
+        assert_eq!(selection["architecture"], "x86_64");
+        assert_eq!(selection["container_binary_id"], fat.binary_id.as_str());
+        assert_eq!(result["binary_id"], selection["binary_id"], "{result}");
         assert!(
-            result["message"]
+            selection["choose_another"]
                 .as_str()
                 .unwrap()
-                .contains("select_macho_slice")
+                .contains("macho-slice-select")
         );
     }
+    let found = ok(&store, &["find-function", fat.path.as_str(), "_main"]);
+    assert_eq!(found["matches"][0]["address"], "0x100000300", "{found}");
 }
 
 #[test]
@@ -1137,7 +1147,9 @@ fn hostile_paths_queries_and_inputs_fail_explicitly_and_stay_bounded() {
         "find-string",
         "decompile",
     ] {
-        let result = ok(&store, &[command, junk.to_str().unwrap(), "0x1000"]);
+        // Nothing was produced, so the command exits non-zero (issue #11).
+        let (success, result) = zword(&store, &[command, junk.to_str().unwrap(), "0x1000"]);
+        assert!(!success, "{command} must exit non-zero: {result}");
         assert_eq!(result["status"], "unsupported", "{command}: {result}");
     }
 

@@ -24,6 +24,7 @@
 //! reads the merged value.
 
 use crate::fast_hash::FastHashMap;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,12 +32,13 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::analysis::{AnalysisStatus, Limits};
 use crate::image::{Image, OwnedSnapshot};
-use crate::ir::{BinaryOp, CallConvention, lift_function_for_schema};
+use crate::ir::{BinaryOp, CallConvention, Effect, lift_function_for_schema};
 use crate::ssa::Variable;
 
 use super::calls::{Callee, CalleeSource, argument_registers, stack_pointer};
 use super::hir::{ArgLoc, CallSite, Function, IssueKind, Op, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
+use super::pair_results::{A64Callers, SecondResult};
 use super::profile::ProfileId;
 use super::return_uses::{CallerIndex, UnreadResult};
 use super::ssa_build::{self, BuildOptions};
@@ -79,6 +81,13 @@ pub struct BodyReads {
     /// address: the same register of a direct call under the convention,
     /// or the register still in place at a direct jump out of the body.
     pub forwarded: Vec<(u64, u32)>,
+    /// The answer is exact, not only a lower bound: the traversal and the
+    /// lift of the body were complete, no instruction is opaque, and no
+    /// argument register's entry value reaches anything the reads do not
+    /// follow (an indirect call, a call under another convention, another
+    /// register of a call, or an exit the graph does not recover). Set by
+    /// [`analyze`] only.
+    pub exact: bool,
 }
 
 /// Summary of the argument registers a callee reads (`PassSet::CALLEE_ARITY`,
@@ -655,6 +664,91 @@ fn scan_reads(
     }
 }
 
+/// Whether the entry value of an argument register of `convention` may
+/// reach something [`body_reads`] does not follow (see [`escapes`]).
+pub fn reads_may_escape(
+    function: &Function,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+) -> bool {
+    let mut bit_of: HashMap<usize, u32> = HashMap::new();
+    let mut unnamed = 0u32;
+    for (index, root) in argument_registers(convention).iter().enumerate().take(32) {
+        match function.vars.iter().position(
+            |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+        ) {
+            Some(var) => {
+                bit_of.insert(var, 1 << index);
+            }
+            None => unnamed |= 1 << index,
+        }
+    }
+    escapes(function, convention, &bit_of, unnamed, tail_jumps)
+}
+
+/// Whether the entry value of an argument register may reach something
+/// [`body_reads`] does not follow, or an instruction the build left
+/// opaque: then an empty answer is no proof that the body reads nothing.
+fn escapes(
+    function: &Function,
+    convention: CallConvention,
+    bit_of: &HashMap<usize, u32>,
+    unnamed: u32,
+    tail_jumps: &[u64],
+) -> bool {
+    let entry_argument = |id: ValueId| {
+        matches!(function.values.get(id as usize).map(|value| &value.op),
+            Some(Op::LiveIn(var)) if bit_of.contains_key(&usize::from(*var)))
+    };
+    for block in &function.blocks {
+        for &id in &block.body {
+            match function.values.get(id as usize).map(|value| &value.op) {
+                Some(Op::OpaqueEffect { .. }) => return true,
+                Some(Op::Call(site)) => {
+                    let followed = matches!(site.target, Target::Direct { .. })
+                        && site.convention == Some(convention);
+                    for arg in &site.args {
+                        let ArgLoc::Register(var) = arg.loc;
+                        // A followed call hands a register on only as itself.
+                        let own = bit_of.get(&usize::from(var)).is_some_and(|&bit| {
+                            matches!(function.value(arg.value).op,
+                                Op::LiveIn(entry) if bit_of.get(&usize::from(entry)) == Some(&bit))
+                        });
+                        if entry_argument(arg.value) && !(followed && own) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let values = match &block.term {
+            Terminator::Unrecovered { values, .. } => {
+                let tail = block
+                    .insn_count
+                    .checked_sub(1)
+                    .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                    .is_some_and(|insn| tail_jumps.contains(&insn.address));
+                if !tail && unnamed != 0 {
+                    return true;
+                }
+                values.as_slice()
+            }
+            Terminator::IndirectJump { values, .. } => {
+                if unnamed != 0 {
+                    return true;
+                }
+                values.as_slice()
+            }
+            _ => continue,
+        };
+        if values.iter().any(|&(_, value)| entry_argument(value)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether two values are the same bits of one value: the same value, or
 /// the same low-aligned slice of it (`xor ecx, ecx` reads ECX twice).
 fn same_bits(function: &Function, a: ValueId, b: ValueId) -> bool {
@@ -681,13 +775,18 @@ fn same_bits(function: &Function, a: ValueId, b: ValueId) -> bool {
 /// ARM64X image, whose x64 ranges need the code map. Every other image
 /// keeps the analyzer of sweeps v112 to v123, which reads PE x64 unwind
 /// records only from read-only data (`PrePeUnwindInCode` is `Current`
-/// without reading them from code).
-fn pinned_analysis_profile(image: &Image) -> crate::analysis::AnalysisProfile {
+/// without reading them from code). A linked ARM32 ELF is read as one-function
+/// commands read it (`Current`, which takes the Thumb-only core the file
+/// declares as mode evidence): only AAPCS32 callers, from IR schema 61 (row
+/// 85 and sweep v134), ask for an ARM32 callee's answers.
+pub(crate) fn pinned_analysis_profile(image: &Image) -> crate::analysis::AnalysisProfile {
     if image.info.format == "pe"
         && image.info.architecture == "aarch64"
         && image.pe_hybrid().is_none()
     {
         crate::analysis::AnalysisProfile::PreXbeKernelImports
+    } else if image.info.format == "elf" && image.info.architecture == "arm" {
+        crate::analysis::AnalysisProfile::Current
     } else {
         crate::analysis::AnalysisProfile::PrePeUnwindInCode
     }
@@ -696,7 +795,7 @@ fn pinned_analysis_profile(image: &Image) -> crate::analysis::AnalysisProfile {
 /// Bounds of the graph of a callee whose own signature the callee-types
 /// layer reads: larger than a wrapper's, so most callees are read whole;
 /// a callee past them has no signature.
-const SIGNATURE_LIMITS: Limits = Limits {
+pub(crate) const SIGNATURE_LIMITS: Limits = Limits {
     max_instructions: 4096,
     max_blocks: 512,
 };
@@ -725,14 +824,7 @@ pub fn body_signature(
     if graph.status != crate::analysis::AnalysisStatus::Complete {
         return None;
     }
-    let format = graph.format.clone();
-    let architecture = graph.architecture.clone();
-    let output = super::pipeline::run_owned_with(
-        graph,
-        &super::pipeline::Context::for_profile(profile),
-        callees,
-    );
-    signature_of_output(&output, entry, &format, &architecture)
+    super::pipeline::read_signature(graph, profile, callees)
 }
 
 /// What the complete text `output` of the function at `entry` says of its
@@ -743,22 +835,82 @@ pub(crate) fn signature_of_output(
     format: &str,
     architecture: &str,
 ) -> Option<BodySignature> {
-    if output.decompilation.status != crate::decompile::DecompilationStatus::Complete {
+    signature_of_text(
+        &output.decompilation,
+        output.profile,
+        output.emitted.as_deref(),
+        output.ssa.hir(),
+        entry,
+        format,
+        architecture,
+    )
+}
+
+/// [`signature_of_output`], from the parts of an output it reads: the
+/// text's decompilation, the profile it was made under, what the emitter
+/// made beside it and the simplified function.
+pub(crate) fn signature_of_text(
+    decompilation: &crate::decompile::Decompilation,
+    profile: &super::profile::SemanticProfile,
+    emitted: Option<&super::pipeline::Emitted>,
+    function: Option<&Function>,
+    entry: u64,
+    format: &str,
+    architecture: &str,
+) -> Option<BodySignature> {
+    // From row 83 a text that is partial only because a floating-point
+    // value is not shown (`xmm_results`) still answers for its integer
+    // parameters: that reason names an XMM0/V0 value the text leaves out at
+    // a call or a return, and says nothing of what the body does with its
+    // integer argument registers. Its result is not answered when the value
+    // left out may be the result.
+    //
+    // Under the pair-results layer a text partial only because a value the
+    // function wrote is left in the second integer return register
+    // (`pair_results`) answers the same way: that reason names what a
+    // return leaves in RDX or X1, nothing of the parameters, and its result
+    // is not answered, since it may be half of a pair.
+    let float_reason = |unknown: &crate::decompile::Unknown, kind| {
+        unknown.reason == super::listing::issue_reason(kind)
+    };
+    let row_83 =
+        super::profile::base_profile_id(profile.id) >= super::profile::SYSTEM_FLOAT_VALUES_PROFILE;
+    let pairs = profile.has_pair_results();
+    let second_reason = |unknown: &crate::decompile::Unknown| {
+        pairs
+            && (float_reason(unknown, IssueKind::SecondResultInX1)
+                || float_reason(unknown, IssueKind::SecondResultInRdx))
+    };
+    let unknowns = &decompilation.unknowns;
+    let float_only = decompilation.status == crate::decompile::DecompilationStatus::Partial
+        && decompilation.omitted_unknowns == 0
+        && (row_83 || unknowns.iter().any(second_reason))
+        && unknowns.iter().all(|unknown| {
+            (row_83
+                && (float_reason(unknown, IssueKind::FloatReturnNotRendered)
+                    || float_reason(unknown, IssueKind::FloatCallArgumentNotRendered)))
+                || second_reason(unknown)
+        });
+    if decompilation.status != crate::decompile::DecompilationStatus::Complete && !float_only {
         return None;
     }
-    let emitted = output.emitted.as_ref()?;
+    let float_result = float_only
+        && unknowns.iter().any(|unknown| {
+            float_reason(unknown, IssueKind::FloatReturnNotRendered) || second_reason(unknown)
+        });
+    let emitted = emitted?;
     let typing = emitted.types.as_ref()?;
-    let function = output.ssa.hir()?;
+    let function = function?;
     let convention = super::calls::convention_for_image(format, architecture)?;
     let (params, typed) = typing.body_types(function, convention);
     let void = matches!(emitted.summary.returns, super::summary::Returns::Nothing)
-        || output
-            .decompilation
+        || decompilation
             .library_types
             .as_ref()
             .and_then(|types| types.returns.as_ref())
             .is_some_and(|returns| returns.ty == "void");
     let returns = match typed {
+        _ if float_result => BodyReturn::Unknown,
         Some(ty) if !void => BodyReturn::Typed(ty),
         None if void => BodyReturn::Void,
         _ => BodyReturn::Unknown,
@@ -789,16 +941,145 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
         None,
     )
     .ok()?;
+    let complete = graph.status == crate::analysis::AnalysisStatus::Complete;
     let ir = lift_function_for_schema(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     drop(graph);
+    let lifted = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .all(|instruction| instruction.status == crate::ir::LiftStatus::Exact);
     let options = BuildOptions {
         work_budget: WORK_BUDGET,
         call_results: true,
         ..BuildOptions::default()
     };
     let build = ssa_build::build(&ir, &options).ok()?;
-    Some(body_reads(&build.function, convention, &tail_jumps))
+    let mut reads = body_reads(&build.function, convention, &tail_jumps);
+    reads.exact = complete && lifted && !reads_may_escape(&build.function, convention, &tail_jumps);
+    Some(reads)
+}
+
+/// The argument reads of the function at `entry`, as [`analyze`] finds
+/// them, when its body is closed: its traversal visited every reachable
+/// edge within the bounds (`AnalysisStatus::Complete`) and every one of its
+/// instructions is modeled, the x87 register-clearing runs (`x87`)
+/// included. `None` otherwise: an unmodeled instruction may read any
+/// argument register, and a traversal cut short may miss a read. Asked
+/// only by the valid-C layer (`closed_argument_reads`).
+pub fn analyze_closed(image: &Image, entry: u64, convention: CallConvention) -> Option<ClosedBody> {
+    analyze_pair(image, entry, convention).1
+}
+
+/// A closed body ([`analyze_closed`]): the reads of a body of the image's
+/// own code, or an import thunk, whose reads are its import's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosedBody {
+    Body(BodyReads),
+    Thunk,
+}
+
+/// [`analyze`] and [`analyze_closed`] of one function from one traversal
+/// and lift: the closed answer is the plain one when nothing needed
+/// modeling, and is built again only over a modeled x87 clearing run.
+fn analyze_pair(
+    image: &Image,
+    entry: u64,
+    convention: CallConvention,
+) -> (Option<BodyReads>, Option<ClosedBody>) {
+    let Some(profile) = super::profile::profile(super::profile::NATIVE_HIR_PROFILE) else {
+        return (None, None);
+    };
+    let Ok(graph) = crate::analysis::analyze_function_with_profile(
+        image,
+        entry,
+        LIMITS,
+        pinned_analysis_profile(image),
+        None,
+    ) else {
+        return (None, None);
+    };
+    let complete = graph.status == crate::analysis::AnalysisStatus::Complete;
+    // An import thunk reads what its import reads, which is not this
+    // image's code (its traversal stops at its jump): the walk asks the
+    // import's prototype (`resolve_closed`).
+    let thunk = !complete && is_import_thunk(&graph);
+    let ir = lift_function_for_schema(&graph, profile.ir_schema);
+    let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
+    let x86 = super::x87::is_x86(&graph.architecture);
+    drop(graph);
+    let options = BuildOptions {
+        work_budget: WORK_BUDGET,
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    let read = |ir: &crate::ir::FunctionIr| {
+        ssa_build::build(ir, &options)
+            .ok()
+            .map(|build| body_reads(&build.function, convention, &tail_jumps))
+    };
+    // The plain answer is the one `analyze` gives, its exactness included:
+    // `StoredReads::closed_body` keeps it for `StoredReads::body`, so an
+    // AAPCS32 caller's question (`argument_reads`) gets the same answer
+    // whichever question about the callee came first.
+    let lifted = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .all(|instruction| instruction.status == crate::ir::LiftStatus::Exact);
+    let plain = ssa_build::build(&ir, &options).ok().map(|build| {
+        let mut reads = body_reads(&build.function, convention, &tail_jumps);
+        reads.exact =
+            complete && lifted && !reads_may_escape(&build.function, convention, &tail_jumps);
+        reads
+    });
+    if thunk {
+        return (plain, Some(ClosedBody::Thunk));
+    }
+    if !complete {
+        return (plain, None);
+    }
+    let unmodeled = |ir: &crate::ir::FunctionIr| {
+        ir.blocks.iter().any(|block| {
+            block.instructions.iter().any(|insn| {
+                insn.effects.iter().any(|effect| {
+                    matches!(effect, Effect::Opaque { .. } | Effect::BoundedOpaque { .. })
+                })
+            })
+        })
+    };
+    if !unmodeled(&ir) {
+        let closed = plain.clone().map(ClosedBody::Body);
+        return (plain, closed);
+    }
+    if !x86 {
+        return (plain, None);
+    }
+    let mut modeled = ir;
+    if super::x87::model_clearing(&mut modeled) == 0 || unmodeled(&modeled) {
+        return (plain, None);
+    }
+    let closed = read(&modeled).map(ClosedBody::Body);
+    (plain, closed)
+}
+
+/// Whether a graph is an import thunk: one block of at most a branch
+/// target marker and padding before a jump through a memory slot (a PLT
+/// entry, a PE import thunk).
+fn is_import_thunk(graph: &crate::analysis::FunctionGraph) -> bool {
+    let [block] = graph.blocks.as_slice() else {
+        return false;
+    };
+    let Some((jump, before)) = block.instructions.split_last() else {
+        return false;
+    };
+    let text = jump.text.strip_prefix("bnd ").unwrap_or(&jump.text);
+    text.starts_with("jmp ")
+        && text.contains('[')
+        && before
+            .iter()
+            .all(|insn| matches!(insn.text.as_str(), "endbr64" | "endbr32" | "nop"))
 }
 
 /// The argument reads and exactness of the function at `entry` of `image`,
@@ -1899,6 +2180,7 @@ fn prototype_integer_arity(
     let direct = prototype_integer_mask(callees, &Callee::Address(address), convention)?;
     Some(BodyArity {
         reads: BodyReads {
+            exact: true,
             direct,
             forwarded: Vec::new(),
         },
@@ -2381,6 +2663,8 @@ const fn convention_key(convention: CallConvention) -> u8 {
         CallConvention::GoMorestackArm64 => 28,
         CallConvention::GoWriteBarrierAmd64 => 29,
         CallConvention::GoWriteBarrierArm64 => 30,
+        CallConvention::Aapcs32 => 39,
+        CallConvention::Aapcs32Vfp => 40,
         CallConvention::I386(call) => match call.kind {
             crate::ir::I386Kind::Cdecl => 31,
             crate::ir::I386Kind::Stdcall => 32,
@@ -2424,6 +2708,19 @@ pub struct StoredReads {
     /// Resolved greatest-fixed-point preserved-register bitmasks, by
     /// `(entry, abi_wire_tag)`.
     preserved_masks: ShardedCache<(u64, u8), u64>,
+    /// The image's AArch64 call index (the pair-results layer), built on
+    /// first use; `Some(None)` when the image has none.
+    a64_callers: Mutex<Option<Option<Arc<A64Callers>>>>,
+    /// Second-result answers (the pair-results layer), by entry.
+    second: Mutex<HashMap<u64, Option<Arc<SecondResult>>>>,
+    /// Closed bodies (the valid-C layer, `analyze_closed`), by entry and
+    /// convention.
+    closed: Mutex<HashMap<(u64, std::mem::Discriminant<CallConvention>), Option<ClosedBody>>>,
+    /// The same answers where a caller may hand the result on (the
+    /// source-structure layer), by entry.
+    unread_handed_on: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
+    /// The profiles signatures were asked under, in the order first asked.
+    asked: Mutex<Vec<ProfileId>>,
 }
 
 impl fmt::Debug for StoredReads {
@@ -2451,6 +2748,11 @@ impl StoredReads {
             unread: ShardedCache::new(MAX_CACHED),
             preserved_bodies: ShardedCache::new(MAX_CACHED),
             preserved_masks: ShardedCache::new(MAX_CACHED),
+            a64_callers: Mutex::new(None),
+            second: Mutex::new(HashMap::new()),
+            closed: Mutex::new(HashMap::new()),
+            unread_handed_on: Mutex::new(HashMap::new()),
+            asked: Mutex::new(Vec::new()),
         }
     }
 
@@ -2529,6 +2831,7 @@ impl StoredReads {
         if let Some(known) = self.signatures.get(entry, &key) {
             return known;
         }
+        self.note_profile(profile.id);
         let image = self.image()?;
         // Not held while the callee is decompiled: that may ask this
         // reader again.
@@ -2541,6 +2844,53 @@ impl StoredReads {
         }
         self.signatures.insert(entry, key, found.clone());
         found
+    }
+
+    /// Note `profile` as one signatures are or may be asked under: a
+    /// sweep notes the one each candidate's own run would ask under.
+    pub fn note_profile(&self, profile: ProfileId) {
+        let mut asked = self.asked.lock().unwrap_or_else(|error| error.into_inner());
+        if !asked.contains(&profile) {
+            asked.push(profile);
+        }
+    }
+
+    /// The profiles signatures were asked under so far, or may be (see
+    /// [`StoredReads::note_profile`]): callers decompiled under different
+    /// profiles ask under different ones.
+    pub fn asked_profiles(&self) -> Vec<ProfileId> {
+        self.asked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Whether the signature of the function at `entry` under the profile
+    /// `profile` is already known to this reader.
+    pub fn knows_signature(&self, entry: u64, profile: ProfileId) -> bool {
+        self.signatures.get(entry, &(entry, profile)).is_some()
+    }
+
+    /// Remember `signature` as the answer of [`StoredReads::body_signature`]
+    /// for the function at `entry` under the profile `profile`: what the
+    /// sweep's own decompilation of that function found it to be, from the
+    /// same graph and the same recovered function a read would make (see
+    /// `pipeline::SignatureFork`). The answer a read already holds is kept;
+    /// both are the same answer.
+    pub fn publish_signature(
+        &self,
+        entry: u64,
+        profile: ProfileId,
+        signature: Option<Arc<BodySignature>>,
+    ) {
+        self.signatures.insert(entry, (entry, profile), signature);
+    }
+
+    /// Whether some direct call or jump of the image may reach `entry`, as
+    /// the image's caller index (the return-types layer) reads its bytes;
+    /// `None` when the image has no index.
+    pub fn may_be_called(&self, entry: u64) -> Option<bool> {
+        Some(self.caller_index()?.is_direct_target(entry))
     }
 
     /// Whether every caller in the image ignores the result of the function
@@ -2556,7 +2906,81 @@ impl StoredReads {
         found
     }
 
-    fn caller_index(&self) -> Option<Arc<CallerIndex>> {
+    /// What the callers in the image do with the second integer return
+    /// register after a call of the function at `entry` (the pair-results
+    /// layer, see `pair_results`): from the x86-64 caller index, or the
+    /// AArch64 call index, each built once; read once per process.
+    pub fn second_result(&self, entry: u64) -> Option<Arc<SecondResult>> {
+        if let Some(known) = self
+            .second
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&entry)
+        {
+            return known.clone();
+        }
+        let image = self.image()?;
+        let found = match image.info.architecture.as_str() {
+            "x86_64" => self.caller_index()?.second_result(entry),
+            "aarch64" => self.a64_callers()?.second_result(entry),
+            _ => None,
+        }
+        .map(Arc::new);
+        let mut second = self
+            .second
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if second.len() < MAX_CACHED {
+            second.insert(entry, found.clone());
+        }
+        found
+    }
+
+    /// As `unread_result`, where a caller that hands the result on to
+    /// callers that ignore it does not read it (the source-structure layer,
+    /// `CallerIndex::unread_result_handed_on`), read once per process.
+    pub fn unread_result_handed_on(&self, entry: u64) -> Option<Arc<UnreadResult>> {
+        if let Some(known) = self
+            .unread_handed_on
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&entry)
+        {
+            return known.clone();
+        }
+        let index = self.caller_index()?;
+        let found = index.unread_result_handed_on(entry).map(Arc::new);
+        let mut unread = self
+            .unread_handed_on
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if unread.len() < MAX_CACHED {
+            unread.insert(entry, found.clone());
+        }
+        found
+    }
+
+    fn a64_callers(&self) -> Option<Arc<A64Callers>> {
+        let mut callers = self
+            .a64_callers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(known) = &*callers {
+            return known.clone();
+        }
+        let image = self.image()?;
+        let built = A64Callers::build(image).map(Arc::new);
+        if image.capture_failure().is_some() {
+            // An index cut short by a failed read of the verified capture
+            // is not kept, and the sweep keeps nothing computed after it.
+            return None;
+        }
+        *callers = Some(built.clone());
+        built
+    }
+
+    /// The image's caller index (the return-types layer), built once.
+    pub(crate) fn caller_index(&self) -> Option<Arc<CallerIndex>> {
         let mut callers = self
             .callers
             .lock()
@@ -2577,9 +3001,17 @@ impl StoredReads {
 
     /// The argument registers of `convention` that the function at `entry`
     /// reads, as a mask over [`argument_registers`]; see
-    /// [`resolve_reads`].
+    /// [`resolve_reads`]. Under AAPCS32 (IR schema 61) an empty answer is
+    /// given only when it is exact ([`BodyReads::exact`], nothing handed
+    /// on): the caller then passes no argument at all.
     pub fn argument_reads(&self, entry: u64, convention: CallConvention) -> Option<u32> {
-        resolve_reads_arc(entry, |address| self.body(address, convention))
+        let mask = resolve_reads_arc(entry, |address| self.body(address, convention))?;
+        if mask == 0 && convention == CallConvention::Aapcs32 {
+            return (resolve_exact_reads_arc(entry, |address| self.body(address, convention))
+                == Some(0))
+            .then_some(0);
+        }
+        Some(mask)
     }
 
     fn arity_body(
@@ -2762,6 +3194,117 @@ impl StoredReads {
         }
         found & asked
     }
+
+    fn closed_body(&self, entry: u64, convention: CallConvention) -> Option<ClosedBody> {
+        let key = (entry, std::mem::discriminant(&convention));
+        if let Some(known) = self
+            .closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+        {
+            return known.clone();
+        }
+        let image = self.image()?;
+        let (plain, found) = analyze_pair(image, entry, convention);
+        if image.capture_failure().is_some() {
+            // As for `body`: an answer a failed read cut short is not kept.
+            return found;
+        }
+        // The plain answer of the same traversal, for `body`.
+        // The sharded cache lends the same read set to concurrent callers.
+        self.bodies.insert(
+            entry,
+            (entry, convention_key(convention)),
+            plain.map(Arc::new),
+        );
+        let mut closed = self
+            .closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if closed.len() < MAX_CACHED {
+            closed.insert(key, found.clone());
+        }
+        found
+    }
+
+    /// The argument registers of `convention` that the function at `entry`
+    /// reads, when its body and every body it forwards a register to are
+    /// closed ([`analyze_closed`], [`resolve_closed`]); the valid-C layer.
+    /// `import_reads` gives the argument registers an import thunk's import
+    /// reads (from its prototype).
+    pub fn closed_argument_reads(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        import_reads: impl FnMut(u64) -> Option<u32>,
+    ) -> Option<u32> {
+        resolve_closed(
+            entry,
+            |address| self.closed_body(address, convention),
+            import_reads,
+        )
+    }
+}
+
+/// The argument registers the function at `entry` reads, as
+/// [`resolve_reads`] follows them, when every body the walk looks at has
+/// an answer: a forwarded register whose destination has none leaves the
+/// whole answer `None`. A register handed to an import thunk is read when
+/// the import's prototype has a parameter in it (`import_reads`, `None`
+/// without a prototype, which leaves the answer `None`); a thunk at `entry`
+/// itself has no answer, its count being its prototype's. As for
+/// [`resolve_reads`], a function already on the chain (recursion), one past
+/// the depth ([`MAX_DEPTH`]) and one past the body budget ([`MAX_BODIES`])
+/// read nothing more, and a register handed through a pointer is not read.
+pub fn resolve_closed(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<ClosedBody>,
+    mut import_reads: impl FnMut(u64) -> Option<u32>,
+) -> Option<u32> {
+    fn visit(
+        reads: BodyReads,
+        chain: &mut Vec<u64>,
+        budget: &mut usize,
+        body: &mut dyn FnMut(u64) -> Option<ClosedBody>,
+        import_reads: &mut dyn FnMut(u64) -> Option<u32>,
+    ) -> Option<u32> {
+        let mut mask = reads.direct;
+        if chain.len() > MAX_DEPTH {
+            return Some(mask);
+        }
+        for &(destination, handed) in &reads.forwarded {
+            if handed & !mask == 0 || chain.contains(&destination) {
+                continue;
+            }
+            let Some(left) = budget.checked_sub(1) else {
+                break;
+            };
+            *budget = left;
+            let read = match body(destination)? {
+                ClosedBody::Thunk => import_reads(destination)?,
+                ClosedBody::Body(inner) => {
+                    chain.push(destination);
+                    let read = visit(inner, chain, budget, body, import_reads);
+                    chain.pop();
+                    read?
+                }
+            };
+            mask |= handed & read;
+        }
+        Some(mask)
+    }
+    let ClosedBody::Body(reads) = body(entry)? else {
+        return None;
+    };
+    let mut budget = MAX_BODIES - 1;
+    visit(
+        reads,
+        &mut vec![entry],
+        &mut budget,
+        &mut body,
+        &mut import_reads,
+    )
 }
 
 /// The argument registers the function at `entry` reads, following what
@@ -2803,6 +3346,60 @@ fn resolve_reads_arc(
         Some(mask)
     }
     visit(entry, &mut Vec::new(), &mut limited)
+}
+
+/// As [`resolve_reads`], but only from exact answers
+/// ([`BodyReads::exact`]): `None` unless the body at `entry` and every
+/// body a handed register reaches is exact, within the same bounds. A
+/// register handed back to a function already on the chain (recursion)
+/// is not read by that path.
+pub fn resolve_exact_reads(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<BodyReads>,
+) -> Option<u32> {
+    // Test callers own each answer. The production resolver borrows shared cache entries.
+    resolve_exact_reads_arc(entry, |address| body(address).map(Arc::new))
+}
+
+fn resolve_exact_reads_arc(
+    entry: u64,
+    mut body: impl FnMut(u64) -> Option<Arc<BodyReads>>,
+) -> Option<u32> {
+    let mut budget = MAX_BODIES;
+    fn visit(
+        entry: u64,
+        chain: &mut Vec<u64>,
+        budget: &mut usize,
+        body: &mut dyn FnMut(u64) -> Option<Arc<BodyReads>>,
+    ) -> Option<u32> {
+        *budget = budget.checked_sub(1)?;
+        let reads = body(entry).filter(|reads| reads.exact)?;
+        let mut mask = reads.direct;
+        if reads
+            .forwarded
+            .iter()
+            .all(|&(_, handed)| handed & !mask == 0)
+        {
+            return Some(mask);
+        }
+        if chain.len() >= MAX_DEPTH {
+            return None;
+        }
+        chain.push(entry);
+        for &(destination, handed) in &reads.forwarded {
+            if handed & !mask == 0 || chain.contains(&destination) {
+                continue;
+            }
+            let Some(read) = visit(destination, chain, budget, body) else {
+                chain.pop();
+                return None;
+            };
+            mask |= handed & read;
+        }
+        chain.pop();
+        Some(mask)
+    }
+    visit(entry, &mut Vec::new(), &mut budget, &mut body)
 }
 
 #[cfg(test)]

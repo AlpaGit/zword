@@ -9068,8 +9068,8 @@
     "job_status": "finished",
     "error": null,
     "candidate_count": 13905,
-    "complete": 13452,
-    "partial": 453,
+    "complete": 13405,
+    "partial": 500,
     "failed": 0,
     "unsupported": 0,
     "pending": 0

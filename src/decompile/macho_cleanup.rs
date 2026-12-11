@@ -500,7 +500,7 @@ impl TraceMachine<'_> {
                 || next > self.code_end
                 || !address.is_multiple_of(WORD_BYTES)
                 || u64::from(record.size) != WORD_BYTES
-                || record.bytes.len() != bytes.len() * 2
+                || record.bytes.byte_len() != bytes.len()
                 || decode_hex_into(&record.bytes, &mut bytes).is_none()
             {
                 break TraceStop::InvalidInstruction { address };
@@ -508,7 +508,7 @@ impl TraceMachine<'_> {
             let source = SourceSpan {
                 address,
                 size: record.size,
-                bytes: record.bytes.clone(),
+                bytes: record.bytes.to_hex(),
             };
             let (effect, successor) = match model_word(
                 u32::from_le_bytes(bytes),
@@ -554,7 +554,7 @@ impl TraceMachine<'_> {
             };
             return;
         };
-        if record.flow != "conditional_branch" || record.successors != [target, fallthrough] {
+        if record.flow != "conditional_branch" || record.successors[..] != [target, fallthrough] {
             *stop = TraceStop::ControlFlowMismatch {
                 source: source.clone(),
             };
@@ -663,7 +663,7 @@ fn model_word(
                 .checked_add_signed(displacement)
                 .ok_or(WordError::ControlFlow)?;
             if word & (1 << 31) == 0 {
-                if record.flow != "branch" || record.successors != [target] {
+                if record.flow != "branch" || record.successors[..] != [target] {
                     return Err(WordError::ControlFlow);
                 }
                 return Ok((MachineEffect::DirectBranch { target }, Some(target)));
@@ -753,7 +753,7 @@ fn model_word(
     } else {
         return Err(WordError::Unsupported);
     };
-    if record.flow != "next" || record.successors != [next] {
+    if record.flow != "next" || record.successors[..] != [next] {
         return Err(WordError::ControlFlow);
     }
     Ok((effect, Some(next)))
@@ -835,10 +835,10 @@ pub(crate) mod tests {
         InstructionRecord {
             address,
             size: 4,
-            bytes: bytes.to_owned(),
+            bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
             text: String::new(), // Display text is deliberately unavailable.
-            flow: flow.to_owned(),
-            successors: successors.to_vec(),
+            flow: flow.to_owned().into(),
+            successors: successors.into(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -866,7 +866,7 @@ pub(crate) mod tests {
             blocks: vec![Block {
                 start: OWNER,
                 instructions: vec![record(OWNER, "c0035fd6", "return", &[])],
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             }],
             call_targets: Vec::new(),
             warnings: Vec::new(),
@@ -906,7 +906,7 @@ pub(crate) mod tests {
                     Block {
                         start: 0xfc8,
                         instructions: vec![record(0xfc8, "01000014", "branch", &[0xfcc])],
-                        successors: vec![0xfcc],
+                        successors: smallvec::smallvec![0xfcc],
                     },
                     Block {
                         start: 0xfcc,
@@ -917,7 +917,7 @@ pub(crate) mod tests {
                             record(0xfd8, "e00313aa", "next", &[0xfdc]),
                             record(0xfdc, "2b000094", "call", &[]),
                         ],
-                        successors: Vec::new(),
+                        successors: smallvec::SmallVec::new(),
                     },
                 ],
             })),
@@ -933,7 +933,7 @@ pub(crate) mod tests {
                     record(0xfc8, "e8dfc539", "next", &[0xfcc]), // LDRSB W8, [SP, #0x177]
                     record(0xfcc, "68003836", "conditional_branch", &[0xfd8, 0xfd0]),
                 ], // TBZ W8, #7, 0xfd8
-                successors: vec![0xfd8, 0xfd0],
+                successors: smallvec::smallvec![0xfd8, 0xfd0],
             },
             Block {
                 start: 0xfd0,
@@ -941,7 +941,7 @@ pub(crate) mod tests {
                     record(0xfd0, "e00308aa", "next", &[0xfd4]), // MOV X0, X8
                     record(0xfd4, "85000094", "call", &[]),
                 ],
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             },
             Block {
                 start: 0xfd8,
@@ -949,7 +949,7 @@ pub(crate) mod tests {
                     record(0xfd8, "e00180d2", "next", &[0xfdc]), // MOV X0, #15
                     record(0xfdc, "2b000094", "call", &[]),
                 ],
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             },
         ];
         graph
@@ -1010,8 +1010,8 @@ pub(crate) mod tests {
     fn constant_w_predicate_prunes_only_the_impossible_arm() {
         let mut graph = conditional_fixture();
         let records = &mut graph.exception_cleanup.as_mut().unwrap().blocks[0].instructions;
-        records[0].bytes = "2800c0d2".to_owned(); // MOVZ X8, #1, LSL #32
-        records[1].bytes = "68000034".to_owned(); // CBZ W8, 0xfd8
+        records[0].bytes = crate::analysis::RecordBytes::from_hex("2800c0d2").unwrap(); // MOVZ X8, #1, LSL #32
+        records[1].bytes = crate::analysis::RecordBytes::from_hex("68000034").unwrap(); // CBZ W8, 0xfd8
         let doc = build(&graph, SCHEMA_VERSION).unwrap();
         let TraceStop::ConditionalBranch {
             predicate,
@@ -1035,8 +1035,8 @@ pub(crate) mod tests {
     fn a_condition_with_mismatched_edges_stops_before_forking() {
         let mut graph = conditional_fixture();
         let block = &mut graph.exception_cleanup.as_mut().unwrap().blocks[0];
-        block.instructions[1].successors = vec![0xfd0];
-        block.successors = vec![0xfd0];
+        block.instructions[1].successors = smallvec::smallvec![0xfd0];
+        block.successors = smallvec::smallvec![0xfd0];
         let doc = build(&graph, SCHEMA_VERSION).unwrap();
         assert!(matches!(
             doc.traces[0].stop,
@@ -1055,7 +1055,7 @@ pub(crate) mod tests {
         graph.exception_cleanup.as_mut().unwrap().blocks[2] = Block {
             start: 0xfd8,
             instructions: vec![record(0xfd8, "fdffff17", "branch", &[0xfcc])],
-            successors: vec![0xfcc],
+            successors: smallvec::smallvec![0xfcc],
         };
         let doc = build(&graph, SCHEMA_VERSION).unwrap();
         let TraceStop::ConditionalBranch {
@@ -1136,7 +1136,7 @@ pub(crate) mod tests {
     fn a_returning_call_makes_volatile_registers_unconstrained() {
         let mut graph = fixture();
         let block = &mut graph.exception_cleanup.as_mut().unwrap().blocks[1];
-        block.instructions[3].bytes = "e00301aa".to_owned(); // MOV X0, X1
+        block.instructions[3].bytes = crate::analysis::RecordBytes::from_hex("e00301aa").unwrap(); // MOV X0, X1
         let doc = build(&graph, LEGACY_SCHEMA_VERSION).unwrap();
         let last = doc.traces[0].steps.last().unwrap();
         let MachineEffect::DirectCall {
@@ -1159,7 +1159,7 @@ pub(crate) mod tests {
     fn malformed_or_unsupported_words_stop_before_inferred_effects() {
         let mut graph = fixture();
         graph.exception_cleanup.as_mut().unwrap().blocks[1].instructions[2].bytes =
-            "8500009z".to_owned();
+            crate::analysis::RecordBytes::from_hex("850000").unwrap();
         let doc = build(&graph, LEGACY_SCHEMA_VERSION).unwrap();
         assert!(matches!(
             doc.traces[1].stop,
@@ -1168,7 +1168,7 @@ pub(crate) mod tests {
         assert_eq!(doc.traces[1].steps.len(), 2);
 
         graph.exception_cleanup.as_mut().unwrap().blocks[1].instructions[2].bytes =
-            "e08b40f9".to_owned(); // An unmodeled memory load.
+            crate::analysis::RecordBytes::from_hex("e08b40f9").unwrap(); // An unmodeled memory load.
         let doc = build(&graph, LEGACY_SCHEMA_VERSION).unwrap();
         assert!(matches!(
             doc.traces[1].stop,
@@ -1181,7 +1181,7 @@ pub(crate) mod tests {
     fn contradicting_graph_or_lsda_records_cannot_authorize_the_path() {
         let mut graph = fixture();
         graph.exception_cleanup.as_mut().unwrap().blocks[0].instructions[0].bytes =
-            "02000014".to_owned();
+            crate::analysis::RecordBytes::from_hex("02000014").unwrap();
         let doc = build(&graph, LEGACY_SCHEMA_VERSION).unwrap();
         assert!(matches!(
             doc.traces[0].stop,
@@ -1204,8 +1204,8 @@ pub(crate) mod tests {
     fn signed_word_load_feeds_the_call_only_in_schema_two() {
         let mut graph = fixture();
         let records = &mut graph.exception_cleanup.as_mut().unwrap().blocks[1].instructions;
-        records[0].bytes = "e8dfc539".to_owned(); // LDRSB W8, [SP, #0x177]
-        records[1].bytes = "e00308aa".to_owned(); // MOV X0, X8
+        records[0].bytes = crate::analysis::RecordBytes::from_hex("e8dfc539").unwrap(); // LDRSB W8, [SP, #0x177]
+        records[1].bytes = crate::analysis::RecordBytes::from_hex("e00308aa").unwrap(); // MOV X0, X8
         let old = build(&graph, LEGACY_SCHEMA_VERSION).unwrap();
         assert!(old.memory_semantics.is_none());
         assert!(matches!(

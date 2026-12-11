@@ -21,7 +21,7 @@
 use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
 
-use super::calls::{CalleeSource, Start, convention_for_image, stack_pointer};
+use super::calls::{CalleeSource, Start, stack_pointer};
 use super::hir::{
     Arg, ArgLoc, Assumption, AssumptionKind, CallSite, Function, Issue, IssueKind, Op, RetLoc,
     Target, Terminator, ValueId, VarId,
@@ -46,6 +46,7 @@ fn register(function: &Function, root: &str) -> Option<VarId> {
 fn link_register(convention: CallConvention) -> Option<&'static str> {
     match convention {
         CallConvention::Aapcs64 | CallConvention::GoInternalArm64 => Some("x30"),
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some("arm_r14"),
         _ => None,
     }
 }
@@ -590,9 +591,9 @@ pub fn indirect_tail_calls(
     side: Option<&GraphSideInfo>,
     resolvers: bool,
     known: Option<&dyn CalleeSource>,
+    schema: u32,
 ) -> u32 {
-    let Some(image_convention) =
-        side.and_then(|side| convention_for_image(&side.format, &side.architecture))
+    let Some(image_convention) = side.and_then(|side| super::calls::image_convention(schema, side))
     else {
         return 0;
     };
@@ -769,6 +770,36 @@ pub fn indirect_tail_calls(
 /// exit is removed, and the function-wide note that an edge leaves the
 /// recovered blocks goes when no other edge does. Returns how many exits
 /// were recorded.
+/// Records the calls after which the graph stops at the function's end
+/// without proof that the callee does not return
+/// (`GraphSideInfo::function_ends`): each ends a block that has no
+/// successor, and the text names what is not known there instead of
+/// claiming that the call does not return. Returns how many were recorded.
+pub fn function_ends(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
+    let Some(ends) = side
+        .map(|side| &side.function_ends)
+        .filter(|ends| !ends.is_empty())
+    else {
+        return 0;
+    };
+    let mut recorded = 0;
+    for block in &function.blocks {
+        if !matches!(block.term, Terminator::NoReturn) || block.insn_count == 0 {
+            continue;
+        }
+        let last = block.first_insn + block.insn_count - 1;
+        let Some(insn) = function.insns.get(last as usize) else {
+            continue;
+        };
+        if ends.contains(&insn.address) && !function.function_ends.contains(&insn.address) {
+            function.function_ends.push(insn.address);
+            recorded += 1;
+        }
+    }
+    function.function_ends.sort_unstable();
+    recorded
+}
+
 pub fn fragment_exits(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
     let Some(exits) = side
         .map(|side| &side.fragment_exits)

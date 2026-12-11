@@ -503,8 +503,9 @@ pub(crate) fn patch_write_off() -> &'static str {
     "patch_write is off on this server. It creates a file holding a modified program, so the operator must start zword-mcp with --patch-output-dir DIR (an existing directory outside the store, used for nothing else). An agent cannot turn it on. patch, patches and patch_preview work without it: they change only the store."
 }
 
-// The only FFI in the server binary: the Windows system random generator for
-// the HTTP bearer token. The package denies unsafe code elsewhere (SUP-A1).
+// One of the two foreign calls in the server binary (the other is geteuid in
+// `trusted_debug_path`): the Windows system random generator for the HTTP
+// bearer token. The package denies unsafe code elsewhere (SUP-A1).
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn os_random(buffer: &mut [u8]) -> Result<()> {

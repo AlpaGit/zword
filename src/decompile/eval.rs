@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::fast_hash::FastHashMap as HashMap;
+use std::collections::HashMap;
 
 use crate::ir::{
     Aarch64AesOp, Aarch64Condition, Arm32Condition, BinaryOp, CallConvention, ControlTarget,
@@ -461,6 +461,58 @@ pub fn flags(
         FlagRule::Aarch64Logic => {
             let result = binary(op, left, right, bits);
             FlagsValue::nzcv(msb(result, bits), result == 0, false, false)
+        }
+        // The count is 1 to 32; the last bit out is bit `bits - count` of
+        // the operand for a left shift and bit `count - 1` for a right
+        // shift (bit 31 again when an arithmetic shift fills by 32).
+        FlagRule::Arm32ShiftCarry => {
+            let count = right & all;
+            if bits != 32 {
+                return Ok(FlagsValue::default());
+            }
+            let negative = left >> 31 & 1 != 0;
+            let (result, out) = match op {
+                // A register count of 0 keeps the value and C; past 32 a
+                // logical shift leaves 0 with C clear, and an arithmetic
+                // shift the sign everywhere, C included.
+                BinaryOp::ShiftLeft | BinaryOp::ShiftRight | BinaryOp::ShiftArithmeticRight
+                    if count == 0 =>
+                {
+                    return Ok(FlagsValue {
+                        n: Some(msb(left & all, bits)),
+                        z: Some(left & all == 0),
+                        c: previous.c,
+                        v: previous.v,
+                        ..FlagsValue::default()
+                    });
+                }
+                BinaryOp::ShiftLeft | BinaryOp::ShiftRight if count > 32 => (0, 0),
+                BinaryOp::ShiftArithmeticRight if count > 32 => {
+                    if negative {
+                        (all, 1)
+                    } else {
+                        (0, 0)
+                    }
+                }
+                BinaryOp::ShiftLeft if count < 32 => ((left << count) & all, left >> (32 - count)),
+                BinaryOp::ShiftLeft => (0, left),
+                BinaryOp::ShiftRight if count < 32 => (left >> count, left >> (count - 1)),
+                BinaryOp::ShiftRight => (0, left >> 31),
+                BinaryOp::ShiftArithmeticRight if count < 32 => {
+                    let fill = if negative { all & !(all >> count) } else { 0 };
+                    ((left >> count) | fill, left >> (count - 1))
+                }
+                BinaryOp::ShiftArithmeticRight => (if negative { all } else { 0 }, left >> 31),
+                _ => return Ok(FlagsValue::default()),
+            };
+            let out = out & 1;
+            FlagsValue {
+                n: Some(msb(result, bits)),
+                z: Some(result == 0),
+                c: Some(out != 0),
+                v: previous.v,
+                ..FlagsValue::default()
+            }
         }
         FlagRule::Arm32LogicKeepCv | FlagRule::Arm32LogicClearC | FlagRule::Arm32LogicSetC => {
             let result = binary(op, left, right, bits);
@@ -2126,6 +2178,35 @@ impl Machine {
                     staged.registers.push(((*root).to_owned(), None));
                 }
                 if *op == crate::ir::Aarch64SystemOp::SupervisorCall {
+                    staged.bounded.push(Key::Nzcv);
+                }
+                if op.writes_memory() {
+                    staged.bounded.push(Key::Memory);
+                }
+            }
+            // IR schema 61. A special register's value and what a
+            // supervisor call returns are not determined by the IR.
+            Effect::Arm32System {
+                op,
+                name,
+                immediate,
+                source,
+                destination,
+            } => {
+                if !op.valid(name, *immediate, source.as_ref(), destination.as_ref()) {
+                    return unmodeled("malformed ARM32 system effect");
+                }
+                if let Some(source) = source {
+                    self.value(source)?;
+                }
+                if let Some(destination) = destination {
+                    self.stage_register(staged, index, destination, None, false)?;
+                }
+                for root in op.results(name) {
+                    staged.mark(Key::Register((*root).to_owned()), index);
+                    staged.registers.push(((*root).to_owned(), None));
+                }
+                if op.writes_nzcv(name) {
                     staged.bounded.push(Key::Nzcv);
                 }
                 if op.writes_memory() {

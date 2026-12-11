@@ -284,6 +284,8 @@ enum Event {
 
 struct Pool {
     queue: Mutex<VecDeque<Job>>,
+    /// The entry of each candidate, by index.
+    entries: Vec<u64>,
     ready: Condvar,
     shutdown: AtomicBool,
     context: Arc<CandidateContext>,
@@ -392,6 +394,64 @@ fn private_pack_pair(row: &SweepResult, packs: &StagedPacks) -> bool {
         })
 }
 
+/// Queue the jobs callee-first, once the image's call order is known: a
+/// function's own run answers the callee-types layer's read of its
+/// signature (`pipeline::SignatureFork`), so a caller analyzed after it
+/// need not read it. The order changes no result.
+fn queue_callee_first(pool: &Pool) {
+    if let Some(order) = pool.callee_names.known_call_order() {
+        lock(&pool.queue)
+            .make_contiguous()
+            .sort_unstable_by_key(|job| (order.rank(job.index), job.index));
+    }
+}
+
+/// Candidates below which a run keeps the usual claims even when the
+/// image's call order is known. Claiming a whole small sweep would leave a
+/// concurrent run no slice to take and could finish it before a
+/// cancellation is seen; a larger sweep gains from taking every callee
+/// before its callers.
+const CALLEE_FIRST_MIN_SWEEP: usize = 1024;
+/// Candidates above which a run keeps the usual claims too: a run holds a
+/// job and a claim for every candidate it keeps claimed, and on
+/// python3.12 (12247 candidates) claiming the whole sweep saved 1.5% of
+/// its instructions for 12% more peak memory.
+const CALLEE_FIRST_MAX_SWEEP: usize = 4096;
+
+/// The candidates a run of `count` keeps claimed once the image's call
+/// order is known (see `CALLEE_FIRST_MIN_SWEEP`): all of them, but on Unix
+/// no more chunks than half the descriptors the process may open, less a
+/// reserve. `None` for a small or a large sweep.
+fn callee_first_window(count: usize) -> Option<usize> {
+    if !(CALLEE_FIRST_MIN_SWEEP..=CALLEE_FIRST_MAX_SWEEP).contains(&count) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let descriptors = crate::isolation::os_limits::open_file_limit()
+            .map_or(256, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        Some(
+            (descriptors.saturating_sub(256) / 2)
+                .saturating_mul(super::claim_chunk_size_for(count))
+                .min(count),
+        )
+    }
+    #[cfg(not(unix))]
+    Some(count)
+}
+
+/// The queued job to analyze next, recorded as started in `order`.
+fn take_callee_first(
+    queue: &mut VecDeque<Job>,
+    order: Option<&crate::decompile::return_uses::CallOrder>,
+) -> Option<Job> {
+    let job = queue.pop_front()?;
+    if let Some(order) = order {
+        order.start(job.index);
+    }
+    Some(job)
+}
+
 fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
     let mut exit = WorkerExit {
         liveness: Arc::clone(&pool.liveness),
@@ -413,7 +473,9 @@ fn work(pool: Arc<Pool>, events: mpsc::Sender<Event>) -> bool {
                 if pool.shutdown.load(Ordering::SeqCst) {
                     return false;
                 }
-                if let Some(job) = queue.pop_front() {
+                if let Some(job) =
+                    take_callee_first(&mut queue, pool.callee_names.known_call_order())
+                {
                     // The coordinator releases a queued job only under this lock.
                     let _ = job.state.started.set(Instant::now());
                     break job;
@@ -465,6 +527,16 @@ fn work(pool: Arc<Pool>, events: mpsc::Sender<Event>) -> bool {
             )
         });
         drop(token);
+        // Known once a candidate has read the image's callee names, for a
+        // sweep whose own runs can answer signature reads
+        // (`signature_fork_profile`).
+        let _ = pool.callee_names.call_order(&pool.entries, || {
+            super::analyzes_alike(
+                opened,
+                pool.context.analysis_profile,
+                crate::decompile::callee_reads::pinned_analysis_profile(opened),
+            )
+        });
         if matches!(outcome, CandidateOutcome::Panicked(_)) {
             // The panic may have poisoned a lock owned by the image or left
             // scratch buffers partially populated.
@@ -808,8 +880,19 @@ impl SweepRunner {
         // them are left, two claim chunks at a time or more, so a claim
         // (one results scan, one lock per chunk) is shared by many
         // candidates.
-        let claim_chunk = self.claim_chunk_size();
-        let target = (4 * workers).max(4 * claim_chunk);
+        let claimed_target = (4 * workers).max(4 * self.claim_chunk_size());
+        // Once the image's call order is known, a sweep large enough keeps
+        // every candidate claimed, as far as its descriptors allow, so that
+        // its workers take each callee before its callers
+        // (`queue_callee_first`). Chunked claims hold one lock per chunk.
+        let target = |pool: &Pool| match callee_first_window(self.addresses.len()) {
+            Some(window)
+                if self.chunked_claims() && pool.callee_names.known_call_order().is_some() =>
+            {
+                claimed_target.max(window)
+            }
+            _ => claimed_target,
+        };
         let cancelled = || {
             options
                 .cancel
@@ -856,6 +939,7 @@ impl SweepRunner {
 
         let pool = Arc::new(Pool {
             queue: Mutex::new(VecDeque::new()),
+            entries: self.addresses.iter().map(|&(entry, _)| entry).collect(),
             ready: Condvar::new(),
             shutdown: AtomicBool::new(false),
             context: Arc::clone(&self.context),
@@ -956,6 +1040,7 @@ impl SweepRunner {
                     let (_, candidate, held) = waiting.swap_remove(index);
                     self.dispatch(&pool, &mut in_flight, candidate, held);
                 }
+                queue_callee_first(&pool);
                 let budget_left = options
                     .max_candidates
                     .map_or(usize::MAX, |budget| budget.saturating_sub(claimed));
@@ -964,7 +1049,7 @@ impl SweepRunner {
                         stop = Some(SweepStopReason::CandidateBudget);
                     }
                 } else if !nothing_left
-                    && in_flight.len() <= target / 2
+                    && in_flight.len() <= target(&pool) / 2
                     && now >= next_claim
                     && (!use_pipeline
                         || ready.len() < self.pack_group_batches() * MAX_SWEEP_SLICE_CANDIDATES)
@@ -972,7 +1057,7 @@ impl SweepRunner {
                         || ready_bytes + pool.inbox_staged.load(Ordering::Relaxed)
                             < pending_staged_bytes())
                 {
-                    let want = (target - in_flight.len()).min(budget_left);
+                    let want = (target(&pool) - in_flight.len()).min(budget_left);
                     // Without a candidate budget, claim chunks are claimed
                     // whole.
                     let whole = options.max_candidates.is_none();
@@ -1014,6 +1099,7 @@ impl SweepRunner {
                         };
                         self.dispatch(&pool, &mut in_flight, index, held);
                     }
+                    queue_callee_first(&pool);
                 }
             }
 
@@ -2665,6 +2751,35 @@ mod tests {
         Ok(())
     }
 
+    /// A sweep large enough to keep every candidate claimed once the call
+    /// order is known takes callees before their callers, and publishes
+    /// the rows the slice loop does.
+    #[test]
+    fn a_sweep_claimed_whole_publishes_the_slice_loops_rows() -> Result<()> {
+        let store = Store::new(CALLEE_FIRST_MIN_SWEEP + 8);
+        assert!(callee_first_window(store.candidates).is_some());
+        let runner = store.runner(None);
+        let report = runner.run_to_completion_from_store(
+            &SweepRunOptions {
+                workers: Some(2),
+                ..SweepRunOptions::default()
+            },
+            &mut |_| {},
+        )?;
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!(report.published, store.candidates);
+        // The slice loop of a second store of the same input, which takes
+        // candidates in index order; some rows of this input may fail, the
+        // same way in both.
+        let reference = Store::from_elf(&Store::elf(store.candidates - 1), store.candidates);
+        assert_eq!(reference.sweep_id, store.sweep_id);
+        let (slices, image) = (reference.runner(None), reference.image());
+        while slices.run(MAX_SWEEP_SLICE_CANDIDATES, &image)?.pending > 0 {}
+        assert_eq!(store.rows(), reference.rows());
+        store.assert_claims_released(&runner);
+        Ok(())
+    }
+
     #[test]
     fn pipelined_export_reports_durable_progress_cancels_and_resumes() -> Result<()> {
         let store = Store::new(544);
@@ -4229,6 +4344,7 @@ mod tests {
         let pool = |open: Box<dyn Fn() -> Result<Image> + Send + Sync>, live, abandoned| {
             Arc::new(Pool {
                 queue: Mutex::new(VecDeque::new()),
+                entries: runner.addresses.iter().map(|&(entry, _)| entry).collect(),
                 ready: Condvar::new(),
                 shutdown: AtomicBool::new(false),
                 context: Arc::clone(&runner.context),
@@ -4296,6 +4412,7 @@ mod tests {
                 queue: Mutex::new(VecDeque::new()),
                 ready: Condvar::new(),
                 shutdown: AtomicBool::new(true),
+                entries: runner.addresses.iter().map(|&(entry, _)| entry).collect(),
                 context: Arc::clone(&runner.context),
                 callee_names: SweepCalleeNames::default(),
                 containers: runner.containers,

@@ -497,6 +497,10 @@ impl OneCallTarget {
         // two selectors are exclusive (clap rejects both together).
         let mut kext_view = None;
         let mut dyld_image = None;
+        // A universal Mach-O is analyzed through one slice: the one --image
+        // names, or the default (universal_slice). The input record still
+        // names the container the path was imported as.
+        let universal = self.kext.is_none() && self.universal_input();
         let target = match (&self.kext, &self.image) {
             (Some(kext), _) => {
                 let (binary_id, view) = zword::kernel_query::kext_binary_id(
@@ -507,6 +511,9 @@ impl OneCallTarget {
                 )?;
                 kext_view = Some(view);
                 onecall::resolve_cli_target(&self.store, &binary_id, self.max_input_bytes)?
+            }
+            (None, Some(_)) if universal => {
+                onecall::resolve_cli_target(&self.store, &self.target, self.max_input_bytes)?
             }
             (None, Some(selector)) => {
                 // In place: the cache files are hashed, not copied.
@@ -529,6 +536,15 @@ impl OneCallTarget {
             (None, None) => {
                 onecall::resolve_cli_target(&self.store, &self.target, self.max_input_bytes)?
             }
+        };
+        let input_record = match &target.path {
+            Some(_) => Some(serde_json::to_value(&target)?),
+            None => None,
+        };
+        let (target, image_selection) = if universal {
+            universal_slice(&self.store, target, self.image.as_deref())?
+        } else {
+            (target, None)
         };
         let binary_id = target.binary_id.clone();
         let known_snapshot = target.snapshot.clone();
@@ -557,8 +573,11 @@ impl OneCallTarget {
             _ => (None, None),
         };
         let mut result = task(&session)?;
-        if target.path.is_some() {
-            result["input"] = serde_json::to_value(&target)?;
+        if let Some(input) = input_record {
+            result["input"] = input;
+        }
+        if let Some(selection) = image_selection {
+            result["image_selection"] = selection;
         }
         if let Some(view) = kext_view {
             result["kernelcache"] = view;
@@ -596,7 +615,22 @@ impl OneCallTarget {
         if print(&result) {
             println!("{result}");
         }
-        Ok(())
+        exit_status_of(&result)
+    }
+
+    /// Whether the target is a universal Mach-O: a path to one, or the
+    /// binary ID of one in the store. Anything unreadable is not, and is
+    /// reported by the ordinary resolution.
+    fn universal_input(&self) -> bool {
+        let path = if onecall::is_binary_id(&self.target) {
+            match store::open_snapshot(&self.store, &self.target.to_ascii_lowercase()) {
+                Ok(path) => path,
+                Err(_) => return false,
+            }
+        } else {
+            PathBuf::from(&self.target)
+        };
+        macho_slice_view::is_universal(&path).unwrap_or(false)
     }
 
     /// As `run`, printing only the pseudocode of a finished decompilation.
@@ -624,6 +658,77 @@ impl OneCallTarget {
 fn input_directory(input: Option<&str>) -> Option<store::ImportRootAnchor> {
     let directory = Path::new(input?).parent()?.canonicalize().ok()?;
     store::ImportRootAnchor::new(&directory).ok()
+}
+
+/// The function starts of define-function and remove-function-definition:
+/// one --address, or a list read from --from.
+#[derive(Args)]
+struct FunctionDefinitionList {
+    /// A function start in hexadecimal. On ARM32, set bit 0 for a Thumb
+    /// start.
+    #[arg(long, required_unless_present = "from", conflicts_with = "from")]
+    address: Option<String>,
+    /// A file (or - for standard input) listing up to 4096 starts: JSON
+    /// ([{"address": "0x...", "name": "..."}, ...] or address strings), or
+    /// text with one "address [name]" per line, separated by a tab or
+    /// spaces; # starts a comment line.
+    #[arg(long)]
+    from: Option<PathBuf>,
+}
+
+impl FunctionDefinitionList {
+    /// Bytes a --from list may hold.
+    const MAX_LIST_BYTES: u64 = 4 << 20;
+
+    fn requests(&self, name: Option<&str>) -> Result<Vec<zword::function_definitions::Requested>> {
+        use anyhow::Context as _;
+        use std::io::Read;
+        if let Some(address) = &self.address {
+            return Ok(vec![zword::function_definitions::Requested {
+                address: address.clone(),
+                name: name.map(str::to_owned),
+            }]);
+        }
+        let path = self.from.as_ref().context("give --address or --from")?;
+        let mut text = String::new();
+        let limit = Self::MAX_LIST_BYTES + 1;
+        if path.as_os_str() == "-" {
+            std::io::stdin().take(limit).read_to_string(&mut text)?;
+        } else {
+            std::fs::File::open(path)
+                .with_context(|| format!("opening {}", path.display()))?
+                .take(limit)
+                .read_to_string(&mut text)?;
+        }
+        anyhow::ensure!(
+            text.len() as u64 <= Self::MAX_LIST_BYTES,
+            "the --from list exceeds {} bytes",
+            Self::MAX_LIST_BYTES
+        );
+        let requests = zword::function_definitions::parse_list(&text)?;
+        anyhow::ensure!(
+            (1..=zword::function_definitions::MAX_BATCH).contains(&requests.len()),
+            "the list holds {} entries; give 1 to {}",
+            requests.len(),
+            zword::function_definitions::MAX_BATCH
+        );
+        Ok(requests)
+    }
+}
+
+#[derive(Args)]
+struct DefineFunctionArgs {
+    #[command(flatten)]
+    list: FunctionDefinitionList,
+    /// With --address: a name for the function, saved as its annotated name.
+    #[arg(long, requires = "address")]
+    name: Option<String>,
+    /// Delete the definitions of the listed starts instead (as
+    /// remove-function-definition).
+    #[arg(long, conflicts_with = "name")]
+    remove: bool,
+    #[command(flatten)]
+    writer: zword::annotations::cli::WriterArgs,
 }
 
 /// A function named by address or by name.
@@ -2043,6 +2148,22 @@ enum Command {
         #[command(flatten)]
         args: zword::annotations::cli::AnnotateArgs,
     },
+    /// Define function starts you know (from a trusted symbol list, say) so
+    /// the function index, function-at, decompile and new sweeps treat them
+    /// as functions. Saved with the binary's annotations, labelled user.
+    DefineFunction {
+        #[command(flatten)]
+        target: OneCallTarget,
+        #[command(flatten)]
+        args: DefineFunctionArgs,
+    },
+    /// Delete function starts saved by define-function.
+    RemoveFunctionDefinition {
+        #[command(flatten)]
+        target: OneCallTarget,
+        #[command(flatten)]
+        args: FunctionDefinitionList,
+    },
     /// List or search a binary's saved annotations, or the history of one.
     Annotations {
         #[command(flatten)]
@@ -2445,6 +2566,36 @@ fn main() {
         );
     }
     if let Err(error) = result {
+        // The reply is already printed and its status says why.
+        if error.is::<ReportedFailure>() {
+            std::process::exit(1);
+        }
+        // A sweep another Zword version made: unsupported by this version,
+        // which says what to do instead and leaves the sweep as it is.
+        if let Some(sweep) = sweep::other_version_sweep(&error) {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "unsupported",
+                    "made_by": sweep.made_by,
+                    "message": sweep.to_string(),
+                })
+            );
+            std::process::exit(1);
+        }
+        // So is a graph an earlier release stored.
+        if let Some(artifact) = store::other_version_artifact(&error) {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "unsupported",
+                    "made_by": artifact.made_by,
+                    "artifact_id": artifact.artifact_id,
+                    "message": artifact.to_string(),
+                })
+            );
+            std::process::exit(1);
+        }
         let status = if error.is::<ReadOnlyCapsuleStore>() {
             "read_only"
         } else if error
@@ -3867,7 +4018,7 @@ fn run(command: Command) -> Result<()> {
             max_instructions,
             max_scan_bytes,
         } => {
-            let binary_id = sweep_binary_id(&store_path, &binary_id)?;
+            let (binary_id, selection) = sweep_binary_id(&store_path, &binary_id)?;
             let result = sweep::prepare_sweep(
                 &store_path,
                 &binary_id,
@@ -3877,7 +4028,7 @@ fn run(command: Command) -> Result<()> {
                     max_scan_bytes,
                 },
             )?;
-            println!("{}", serde_json::to_string(&result)?);
+            print_sweep_reply(serde_json::to_value(&result)?, &result, selection)?;
         }
         Command::SweepRun {
             binary_id,
@@ -3889,7 +4040,7 @@ fn run(command: Command) -> Result<()> {
             candidate_deadline_ms,
             ..
         } => {
-            let binary_id = sweep_binary_id(&store_path, &binary_id)?;
+            let (binary_id, selection) = sweep_binary_id(&store_path, &binary_id)?;
             let report = run_whole_sweep(
                 &store_path,
                 &binary_id,
@@ -3898,7 +4049,7 @@ fn run(command: Command) -> Result<()> {
                 time_budget,
                 candidate_deadline_ms,
             )?;
-            println!("{}", serde_json::to_string(&report)?);
+            print_sweep_reply(serde_json::to_value(&report)?, &report.progress, selection)?;
         }
         Command::SweepRun {
             binary_id,
@@ -3907,10 +4058,10 @@ fn run(command: Command) -> Result<()> {
             max_candidates,
             ..
         } => {
-            let binary_id = sweep_binary_id(&store_path, &binary_id)?;
+            let (binary_id, selection) = sweep_binary_id(&store_path, &binary_id)?;
             let result =
                 sweep::run_sweep_slice(&store_path, &binary_id, &sweep_id, max_candidates)?;
-            println!("{}", serde_json::to_string(&result)?);
+            print_sweep_reply(serde_json::to_value(&result)?, &result, selection)?;
         }
         Command::SweepExport(SweepExportArgs {
             binary_id,
@@ -3931,34 +4082,35 @@ fn run(command: Command) -> Result<()> {
                 max_scan_bytes,
             };
             #[cfg(zword_linux)]
-            if !std::env::var_os("ZWORD_BENCH_AUTO_CAPSULE_STORE").is_some_and(|value| value == "1")
+            if !zword::bench_switch!("ZWORD_BENCH_AUTO_CAPSULE_STORE")
+                .is_some_and(|value| value == "1")
                 && let Some(receipt) =
                     try_automatic_bootstrap(&binary_id, &store, &output, limits, &options)?
             {
-                print_sweep_export(
+                return print_sweep_export(
                     &receipt.prepare,
                     &receipt.sweep,
                     Some(receipt.artifact.rows),
                     receipt.prepare_us / 1_000,
                     receipt.sweep_us / 1_000,
                     (receipt.assemble_us + receipt.publish_us) / 1_000,
+                    None,
                 );
-                return Ok(());
             }
             if let Some(receipt) =
                 benchmark_cold_capsule(&binary_id, &store, &output, limits, &options)?
             {
-                print_sweep_export(
+                return print_sweep_export(
                     &receipt.prepare,
                     &receipt.sweep,
                     Some(receipt.artifact.rows),
                     receipt.prepare_us / 1_000,
                     receipt.sweep_us / 1_000,
                     (receipt.assemble_us + receipt.publish_us) / 1_000,
+                    None,
                 );
-                return Ok(());
             }
-            let target = sweep_target(&store, &binary_id)?;
+            let (target, selection) = sweep_target(&store, &binary_id)?;
             let binary_id = target.binary_id;
             let (runner, prepared) = match target.snapshot.as_deref() {
                 Some(path) => {
@@ -4005,7 +4157,8 @@ fn run(command: Command) -> Result<()> {
                 prepare_ms,
                 sweep_ms,
                 stage.elapsed().as_millis(),
-            );
+                selection,
+            )?;
         }
         Command::SweepProgress {
             binary_id,
@@ -4191,20 +4344,24 @@ fn run(command: Command) -> Result<()> {
             probe_limit,
             store,
         } => {
-            let binary_id = navigation_id(&store, &binary_id)?;
+            let target =
+                onecall::resolve_cli_target(&store, &binary_id, store::default_max_input_bytes())?;
+            let (target, selection) = universal_slice(&store, target, None)?;
+            let binary_id = target.binary_id;
             let sweep_id = match sweep_id {
                 Some(sweep_id) => sweep_id,
                 None => match catalog::best_native_sweep(&store, &binary_id)? {
                     Some(sweep_id) => sweep_id,
                     None => {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "status": "sweep_not_prepared",
-                                "binary_id": binary_id,
-                                "message": "No native sweep exists for this binary. Run sweep-prepare, then sweep-run until pending is 0.",
-                            })
-                        );
+                        let mut reply = serde_json::json!({
+                            "status": "sweep_not_prepared",
+                            "binary_id": binary_id,
+                            "message": "No native sweep exists for this binary. Run sweep-prepare, then sweep-run until pending is 0.",
+                        });
+                        if let Some(selection) = selection {
+                            reply["image_selection"] = selection;
+                        }
+                        println!("{reply}");
                         return Ok(());
                     }
                 },
@@ -4225,7 +4382,18 @@ fn run(command: Command) -> Result<()> {
                 limit,
                 probe_limit,
             )?;
-            println!("{}", serde_json::to_string(&found)?);
+            let mut reply = serde_json::to_value(&found)?;
+            if let Some(selection) = selection {
+                reply["image_selection"] = selection;
+            }
+            if reports_failure(&reply) {
+                reply["message"] = serde_json::json!(
+                    "the sweep's discovery produced no function candidates, so no function can be found; \
+                     sweep.discovery_status says why (sweep-progress lists its warnings)"
+                );
+            }
+            println!("{reply}");
+            exit_status_of(&reply)?;
         }
         Command::Symbols {
             binary_id,
@@ -4650,6 +4818,23 @@ fn run(command: Command) -> Result<()> {
         Command::Annotate { target, args } => {
             target.run(|session| zword::annotations::cli::annotate(session, &args))?
         }
+        Command::DefineFunction { target, args } => {
+            let requests = args.list.requests(args.name.as_deref())?;
+            let writer = args.writer.writer()?;
+            target.run(|session| {
+                zword::function_definitions::define(session, &requests, args.remove, &writer)
+            })?
+        }
+        Command::RemoveFunctionDefinition { target, args } => {
+            let requests = args.requests(None)?;
+            let writer = zword::annotations::tools::Writer {
+                by: zword::annotations::Source::User,
+                ..Default::default()
+            };
+            target.run(|session| {
+                zword::function_definitions::define(session, &requests, true, &writer)
+            })?
+        }
         Command::Annotations { target, args } => {
             target.run(|session| zword::annotations::cli::list(session, &args))?
         }
@@ -4978,9 +5163,9 @@ fn benchmark_cold_capsule(
 ) -> Result<Option<capsule::ColdReceipt>> {
     let workers = options.workers.unwrap_or_else(sweep::default_sweep_workers);
     let two_worker = workers == 2
-        && std::env::var_os("ZWORD_BENCH_TWO_WORKER_CAPSULE").is_some_and(|value| value == "1");
+        && zword::bench_switch!("ZWORD_BENCH_TWO_WORKER_CAPSULE").is_some_and(|value| value == "1");
     if !cfg!(zword_linux)
-        || std::env::var_os("ZWORD_BENCH_AUTO_CAPSULE_STORE").as_deref()
+        || zword::bench_switch!("ZWORD_BENCH_AUTO_CAPSULE_STORE").as_deref()
             != Some(std::ffi::OsStr::new("1"))
         || onecall::is_binary_id(source)
         || limits != discovery::DiscoveryLimits::default()
@@ -5101,10 +5286,12 @@ fn replay_finalized_export(
         prepare_ms,
         0,
         exporting.elapsed().as_millis(),
-    );
-    Ok(())
+        None,
+    )
 }
 
+/// Print a sweep export's reply; its top-level `status` is the status of
+/// the sweep after the run (see [`print_sweep_reply`]).
 fn print_sweep_export(
     prepared: &sweep::SweepProgress,
     report: &sweep::SweepRunReport,
@@ -5112,22 +5299,21 @@ fn print_sweep_export(
     prepare_ms: u128,
     sweep_ms: u128,
     export_ms: u128,
-) {
-    println!(
-        "{}",
-        serde_json::json!({
-            "binary_id": prepared.binary_id,
-            "sweep_id": prepared.sweep_id,
-            "candidate_count": prepared.candidate_count,
-            "prepared_pending": prepared.pending,
-            "prepare": prepared,
-            "sweep": report,
-            "exported": exported,
-            "prepare_ms": prepare_ms,
-            "sweep_ms": sweep_ms,
-            "export_ms": export_ms,
-        })
-    );
+    selection: Option<serde_json::Value>,
+) -> Result<()> {
+    let reply = serde_json::json!({
+        "binary_id": prepared.binary_id,
+        "sweep_id": prepared.sweep_id,
+        "candidate_count": prepared.candidate_count,
+        "prepared_pending": prepared.pending,
+        "prepare": prepared,
+        "sweep": report,
+        "exported": exported,
+        "prepare_ms": prepare_ms,
+        "sweep_ms": sweep_ms,
+        "export_ms": export_ms,
+    });
+    print_sweep_reply(reply, &report.progress, selection)
 }
 
 /// Run a prepared native sweep to completion in this process. Progress goes
@@ -5199,7 +5385,7 @@ fn report_sweep_update(update: &sweep::SweepRunUpdate) {
         "candidate_count": update.progress.candidate_count,
         "elapsed_ms": update.elapsed_ms,
     });
-    if std::env::var_os("ZWORD_BENCH_LEGACY_PROGRESS").is_some_and(|value| value == "1") {
+    if zword::bench_switch!("ZWORD_BENCH_LEGACY_PROGRESS").is_some_and(|value| value == "1") {
         eprintln!("{progress}");
         return;
     }
@@ -5213,18 +5399,120 @@ fn report_sweep_update(update: &sweep::SweepRunUpdate) {
 
 /// The binary ID a sweep command's argument denotes: a 64-digit ID, or an
 /// existing file, which is imported on first use. Anything else is an error
-/// that says what is accepted.
-fn sweep_binary_id(store_path: &Path, text: &str) -> Result<String> {
-    Ok(sweep_target(store_path, text)?.binary_id)
+/// that says what is accepted. A universal Mach-O denotes its default slice
+/// (see [`universal_slice`]), whose selection record is returned with it.
+fn sweep_binary_id(store_path: &Path, text: &str) -> Result<(String, Option<serde_json::Value>)> {
+    let (target, selection) = sweep_target(store_path, text)?;
+    Ok((target.binary_id, selection))
 }
 
-fn sweep_target(store_path: &Path, text: &str) -> Result<onecall::Target> {
+fn sweep_target(
+    store_path: &Path,
+    text: &str,
+) -> Result<(onecall::Target, Option<serde_json::Value>)> {
     anyhow::ensure!(
         onecall::is_binary_id(text) || Path::new(text).is_file(),
         "{text:?} is neither a 64-digit binary ID nor an existing file; pass the binary_id \
          printed by `zword import`, or a file path to import"
     );
-    onecall::resolve_cli_target(store_path, text, store::default_max_input_bytes())
+    let target = onecall::resolve_cli_target(store_path, text, store::default_max_input_bytes())?;
+    universal_slice(store_path, target, None)
+}
+
+/// The target an analysis command analyzes: for a universal Mach-O, the
+/// slice `image` names (an architecture or index) or, with none, the
+/// default slice (macho_slice_view::select_for_analysis), with the record
+/// of the choice to print as `image_selection`. Any other binary is
+/// returned as it is. A binary ID the store cannot open is left to the
+/// command, which reports it in its own terms.
+fn universal_slice(
+    store_path: &Path,
+    target: onecall::Target,
+    image: Option<&str>,
+) -> Result<(onecall::Target, Option<serde_json::Value>)> {
+    let snapshot = match &target.snapshot {
+        Some(snapshot) => snapshot.clone(),
+        None => match store::open_snapshot(store_path, &target.binary_id) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return Ok((target, None)),
+        },
+    };
+    if !macho_slice_view::is_universal(&snapshot)? {
+        return Ok((target, None));
+    }
+    let (view, selection) =
+        macho_slice_view::select_for_analysis(store_path, &snapshot, &target.binary_id, image)?;
+    let target = onecall::Target {
+        binary_id: view.binary_id,
+        snapshot: Some(view.path),
+        ..target
+    };
+    Ok((target, Some(serde_json::to_value(selection)?)))
+}
+
+/// A reply was printed whose top-level `status` says nothing was produced
+/// (`failed`, `unsupported` or `error`): the process exits 1 without
+/// printing a second document. See docs/cli-reference.md, Exit status.
+#[derive(Debug)]
+struct ReportedFailure;
+
+impl std::fmt::Display for ReportedFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the printed reply reports that nothing was produced")
+    }
+}
+
+impl std::error::Error for ReportedFailure {}
+
+/// Whether a reply's top-level status says nothing was produced.
+fn reports_failure(reply: &serde_json::Value) -> bool {
+    matches!(
+        reply["status"].as_str(),
+        Some("failed" | "unsupported" | "error")
+    )
+}
+
+/// Ok after printing a reply that produced something, or [`ReportedFailure`].
+fn exit_status_of(reply: &serde_json::Value) -> Result<()> {
+    if reports_failure(reply) {
+        return Err(ReportedFailure.into());
+    }
+    Ok(())
+}
+
+/// Why a sweep produced nothing, when discovery failed or found the input
+/// unsupported and so left no candidate.
+fn sweep_failure(progress: &sweep::SweepProgress) -> Option<&'static str> {
+    if progress.candidate_count != 0 {
+        return None;
+    }
+    match progress.discovery_status {
+        discovery::DiscoveryStatus::Failed => Some("failed"),
+        discovery::DiscoveryStatus::Unsupported => Some("unsupported"),
+        _ => None,
+    }
+}
+
+/// Print a sweep command's reply with its image selection and the sweep's
+/// status as the top-level `status` (failed or unsupported when nothing
+/// was produced), then return the exit status that goes with it.
+fn print_sweep_reply(
+    mut reply: serde_json::Value,
+    progress: &sweep::SweepProgress,
+    selection: Option<serde_json::Value>,
+) -> Result<()> {
+    if let Some(selection) = selection {
+        reply["image_selection"] = selection;
+    }
+    reply["status"] = serde_json::to_value(progress.status)?;
+    if let Some(status) = sweep_failure(progress) {
+        reply["message"] = serde_json::json!(format!(
+            "discovery {status} and found no function candidates, so nothing was analyzed: {}",
+            progress.discovery_warnings.join("; ")
+        ));
+    }
+    println!("{reply}");
+    exit_status_of(&reply)
 }
 
 /// The binary ID a navigation command's first argument denotes: an ID as

@@ -658,6 +658,13 @@ fn analyze_image(
         let profile = decompile::profile::with_strict_callee_proofs(profile);
         let profile = decompile::profile::with_indirect_tail_targets(profile);
         let profile = decompile::profile::with_static_jump_targets(profile);
+        let profile = decompile::profile::with_pair_results(profile);
+        let profile = decompile::profile::with_valid_c(profile);
+        let profile = decompile::profile::with_source_structure(profile);
+        let profile = decompile::profile::with_source_returns(profile);
+        let profile = decompile::profile::with_unoptimized_switches(profile);
+        let profile = decompile::profile::with_mba_carry_add(profile);
+        let profile = decompile::profile::with_loads_read_once(profile);
         let context = decompile::pipeline::Context::for_profile(profile);
         decompile::pipeline::run_with(&graph, &context, callees)
     };
@@ -688,10 +695,10 @@ fn analyze_image(
         .flat_map(|block| &block.instructions)
         .find(|instruction| instruction.address == entry)
     {
-        spans.insert((entry, instruction.size), instruction.bytes.as_str());
+        spans.insert((entry, instruction.size), instruction.bytes.to_hex());
     }
     for span in lines.iter().filter_map(|line| line.source.as_ref()) {
-        spans.insert((span.address, span.size), span.bytes.as_str());
+        spans.insert((span.address, span.size), span.bytes.clone());
     }
     let mut observed = spans
         .into_iter()
@@ -720,7 +727,7 @@ fn analyze_image(
                 SourceSpan {
                     address: instruction.address,
                     size: instruction.size,
-                    bytes: instruction.bytes.clone(),
+                    bytes: instruction.bytes.to_hex(),
                 },
             )
         })
@@ -945,7 +952,7 @@ fn collect_instruction_window<'a>(
         let span = SourceSpan {
             address: record.address,
             size: record.size,
-            bytes: record.bytes.clone(),
+            bytes: record.bytes.to_hex(),
         };
         let Ok(row) = verify(&span) else {
             window.reason = Some("original_bytes_unavailable_or_mismatched");
@@ -1159,10 +1166,10 @@ mod tests {
             .map(|index| analysis::InstructionRecord {
                 address: 0x1000 + 4 * index as u64,
                 size: 4,
-                bytes: "14010035".to_owned(),
+                bytes: crate::analysis::RecordBytes::from_hex("14010035").unwrap(),
                 text: "cbnz w20, 0x1100".to_owned(),
-                flow: "conditional_branch".to_owned(),
-                successors: Vec::new(),
+                flow: "conditional_branch".into(),
+                successors: smallvec::SmallVec::new(),
                 thumb_it: None,
                 jump_table: None,
                 go_call: None,

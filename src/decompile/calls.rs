@@ -297,6 +297,13 @@ pub(super) fn objc_arc_calls(
 /// nothing, so a function decompiled without any index gets the same
 /// output wherever it is decompiled.
 pub trait CalleeSource {
+    /// The image is a linked ARM ELF that declares the hard-float AAPCS32
+    /// (`Image::arm32_vfp_arguments`): its ARM32 functions pass and return
+    /// floating-point values in VFP registers (semantic row 85 only).
+    fn arm32_vfp_arguments(&self) -> bool {
+        false
+    }
+
     /// The name of the function that starts at `address`.
     fn name(&self, _address: u64) -> Option<String> {
         None
@@ -519,6 +526,16 @@ pub trait CalleeSource {
         None
     }
 
+    /// The argument registers the function of the image at `address` reads
+    /// (as [`argument_reads`](Self::argument_reads)), when its body and every
+    /// body it hands a register on to are closed: each was traversed whole
+    /// and every instruction of it is modeled (`callee_reads::analyze_closed`).
+    /// Asked only by the valid-C layer, for a direct call under a C
+    /// convention that no prototype counts.
+    fn closed_argument_reads(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+        None
+    }
+
     /// The signature the text of the function of the image at `address`
     /// gives itself when it is decompiled on its own under `profile`: the
     /// library types of its parameters and result, and whether it is
@@ -541,6 +558,31 @@ pub trait CalleeSource {
     /// show a value. The answer must be a function of the image and the
     /// address alone.
     fn unread_result(
+        &self,
+        _address: u64,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        None
+    }
+
+    /// What the callers in the image do with the second integer return
+    /// register (RDX under System V AMD64, X1 under AAPCS64) after a call
+    /// of the function at `address` (the pair-results layer, see
+    /// `pair_results`). Asked only under that layer, for a function that
+    /// leaves a value it wrote there at a return. The answer must be a
+    /// function of the image and the address alone.
+    fn second_result(
+        &self,
+        _address: u64,
+    ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
+        None
+    }
+
+    /// As `unread_result`, where a caller that returns the result to its
+    /// own callers, all of whom ignore it, does not read it either (the
+    /// source-structure layer, `return_uses::CallerIndex::
+    /// unread_result_handed_on`). The answer must be a function of the
+    /// image and the address alone.
+    fn unread_result_handed_on(
         &self,
         _address: u64,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
@@ -707,8 +749,27 @@ pub fn function_convention(
         {
             Some(crate::x86_32_abi::own_convention(ir))
         }
-        false => convention_for_image(&side.format, &side.architecture),
+        false => image_convention(ir.schema_version, side),
     }
+}
+
+/// The convention the lifter summarizes the calls of a graph under at IR
+/// schema `schema`: [`convention_for_image`], and AAPCS32 for an ARM32
+/// graph of a verified mode from IR schema 61 (`crate::ir::aapcs32_graph`),
+/// which has no convention without a schema.
+pub fn image_convention(schema: u32, side: &GraphSideInfo) -> Option<CallConvention> {
+    if schema >= crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION
+        && side.architecture == "arm"
+        && side.arm_mode.is_some()
+        && matches!(side.format.as_str(), "elf" | "raw_firmware" | "macho")
+    {
+        return Some(if side.arm32_vfp_arguments {
+            CallConvention::Aapcs32Vfp
+        } else {
+            CallConvention::Aapcs32
+        });
+    }
+    convention_for_image(&side.format, &side.architecture)
 }
 
 /// Whether call recovery names what a call under `convention` leaves in
@@ -717,6 +778,50 @@ pub fn function_convention(
 /// (see `ssa_build::integer_return_register`, where both are named).
 pub fn names_integer_result(convention: CallConvention) -> bool {
     integer_return_register(convention).is_some()
+}
+
+/// The hard-float AAPCS32 at every call of an ARM32 function whose image
+/// declares it (`GraphSideInfo::arm32_vfp_arguments`): the lift records
+/// the integer `Aapcs32`, under which a call reads no VFP register and so
+/// leaves no floating-point argument in the text; under `Aapcs32Vfp` it
+/// also reads D0-D7. What a call preserves is the same.
+pub fn assume_aapcs32_vfp(ir: &mut FunctionIr, side: Option<&GraphSideInfo>) {
+    if !side.is_some_and(|side| side.arm32_vfp_arguments) {
+        return;
+    }
+    for effect in ir
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+        .flat_map(|instruction| &mut instruction.effects)
+    {
+        if let Effect::AbiCall { convention, .. } = effect
+            && *convention == CallConvention::Aapcs32
+        {
+            *convention = CallConvention::Aapcs32Vfp;
+        }
+    }
+}
+
+/// The returns of an ARM32 function under the hard-float AAPCS32
+/// (`GraphSideInfo::arm32_vfp_arguments`), by address: at each the builder
+/// observes D0, where the convention returns a floating-point result, as
+/// the floating-point return register (`ssa_build`, `emit::returned_at`).
+pub fn arm32_vfp_returns(ir: &FunctionIr, side: Option<&GraphSideInfo>) -> Vec<u64> {
+    if !side.is_some_and(|side| side.arm32_vfp_arguments) {
+        return Vec::new();
+    }
+    ir.blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| {
+            instruction
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Arm32Return { .. }))
+        })
+        .map(|instruction| instruction.address)
+        .collect()
 }
 
 /// Assume Go's register convention at every call from Go code whose callee
@@ -1091,6 +1196,9 @@ pub fn argument_registers(convention: CallConvention) -> &'static [&'static str]
         | CallConvention::GoWriteBarrierAmd64
         | CallConvention::GoWriteBarrierArm64 => &[],
         CallConvention::I386(call) => call.kind.argument_registers(),
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => {
+            &["arm_r0", "arm_r1", "arm_r2", "arm_r3"]
+        }
     }
 }
 
@@ -1181,6 +1289,7 @@ pub fn stack_pointer(convention: CallConvention) -> Option<&'static str> {
         | CallConvention::MipsN64
         | CallConvention::MipsN64Be => Some("mips64_r29"),
         CallConvention::I386(_) => Some("esp"),
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some("arm_r13"),
         _ => None,
     }
 }
@@ -1216,6 +1325,8 @@ pub fn outgoing_stack_base(convention: CallConvention) -> Option<i64> {
         | CallConvention::MipsN64Be => Some(0),
         // i386: the arguments start at the stack pointer of the call.
         CallConvention::I386(_) => Some(0),
+        // AAPCS32: a call pushes nothing; the first stack argument is at SP.
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some(0),
         _ => None,
     }
 }
@@ -1252,6 +1363,9 @@ pub fn incoming_stack_base(convention: CallConvention) -> Option<i64> {
         | CallConvention::MipsN64Be => Some(0),
         // i386: above the four-byte return address.
         CallConvention::I386(_) => Some(4),
+        // AAPCS32: the return address is in LR, so the first stack
+        // parameter is at the entry SP.
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some(0),
         _ => None,
     }
 }
@@ -1286,7 +1400,7 @@ pub(crate) fn stack_argument_slot_bytes(convention: CallConvention) -> i64 {
         CallConvention::Mips32O32 | CallConvention::Mips32O32Be => {
             i64::from(super::abi::MIPS32_O32.stack_slot)
         }
-        CallConvention::I386(_) => 4,
+        CallConvention::I386(_) | CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => 4,
         _ => 8,
     }
 }
@@ -1904,6 +2018,11 @@ pub struct RecoveredCall {
     pub signature_evidence: Option<SignatureEvidence>,
     #[serde(skip)]
     pub(crate) incomplete_arguments: bool,
+    /// The valid-C layer: the argument count is inferred, from the
+    /// registers the caller set or those the callee's own body reads, and
+    /// the text says so even when the list is empty.
+    #[serde(skip)]
+    pub(super) inferred_arity: bool,
     /// XMM argument registers (bit N for XMM N) that hold a value the
     /// function computed and may equally be a temporary, at a position
     /// whose integer register may be the argument instead
@@ -2193,10 +2312,11 @@ fn assumption(function: &mut Function, convention: CallConvention) -> Assumption
 /// observed. A callee under the convention reads its argument registers
 /// and memory, and must leave what the convention preserves as this
 /// function's caller expects it; nothing else is observed any more.
-pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
-    let Some(image_convention) =
-        side.and_then(|side| convention_for_image(&side.format, &side.architecture))
-    else {
+///
+/// `schema` is the IR schema of the function's lift: from schema 61 an
+/// ARM32 graph's tail calls are AAPCS32 calls ([`image_convention`]).
+pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u32) -> u32 {
+    let Some(image_convention) = side.and_then(|side| image_convention(schema, side)) else {
         return 0;
     };
     // A jump to a function start is a tail call under the convention of
@@ -3256,6 +3376,8 @@ fn reads_are_asked(convention: CallConvention) -> bool {
             | CallConvention::MipsN32Be
             | CallConvention::MipsN64
             | CallConvention::MipsN64Be
+            | CallConvention::Aapcs32
+            | CallConvention::Aapcs32Vfp
     )
 }
 
@@ -3281,6 +3403,105 @@ fn read_arguments(
     let mask = callees.argument_reads(address, convention)?;
     let count = (32 - mask.leading_zeros()) as usize;
     if count == 0 || count > state.len() {
+        return None;
+    }
+    let mut args = Vec::with_capacity(count);
+    for (index, entry) in state.iter().take(count).enumerate() {
+        // A register the caller left unknown cannot be shown.
+        let (arg, _) = (*entry)?;
+        let ArgLoc::Register(var) = arg.loc;
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            float: None,
+            value: narrow_argument(function, arg.value, calls_at),
+            confidence: if mask & (1 << index) != 0 {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+        });
+    }
+    Some(args)
+}
+
+/// Whether every integer argument register of `convention` holds, at the
+/// call, only what an earlier call of the function left unknown (on every
+/// path through joins): the caller set none of them and hands on none of
+/// its own entry values. Only for the C conventions whose callees are
+/// asked. (A floating-point argument the caller set makes the count
+/// non-zero before this is asked.)
+fn clobbered_arguments(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    calls_at: &BTreeSet<InsnIx>,
+) -> bool {
+    if !reads_are_asked(convention) || is_go_register_convention(convention) {
+        return false;
+    }
+    // Construction drops a candidate argument whose value is an unknown
+    // (`drop_unread_unknowns`): without an unmodeled instruction in the
+    // function, only a call made it unknown.
+    let unmodeled = function
+        .issues
+        .iter()
+        .any(|issue| issue.kind == super::hir::IssueKind::UnmodeledInstruction);
+    argument_registers(convention).iter().all(|root| {
+        let Some(var) = register(function, root) else {
+            // A register the function never names holds its entry value.
+            return false;
+        };
+        let Some(arg) = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))
+        else {
+            return !unmodeled;
+        };
+        let mut work = vec![arg.value];
+        let mut seen: Vec<ValueId> = Vec::new();
+        while let Some(id) = work.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            if seen.len() >= 64 {
+                return false;
+            }
+            seen.push(id);
+            match &function.value(id).op {
+                Op::Unknown { cause, .. } if calls_at.contains(cause) => {}
+                Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+                _ => return false,
+            }
+        }
+        true
+    })
+}
+
+/// The arguments the callee's closed body reads (the valid-C layer): up to
+/// the last argument register its body and the bodies it hands registers
+/// on to read (`CalleeSource::closed_argument_reads`), none when it reads
+/// none, when the caller hands every register up to it in a known state.
+/// A register the callee reads is `Medium`; one before it that the callee
+/// does not read is `Low`. `None` for an indirect call, a convention whose
+/// callees are not asked, or a callee whose body is not closed.
+fn closed_arguments(
+    function: &Function,
+    state: &[Option<(&Arg, Held)>],
+    site: &CallSite,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+    calls_at: &BTreeSet<InsnIx>,
+) -> Option<Vec<RecoveredArg>> {
+    let Target::Direct { address } = site.target else {
+        return None;
+    };
+    if !reads_are_asked(convention) || is_go_register_convention(convention) {
+        return None;
+    }
+    let mask = callees.closed_argument_reads(address, convention)?;
+    let count = (32 - mask.leading_zeros()) as usize;
+    if count > state.len() {
         return None;
     }
     let mut args = Vec::with_capacity(count);
@@ -3518,6 +3739,7 @@ pub(super) fn shown_arguments(
         false,
         None,
         ShownArity::On,
+        false,
     );
     let unknown = matches!(source, Source::Unknown | Source::AbiDefault)
         || (source == Source::Heuristic && args.is_empty());
@@ -3718,6 +3940,7 @@ fn passed_through<'a>(
         false,
         None,
         ShownArity::Off,
+        false,
     );
     handed
         .iter()
@@ -3737,6 +3960,7 @@ fn convention_data_model_and_reg_bytes(
     use super::protos::DataModel;
     match convention {
         CallConvention::MicrosoftX64 => Some((DataModel::Llp64, 8)),
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some((DataModel::Ilp32, 4)),
         CallConvention::SysvAmd64
         | CallConvention::Aapcs64
         | CallConvention::RiscvLp64
@@ -3987,7 +4211,9 @@ fn append_sysv_float_arguments(
 
 /// `further` is how many argument positions the further results the
 /// function reads after a Go call reach (`further_positions`); `calls_at`
-/// as for `narrow_argument`.
+/// as for `narrow_argument`. `valid_c`: the valid-C layer, under which a
+/// direct call that no prototype counts takes the count its callee's closed
+/// body gives it (`closed_arguments`).
 #[allow(clippy::too_many_arguments)]
 fn arguments(
     function: &Function,
@@ -4002,6 +4228,7 @@ fn arguments(
     extended_abi_arity: bool,
     resolved_address: Option<u64>,
     shown_arity: ShownArity,
+    valid_c: bool,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
         return (Vec::new(), Source::Unknown);
@@ -4170,6 +4397,31 @@ fn arguments(
                 return (bound_args, bound_source);
             }
         }
+    }
+
+    // AAPCS32 (IR schema 61): a direct callee whose own code provably reads
+    // none of r0-r3 (`callee_reads`: an exact empty answer) takes no
+    // argument, whatever the caller left in them.
+    if source == Source::Heuristic
+        && convention == CallConvention::Aapcs32
+        && let Target::Direct { address } = site.target
+        && callees.argument_reads(address, convention) == Some(0)
+    {
+        return (Vec::new(), Source::Summary);
+    }
+    // The valid-C layer: where the caller set no argument and no prototype
+    // counts the call, the callee's own closed body gives the count, none
+    // when it reads none. (Asked only where the caller's writes show
+    // nothing, as the callee reads below are: a callee that reads nothing
+    // would not take away what the caller set, and asking at every call
+    // would analyse every callee.)
+    if valid_c
+        && count == 0
+        && source == Source::Heuristic
+        && prototype.is_none()
+        && let Some(args) = closed_arguments(function, &state, site, convention, callees, calls_at)
+    {
+        return (args, Source::Summary);
     }
     // Nothing the caller wrote and no declaration shows an argument: the
     // callee's own reads may (a wrapper forwarding its arguments, a tail
@@ -4451,6 +4703,7 @@ fn describe(
     extended_abi_arity: bool,
     shown_arity: ShownArity,
     declared_format: Option<&str>,
+    valid_c: bool,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -4780,8 +5033,34 @@ fn describe(
             extended_abi_arity,
             resolved_address,
             shown_arity,
+            valid_c,
         )
     };
+    // The valid-C layer: a call no prototype counts, for which the caller
+    // set no argument register and found each one clobbered by an earlier
+    // call, passes no register argument: a C compiler computes an argument
+    // into its register before the call, and a register an earlier call
+    // clobbered holds nothing of the caller's.
+    let no_register_arguments = valid_c
+        && arity == Source::Heuristic
+        && args.is_empty()
+        && prototype.is_none()
+        && contract_arg.is_none()
+        && objc_arc.is_none()
+        && site
+            .convention
+            .is_some_and(|convention| clobbered_arguments(function, site, convention, calls_at));
+    // Whether the count is an inference from the caller's writes or the
+    // callee's reads, which the valid-C layer marks.
+    // (A 32-bit x86 call's count from its callee's stack cleanup is that
+    // callee's own evidence, as before the layer.)
+    let mut inferred_arity = valid_c
+        && contract_arg.is_none()
+        && objc_arc.is_none()
+        && !matches!(site.convention, Some(CallConvention::I386(_)))
+        && (arity == Source::Summary
+            || (arity == Source::Heuristic && !args.is_empty())
+            || no_register_arguments);
     // Keep the candidate ABI inputs for use analysis and the recovered
     // caller signature. The selector stub does not establish the argument
     // list of the dynamically dispatched method.
@@ -4814,6 +5093,28 @@ fn describe(
     {
         args.truncate(usize::from(prototype.parameters) + optional);
     }
+    // The valid-C layer: a printf- or scanf-style function whose format
+    // string the call passes as a constant takes the arguments its
+    // conversions consume, whatever else the caller left in the argument
+    // registers.
+    if valid_c
+        && arity == Source::Heuristic
+        && let Some(prototype) = prototype.filter(|prototype| prototype.variadic)
+        && let Some(convention) = site.convention
+        && let Some(count) = format_argument_count(
+            name.as_deref(),
+            prototype,
+            &args,
+            function,
+            callees,
+            convention,
+        )
+        && args.len() >= count
+    {
+        args.truncate(count);
+        arity = Source::Prototype;
+        inferred_arity = false;
+    }
     let show_objc_receiver = hide_arguments
         && register(function, "x0").is_some_and(|receiver| {
             args.first()
@@ -4836,6 +5137,7 @@ fn describe(
     if stack_probe {
         args.clear();
         arity = Source::Summary;
+        inferred_arity = false;
         carried = carried_register(function, CallConvention::MicrosoftX64).and_then(|var| {
             let arg = site
                 .args
@@ -4867,6 +5169,7 @@ fn describe(
             float: None,
         }];
         arity = Source::Summary;
+        inferred_arity = false;
     }
     let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
     let float_duplicated = variadic_float_duplicates(function, site, &args);
@@ -4883,6 +5186,7 @@ fn describe(
         convention: site.convention,
         args,
         arity,
+        inferred_arity,
         signature_evidence: prototype.and_then(|prototype| match (arc_contracts, prototype.row) {
             (true, row) if row == u32::MAX - 1 => Some(SignatureEvidence::ObjcArcRuntimeContract),
             (true, row) if row == u32::MAX - 2 => Some(SignatureEvidence::DarwinRuntimeDeclaration),
@@ -4921,6 +5225,155 @@ fn variadic_cap(name: &str) -> Option<usize> {
         "open" | "open64" | "openat" | "openat64" | "fcntl" | "fcntl64" | "ioctl" => Some(1),
         _ => None,
     }
+}
+
+/// The C library's formatted-output and formatted-input functions, whose
+/// last fixed parameter is a format string the variable arguments follow
+/// (C11 7.21.6, POSIX `dprintf`, `syslog`, BSD `err`/`warn`, glibc
+/// `error`, `asprintf` and the `_chk` fortified entries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatFamily {
+    Printf,
+    Scanf,
+}
+
+fn format_family(name: &str) -> Option<FormatFamily> {
+    let base = name.strip_prefix("__").unwrap_or(name);
+    let base = base.strip_suffix("_chk").unwrap_or(base);
+    if base.ends_with("scanf") {
+        return Some(FormatFamily::Scanf);
+    }
+    if base.ends_with("printf")
+        || matches!(
+            base,
+            "syslog"
+                | "err"
+                | "errx"
+                | "warn"
+                | "warnx"
+                | "error"
+                | "error_at_line"
+                | "setproctitle"
+        )
+    {
+        return Some(FormatFamily::Printf);
+    }
+    None
+}
+
+/// How many arguments a call of a printf- or scanf-style function takes:
+/// its fixed parameters, plus one for each argument its constant format
+/// string consumes in the argument class `args` holds. The format is the
+/// last fixed parameter. Under the System V AMD64 and AAPCS64 conventions a
+/// floating-point argument goes in a vector register of its own class, so
+/// the floating-point conversions of printf are not counted there; the
+/// other conventions pass every argument in its position. `None` when the
+/// format is not a constant string the image holds, or uses a form the
+/// count does not follow (`%n$` positions).
+fn format_argument_count(
+    name: Option<&str>,
+    prototype: Prototype,
+    args: &[RecoveredArg],
+    function: &Function,
+    callees: &dyn CalleeSource,
+    convention: CallConvention,
+) -> Option<usize> {
+    let family = format_family(name?)?;
+    let fixed = usize::from(prototype.parameters);
+    let format = args.get(fixed.checked_sub(1)?)?;
+    let Op::Const(constant) = function.value(format.value).op else {
+        return None;
+    };
+    let (text, wide) = callees.string_at(u64::try_from(constant.get()).ok()?)?;
+    if wide {
+        return None;
+    }
+    let separate_floats = matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::Aapcs64
+    );
+    let (integers, floats) = format_conversions(&text, family)?;
+    Some(fixed + integers + if separate_floats { 0 } else { floats })
+}
+
+/// The integer-class (pointers included) and floating-point arguments a
+/// format string's conversions consume; `None` for a positional (`%n$`)
+/// or malformed conversion.
+fn format_conversions(text: &str, family: FormatFamily) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut integers = 0;
+    let mut floats = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if bytes.get(index) == Some(&b'%') {
+            index += 1;
+            continue;
+        }
+        let mut suppressed = false;
+        // Flags, width and precision; `*` takes an int argument in printf
+        // and suppresses the assignment in scanf.
+        while let Some(&byte) = bytes.get(index) {
+            match byte {
+                b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.' | b'\'' | b'I' => {}
+                b'*' => match family {
+                    FormatFamily::Printf => integers += 1,
+                    FormatFamily::Scanf => suppressed = true,
+                },
+                b'$' => return None,
+                _ => break,
+            }
+            index += 1;
+        }
+        // Length modifiers.
+        while let Some(&byte) = bytes.get(index) {
+            match byte {
+                b'h' | b'l' | b'L' | b'q' | b'j' | b'z' | b'Z' | b't' => index += 1,
+                _ => break,
+            }
+        }
+        let conversion = *bytes.get(index)?;
+        index += 1;
+        if family == FormatFamily::Scanf && conversion == b'[' {
+            // A scan set: `]` first is a member.
+            if bytes.get(index) == Some(&b'^') {
+                index += 1;
+            }
+            if bytes.get(index) == Some(&b']') {
+                index += 1;
+            }
+            while *bytes.get(index)? != b']' {
+                index += 1;
+            }
+            index += 1;
+        }
+        match conversion {
+            b'd' | b'i' | b'o' | b'u' | b'x' | b'X' | b'c' | b's' | b'p' | b'n' | b'C' | b'S'
+            | b'[' => {
+                if !suppressed {
+                    integers += 1;
+                }
+            }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+                if !suppressed {
+                    // scanf stores through a pointer: an integer-class
+                    // argument.
+                    match family {
+                        FormatFamily::Printf => floats += 1,
+                        FormatFamily::Scanf => integers += 1,
+                    }
+                }
+            }
+            // glibc's `%m` prints strerror(errno) and takes no argument.
+            b'm' => {}
+            _ => return None,
+        }
+    }
+    Some((integers, floats))
 }
 
 /// The reserved prototype row of a declaration from
@@ -5180,6 +5633,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         ShownArity::Off,
         None,
+        false,
     )
 }
 
@@ -5205,6 +5659,7 @@ pub(super) fn recover_with_objc_arc(
     extended_abi_arity: bool,
     shown_arity: ShownArity,
     declared_format: Option<&str>,
+    valid_c: bool,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -5278,6 +5733,7 @@ pub(super) fn recover_with_objc_arc(
             extended_abi_arity,
             shown_arity,
             declared_format,
+            valid_c,
         );
         let index = table.calls.len() as u32;
         match value {

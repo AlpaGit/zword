@@ -144,6 +144,36 @@ pub(crate) const X86_SIMD_IR_SCHEMA_VERSION: u32 = 50;
 /// broadcast/masked integer ops) plus basic x87 FPU lifting (`x86_x87`).
 pub(crate) const X86_AVX512_X87_IR_SCHEMA_VERSION: u32 = 51;
 
+/// The architecture-specific additions in schemas 60 and 61 do not
+/// include either x86 extension. Keep their archived lifts independent.
+pub(crate) const fn has_x86_simd(schema: u32) -> bool {
+    matches!(
+        schema,
+        X86_SIMD_IR_SCHEMA_VERSION | X86_AVX512_X87_IR_SCHEMA_VERSION
+    )
+}
+
+/// ARM32 register calls (`BLX Rm`), register branches other than returns
+/// (`BX Rm`), Thumb table branches (`TBB`, `TBH`), loads of PC from a jump
+/// table (`LDR PC, [Rn, Rm, LSL #n]`, `LDR PC, [Rn, #imm]`) and 16-bit
+/// Thumb `ADR`, which earlier schemas leave opaque (`arm32_indirect_ir`),
+/// and 16-bit Thumb `LSLS`, `LSRS`, `ASRS` by an immediate, `NEGS`, `MULS`,
+/// `BICS` and `MVNS` outside an IT block (`arm32_narrow_ir`), system
+/// instructions as `Effect::Arm32System` (`arm32_system_ir`), and bitfields
+/// and extends (`arm32_bitfield_ir`), and VFP loads, stores, register
+/// transfers and arithmetic (`arm32_float_ir`); semantic row 85. Every
+/// other architecture lifts as under schema 60.
+pub(crate) const ARM32_INDIRECT_IR_SCHEMA_VERSION: u32 = 61;
+
+/// The ARM32 pseudo-register holding FPSCR's control fields and reserved
+/// bits (IR schema 61, `arm32_float_ir`).
+pub(crate) const ARM32_FPSCR: &str = "arm_fpscr";
+/// The ARM32 pseudo-register holding FPSCR.NZCV in bits 31:28.
+pub(crate) const ARM32_FPSCR_NZCV: &str = "arm_fpscr_nzcv";
+/// The ARM32 pseudo-register holding FPSCR's QC bit and cumulative
+/// exception flags.
+pub(crate) const ARM32_FPSCR_STATUS: &str = "arm_fpscr_status";
+
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
 pub(crate) const fn supports_schema(version: u32) -> bool {
@@ -196,6 +226,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | X86_AVX512_X87_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
+            | ARM32_INDIRECT_IR_SCHEMA_VERSION
     )
 }
 
@@ -358,6 +389,7 @@ pub(crate) fn graph_has_modeled_dit(graph: &FunctionGraph) -> bool {
                 && instruction.flow != "invalid"
                 && instruction
                     .bytes
+                    .as_str()
                     .get(6..)
                     .is_some_and(|high| high.eq_ignore_ascii_case("d5"))
                 && decode_hex_into(&instruction.bytes, &mut bytes) == Some(4)
@@ -378,7 +410,7 @@ pub(crate) fn graph_has_aarch64_vector_compare_add(graph: &FunctionGraph) -> boo
                     && instruction.address.is_multiple_of(4)
                     && instruction.flow != "invalid"
                     && matches!(
-                        instruction.bytes.as_bytes(),
+                        instruction.bytes.as_str().as_bytes(),
                         [_, _, _, _, _, _, b'0' | b'2' | b'4' | b'6', b'e' | b'E']
                     )
                     && decode_hex_into(&instruction.bytes, &mut bytes) == Some(4)
@@ -646,6 +678,8 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
         "eax" | "ebx" | "ecx" | "edx" | "esp" | "ebp" | "esi" | "edi"
     ) || root.starts_with("arm_r")
         || root == "arm_ge"
+        // ARM32 FPSCR's fields (IR schema 61).
+        || matches!(root, ARM32_FPSCR | ARM32_FPSCR_NZCV | ARM32_FPSCR_STATUS)
         || root.starts_with("mips_")
         || root.starts_with("r5900_f")
         || root.starts_with("spu_r")
@@ -1130,6 +1164,14 @@ pub enum FlagRule {
     /// operand is zero, CF is set when the 128-bit right operand is zero,
     /// and AF, OF, PF and SF are cleared.
     X86VectorTest,
+    /// A 32-bit ARM32 shift of the left operand by the right operand, as
+    /// `op` (`ShiftLeft`, `ShiftRight` or `ShiftArithmeticRight`) gives
+    /// it: N and Z from the result, V preserved, and C the last bit shifted
+    /// out for a count of 1 to 32 (16-bit Thumb `LSLS`, `LSRS` and `ASRS`
+    /// by an immediate, IR schema 61). A count of 0 keeps C; past 32, C is
+    /// 0 for `LSL` and `LSR` and the sign bit for `ASR` (the same shifts by
+    /// the low byte of a register, schema 61), as the Arm ARM's `Shift_C`.
+    Arm32ShiftCarry,
 }
 
 impl FlagRule {
@@ -1141,6 +1183,7 @@ impl FlagRule {
                 | Self::Arm32LogicKeepCv
                 | Self::Arm32LogicClearC
                 | Self::Arm32LogicSetC
+                | Self::Arm32ShiftCarry
         )
     }
 
@@ -1159,6 +1202,7 @@ impl FlagRule {
                 | Self::Arm32LogicKeepCv
                 | Self::Arm32LogicClearC
                 | Self::Arm32LogicSetC
+                | Self::Arm32ShiftCarry
         )
     }
 
@@ -1190,6 +1234,7 @@ impl FlagRule {
                 | Self::Arm32LogicKeepCv
                 | Self::Arm32LogicClearC
                 | Self::Arm32LogicSetC
+                | Self::Arm32ShiftCarry
         )
     }
 }
@@ -1335,6 +1380,18 @@ pub enum CallConvention {
     /// A 32-bit x86 Windows call (PE i386, IR schema 49) with the evidence
     /// that fixed its convention (see `crate::x86_32_abi`).
     I386(I386Call),
+    /// The 32-bit Arm procedure call standard (AAPCS32, Arm IHI 0042),
+    /// integer subset, for ARM32 graphs from IR schema 61: arguments in
+    /// r0-r3 then on the stack, a result in r0 (r0:r1 for 64 bits), r4-r11,
+    /// SP and d8-d15 preserved; a call writes LR. Earlier schemas leave an
+    /// ARM32 call unsummarized.
+    Aapcs32,
+    /// AAPCS32 with the hard-float variant's VFP registers (6.1.2, 6.5):
+    /// arguments also in S0-S15 (D0-D7), a floating-point result in S0 or
+    /// D0, preserving what `Aapcs32` preserves. The decompiler assumes it
+    /// for the calls of an ARM32 ELF that declares the hard-float ABI
+    /// (`Image::arm32_vfp_arguments`); the lift itself records `Aapcs32`.
+    Aapcs32Vfp,
 }
 
 impl CallConvention {
@@ -1399,6 +1456,8 @@ impl CallConvention {
             Self::GoWriteBarrierAmd64 => "go_write_barrier_amd64",
             Self::GoWriteBarrierArm64 => "go_write_barrier_arm64",
             Self::I386(call) => call.kind.name(),
+            Self::Aapcs32 => "aapcs32",
+            Self::Aapcs32Vfp => "aapcs32_vfp",
         }
     }
 
@@ -1499,6 +1558,11 @@ impl CallConvention {
             Self::GoWriteBarrierAmd64 => &["rsp", "r14"],
             Self::GoWriteBarrierArm64 => &["sp", "x28"],
             Self::I386(call) => call.kind.input_registers(),
+            Self::Aapcs32 => &["arm_r13", "arm_r0", "arm_r1", "arm_r2", "arm_r3"],
+            Self::Aapcs32Vfp => &[
+                "arm_r13", "arm_r0", "arm_r1", "arm_r2", "arm_r3", "arm_d0", "arm_d1", "arm_d2",
+                "arm_d3", "arm_d4", "arm_d5", "arm_d6", "arm_d7",
+            ],
         }
     }
 
@@ -1738,6 +1802,22 @@ impl CallConvention {
             // Microsoft Learn). ESP is preserved up to the bytes a callee
             // pops, which the call instruction writes explicitly.
             Self::I386(_) => matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp"),
+            // AAPCS32 6.1.1: r4-r8, r10, r11 and SP are callee-saved, and r9
+            // too unless the platform reserves it (then no callee changes
+            // it either); 6.1.2.1: d8-d15 (s16-s31) are callee-saved.
+            // 6.1.2.3: FPSCR's control fields (rounding, flush-to-zero, the
+            // trap enables, Len and Stride) are preserved unless a routine
+            // is documented to change them, as AAPCS64's FPCR; its NZCV and
+            // cumulative flags are not.
+            Self::Aapcs32 | Self::Aapcs32Vfp => {
+                root == ARM32_FPSCR
+                    || root.strip_prefix("arm_r").is_some_and(|number| {
+                        number.parse::<u8>().is_ok_and(|n| matches!(n, 4..=11 | 13))
+                    })
+                    || root.strip_prefix("arm_d").is_some_and(|number| {
+                        number.parse::<u8>().is_ok_and(|n| (8..=15).contains(&n))
+                    })
+            }
         }
     }
 
@@ -2277,6 +2357,217 @@ impl Aarch64VectorFloatOp {
     }
 }
 
+/// A VFP scalar floating-point operation ([`Effect::Arm32Float`]), as the
+/// Arm ARM (Armv7-A/R and Armv7-M) defines its instruction. `d`, `n` and
+/// `m` are the instruction's Vd, Vn and Vm operands; FPMul, FPAdd, FPMulAdd
+/// and the rest are the Arm ARM's pseudocode functions, each rounding once
+/// under FPSCR's rounding mode, flush-to-zero and default-NaN controls.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Arm32FloatOp {
+    /// VADD: FPAdd(n, m).
+    Add,
+    /// VSUB: FPSub(n, m).
+    Subtract,
+    /// VMUL: FPMul(n, m).
+    Multiply,
+    /// VDIV: FPDiv(n, m).
+    Divide,
+    /// VNMUL: FPNeg(FPMul(n, m)).
+    NegatedMultiply,
+    /// VMLA: FPAdd(d, FPMul(n, m)), the product rounded first.
+    MultiplyAccumulate,
+    /// VMLS: FPAdd(d, FPNeg(FPMul(n, m))).
+    MultiplySubtract,
+    /// VNMLA: FPAdd(FPNeg(d), FPNeg(FPMul(n, m))).
+    NegatedMultiplyAccumulate,
+    /// VNMLS: FPAdd(FPNeg(d), FPMul(n, m)).
+    NegatedMultiplySubtract,
+    /// VFMA (VFPv4): FPMulAdd(d, n, m), rounded once.
+    FusedMultiplyAdd,
+    /// VFMS: FPMulAdd(d, FPNeg(n), m).
+    FusedMultiplySubtract,
+    /// VFNMA: FPMulAdd(FPNeg(d), FPNeg(n), m).
+    FusedNegatedMultiplyAdd,
+    /// VFNMS: FPMulAdd(FPNeg(d), n, m).
+    FusedNegatedMultiplySubtract,
+    /// VSQRT: FPSqrt(m).
+    SquareRoot,
+    /// VCMP: FPCompare(d, m) (or of d and +0.0) into FPSCR.NZCV: 0110
+    /// equal, 1000 less, 0010 greater, 0011 unordered; Invalid Operation
+    /// for a signaling NaN.
+    Compare,
+    /// VCMPE: as `Compare`, and Invalid Operation for any NaN.
+    CompareSignaling,
+    /// VCVT.F64.F32 (`bits` 64) or VCVT.F32.F64 (`bits` 32):
+    /// FPSingleToDouble or FPDoubleToSingle of m.
+    Convert,
+    /// VCVT.F32.S32 or VCVT.F64.S32: FixedToFP of the signed 32-bit
+    /// integer m, rounded under FPSCR.
+    FromSigned,
+    /// VCVT.F32.U32 or VCVT.F64.U32: as `FromSigned`, unsigned.
+    FromUnsigned,
+    /// VCVT.S32.F32 or VCVT.S32.F64: FPToFixed of m to a signed 32-bit
+    /// integer, rounded toward zero; the saturated value for a NaN (zero)
+    /// or an out-of-range input, with Invalid Operation.
+    ToSigned,
+    /// VCVT.U32.F32 or VCVT.U32.F64: as `ToSigned`, unsigned.
+    ToUnsigned,
+    /// VCVTR.S32.F32 or VCVTR.S32.F64: as `ToSigned`, rounded under
+    /// FPSCR.RMode.
+    ToSignedRounded,
+    /// VCVTR.U32.F32 or VCVTR.U32.F64: as `ToUnsigned`, rounded under
+    /// FPSCR.RMode.
+    ToUnsignedRounded,
+    /// VCVT.F32.S16/S32 or VCVT.F64.S16/S32 with `#fbits`: FixedToFP of
+    /// the low `fixed_bits` of d as a signed fixed-point number with
+    /// `fraction_bits` fraction bits, rounded under FPSCR, into d.
+    FromSignedFixed,
+    /// As `FromSignedFixed`, unsigned.
+    FromUnsignedFixed,
+    /// VCVT.S16/S32.F32 or .F64 with `#fbits`: FPToFixed of d to a signed
+    /// `fixed_bits` number with `fraction_bits` fraction bits, rounded
+    /// toward zero and saturated, sign-extended into all of d.
+    ToSignedFixed,
+    /// As `ToSignedFixed`, unsigned and zero-extended.
+    ToUnsignedFixed,
+    /// VMRS APSR_nzcv, FPSCR: APSR.NZCV becomes FPSCR.NZCV. No floating-
+    /// point arithmetic, FPSCR control or exception.
+    TransferFlags,
+}
+
+impl Arm32FloatOp {
+    /// The number of operands: n and m in that order for the two-operand
+    /// operations, d, n and m for the accumulating ones, m alone for the
+    /// one-operand ones and the conversions to and from integers, d alone
+    /// for the fixed-point conversions (they convert in place), and none
+    /// for `TransferFlags`.
+    pub(crate) fn operand_count(self) -> usize {
+        match self {
+            Self::MultiplyAccumulate
+            | Self::MultiplySubtract
+            | Self::NegatedMultiplyAccumulate
+            | Self::NegatedMultiplySubtract
+            | Self::FusedMultiplyAdd
+            | Self::FusedMultiplySubtract
+            | Self::FusedNegatedMultiplyAdd
+            | Self::FusedNegatedMultiplySubtract => 3,
+            Self::Add
+            | Self::Subtract
+            | Self::Multiply
+            | Self::Divide
+            | Self::NegatedMultiply
+            | Self::Compare
+            | Self::CompareSignaling => 2,
+            Self::TransferFlags => 0,
+            _ => 1,
+        }
+    }
+
+    pub(crate) fn is_comparison(self) -> bool {
+        matches!(self, Self::Compare | Self::CompareSignaling)
+    }
+
+    pub(crate) fn is_fixed(self) -> bool {
+        matches!(
+            self,
+            Self::FromSignedFixed
+                | Self::FromUnsignedFixed
+                | Self::ToSignedFixed
+                | Self::ToUnsignedFixed
+        )
+    }
+
+    /// The width of each operand for an operation of floating-point width
+    /// `bits`; the destination has `bits` bits except for a conversion to
+    /// a 32-bit integer.
+    pub(crate) fn operand_bits(self, bits: u16) -> u16 {
+        match (self, bits) {
+            (Self::Convert, 64) => 32,
+            (Self::Convert, _) => 64,
+            (Self::FromSigned | Self::FromUnsigned, _) => 32,
+            _ => bits,
+        }
+    }
+
+    /// The width of the destination for floating-point width `bits`.
+    pub(crate) fn destination_bits(self, bits: u16) -> u16 {
+        match self {
+            Self::ToSigned | Self::ToUnsigned | Self::ToSignedRounded | Self::ToUnsignedRounded => {
+                32
+            }
+            _ => bits,
+        }
+    }
+}
+
+/// Whether an [`Effect::Arm32Float`] has a shape its documentation
+/// allows: a width of 32 or 64 bits; the operation's operand count, each
+/// operand a read of an extension register of its width (`arm_dN`, the
+/// low or high word for 32 bits, the whole root for 64), except a +0.0
+/// constant as a comparison's second operand; an extension register
+/// destination of its width for every operation but a comparison and
+/// `TransferFlags`; and for the fixed-point conversions, a fixed-point
+/// size of 16 or 32 bits with at most that many fraction bits, the operand
+/// being the destination.
+pub(crate) fn arm32_float_valid(
+    op: Arm32FloatOp,
+    bits: u16,
+    fixed_bits: Option<u8>,
+    fraction_bits: Option<u8>,
+    operands: &[Value],
+    destination: Option<&RegisterSlice>,
+) -> bool {
+    let extension = |slice: &RegisterSlice, width: u16| {
+        let number = slice
+            .root
+            .strip_prefix("arm_d")
+            .and_then(|number| number.parse::<u8>().ok());
+        number.is_some_and(|number| number < 32 && slice.root.as_str() == format!("arm_d{number}"))
+            && u16::from(slice.bits) == width
+            && (slice.low_bit == 0 || width == 32 && slice.low_bit == 32)
+    };
+    if op == Arm32FloatOp::TransferFlags {
+        return bits == 32
+            && fixed_bits.is_none()
+            && fraction_bits.is_none()
+            && operands.is_empty()
+            && destination.is_none();
+    }
+    if !matches!(bits, 32 | 64) || operands.len() != op.operand_count() {
+        return false;
+    }
+    let fixed_valid = match (fixed_bits, fraction_bits) {
+        (Some(size), Some(fraction)) => {
+            op.is_fixed() && matches!(size, 16 | 32) && fraction <= size
+        }
+        (None, None) => !op.is_fixed(),
+        _ => false,
+    };
+    let input = op.operand_bits(bits);
+    let operands_valid = operands
+        .iter()
+        .enumerate()
+        .all(|(index, operand)| match operand {
+            Value::Read { location } => matches!(
+                location.as_ref(),
+                Location::Register { slice } if extension(slice, input)
+            ),
+            Value::Constant { value: 0, bits } => {
+                index == 1 && op.is_comparison() && *bits == input
+            }
+            _ => false,
+        });
+    let destination_valid = match destination {
+        None => op.is_comparison(),
+        Some(slice) => !op.is_comparison() && extension(slice, op.destination_bits(bits)),
+    };
+    let in_place = !op.is_fixed()
+        || matches!((operands, destination), ([Value::Read { location }], Some(slice))
+            if matches!(location.as_ref(), Location::Register { slice: read } if read == slice));
+    fixed_valid && operands_valid && destination_valid && in_place
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Aarch64BtiTarget {
@@ -2464,6 +2755,34 @@ pub enum Effect {
         floating_bits: u16,
         integer_bits: u16,
         fractional_bits: u8,
+    },
+    /// A VFP scalar f32 or f64 operation on the successful path (IR schema
+    /// 61, `arm32_float_ir`): `op` of `operands` (see [`Arm32FloatOp`] for
+    /// their order) in `bits`-bit floating point, its shape checked by
+    /// [`arm32_float_valid`]. Operands and the destination are S registers
+    /// (a 32-bit word of an `arm_dN` root) or D registers (the 64-bit
+    /// root); a write of an S register keeps the other word of its root.
+    ///
+    /// Every operation but `TransferFlags` reads FPSCR's controls (the
+    /// pseudo-register `arm_fpscr`: rounding mode, flush to zero, default
+    /// NaN) and ORs the exceptions it raises into FPSCR's cumulative flags
+    /// (`arm_fpscr_status`); a comparison writes FPSCR.NZCV
+    /// (`arm_fpscr_nzcv`) instead of a register. `TransferFlags` copies
+    /// FPSCR.NZCV to APSR.NZCV. The operation is the scalar one: FPSCR.Len
+    /// and Stride zero (short vectors, an Armv7-A VFPv2/VFPv3 feature, are
+    /// outside it), and an enabled exception trap is outside the
+    /// successful path.
+    Arm32Float {
+        op: Arm32FloatOp,
+        bits: u16,
+        /// The fixed-point size (16 or 32) of a fixed-point conversion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed_bits: Option<u8>,
+        /// The fraction bits of a fixed-point conversion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fraction_bits: Option<u8>,
+        operands: Vec<Value>,
+        destination: Option<RegisterSlice>,
     },
     /// A branch target identification marker. Its guarded-page check is
     /// outside the successful register and memory state modeled by the IR.
@@ -2773,6 +3092,222 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination: Option<RegisterSlice>,
     },
+    /// An ARM32 system instruction, from IR schema 61 (see `Arm32SystemOp`).
+    /// `name` is the lower-case name of the special register, interrupt
+    /// mask change, hint or barrier. Every form is a side effect the
+    /// pseudocode keeps, and an ordering point no memory access moves
+    /// across. Exact for successful execution: what the instruction changes
+    /// in the state the IR tracks is listed by the operation; the special
+    /// registers themselves (PRIMASK, BASEPRI, FAULTMASK, CONTROL) are not
+    /// tracked.
+    Arm32System {
+        op: Arm32SystemOp,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        immediate: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<RegisterSlice>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Arm32SystemOp {
+    /// SVC #`immediate`: a call into the supervisor (an RTOS kernel or the
+    /// operating system). It reads R0-R3 and memory. R0-R3, R12, LR, NZCV
+    /// and memory receive values the handler defines: on M-profile cores
+    /// they are the registers exception return restores from the frame the
+    /// handler may rewrite, and an A-profile kernel returns in R0. Every
+    /// other register, SP included, is preserved and execution continues at
+    /// the next instruction: the convention of the handler, an assumption.
+    SupervisorCall,
+    /// BKPT #`immediate`: a debug event. No register or memory changes;
+    /// execution continues only if a debugger resumes it.
+    Breakpoint,
+    /// CPSID or CPSIE: sets or clears the interrupt masks `name` names
+    /// (`disable_irq`, `enable_irq`, `disable_fault_irq`,
+    /// `enable_fault_irq`, or `cpsid_` / `cpsie_` and the A, I, F letters).
+    /// No tracked state changes.
+    InterruptMask,
+    /// WFI, WFE, SEV or YIELD (`name`): no tracked state changes.
+    Hint,
+    /// DMB, DSB or ISB (`name`) with its option in `immediate`.
+    Barrier,
+    /// MRS: `destination` receives the special register's value, an input
+    /// of the function the IR does not otherwise know.
+    ReadRegister,
+    /// MSR: the special register receives `source`. Writing MSP, PSP or
+    /// CONTROL may change the stack pointer in use, so SP receives a value
+    /// the IR does not know; writing APSR replaces NZCV.
+    WriteRegister,
+    /// MCR: the coprocessor register `name` names
+    /// (`p<coproc>_<opc1>_c<CRn>_c<CRm>_<opc2>`) receives `source`. A
+    /// system control, cache or TLB operation may change what later loads
+    /// read, so memory receives values the IR does not know.
+    CoprocessorWrite,
+    /// MRC: `destination` receives the value of the coprocessor register
+    /// `name` names (as for `CoprocessorWrite`), an input of the function
+    /// the IR does not otherwise know.
+    CoprocessorRead,
+    /// CDP: the coprocessor operation `name` names
+    /// (`p<coproc>_<opc1>_c<CRd>_c<CRn>_c<CRm>_<opc2>`), on coprocessor
+    /// state only; memory receives values the IR does not know, as for
+    /// `CoprocessorWrite`.
+    CoprocessorOperation,
+}
+
+impl Arm32SystemOp {
+    /// The registers the instruction reads besides `source`.
+    pub(crate) fn reads(self) -> &'static [&'static str] {
+        match self {
+            Self::SupervisorCall => &["arm_r0", "arm_r1", "arm_r2", "arm_r3"],
+            _ => &[],
+        }
+    }
+
+    /// The registers that receive values the IR does not determine.
+    pub(crate) fn results(self, name: &str) -> &'static [&'static str] {
+        match self {
+            Self::SupervisorCall => &["arm_r0", "arm_r1", "arm_r2", "arm_r3", "arm_r12", "arm_r14"],
+            Self::WriteRegister if matches!(name, "msp" | "psp" | "control") => &["arm_r13"],
+            _ => &[],
+        }
+    }
+
+    /// Whether NZCV receives a value the IR does not determine.
+    pub(crate) fn writes_nzcv(self, name: &str) -> bool {
+        match self {
+            Self::SupervisorCall => true,
+            Self::WriteRegister => matches!(name, "apsr" | "cpsr_f"),
+            _ => false,
+        }
+    }
+
+    /// Whether the effect may change memory.
+    pub(crate) const fn writes_memory(self) -> bool {
+        matches!(
+            self,
+            Self::SupervisorCall | Self::CoprocessorWrite | Self::CoprocessorOperation
+        )
+    }
+
+    /// The ACLE intrinsic of a coprocessor operation, and the numbers its
+    /// call passes before and after the value it writes, from `name`:
+    /// `__arm_mcr(coproc, opc1, value, CRn, CRm, opc2)`,
+    /// `__arm_mrc(coproc, opc1, CRn, CRm, opc2)` and
+    /// `__arm_cdp(coproc, opc1, CRd, CRn, CRm, opc2)`.
+    pub(crate) fn coprocessor_call(self, name: &str) -> Option<(&'static str, String, String)> {
+        let fields = coprocessor_fields(name)?;
+        let list = |fields: &[u8]| {
+            fields
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match (self, fields.as_slice()) {
+            (Self::CoprocessorWrite, [coproc, opc1, rest @ ..]) if rest.len() == 3 => Some((
+                "__arm_mcr",
+                format!("{coproc}, {opc1}, "),
+                format!(", {}", list(rest)),
+            )),
+            (Self::CoprocessorRead, all) if all.len() == 5 => {
+                Some(("__arm_mrc", list(all), String::new()))
+            }
+            (Self::CoprocessorOperation, all) if all.len() == 6 => {
+                Some(("__arm_cdp", list(all), String::new()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The name the pseudocode gives the effect.
+    pub(crate) fn intrinsic(self, name: &str, immediate: Option<u16>) -> String {
+        match self {
+            Self::SupervisorCall | Self::Breakpoint | Self::Barrier => {
+                format!("__{name}_{:#x}", immediate.unwrap_or(0))
+            }
+            Self::InterruptMask | Self::Hint => format!("__{name}"),
+            Self::ReadRegister => format!("__mrs_{name}"),
+            Self::WriteRegister => format!("__msr_{name}"),
+            Self::CoprocessorWrite => "__arm_mcr".to_owned(),
+            Self::CoprocessorRead => "__arm_mrc".to_owned(),
+            Self::CoprocessorOperation => "__arm_cdp".to_owned(),
+        }
+    }
+
+    /// Whether the fields of an effect fit this operation.
+    pub(crate) fn valid(
+        self,
+        name: &str,
+        immediate: Option<u16>,
+        source: Option<&Value>,
+        destination: Option<&RegisterSlice>,
+    ) -> bool {
+        let named = !name.is_empty()
+            && name.len() <= 32
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+        let general = |slice: &RegisterSlice| {
+            slice.low_bit == 0
+                && slice.bits == 32
+                && slice
+                    .root
+                    .strip_prefix("arm_r")
+                    .and_then(|number| number.parse::<u8>().ok())
+                    .is_some_and(|number| number < 13 || number == 14)
+        };
+        named
+            && match self {
+                Self::SupervisorCall | Self::Breakpoint | Self::Barrier => {
+                    immediate.is_some() && source.is_none() && destination.is_none()
+                }
+                Self::InterruptMask | Self::Hint => {
+                    immediate.is_none() && source.is_none() && destination.is_none()
+                }
+                Self::ReadRegister => {
+                    immediate.is_none() && source.is_none() && destination.is_some_and(general)
+                }
+                Self::WriteRegister => {
+                    immediate.is_none() && source.is_some() && destination.is_none()
+                }
+                Self::CoprocessorWrite => {
+                    immediate.is_none()
+                        && source.is_some()
+                        && destination.is_none()
+                        && self.coprocessor_call(name).is_some()
+                }
+                Self::CoprocessorRead => {
+                    immediate.is_none()
+                        && source.is_none()
+                        && destination.is_some_and(general)
+                        && self.coprocessor_call(name).is_some()
+                }
+                Self::CoprocessorOperation => {
+                    immediate.is_none()
+                        && source.is_none()
+                        && destination.is_none()
+                        && self.coprocessor_call(name).is_some()
+                }
+            }
+    }
+}
+
+/// The numbers of a coprocessor operation's name: `p15_0_c1_c0_0` is
+/// `[15, 0, 1, 0, 0]`. Coprocessor and register numbers are below 16, the
+/// opcodes below 16 (CDP `opc1`) or 8.
+fn coprocessor_fields(name: &str) -> Option<Vec<u8>> {
+    let mut parts = name.split('_');
+    let coproc = parts.next()?.strip_prefix('p')?.parse::<u8>().ok()?;
+    let mut fields = vec![coproc];
+    for part in parts {
+        let number = part.strip_prefix('c').unwrap_or(part).parse::<u8>().ok()?;
+        fields.push(number);
+    }
+    (fields.iter().all(|&field| field < 16) && (5..=6).contains(&fields.len())).then_some(fields)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -3014,6 +3549,22 @@ impl From<String> for InstructionBytes {
 impl From<&String> for InstructionBytes {
     fn from(text: &String) -> Self {
         Self::from(text.as_str())
+    }
+}
+
+impl From<crate::analysis::HexText> for InstructionBytes {
+    fn from(text: crate::analysis::HexText) -> Self {
+        Self::from(&*text)
+    }
+}
+
+impl crate::analysis::HexArg for &InstructionBytes {
+    fn decode_into(self, buffer: &mut [u8]) -> Option<usize> {
+        self.as_str().decode_into(buffer)
+    }
+
+    fn decode(self) -> Option<Vec<u8>> {
+        self.as_str().decode()
     }
 }
 
@@ -3386,12 +3937,30 @@ pub fn merge_lift_coverage<'a>(
         .collect()
 }
 
+/// An ARM32 graph whose calls schema `schema_version` summarizes under
+/// AAPCS32: from schema 61, the graphs the ARM32 lifter accepts (ELF and raw
+/// firmware with a verified mode, and the Thumb entry of an ARMv7 Mach-O).
+pub(crate) fn aapcs32_graph(graph: &FunctionGraph, schema_version: u32) -> bool {
+    schema_version >= ARM32_INDIRECT_IR_SCHEMA_VERSION
+        && graph.architecture == "arm"
+        && graph.arm_mode.is_some()
+        && matches!(graph.format.as_str(), "elf" | "raw_firmware" | "macho")
+}
+
 pub fn lift_function(graph: &FunctionGraph) -> FunctionIr {
     lift_function_for_schema(graph, IR_SCHEMA_VERSION)
 }
 
+/// Whether IR schema 61 lifts the ARM32 VFP word `word` (the A32 word, or
+/// a T32 one with its first halfword high) to exact effects: the words to
+/// which `DecodeProfile::System` gives a fall-through flow.
+pub(crate) fn arm32_vfp_modeled(mode: crate::arm32::ArmMode, word: u32) -> bool {
+    arm32_ir::vfp_modeled(mode, word)
+}
+
 pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u32) -> FunctionIr {
-    let convention = CallConvention::for_image(&graph.format, &graph.architecture);
+    let convention = CallConvention::for_image(&graph.format, &graph.architecture)
+        .or_else(|| aapcs32_graph(graph, schema_version).then_some(CallConvention::Aapcs32));
     let mut exact_count = 0;
     let mut partial_count = 0;
     let mut opaque_count = 0;
@@ -3419,7 +3988,7 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                     | crate::mips64::MIPS64_ARCHITECTURE
                     | crate::mips64::MIPS64LE_ARCHITECTURE
             );
-    let mut coverage = std::collections::BTreeMap::<String, [usize; 3]>::new();
+    let mut coverage = std::collections::BTreeMap::<&'static str, [usize; 3]>::new();
     // MIPS32/64: the entry whose `$t9` is the function's address, unless
     // some edge re-enters the entry block (then `$t9` may hold anything).
     let mips64_entry = if graph
@@ -3532,7 +4101,7 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                         }
                         // A system call follows the kernel's convention,
                         // which the image format names.
-                        let system_call = match (graph.format.as_str(), record.bytes.as_str()) {
+                        let system_call = match (graph.format.as_str(), &*record.bytes.as_str()) {
                             ("pe", "0f05" | "cd2e") => Some(X86SystemOp::WindowsSystemCall),
                             ("elf", "0f05") => Some(X86SystemOp::LinuxSystemCall),
                             _ => None,
@@ -3552,7 +4121,7 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                         // INT 29h is the Windows fast-fail service on i386
                         // too (IR schema 49).
                         // INT3 is a breakpoint, as on x86-64.
-                        let op = match record.bytes.as_str() {
+                        let op = match &*record.bytes.as_str() {
                             "cd29" => Some(X86SystemOp::FastFail),
                             "cc" => Some(X86SystemOp::Breakpoint),
                             _ => None,
@@ -3613,7 +4182,7 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                 .collect();
             IrBlock {
                 start: block.start,
-                successors: block.successors.clone(),
+                successors: block.successors.to_vec(),
                 instructions,
             }
         })
@@ -3645,7 +4214,7 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
             .into_iter()
             .map(
                 |(mnemonic, [exact, partial, opaque])| MnemonicLiftCoverage {
-                    mnemonic,
+                    mnemonic: mnemonic.to_owned(),
                     exact,
                     partial,
                     opaque,
@@ -3656,7 +4225,7 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
 }
 
 /// The decoder's mnemonic for a recorded x86-64 instruction.
-fn record_mnemonic(record: &InstructionRecord) -> String {
+fn record_mnemonic(record: &InstructionRecord) -> &'static str {
     let mut bytes = [0; 15];
     let decoded = decode_hex_into(&record.bytes, &mut bytes)
         .filter(|length| *length == record.size as usize && (1..=15).contains(length))
@@ -3667,9 +4236,39 @@ fn record_mnemonic(record: &InstructionRecord) -> String {
             !instruction.is_invalid() && instruction.len() == record.size as usize
         });
     match decoded {
-        Some(instruction) => format!("{:?}", instruction.mnemonic()).to_ascii_lowercase(),
-        None => "(undecoded)".to_owned(),
+        Some(instruction) => mnemonic_name(instruction.mnemonic()),
+        None => "(undecoded)",
     }
+}
+
+/// The lower-case `Debug` spelling of an iced mnemonic. Every spelling is
+/// made once, into one string.
+fn mnemonic_name(mnemonic: iced_x86::Mnemonic) -> &'static str {
+    struct Names {
+        text: String,
+        ends: Vec<u32>,
+    }
+    static NAMES: std::sync::OnceLock<Names> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        use std::fmt::Write as _;
+        let mut names = Names {
+            text: String::new(),
+            ends: Vec::with_capacity(iced_x86::Mnemonic::values().len()),
+        };
+        for mnemonic in iced_x86::Mnemonic::values() {
+            let start = names.text.len();
+            let _ = write!(names.text, "{mnemonic:?}");
+            names.text[start..].make_ascii_lowercase();
+            names.ends.push(names.text.len() as u32);
+        }
+        names.text.shrink_to_fit();
+        names
+    });
+    let index = mnemonic as usize;
+    let start = index
+        .checked_sub(1)
+        .map_or(0, |previous| names.ends[previous] as usize);
+    &names.text[start..names.ends[index] as usize]
 }
 
 fn summarize_call(
@@ -3800,7 +4399,8 @@ pub(crate) fn lift_i386_record(record: &InstructionRecord, schema_version: u32) 
 }
 
 fn vex_extract_candidate(record: &InstructionRecord) -> bool {
-    let bytes = record.bytes.as_bytes();
+    let hex = record.bytes.as_str();
+    let bytes = hex.as_bytes();
     record.flow == "next"
         && matches!(
             (record.size, bytes),
@@ -3837,7 +4437,8 @@ pub(crate) fn graph_has_x86_vex_extract(graph: &FunctionGraph) -> bool {
 /// Whether the record's bytes hold, within their first six, the opcode pair
 /// of a legacy packed conversion: `0F 5A`, `0F 5B` or `0F E6`.
 fn packed_convert_candidate(record: &InstructionRecord) -> bool {
-    let bytes = record.bytes.as_bytes();
+    let hex = record.bytes.as_str();
+    let bytes = hex.as_bytes();
     if record.flow != "next" || bytes.len() != record.size as usize * 2 || bytes.len() < 6 {
         return false;
     }
@@ -3898,38 +4499,22 @@ pub(crate) fn graph_has_x86_simd(graph: &FunctionGraph) -> bool {
             .any(|record| {
                 if record.flow != "next"
                     || record.size < 2
-                    || record.bytes.len() != record.size as usize * 2
+                    || record.bytes.as_slice().len() != record.size as usize
                 {
                     return false;
                 }
-                let raw_hex = record.bytes.as_bytes();
-                let is_simd = record.size >= 3
-                    && (x86_simd_vector::candidate_hex(raw_hex)
-                        || raw_hex
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .take(6)
-                            .any(|b| b.eq_ignore_ascii_case(b"0f")));
-                let is_mem_shift_cl = raw_hex
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .take(5)
-                    .any(|b| b.eq_ignore_ascii_case(b"d2") || b.eq_ignore_ascii_case(b"d3"));
+                let bytes = record.bytes.as_slice();
+                let length = bytes.len();
+                if length > 15 {
+                    return false;
+                }
+                let is_simd = x86_simd_vector::candidate(bytes);
+                let is_mem_shift_cl = bytes.iter().take(5).any(|&b| matches!(b, 0xd2 | 0xd3));
                 if !is_simd && !is_mem_shift_cl {
                     return false;
                 }
-                let mut bytes = [0; 15];
-                let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
-                    return false;
-                };
-                if length != record.size as usize || length > bytes.len() {
-                    return false;
-                }
                 let instruction =
-                    Decoder::with_ip(64, &bytes[..length], record.address, DecoderOptions::NONE)
-                        .decode();
+                    Decoder::with_ip(64, bytes, record.address, DecoderOptions::NONE).decode();
                 if instruction.is_invalid() || instruction.len() != length {
                     return false;
                 }
@@ -3982,50 +4567,33 @@ pub(crate) fn graph_has_x86_avx512_or_x87(graph: &FunctionGraph) -> bool {
             .any(|record| {
                 if record.flow != "next"
                     || record.size == 0
-                    || record.bytes.len() != record.size as usize * 2
+                    || record.bytes.as_slice().len() != record.size as usize
                 {
                     return false;
                 }
-                let raw_hex = record.bytes.as_bytes();
-                // Skip legacy segment (26/2e/36/3e/64/65) and address-size (67)
-                // prefixes before checking the EVEX lead byte (62).
-                let mut lead = raw_hex;
-                for _ in 0..4 {
-                    if lead.len() < 4 {
-                        break;
-                    }
-                    let hi = lead[0].to_ascii_lowercase();
-                    let lo = lead[1].to_ascii_lowercase();
-                    let is_prefix = matches!(
-                        (hi, lo),
-                        (b'2', b'6' | b'e') | (b'3', b'6' | b'e') | (b'6', b'4' | b'5' | b'7')
-                    );
-                    if is_prefix {
-                        lead = &lead[2..];
-                    } else {
-                        break;
-                    }
+                let bytes = record.bytes.as_slice();
+                let length = bytes.len();
+                if length > 15 {
+                    return false;
                 }
-                let is_evex =
-                    record.size >= 4 && lead.len() >= 8 && lead[..2].eq_ignore_ascii_case(b"62");
-                let is_vex = record.size >= 4
-                    && lead.len() >= 8
-                    && (lead[..2].eq_ignore_ascii_case(b"c4")
-                        || lead[..2].eq_ignore_ascii_case(b"c5"));
-                let is_x87 = x86_x87::candidate_hex(raw_hex);
+                let mut lead = bytes;
+                for _ in 0..4 {
+                    if !matches!(
+                        lead.first(),
+                        Some(0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x67)
+                    ) {
+                        break;
+                    }
+                    lead = &lead[1..];
+                }
+                let is_evex = lead.len() >= 4 && lead[0] == 0x62;
+                let is_vex = lead.len() >= 4 && matches!(lead[0], 0xc4 | 0xc5);
+                let is_x87 = x86_x87::candidate(bytes);
                 if !is_evex && !is_vex && !is_x87 {
                     return false;
                 }
-                let mut bytes = [0; 15];
-                let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
-                    return false;
-                };
-                if length != record.size as usize || length > bytes.len() {
-                    return false;
-                }
                 let instruction =
-                    Decoder::with_ip(64, &bytes[..length], record.address, DecoderOptions::NONE)
-                        .decode();
+                    Decoder::with_ip(64, bytes, record.address, DecoderOptions::NONE).decode();
                 if instruction.is_invalid() || instruction.len() != length {
                     return false;
                 }
@@ -4065,7 +4633,7 @@ pub(crate) fn graph_has_x86_xmm_argument_write(graph: &FunctionGraph) -> bool {
                 // No such instruction is shorter than three bytes.
                 if record.size < 3
                     || record.flow == "invalid"
-                    || record.bytes.len() != record.size as usize * 2
+                    || record.bytes.byte_len() != record.size as usize
                 {
                     return false;
                 }
@@ -4294,7 +4862,7 @@ fn lift_sequential(instruction: &Instruction, schema_version: u32) -> (LiftStatu
         | Mnemonic::Tzcnt
             if schema_version >= WIDE_INTEGER_IR_SCHEMA_VERSION =>
         {
-            x86_integer_bits::lift(instruction, schema_version >= X86_SIMD_IR_SCHEMA_VERSION)
+            x86_integer_bits::lift(instruction, has_x86_simd(schema_version))
                 .unwrap_or_else(|| unsupported("instruction semantics are not implemented"))
         }
         Mnemonic::Bswap | Mnemonic::Movbe if schema_version >= BITFIELD_IR_SCHEMA_VERSION => {
@@ -4353,17 +4921,17 @@ fn lift_sequential(instruction: &Instruction, schema_version: u32) -> (LiftStatu
         Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shlx => lift_shift(
             instruction,
             BinaryOp::X86ShiftLeft,
-            schema_version >= X86_SIMD_IR_SCHEMA_VERSION,
+            has_x86_simd(schema_version),
         ),
         Mnemonic::Shr | Mnemonic::Shrx => lift_shift(
             instruction,
             BinaryOp::X86ShiftRight,
-            schema_version >= X86_SIMD_IR_SCHEMA_VERSION,
+            has_x86_simd(schema_version),
         ),
         Mnemonic::Sar | Mnemonic::Sarx => lift_shift(
             instruction,
             BinaryOp::X86ShiftArithmeticRight,
-            schema_version >= X86_SIMD_IR_SCHEMA_VERSION,
+            has_x86_simd(schema_version),
         ),
         Mnemonic::Lea => lift_lea(instruction),
         Mnemonic::Add => lift_binary(instruction, BinaryOp::Add, true),
@@ -5101,44 +5669,118 @@ pub(crate) fn opaque(record: &InstructionRecord, reason: &str) -> InstructionIr 
     }
 }
 
-pub(crate) fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
-        bytes.push(decode_hex_pair(pair)?);
-    }
-    Some(bytes)
+/// The bytes of hexadecimal text, or of an instruction record's bytes.
+pub(crate) fn decode_hex(hex: impl crate::analysis::HexArg) -> Option<Vec<u8>> {
+    hex.decode()
 }
 
 // Validate all input, even when only its prefix fits. The lifters can then
 // distinguish invalid byte encoding from a valid but oversized instruction.
-pub(crate) fn decode_hex_into(hex: &str, buffer: &mut [u8]) -> Option<usize> {
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    for (index, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
-        let byte = decode_hex_pair(pair)?;
-        if let Some(output) = buffer.get_mut(index) {
-            *output = byte;
-        }
-    }
-    Some(hex.len() / 2)
-}
-
-fn decode_hex_pair(pair: &[u8]) -> Option<u8> {
-    let hi = (pair[0] as char).to_digit(16)?;
-    let lo = (pair[1] as char).to_digit(16)?;
-    Some(((hi << 4) | lo) as u8)
+// An instruction record's bytes are always valid.
+pub(crate) fn decode_hex_into(
+    hex: impl crate::analysis::HexArg,
+    buffer: &mut [u8],
+) -> Option<usize> {
+    hex.decode_into(buffer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn mnemonic_names_are_the_lower_case_debug_spellings() {
+        for mnemonic in iced_x86::Mnemonic::values() {
+            assert_eq!(
+                mnemonic_name(mnemonic),
+                format!("{mnemonic:?}").to_ascii_lowercase()
+            );
+        }
+    }
+
     /// The last schema before the x86-64 core semantics.
     const PRE_CORE: u32 = AARCH64_PACKED_FP_IR_SCHEMA_VERSION;
+
+    /// The two `bl` calls of the stripped Cortex-M3 fixture's Thumb entry
+    /// (`tests/fixtures/arm32_modes`) are AAPCS32 calls from schema 61;
+    /// schema 60 keeps them unsummarized, a call and an opaque effect.
+    #[test]
+    fn arm32_calls_follow_aapcs32_from_schema_61_only() {
+        let image = crate::image::Image::open_snapshot_bytes(
+            std::path::Path::new("cortex-m.elf"),
+            std::sync::Arc::from(&include_bytes!("../tests/fixtures/arm32_modes/cortex-m.elf")[..]),
+        )
+        .unwrap();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x0800_0010,
+            crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+        )
+        .unwrap();
+        let calls = |schema| {
+            lift_function_for_schema(&graph, schema)
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .filter(|instruction| matches!(instruction.address, 0x0800_001e | 0x0800_0028))
+                .map(|instruction| instruction.effects.clone())
+                .collect::<Vec<_>>()
+        };
+        let current = calls(ARM32_INDIRECT_IR_SCHEMA_VERSION);
+        assert_eq!(current.len(), 2);
+        for (effects, target) in current.iter().zip([0x0800_0038, 0x0800_0040]) {
+            assert_eq!(
+                effects,
+                &[Effect::AbiCall {
+                    target: ControlTarget::Direct { address: target },
+                    convention: CallConvention::Aapcs32,
+                    link_address: None,
+                    go_evidence: None,
+                }]
+            );
+        }
+        for effects in calls(ARM32_INDIRECT_IR_SCHEMA_VERSION - 1) {
+            assert!(
+                matches!(
+                    effects.as_slice(),
+                    [Effect::Call { .. }, Effect::Opaque { .. }]
+                ),
+                "{effects:?}"
+            );
+        }
+        let aapcs32 = CallConvention::Aapcs32;
+        assert_eq!(aapcs32.name(), "aapcs32");
+        assert_eq!(
+            aapcs32.input_registers(),
+            ["arm_r13", "arm_r0", "arm_r1", "arm_r2", "arm_r3"]
+        );
+        for root in [
+            "arm_r4",
+            "arm_r9",
+            "arm_r11",
+            "arm_r13",
+            "arm_d8",
+            "arm_d15",
+            "arm_fpscr",
+        ] {
+            assert!(aapcs32.preserves_register(root), "{root}");
+        }
+        for root in [
+            "arm_r0",
+            "arm_r3",
+            "arm_r12",
+            "arm_r14",
+            "arm_d7",
+            "nzcv",
+            "arm_fpscr_nzcv",
+            "arm_fpscr_status",
+        ] {
+            assert!(!aapcs32.preserves_register(root), "{root}");
+        }
+    }
 
     /// A lifted function holds an effect list per instruction, and every
     /// effect, value and location is as large as its largest variant. A
@@ -5246,10 +5888,10 @@ mod tests {
         let record = InstructionRecord {
             address: 0x1000,
             size: bytes.len() as u32,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(&bytes),
             text: String::new(),
-            flow: String::new(),
-            successors: Vec::new(),
+            flow: Default::default(),
+            successors: smallvec::SmallVec::new(),
             jump_table: None,
             go_call: None,
             thumb_it: None,
@@ -5308,10 +5950,10 @@ mod tests {
         let record = InstructionRecord {
             address: 0x1000,
             size: 2,
-            bytes: "cd29".to_owned(),
+            bytes: crate::analysis::RecordBytes::from_hex("cd29").unwrap(),
             text: "int 29h".to_owned(),
-            flow: "trap".to_owned(),
-            successors: Vec::new(),
+            flow: "trap".into(),
+            successors: smallvec::SmallVec::new(),
             jump_table: None,
             go_call: None,
             thumb_it: None,
@@ -5336,7 +5978,7 @@ mod tests {
             blocks: vec![crate::analysis::Block {
                 start: 0x1000,
                 instructions: vec![record],
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             }],
             call_targets: Vec::new(),
             warnings: Vec::new(),
@@ -5389,17 +6031,17 @@ mod tests {
                 instructions: vec![InstructionRecord {
                     address: 0x1000,
                     size: 2,
-                    bytes: bytes.to_owned(),
+                    bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
                     text: String::new(),
-                    flow: "next".to_owned(),
-                    successors: vec![0x1002],
+                    flow: "next".into(),
+                    successors: smallvec::smallvec![0x1002],
                     jump_table: None,
                     go_call: None,
                     thumb_it: None,
                     pe_import: None,
                     xbe_kernel_import: None,
                 }],
-                successors: vec![0x1002],
+                successors: smallvec::smallvec![0x1002],
             }],
             call_targets: Vec::new(),
             warnings: Vec::new(),
@@ -5695,17 +6337,14 @@ mod tests {
 
     #[test]
     fn oversized_x86_bytes_preserve_encoding_diagnostics() {
-        for (suffix, expected) in [
-            ("90", "source byte length does not match instruction record"),
-            ("9g", "invalid source byte encoding"),
-        ] {
+        for (suffix, expected) in [("90", "source byte length does not match instruction record")] {
             let record = InstructionRecord {
                 address: 0x1000,
                 size: 16,
-                bytes: "90".repeat(15) + suffix,
+                bytes: crate::analysis::RecordBytes::from_hex(&("90".repeat(15) + suffix)).unwrap(),
                 text: String::new(),
-                flow: String::new(),
-                successors: Vec::new(),
+                flow: Default::default(),
+                successors: smallvec::SmallVec::new(),
                 jump_table: None,
                 go_call: None,
                 thumb_it: None,
@@ -6445,10 +7084,10 @@ mod tests {
         let record = |address: u64, bytes: &[u8]| InstructionRecord {
             address,
             size: bytes.len() as u32,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(&bytes),
             text: String::new(),
-            flow: String::new(),
-            successors: Vec::new(),
+            flow: Default::default(),
+            successors: smallvec::SmallVec::new(),
             jump_table: None,
             go_call: None,
             thumb_it: None,
@@ -6482,7 +7121,7 @@ mod tests {
                     record(0x100e, &[0xc3, 0x90]),       // two instructions in one record
                     record(0x1010, &[0xc3]),             // ret
                 ],
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             }],
             call_targets: Vec::new(),
             warnings: Vec::new(),
@@ -6548,10 +7187,11 @@ mod tests {
         let mut record = InstructionRecord {
             address: 0x1000,
             size: 16,
-            bytes: format!("660f5ac1{}", "90".repeat(12)),
+            bytes: crate::analysis::RecordBytes::from_hex(&format!("660f5ac1{}", "90".repeat(12)))
+                .unwrap(),
             text: String::new(),
-            flow: "next".to_owned(),
-            successors: vec![0x1010],
+            flow: "next".into(),
+            successors: smallvec::smallvec![0x1010],
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -6584,7 +7224,9 @@ mod tests {
         // Neither scan indexes its 15-byte buffer with the stated length.
         assert!(!graph_has_x86_packed_convert(&graph(&record)));
         assert!(!graph_has_x86_xmm_argument_write(&graph(&record)));
-        record.bytes = format!("c4e37916c0{}", "90".repeat(11));
+        record.bytes =
+            crate::analysis::RecordBytes::from_hex(&format!("c4e37916c0{}", "90".repeat(11)))
+                .unwrap();
         assert!(!graph_has_x86_vex_extract(&graph(&record)));
     }
 }
@@ -6616,17 +7258,17 @@ mod oversized_record_tests {
                 instructions: vec![InstructionRecord {
                     address: 0x1000,
                     size: (bytes.len() / 2) as u32,
-                    bytes: bytes.to_owned(),
+                    bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
                     text: String::new(),
-                    flow: "next".to_owned(),
-                    successors: vec![0x1000 + bytes.len() as u64 / 2],
+                    flow: "next".into(),
+                    successors: smallvec::smallvec![0x1000 + bytes.len() as u64 / 2],
                     jump_table: None,
                     go_call: None,
                     thumb_it: None,
                     pe_import: None,
                     xbe_kernel_import: None,
                 }],
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             }],
             call_targets: Vec::new(),
             warnings: Vec::new(),

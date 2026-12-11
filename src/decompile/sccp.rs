@@ -11,7 +11,8 @@
 //! that constant, a branch on a constant becomes a jump, and blocks no edge
 //! reaches are removed with their instructions recorded as never executed.
 
-use crate::fast_hash::{FastHashMap, FastHashSet};
+use crate::fast_hash::FastHashMap;
+use std::collections::HashSet;
 
 use super::dom;
 use super::eval::mips_divide;
@@ -65,7 +66,7 @@ pub(crate) struct SccpScratch {
     next: Vec<u32>,
     branches: FastHashMap<ValueId, Vec<BlockId>>,
     executable: Vec<bool>,
-    edges: FastHashSet<(BlockId, BlockId)>,
+    edges: HashSet<(BlockId, BlockId)>,
     flow: Vec<(BlockId, BlockId)>,
     pending: Vec<ValueId>,
     branch_scratch: Vec<BlockId>,
@@ -104,7 +105,7 @@ struct Solver<'a> {
     /// Blocks whose branch tests a value.
     branches: &'a FastHashMap<ValueId, Vec<BlockId>>,
     executable: &'a mut [bool],
-    edges: &'a mut FastHashSet<(BlockId, BlockId)>,
+    edges: &'a mut HashSet<(BlockId, BlockId)>,
     flow: &'a mut Vec<(BlockId, BlockId)>,
     pending: &'a mut Vec<ValueId>,
     branch_scratch: &'a mut Vec<BlockId>,

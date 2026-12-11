@@ -194,6 +194,7 @@ fn discover_fixture(bytes: &[u8], policy: bool) -> Vec<FunctionCandidate> {
         DiscoveryLimits::default(),
         DiscoveryPolicy {
             stub_sections_and_padding: policy,
+            user_starts: Vec::new(),
             ..DiscoveryPolicy::CURRENT
         },
     )

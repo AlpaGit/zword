@@ -140,10 +140,10 @@ fn decode(
         let record = InstructionRecord {
             address: instruction.ip(),
             size: instruction.len() as u32,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(bytes),
             text: String::new(),
-            flow: String::new(),
-            successors: Vec::new(),
+            flow: crate::analysis::Flow::default(),
+            successors: crate::analysis::Successors::new(),
             thumb_it: None,
             jump_table: None,
             go_call: None,

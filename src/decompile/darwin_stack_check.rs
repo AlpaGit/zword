@@ -32,10 +32,10 @@ fn inline_slot(address: u64, words: [u32; 4]) -> Option<u64> {
 }
 
 fn recorded_word(record: &InstructionRecord) -> Option<u32> {
-    if record.size != 4 || record.bytes.len() != 8 {
+    if record.size != 4 || record.bytes.byte_len() != 4 {
         return None;
     }
-    u32::from_str_radix(&record.bytes, 16)
+    u32::from_str_radix(&record.bytes.as_str(), 16)
         .ok()
         .map(u32::swap_bytes)
 }

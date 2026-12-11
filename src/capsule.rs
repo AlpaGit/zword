@@ -21,6 +21,32 @@ use sha2::{Digest, Sha256};
 use crate::batch_pack::{ContainerIndex, Kind, Located};
 use crate::sweep::{CapsulePlan, RetainedExport, SweepResult};
 
+/// The value of a `ZWORD_BENCH_*` environment switch.
+///
+/// These switches select experimental store writers and measurement paths
+/// that the benchmark harnesses compare. They exist only in a build with the
+/// `bench-switches` Cargo feature. Without it this expands to `None`: the
+/// environment is not read, the name is not compiled into the executable,
+/// and every caller takes its default. Each read of a switch goes through
+/// this macro, so the gate is in one place.
+#[cfg(feature = "bench-switches")]
+#[macro_export]
+macro_rules! bench_switch {
+    ($name:literal) => {
+        ::std::env::var_os($name)
+    };
+}
+
+/// The value of a `ZWORD_BENCH_*` environment switch: always `None`, because
+/// this build does not have the `bench-switches` Cargo feature.
+#[cfg(not(feature = "bench-switches"))]
+#[macro_export]
+macro_rules! bench_switch {
+    ($name:literal) => {
+        ::core::option::Option::<::std::ffi::OsString>::None
+    };
+}
+
 #[cfg(zword_linux)]
 pub mod bootstrap;
 mod draft;
@@ -2561,7 +2587,7 @@ fn cold_capsule_store_as(
     );
 
     let anonymous =
-        std::env::var_os("ZWORD_BENCH_UNNAMED_CAPSULE_STORE").is_some_and(|value| value == "1");
+        bench_switch!("ZWORD_BENCH_UNNAMED_CAPSULE_STORE").is_some_and(|value| value == "1");
     if !bootstrap_mode && anonymous {
         let draft = prepare_cold(source, &store, MAX_CANDIDATES, started, workers)?;
         return finish_capsule_store(draft, &output, on_durable, |seal, bytes, origin| {
@@ -2569,7 +2595,7 @@ fn cold_capsule_store_as(
         });
     }
     if !bootstrap_mode
-        && std::env::var_os("ZWORD_BENCH_FLAT_CAPSULE_STORE").is_some_and(|value| value == "1")
+        && bench_switch!("ZWORD_BENCH_FLAT_CAPSULE_STORE").is_some_and(|value| value == "1")
     {
         let draft = prepare_cold(source, &store, MAX_CANDIDATES, started, workers)?;
         return finish_capsule_store(draft, &output, on_durable, |seal, bytes, origin| {
@@ -2577,7 +2603,7 @@ fn cold_capsule_store_as(
         });
     }
     if bootstrap_mode
-        || std::env::var_os("ZWORD_BENCH_PRESEAL_STORE_DIRECTORY").is_some_and(|value| value == "1")
+        || bench_switch!("ZWORD_BENCH_PRESEAL_STORE_DIRECTORY").is_some_and(|value| value == "1")
     {
         let hidden = capsule_stage_destination(&store)?;
         let mut staged = CapsuleStoreWriter::create(&hidden)?;

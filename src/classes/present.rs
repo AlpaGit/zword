@@ -229,16 +229,18 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
 }
 
 /// The callee expression of a virtual call at slot offset `k`, spelled
-/// `(**(T*)(... + 0xK))` (or without `+ 0xK` for slot 0), when exactly one
-/// such group in the line is followed by an argument list.
+/// `(**(T*)(... + 0xK))` (or without `+ 0xK` for slot 0), or under the
+/// valid-C layer `((uintN_t (*)())*(T*)(... + 0xK))`, when exactly one such
+/// group in the line is followed by an argument list.
 fn replace_callee(line: &str, k: u64, name: &str) -> Option<String> {
     let suffix = format!(" + 0x{k:x}))");
     let mut found = None;
     let bytes = line.as_bytes();
-    let mut search = 0;
-    while let Some(relative) = line[search..].find("(**(") {
-        let start = search + relative;
-        search = start + 1;
+    let starts = ["(**(", "((uint64_t (*)())*(", "((uint32_t (*)())*("]
+        .iter()
+        .flat_map(|prefix| line.match_indices(prefix).map(|(start, _)| start))
+        .collect::<std::collections::BTreeSet<usize>>();
+    for start in starts {
         // The matching close parenthesis.
         let mut depth = 0i32;
         let mut end = None;
@@ -260,6 +262,7 @@ fn replace_callee(line: &str, k: u64, name: &str) -> Option<String> {
             continue;
         }
         let group = &line[start..=end];
+        // `((T (*)())...)`: the cast's own parentheses hold no offset.
         let matches = if k == 0 {
             !group.contains(" + 0x") && !group.contains(" - 0x")
         } else {

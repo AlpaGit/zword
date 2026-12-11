@@ -9,7 +9,7 @@ use iced_x86::FlowControl;
 
 use super::{
     CodeSource, CodeWindow, FunctionGraph, HARD_MAX_BLOCKS, HARD_MAX_INSTRUCTIONS,
-    InstructionRecord, Limits, MAX_CACHED_WINDOWS, code_window, finalize, hex, push_warning,
+    InstructionRecord, Limits, MAX_CACHED_WINDOWS, code_window, finalize, push_warning,
 };
 use crate::mips;
 
@@ -241,13 +241,13 @@ impl<S: CodeSource> Traversal<'_, S> {
             InstructionRecord {
                 address,
                 size: 4,
-                bytes: hex(&raw),
+                bytes: crate::analysis::RecordBytes::new(&raw),
                 text: decoded.map_or_else(
                     || format!(".word 0x{:08x}", self.profile.word(raw)),
                     |i| i.text,
                 ),
-                flow: flow.to_owned(),
-                successors,
+                flow: crate::analysis::Flow::from(flow.to_owned()),
+                successors: successors.into(),
                 thumb_it: None,
                 jump_table: None,
                 go_call: None,
@@ -540,9 +540,9 @@ mod tests {
         let graph = graph(&[0x5080_0003, 0x7c40_0000, JR_RA, 0, JR_RA, 0]);
         assert_eq!(graph.status, AnalysisStatus::Complete);
         assert_eq!(graph.blocks[0].start, ENTRY);
-        assert_eq!(graph.blocks[0].successors, [0x1004, 0x1008]);
+        assert_eq!(graph.blocks[0].successors[..], [0x1004, 0x1008]);
         assert_eq!(graph.blocks[1].start, 0x1004);
-        assert_eq!(graph.blocks[1].successors, [0x1010]);
+        assert_eq!(graph.blocks[1].successors[..], [0x1010]);
         assert_eq!(graph.blocks[1].instructions[0].bytes, "0000407c");
         assert!(graph.blocks[1].instructions[0].text.starts_with("sq "));
         assert_eq!(graph.blocks[2].start, 0x1008);
@@ -553,7 +553,7 @@ mod tests {
     fn r5900_likely_retains_annulled_path_when_taken_slot_is_unmodeled() {
         let graph = graph(&[0x5080_0003, JR_RA, JR_RA, 0, JR_RA, 0]);
         assert_eq!(graph.status, AnalysisStatus::Partial);
-        assert_eq!(graph.blocks[0].successors, [0x1004, 0x1008]);
+        assert_eq!(graph.blocks[0].successors[..], [0x1004, 0x1008]);
         assert!(graph.blocks[1].successors.is_empty());
         assert_eq!(graph.blocks[2].start, 0x1008);
         assert!(!graph.blocks.iter().any(|block| block.start == 0x1010));
@@ -564,8 +564,8 @@ mod tests {
         // bgezall a0,0x1010 conditionally calls, returning to PC+8.
         let graph = graph(&[0x0493_0003, 0, JR_RA, 0, JR_RA, 0]);
         assert_eq!(graph.call_targets, [0x1010]);
-        assert_eq!(graph.blocks[0].successors, [0x1004, 0x1008]);
-        assert_eq!(graph.blocks[1].successors, [0x1008]);
+        assert_eq!(graph.blocks[0].successors[..], [0x1004, 0x1008]);
+        assert_eq!(graph.blocks[1].successors[..], [0x1008]);
         assert!(!graph.blocks.iter().any(|block| block.start == 0x1010));
     }
 
@@ -574,7 +574,7 @@ mod tests {
         // beql a0,zero,0x1014; nop; j 0x1004; nop.
         let graph = graph(&[0x5080_0004, 0, 0x0800_0401, 0, 0, JR_RA, 0]);
         assert_eq!(graph.status, AnalysisStatus::Partial);
-        assert_eq!(graph.blocks[1].successors, [0x1014]);
+        assert_eq!(graph.blocks[1].successors[..], [0x1014]);
         let ordinary_jump = graph
             .blocks
             .iter()
@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(rows.len(), 8);
         for index in [1, 3, 5] {
             assert_eq!(rows[index].flow, "r5900_syscall_resume");
-            assert_eq!(rows[index].successors, [rows[index + 1].address]);
+            assert_eq!(rows[index].successors[..], [rows[index + 1].address]);
             assert_eq!(rows[index].bytes, "0c000000");
         }
         assert_eq!(rows[7].flow, "trap");
@@ -675,7 +675,7 @@ mod tests {
         assert_eq!(graph.status, AnalysisStatus::Complete);
         assert_eq!(graph.blocks[0].instructions[0].flow, BEFORE_SLOT);
         assert_eq!(graph.blocks[0].instructions[1].flow, SLOT_END);
-        assert_eq!(graph.blocks[0].successors, [0x40_0010, 0x40_0008]);
+        assert_eq!(graph.blocks[0].successors[..], [0x40_0010, 0x40_0008]);
         assert!(graph.blocks[0].instructions[0].text.starts_with("bnez $a0"));
         assert_eq!(graph.blocks[0].instructions[0].bytes, "14800003");
         let trap = graph
@@ -698,9 +698,9 @@ mod tests {
             &[0x5080_0003, 0x6402_0001, JR_RA, 0, JR_RA, 0],
         );
         assert_eq!(graph.status, AnalysisStatus::Complete);
-        assert_eq!(graph.blocks[0].successors, [base + 4, base + 8]);
+        assert_eq!(graph.blocks[0].successors[..], [base + 4, base + 8]);
         assert_eq!(graph.blocks[1].start, base + 4);
-        assert_eq!(graph.blocks[1].successors, [base + 0x10]);
+        assert_eq!(graph.blocks[1].successors[..], [base + 0x10]);
         // A 32-bit variant rejects the same entry.
         let bytes = vec![0; 8];
         assert!(

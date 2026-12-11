@@ -69,7 +69,7 @@ fn lift_locked(instruction: &Instruction, schema_version: u32) -> (LiftStatus, V
             | Xadd
             | Xchg
     ) || (instruction.mnemonic() == Cmpxchg16b
-        && schema_version >= super::X86_SIMD_IR_SCHEMA_VERSION);
+        && super::has_x86_simd(schema_version));
     let lockable = lockable && instruction.op0_kind() == OpKind::Memory;
     if !lockable {
         return bounded_opaque(instruction, "atomic instruction form is not modeled");
@@ -97,7 +97,7 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
         Hlt => return system(X86SystemOp::Halt),
         Cpuid => return system(X86SystemOp::Cpuid),
         Rdtsc => return system(X86SystemOp::Rdtsc),
-        Xgetbv if schema_version >= super::X86_SIMD_IR_SCHEMA_VERSION => {
+        Xgetbv if super::has_x86_simd(schema_version) => {
             return system(X86SystemOp::Xgetbv);
         }
         _ => {}
@@ -109,12 +109,12 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     // 50 only. Runs ahead of the earlier legacy shuffles and packed arithmetic
     // so vector instructions lift as named Intel intrinsics rather than
     // expanded bit-vector expressions.
-    if schema_version >= super::X86_SIMD_IR_SCHEMA_VERSION
+    if super::has_x86_simd(schema_version)
         && let Some(effects) = super::x86_simd_vector::lift_for_schema(instruction, schema_version)
     {
         return exact(effects);
     }
-    if schema_version >= super::X86_AVX512_X87_IR_SCHEMA_VERSION
+    if schema_version == super::X86_AVX512_X87_IR_SCHEMA_VERSION
         && let Some(effects) = super::x86_x87::lift(instruction)
     {
         return exact(effects);
@@ -161,9 +161,7 @@ fn lift_core(instruction: &Instruction, schema_version: u32) -> Option<Vec<Effec
         Xchg => lift_exchange(instruction),
         Xadd => lift_exchange_add(instruction),
         Cmpxchg => lift_compare_exchange(instruction),
-        Cmpxchg16b if schema_version >= super::X86_SIMD_IR_SCHEMA_VERSION => {
-            lift_compare_exchange_16b(instruction)
-        }
+        Cmpxchg16b if super::has_x86_simd(schema_version) => lift_compare_exchange_16b(instruction),
         Leave if instruction.code() == Code::Leaveq => Some(leave(
             register_slice(Register::RBP)?,
             register_slice(Register::RSP)?,
@@ -209,11 +207,10 @@ fn lift_core(instruction: &Instruction, schema_version: u32) -> Option<Vec<Effec
         // These hints and fences change no register, flag or memory state.
         Pause | Lfence | Sfence | Mfence | Prefetch | Prefetchnta | Prefetcht0 | Prefetcht1
         | Prefetcht2 | Prefetchw => Some(vec![Effect::Nop]),
-        Bts | Btr | Btc if instruction.has_lock_prefix() => x86_integer_bits::lift_with_any_prefix(
-            instruction,
-            schema_version >= super::X86_SIMD_IR_SCHEMA_VERSION,
-        )
-        .map(|(_, effects)| effects),
+        Bts | Btr | Btc if instruction.has_lock_prefix() => {
+            x86_integer_bits::lift_with_any_prefix(instruction, super::has_x86_simd(schema_version))
+                .map(|(_, effects)| effects)
+        }
         _ => None,
     }
 }
@@ -1018,10 +1015,10 @@ mod tests {
         let record = InstructionRecord {
             address: 0x1000,
             size: bytes.len() as u32,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(&bytes),
             text: String::new(),
-            flow: String::new(),
-            successors: Vec::new(),
+            flow: Default::default(),
+            successors: smallvec::SmallVec::new(),
             jump_table: None,
             go_call: None,
             thumb_it: None,
@@ -1748,6 +1745,15 @@ mod tests {
                 op: X86SystemOp::Xgetbv
             }]
         );
+        for schema in [
+            crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
+            crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION,
+        ] {
+            assert_eq!(
+                lift_at(&[0x0f, 0x01, 0xd0], schema).status,
+                LiftStatus::Opaque
+            );
+        }
         let syscall = lift(&[0x0f, 0x05]);
         assert_eq!(syscall.status, LiftStatus::Partial);
         let [

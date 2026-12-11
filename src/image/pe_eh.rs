@@ -10,8 +10,8 @@ use std::{
 use object::{Object, ReadRef, pe, read::ReadCache};
 
 use super::{
-    BoundedObjectRead, Image, mapped_file_offset, pe_loader_write_ranges, ranges_overlap,
-    verify_pe_x64_owner_layout,
+    BoundedObjectRead, Image, MAX_PE_LOADER_WRITES, mapped_file_offset, pe_loader_write_ranges,
+    ranges_overlap, verify_pe_x64_owner_layout,
 };
 use crate::pe_metadata::{PeImportIndex, PeImportTable};
 
@@ -27,15 +27,66 @@ mod handler_flow;
 mod handler_kind;
 mod handler_scan;
 mod kinds;
+mod rows;
 #[cfg(test)]
 mod sparse_tests;
 
 pub(crate) use fh3::Fh3Data;
-pub(crate) use kinds::{GsRoutine, KindIndex, OwnerEvidence};
+pub(crate) use kinds::{GsRoutine, KindIndex, OwnerEvidence, WINDOW_BUDGET_REFUSAL, Windows};
+pub(crate) use rows::exception_directory_rows;
 
-/// One row per function (12 MiB of table): a large linked image declares far
-/// more than 65,536 functions, and every row is needed to index its handlers.
-const MAX_RUNTIME_ROWS: usize = 1 << 20;
+/// Rows of an exception directory that every reader up to sweep v124
+/// indexes. A larger directory is "not indexed" for them, which leaves every
+/// function of the image partial; saved plans of those profiles keep that.
+const MAX_RUNTIME_ROWS: usize = 64 * 1024;
+/// Rows of an exception directory the by-kind index reads under
+/// [`UnwindRule::any_size`].
+///
+/// The directory is 12 bytes a row inside one file-backed section, so its
+/// row count is already bounded by the file; this ceiling bounds what a
+/// hostile file can make the index hold whatever its size. It equals
+/// `discovery::MAX_DISCOVERY_CANDIDATES`: a sweep plans no more functions
+/// than that, and the largest directory measured on a real image (a browser
+/// DLL of 386 MB) has 1.6 million rows.
+pub(crate) const MAX_DIRECTORY_ROWS: usize = crate::discovery::MAX_DISCOVERY_CANDIDATES;
+/// The largest row count for which the readers of sweep v124 and earlier
+/// read everything the directory says. Past it they stop: one of them
+/// (`Image::pe_x64_unwind_owner_extent`) spends two metadata reads per row
+/// against a budget of 65,536, and the by-kind index stops at
+/// `MAX_RUNTIME_ROWS`. An image with more rows is read under
+/// [`UnwindRule::any_size`] by `AnalysisProfile::Current` and sweep v129.
+pub(crate) const LEGACY_DIRECTORY_ROWS: u64 = 32_000;
+
+/// The rules a by-kind index is built under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnwindRule {
+    /// Unwind records are also read from read-only code
+    /// (`kinds::Reader::unwind_data`; sweep v124 and later).
+    pub in_code: bool,
+    /// The directory is indexed whatever its row count, up to
+    /// [`MAX_DIRECTORY_ROWS`] (sweep v129, and one-function commands on an
+    /// image with more than [`LEGACY_DIRECTORY_ROWS`] rows).
+    pub any_size: bool,
+}
+
+impl UnwindRule {
+    /// The rule of sweep v129.
+    pub(crate) const ANY_SIZE: Self = Self {
+        in_code: true,
+        any_size: true,
+    };
+}
+
+/// A rule of the readers up to sweep v124: `true` reads unwind records in
+/// read-only code.
+impl From<bool> for UnwindRule {
+    fn from(in_code: bool) -> Self {
+        Self {
+            in_code,
+            any_size: false,
+        }
+    }
+}
 const MAX_SCOPE_ROWS: usize = 256;
 const MAX_OWNER_TARGETS: usize = 128;
 const MAX_IMAGE_TARGETS: usize = 256 * 1024;
@@ -125,12 +176,12 @@ pub(super) fn scope_table_by_kind_with_rethrows(
     image: &Image,
     entry: u64,
     prove_rethrows: bool,
-    unwind_in_code: bool,
+    rule: UnwindRule,
 ) -> Result<OwnerEvidence, String> {
     if image.info.format != "pe" || image.info.architecture != "x86_64" {
         return Ok(OwnerEvidence::Absent);
     }
-    match kind_index(image, unwind_in_code) {
+    match kind_index(image, rule) {
         Ok(index) => kinds::owner_table(image, index, entry, prove_rethrows),
         Err(reason) => Err(format!(
             "the exception directory is not indexed ({reason}), so this function's language handler, if it has one, is not read"
@@ -141,22 +192,29 @@ pub(super) fn scope_table_by_kind_with_rethrows(
 /// The entry of the PE x64 owner whose language handler covers `address`,
 /// chained fragments included. `None` when no handler covers it or the
 /// exception directory is not indexed.
-pub(super) fn handler_owner(image: &Image, address: u64, unwind_in_code: bool) -> Option<u64> {
+pub(super) fn handler_owner(image: &Image, address: u64, rule: UnwindRule) -> Option<u64> {
     if image.info.format != "pe" || image.info.architecture != "x86_64" {
         return None;
     }
-    let index = kind_index(image, unwind_in_code).as_ref().ok()?;
+    let index = kind_index(image, rule).as_ref().ok()?;
     kinds::covering_owner(index, address)
 }
 
 /// The routines of the image's stack-cookie language handlers, by address
-/// (`kinds::gs_routines`), read with the current rules. Empty when the
-/// image is not PE x64 or its exception directory is not indexed.
+/// (`kinds::gs_routines`), read with the current rules: those of
+/// `AnalysisProfile::Current`, which read unwind records in read-only code
+/// too, and a directory of any size when it has more than
+/// [`LEGACY_DIRECTORY_ROWS`] rows. Empty when the image is not PE x64 or its
+/// exception directory is not indexed.
 pub(super) fn gs_routines(image: &Image) -> Vec<(u64, GsRoutine)> {
     if image.info.format != "pe" || image.info.architecture != "x86_64" {
         return Vec::new();
     }
-    kind_index(image, true)
+    let rule = UnwindRule {
+        in_code: true,
+        any_size: image.pe_x64_large_exception_directory(),
+    };
+    kind_index(image, rule)
         .as_ref()
         .map(kinds::gs_routines)
         .unwrap_or_default()
@@ -165,14 +223,18 @@ pub(super) fn gs_routines(image: &Image) -> Vec<(u64, GsRoutine)> {
 /// The by-kind index of the image, with unwind records read only from
 /// read-only data (the rule of every saved plan before sweep v124) or also
 /// from read-only code (`kinds::Reader::unwind_data`). Each has its own
-/// cache, so one image serves both.
-fn kind_index(image: &Image, unwind_in_code: bool) -> &Result<KindIndex, &'static str> {
-    let cache = if unwind_in_code {
-        &image.function_evidence.pe_x64_handler_kinds_unwind_in_code
-    } else {
-        &image.function_evidence.pe_x64_handler_kinds
+/// cache, so one image serves both. The index of a directory of any size
+/// (`UnwindRule::any_size`) has a third: an earlier-profile reader of the
+/// same image still gets the answer its saved plans were made with.
+fn kind_index(image: &Image, rule: UnwindRule) -> &Result<KindIndex, &'static str> {
+    let evidence = &image.function_evidence;
+    let cache = match (rule.any_size, rule.in_code) {
+        (true, true) => &evidence.pe_x64_handler_kinds_any_size,
+        (true, false) => &evidence.pe_x64_handler_kinds_any_size_data_only,
+        (false, true) => &evidence.pe_x64_handler_kinds_unwind_in_code,
+        (false, false) => &evidence.pe_x64_handler_kinds,
     };
-    cache.get_or_init(|| kinds::build(image, unwind_in_code))
+    cache.get_or_init(|| kinds::build(image, rule))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,7 +423,8 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
                 // Static jump tables may not overlap any PE directory.
                 // FH4 consumes .pdata itself, whose RVA rows are read-only.
                 // Still reject relocations and other writes targeting it.
-                let mut writes = pe_loader_write_ranges(&parsed, &bounded, false).ok()?;
+                let mut writes =
+                    pe_loader_write_ranges(&parsed, &bounded, false, MAX_PE_LOADER_WRITES).ok()?;
                 if bounded.budget_refused.get() {
                     return None;
                 }

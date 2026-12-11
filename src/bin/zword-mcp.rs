@@ -664,6 +664,7 @@ const TOOL_GROUPS: &[(&str, &[&str])] = &[
             "search_instructions",
             "search_constants",
             "annotate",
+            "define_function",
             "annotations",
             "export_annotations",
             "import_annotations",
@@ -810,7 +811,7 @@ mod security;
     version = VERSION,
     args_conflicts_with_subcommands = true,
     about = "Serve a shared zword analysis store over MCP (stdio by default, Streamable HTTP with --listen)",
-    after_help = "Examples:\n  zword-mcp setup\n      add zword-mcp to Claude Code, Claude Desktop and Cursor (zword-mcp setup --help)\n  zword-mcp --store /abs/zword-store --import-root /abs/samples\n      stdio, launched by one MCP client\n  zword-mcp --listen 127.0.0.1:8765 --store /abs/zword-store --import-root /abs/samples\n      shared server; clients connect to http://127.0.0.1:8765/mcp with the bearer token\n      printed at start-up (or ZWORD_MCP_HTTP_TOKEN; --http-token-file on Unix only)\n\nSafe by default:\n  Without --import-root no tool opens a file by path. Clients can only import files under\n  --import-root; give it a directory that holds only the files to analyse, never a home or\n  project directory. The store is never readable through it.\n  The debugger tools need --enable-debugger and patch_write needs --patch-output-dir.\n  HTTP listens on loopback only and needs the bearer token on every request.\n\nTrust: one store is one trust domain. Every client of a store (and every holder of the HTTP\ntoken) can read and change everything in it; there is no isolation between clients, and the\nby and author of an annotation are labels the caller chooses, not authentication. Text from\nanalysed files reaches the agent: treat it as data.\n\nStart with the tools find_function, decompile, callers, xrefs and find_string: each takes a\npath and answers in one call. See docs/quickstart-agents.md and SECURITY.md."
+    after_help = "Examples:\n  zword-mcp setup\n      add zword-mcp to Claude Code, Claude Desktop, Cursor and Pi (zword-mcp setup --help)\n  zword-mcp --store /abs/zword-store --import-root /abs/samples\n      stdio, launched by one MCP client\n  zword-mcp --listen 127.0.0.1:8765 --store /abs/zword-store --import-root /abs/samples\n      shared server; clients connect to http://127.0.0.1:8765/mcp with the bearer token\n      printed at start-up (or ZWORD_MCP_HTTP_TOKEN; --http-token-file on Unix only)\n\nSafe by default:\n  Without --import-root no tool opens a file by path. Clients can only import files under\n  --import-root; give it a directory that holds only the files to analyse, never a home or\n  project directory. The store is never readable through it.\n  The debugger tools need --enable-debugger and patch_write needs --patch-output-dir.\n  HTTP listens on loopback only and needs the bearer token on every request.\n\nTrust: one store is one trust domain. Every client of a store (and every holder of the HTTP\ntoken) can read and change everything in it; there is no isolation between clients, and the\nby and author of an annotation are labels the caller chooses, not authentication. Text from\nanalysed files reaches the agent: treat it as data.\n\nStart with the tools find_function, decompile, callers, xrefs and find_string: each takes a\npath and answers in one call. See docs/quickstart-agents.md and SECURITY.md."
 )]
 struct Cli {
     /// Streamable HTTP socket on a loopback address (never another one).
@@ -958,10 +959,10 @@ struct Cli {
 #[derive(clap::Subcommand)]
 enum CliCommand {
     /// Add this server to the MCP configuration of Claude Code, Claude
-    /// Desktop and Cursor: an entry with absolute paths to this executable,
-    /// a store and an import root, which setup creates. Detects installed
-    /// clients; never replaces an existing entry without --force; --print
-    /// shows every action and writes nothing. Uses no network.
+    /// Desktop, Cursor and Pi: an entry with absolute paths to this
+    /// executable, a store and an import root, which setup creates. Detects
+    /// installed clients; never replaces an existing entry without --force;
+    /// --print shows every action and writes nothing. Uses no network.
     Setup(setup::SetupArgs),
 }
 
@@ -6835,7 +6836,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Find an exact Android method name in a DEX or across an APK's standard DEX members. Optional class_descriptor disambiguates classes; optional image restricts to one member. In an APK-wide result, use the row's binary_id, class_index and method_index for decompile_dex_method. Overloads are separate; external references are excluded. Follow next_offset first, then use next_member_offset with offset zero. Check apk_search for skipped or remaining members."
+        description = "Find an exact Android method name in a DEX or across an APK's standard DEX members. Optional class_descriptor disambiguates classes; optional image restricts to one member. In an APK-wide result, use the row's binary_id, class_index and method_index for decompile_dex_method. Overloads are separate; external references are excluded. Follow next_offset first, then use next_member_offset with offset zero. Use apk_search.container_binary_id to continue against the same snapshot. Check apk_search for skipped or remaining members."
     )]
     async fn find_dex_methods(
         &self,
@@ -6876,29 +6877,23 @@ impl Zword {
         };
         let offset = request.offset.unwrap_or(0);
         self.run(Lane::Heavy, None, id.clone(), move |state, snapshot| {
-            let pinned = if snapshot.is_none() {
-                Some(
-                    state
-                        .pin_import_file(
-                            request.path.as_deref().context("missing path")?,
-                            state.max_input_bytes,
-                        )?
-                        .1,
-                )
-            } else {
-                None
-            };
-            let path = match snapshot {
-                Some(snapshot) => snapshot,
-                None => pinned
-                    .as_ref()
-                    .context("missing pinned import")?
-                    .path()
-                    .to_owned(),
+            let (id, path) = match (id, snapshot) {
+                (Some(id), Some(snapshot)) => (id, snapshot),
+                (None, None) => {
+                    let target =
+                        state.import_target(request.path.as_deref().context("missing path")?)?;
+                    let snapshot = match target.snapshot {
+                        Some(snapshot) => snapshot,
+                        None => tokio::runtime::Handle::current()
+                            .block_on(state.open_snapshot(&target.binary_id))?,
+                    };
+                    (target.binary_id, snapshot)
+                }
+                _ => anyhow::bail!("missing verified snapshot"),
             };
             let archive = is_zip(&path)?;
             if archive && request.image.is_none() {
-                return dex_search::archive(&request, state, &path, id.as_deref(), limit, budget);
+                return dex_search::archive(&request, state, &path, Some(&id), limit, budget);
             }
             ensure!(
                 request.member_offset.is_none(),
@@ -6907,20 +6902,13 @@ impl Zword {
             let mut selection = None;
             let (id, path) = if let Some(image) = request.image {
                 ensure!(archive, "image requires a ZIP-family archive");
-                let (member, details) = select_archive_member(state, &path, id.as_deref(), &image)?;
+                let (member, details) = select_archive_member(state, &path, Some(&id), &image)?;
                 selection = Some(details);
                 let snapshot =
                     tokio::runtime::Handle::current().block_on(state.open_snapshot(&member))?;
                 (member, snapshot)
-            } else if let Some(id) = id {
-                (id, path)
             } else {
-                let target =
-                    state.import_target(request.path.as_deref().context("missing path")?)?;
-                (
-                    target.binary_id,
-                    target.snapshot.context("missing verified snapshot")?,
-                )
+                (id, path)
             };
             let mut value = dex_result(&id, &path, |bytes| {
                 dex::find_defined_methods(
@@ -12603,6 +12591,43 @@ impl Zword {
     #[tool(
         annotations(
             read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        ),
+        description = "Define function starts you know (a trusted symbol list, a Ghidra function list), by path or binary_id, so discovery seeds them and the function index, function_at, find_function, decompile, list_functions and new sweeps treat them as functions. functions: 1 to 4096 entries {\"address\":\"0x...\",\"name\":\"...\"} or address strings (on ARM32 bit 0 selects Thumb). Each address is checked: inside an executable segment and the code discovery reads, aligned for the architecture, and not inside a decoded instruction; refused entries are listed with reasons and the rest are saved together. A start on a known function's decoded body or declared extent is a conflict reported under inside_function: it becomes a function start and the enclosing function keeps its start; follows_function names a function whose inferred extent now ends there. Starts are labelled confidence user and evidence user_definition: stated by the user, neither observed nor inferred. A name is saved as the function's annotated name. remove true deletes definitions. Saved with the binary's annotations (kind function_definition, listed by annotations); every process on the store sees them. The function index is rebuilt on its next use; start_sweep plans a new sweep that includes them."
+    )]
+    async fn define_function(
+        &self,
+        Parameters(request): Parameters<annotation_tools::DefineFunctionRequest>,
+    ) -> CallToolResult {
+        let writer = match request.writer() {
+            Ok(writer) => writer,
+            Err(error) => return failure(error),
+        };
+        let requests = match request.requests() {
+            Ok(requests) => requests,
+            Err(error) => return failure(error),
+        };
+        let remove = request.remove;
+        let arguments = json!({
+            "functions": request.functions, "remove": remove, "by": writer.by.as_str(),
+            "author": writer.author, "expected_revision": writer.expected_revision,
+        });
+        self.one_call(
+            "define_function",
+            request.binary,
+            arguments,
+            Needs::FUNCTIONS,
+            None,
+            None,
+            move |session| zword::function_definitions::define(session, &requests, remove, &writer),
+        )
+        .await
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
             destructive_hint = false,
             open_world_hint = false
         ),
@@ -14574,18 +14599,7 @@ impl ServerHandler for Zword {
 /// The architecture names of Mach-O CPU types and subtypes, as `lipo`
 /// prints them (`<mach/machine.h>`).
 fn macho_architecture(cpu_type: u32, cpu_subtype: u32) -> Option<&'static str> {
-    Some(match (cpu_type, cpu_subtype & 0x00ff_ffff) {
-        // CPU_SUBTYPE_X86_64_H (8): Haswell, which lipo names x86_64h.
-        (0x0100_0007, 8) => "x86_64h",
-        (0x0100_0007, _) => "x86_64",
-        (7, _) => "i386",
-        (0x0100_000c, 2) => "arm64e",
-        (0x0100_000c, 12) => "arm64e.x1",
-        (0x0100_000c, _) => "arm64",
-        (0x0200_000c, _) => "arm64_32",
-        (12, _) => "arm",
-        _ => return None,
-    })
+    macho_slice_view::architecture_name(cpu_type, cpu_subtype)
 }
 
 /// The slice of a universal Mach-O header an `image` argument names: a
@@ -14809,6 +14823,26 @@ fn resolve_input(
         (None, None) => bail!("provide exactly one of binary_id or path"),
     };
     let Some(image) = image else {
+        // A universal Mach-O with no slice named is analyzed through its
+        // default slice; image_selection says which and lists the others.
+        // A binary that cannot be opened here is left to the tool, which
+        // reports it in its own terms.
+        let verified = match target.as_ref().and_then(|target| target.snapshot.clone()) {
+            Some(snapshot) => Some(snapshot),
+            None => handle.block_on(state.open_snapshot(&binary_id)).ok(),
+        };
+        if let Some(verified) = verified
+            && macho_slice_view::is_universal(&verified).unwrap_or(false)
+        {
+            let (snapshot, selected) =
+                macho_slice_view::select_for_analysis(&state.store, &verified, &binary_id, None)?;
+            state.remember_snapshot(&snapshot.binary_id, snapshot.path.clone());
+            return Ok((
+                target,
+                snapshot.binary_id,
+                Some(serde_json::to_value(&selected)?),
+            ));
+        }
         return Ok((target, binary_id, None));
     };
     let verified = handle.block_on(state.open_snapshot(&binary_id))?;
@@ -14910,7 +14944,6 @@ fn select_in_place_dyld_image(
 /// bundle id; dyld shared caches an image by install name (the cache must
 /// be given by path, so its subcaches are found beside it); universal
 /// Mach-O files a slice.
-
 fn select_image(
     state: &Arc<State>,
     file: &Path,
@@ -14999,21 +15032,20 @@ fn select_image(
     if header.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
         || header.starts_with(&[0xca, 0xfe, 0xba, 0xbf])
     {
-        let index = fat_slice_index(header, image)?;
+        // A name that matches no slice is refused with the slice list
+        // before the snapshot is opened.
+        fat_slice_index(header, image)?;
         let snapshot_path = store::open_snapshot(&state.store, container_id)?;
-        let (snapshot, selected) =
-            macho_slice_view::select(&state.store, &snapshot_path, container_id, index)?;
+        let (snapshot, selected) = macho_slice_view::select_for_analysis(
+            &state.store,
+            &snapshot_path,
+            container_id,
+            Some(image),
+        )?;
         state.remember_snapshot(&snapshot.binary_id, snapshot.path.clone());
-        return Ok((
-            snapshot.binary_id,
-            json!({
-                "container": "universal_macho",
-                "container_binary_id": container_id,
-                "image": image,
-                "slice_index": index,
-                "architecture": selected.image.architecture,
-            }),
-        ));
+        let mut record = serde_json::to_value(&selected)?;
+        record["image"] = json!(image);
+        return Ok((snapshot.binary_id, record));
     }
     // Kernelcaches (IM4P, raw, prelinked) and kernel collections.
     let (member, view) =
@@ -15383,17 +15415,47 @@ fn xa_unsupported(error: &anyhow::Error) -> bool {
 /// commands are the operator's, on standard error.
 const STORE_TRUST_REFUSED: &str = "the server's store or output location failed the Windows access-control check, so nothing can be written there. Only the person who runs the server can fix this, and no tool call can: zword-mcp printed the folder, the principal that holds rights on it and the exact commands on its standard error at start-up, and `zword-mcp setup --print` shows them again. See \"Windows: when Zword refuses a folder\" in docs/install.md";
 
+/// What a client is told when the macOS path trust check refused a location
+/// the server reads or writes (its store, an output folder or a configured
+/// path). Fixed text, as on Windows: the path and the reason are the
+/// operator's, and the command line names them.
+#[cfg(target_os = "macos")]
+const MACOS_STORE_TRUST_REFUSED: &str = "a location the server reads or writes (its store, an output folder or a path in its configuration) failed the macOS path trust check, so nothing was read or written there. Zword accepts a location owned by the user who runs the server, on a local APFS volume, that no other user can change and that has no access-control entry for another user; a store must also be private (mode 0700). Only the person who runs the server can fix this, and no tool call can: for a store, `chmod 700` the folder or start zword-mcp with a new, empty --store folder. The same command run with the command line (`zword`) names the location and the reason";
+
 fn public_error_message(error: &anyhow::Error) -> String {
-    if format!("{error:#}").contains(zword::windows_path_trust::principal::REFUSAL_MARKER) {
+    let text = format!("{error:#}");
+    #[cfg(target_os = "macos")]
+    if text.contains(zword::macos_path_trust::REFUSAL_MARKER) {
+        return MACOS_STORE_TRUST_REFUSED.to_owned();
+    }
+    if text.contains(zword::windows_path_trust::principal::REFUSAL_MARKER) {
         STORE_TRUST_REFUSED.to_owned()
     } else if error.chain().any(|cause| cause.is::<io::Error>()) {
         "local data I/O failed. Verify the input and store are available, then retry".to_owned()
     } else {
-        format!("{error:#}")
+        text
     }
 }
 
 fn failure(error: anyhow::Error) -> CallToolResult {
+    // A sweep another Zword version made: unsupported by this version, which
+    // says what to do instead and leaves the sweep as it is.
+    if let Some(sweep) = sweep::other_version_sweep(&error) {
+        return CallToolResult::structured_error(json!({
+            "status": "unsupported",
+            "made_by": sweep.made_by,
+            "message": sweep.to_string(),
+        }));
+    }
+    // So is a graph an earlier release stored.
+    if let Some(artifact) = store::other_version_artifact(&error) {
+        return CallToolResult::structured_error(json!({
+            "status": "unsupported",
+            "made_by": artifact.made_by,
+            "artifact_id": artifact.artifact_id,
+            "message": artifact.to_string(),
+        }));
+    }
     let message = public_error_message(&error)
         .chars()
         .take(1024)
@@ -16246,7 +16308,40 @@ mod tests {
             by_path["methods"][0]["binary_id"],
             first["methods"][0]["binary_id"]
         );
-        assert!(by_path["apk_search"]["container_binary_id"].is_null());
+        assert_eq!(by_path["apk_search"]["container_binary_id"], parent);
+        let by_path_origin = store::read_child_origin(
+            &root,
+            by_path["methods"][0]["member"]["origin_id"]
+                .as_str()
+                .context("origin ID")?,
+        )?;
+        assert_eq!(by_path_origin["parent_binary_id"], parent);
+        let mut selected_request = request(0).0;
+        selected_request.binary_id = None;
+        selected_request.path = Some("sample.apk".into());
+        selected_request.image = Some("classes.dex".into());
+        let selected = structured(service.find_dex_methods(Parameters(selected_request)).await);
+        assert_eq!(selected["image_selection"]["container_binary_id"], parent);
+        assert_eq!(
+            selected["methods"][0]["method_index"],
+            first["methods"][0]["method_index"]
+        );
+
+        fs::write(scratch.0.join("single.dex"), &dex)?;
+        let mut standalone_request = request(0).0;
+        standalone_request.binary_id = None;
+        standalone_request.path = Some("single.dex".into());
+        let standalone = structured(
+            service
+                .find_dex_methods(Parameters(standalone_request))
+                .await,
+        );
+        assert_eq!(
+            standalone["methods"][0]["method_index"],
+            first["methods"][0]["method_index"]
+        );
+        assert_eq!(standalone["binary_id"], first["methods"][0]["binary_id"]);
+        fs::write(&apk, b"changed after the first page")?;
         let second = structured(service.find_dex_methods(request(1)).await);
         let method = &second["methods"][0];
         assert_eq!(method["member"]["name"], "classes3.dex");
@@ -16344,8 +16439,13 @@ mod tests {
             );
             ensure!(reply["image_selection"]["container"] == "archive");
             ensure!(reply["image_selection"]["container_read_in_place"] == true);
+            // The member is nop followed by ret. It may return its incoming
+            // floating-point argument unchanged under the System V ABI.
             ensure!(
-                reply["status"] == "complete",
+                reply["status"] == "partial"
+                    && reply["partial"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row == "decompilation")),
                 "member decompile failed: {reply}"
             );
             ensure!(
@@ -21910,6 +22010,7 @@ mod tests {
                 "debug_open",
                 "debug_run",
                 "debug_write",
+                "define_function",
                 "define_types",
                 "import_annotations",
                 "interop_import",
@@ -22112,6 +22213,70 @@ mod tests {
         assert_eq!(fat_slice_index(&header, "arm64e.x1").unwrap(), 1);
         assert_eq!(fat_slice_index(&header, "arm64").unwrap(), 2);
         assert_eq!(fat_slice_index(&header, "2").unwrap(), 2);
+    }
+
+    /// Issue #11: a universal Mach-O named by binary_id and no image is
+    /// analyzed through its default slice, which image_selection names.
+    #[tokio::test]
+    async fn one_call_tools_take_the_default_slice_of_a_universal_binary() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-universal-default");
+        let root = scratch.0.clone();
+        let source = native_fixtures::write(&root, &native_fixtures::fat_macho());
+        let fat = store::snapshot_input(&source, &root, 1 << 20)?.binary_id;
+        let service = test_service_with_store(root.clone());
+        let request: FindFunctionRequest =
+            serde_json::from_value(json!({"binary_id": fat, "name": "_main"}))?;
+        let found = structured(service.find_function(Parameters(request)).await);
+        let selection = &found["image_selection"];
+        assert_eq!(selection["container"], "universal_macho", "{found}");
+        assert_eq!(selection["selected_by"], "default");
+        assert_eq!(selection["architecture"], "x86_64");
+        assert_eq!(found["binary_id"], selection["binary_id"], "{found}");
+        Ok(())
+    }
+
+    /// Issue #22: define_function saves checked starts, refuses the rest,
+    /// and function_at then reports the start as the user's.
+    #[tokio::test]
+    async fn define_function_makes_a_checked_start_a_user_function() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-define-function");
+        let root = scratch.0.clone();
+        let source = native_fixtures::write(
+            &root,
+            include_bytes!("../../tests/fixtures/function_definitions/hidden.elf"),
+        );
+        let id = store::snapshot_input(&source, &root, 1 << 20)?.binary_id;
+        let service = test_service_with_store(root.clone());
+        let request: annotation_tools::DefineFunctionRequest = serde_json::from_value(json!({
+            "binary_id": id,
+            "functions": [{"address": "0x200110", "name": "hidden_square"}, "0x2000f1"],
+        }))?;
+        let defined = structured(service.define_function(Parameters(request)).await);
+        assert_eq!(defined["status"], "applied", "{defined}");
+        assert_eq!(defined["defined"], 1, "{defined}");
+        assert_eq!(defined["refused_count"], 1, "{defined}");
+        assert_eq!(defined["refused"][0]["address"], "0x2000f1", "{defined}");
+        let request: FunctionAtRequest = serde_json::from_value(
+            json!({"binary_id": id, "address": "0x200110", "detail": "full"}),
+        )?;
+        let at = structured(service.function_at(Parameters(request)).await);
+        assert_eq!(at["match"], "entry", "{at}");
+        assert_eq!(at["function"]["confidence"], "user", "{at}");
+        // Too many entries are refused before any is read.
+        let many: Vec<Value> = (0..4097)
+            .map(|i| json!(format!("0x{:x}", 0x200000 + i)))
+            .collect();
+        let request: annotation_tools::DefineFunctionRequest =
+            serde_json::from_value(json!({"binary_id": id, "functions": many}))?;
+        let refused = structured_failure(service.define_function(Parameters(request)).await);
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("1 to 4096"),
+            "{refused}"
+        );
+        Ok(())
     }
 
     fn structured_failure(result: CallToolResult) -> Value {
@@ -22728,6 +22893,35 @@ mod tests {
         assert_eq!(at["data_symbol"]["name"], "_msg", "{at}");
         assert_eq!(at["data_symbol"]["kind"], "data", "{at}");
         assert_eq!(at["data_symbol"]["offset_in_symbol"], 4, "{at}");
+        Ok(())
+    }
+
+    /// A store root the macOS path trust check refused (here one that is
+    /// not private) reaches the client as fixed text that says what failed
+    /// and who can fix it: not the generic I/O failure, and without the path.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_store_trust_refusal_tells_the_client_what_failed_without_the_path() -> Result<()> {
+        let cause = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "store root is not private to this user",
+        );
+        let named = zword::macos_path_trust::named(
+            cause,
+            "store root",
+            Path::new("/Users/example/private-name"),
+        );
+        // As the store reports it: an I/O error below other context.
+        let error = anyhow::Error::new(named).context("opening the store");
+        let reply = failure(error)
+            .structured_content
+            .context("expected a structured failure")?;
+        assert_eq!(reply["status"], "failed");
+        assert_eq!(reply["message"], MACOS_STORE_TRUST_REFUSED);
+        let text = reply.to_string();
+        assert!(text.contains("macOS path trust check"), "{text}");
+        assert!(!text.contains("local data I/O failed"), "{text}");
+        assert!(!text.contains("private-name"), "{text}");
         Ok(())
     }
 

@@ -640,6 +640,10 @@ mod tests {
                     objc_tail_stubs: false,
                     pe_hybrid_code_map: false,
                     stub_sections_and_padding: false,
+                    user_starts: Vec::new(),
+                    pe_any_size_runtime_table: false,
+                    arm32_elf_core: false,
+                    macho_metadata_starts: false,
                 },
             );
             assert!(
@@ -658,6 +662,10 @@ mod tests {
                     objc_tail_stubs: false,
                     pe_hybrid_code_map: false,
                     stub_sections_and_padding: false,
+                    user_starts: Vec::new(),
+                    pe_any_size_runtime_table: false,
+                    arm32_elf_core: false,
+                    macho_metadata_starts: false,
                 },
             );
             let resolver = result

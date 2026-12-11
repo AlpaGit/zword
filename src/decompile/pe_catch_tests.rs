@@ -15,10 +15,10 @@ fn record(address: u64, bytes: &[u8], flow: &str, successors: &[u64]) -> Instruc
     InstructionRecord {
         address,
         size: bytes.len() as u32,
-        bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+        bytes: crate::analysis::RecordBytes::new(&bytes),
         text: String::new(),
-        flow: flow.to_owned(),
-        successors: successors.to_vec(),
+        flow: flow.to_owned().into(),
+        successors: successors.into(),
         thumb_it: None,
         jump_table: None,
         go_call: None,
@@ -78,7 +78,7 @@ fn function(head: &[u8]) -> FunctionGraph {
             record(JOIN, &[0x48, 0x83, 0xc4, 0x28], "next", &[JOIN + 4]),
             record(JOIN + 4, &[0xc3], "return", &[]),
         ],
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     };
     let detached = Block {
         start: CONTINUATION,
@@ -86,7 +86,7 @@ fn function(head: &[u8]) -> FunctionGraph {
             record(CONTINUATION, head, "next", &[CONTINUATION + 5]),
             record(CONTINUATION + 5, &[0xeb, 0xf4], "branch", &[JOIN]),
         ],
-        successors: vec![JOIN],
+        successors: smallvec::smallvec![JOIN],
     };
     FunctionGraph {
         schema_version: 1,
@@ -287,7 +287,7 @@ fn what_the_handler_data_leaves_open_stays_a_reason() {
     );
     assert!(super::sections(&graph).is_empty());
     assert!(!run(&graph).text().contains("exception continuation"));
-    graph.blocks[0].instructions[1].flow = "next".to_owned();
+    graph.blocks[0].instructions[1].flow = "next".into();
     assert!(!profile::for_graph(profile::current(), &graph).renders_pe_catch_continuations());
 }
 
@@ -322,7 +322,7 @@ fn a_continuation_that_cannot_be_cut_out_is_named_and_partial() {
         "branch",
         &[CONTINUATION + 0x17],
     );
-    cleanup.blocks[0].successors = vec![CONTINUATION + 0x17];
+    cleanup.blocks[0].successors = smallvec::smallvec![CONTINUATION + 0x17];
     let now = run(&graph);
     assert_eq!(now.status, DecompilationStatus::Partial, "{}", now.text());
     assert!(
@@ -378,7 +378,7 @@ fn routines_are_cut_so_that_no_instruction_is_in_two_blocks() {
     let mut looped = function(&MOV_EAX_1);
     let cleanup = looped.exception_cleanup.as_mut().unwrap();
     cleanup.evidence.pe_scope_table = Some(fh4(&[JOIN]));
-    looped.blocks[0].successors = vec![ENTRY + 9];
+    looped.blocks[0].successors = smallvec::smallvec![ENTRY + 9];
     let sections = super::sections(&looped);
     let routine = sections[0].graph.as_ref().unwrap();
     let shape: Vec<(u64, usize, &[u64])> = routine
@@ -394,7 +394,7 @@ fn routines_are_cut_so_that_no_instruction_is_in_two_blocks() {
     // Reaching the entry again, a duplicated block and too many
     // continuations are refused.
     let mut reenters = function(&MOV_EAX_1);
-    reenters.blocks[0].successors = vec![ENTRY];
+    reenters.blocks[0].successors = smallvec::smallvec![ENTRY];
     let sections = super::sections(&reenters);
     assert_eq!(
         sections[0].graph.as_ref().unwrap_err(),
@@ -521,8 +521,8 @@ fn a_c_scope_target_is_a_continuation_too_and_other_images_are_not() {
 fn function_without_call(head: &[u8]) -> FunctionGraph {
     let mut graph = function(head);
     let call = &mut graph.blocks[0].instructions[1];
-    call.bytes = "0f1f440000".to_owned();
-    call.flow = "next".to_owned();
+    call.bytes = crate::analysis::RecordBytes::from_hex("0f1f440000").unwrap();
+    call.flow = "next".into();
     graph.call_targets.clear();
     graph
 }
@@ -598,8 +598,8 @@ fn a_continuation_without_a_call_keeps_row_73() {
     // decompiled under the function's profile.
     let mut graph = function_without_call(&MOV_EAX_1);
     let head = &mut graph.exception_cleanup.as_mut().unwrap().blocks[0].instructions[0];
-    head.bytes = "e8eaffffff".to_owned();
-    head.flow = "call".to_owned();
+    head.bytes = crate::analysis::RecordBytes::from_hex("e8eaffffff").unwrap();
+    head.flow = "call".into();
     assert!(profile::graph_has_pe_x64_call(&graph));
     assert_eq!(
         profile::base_profile_id(profile::for_graph(profile::current(), &graph).id),
@@ -627,7 +627,7 @@ fn two_continuations() -> FunctionGraph {
             record(ENTRY + 4, &[0x90], "next", &[ENTRY + 5]),
             record(ENTRY + 5, &[0xeb, 0x09], "branch", &[JOIN]),
         ],
-        successors: vec![JOIN],
+        successors: smallvec::smallvec![JOIN],
     };
     let join = Block {
         start: JOIN,
@@ -635,7 +635,7 @@ fn two_continuations() -> FunctionGraph {
             record(JOIN, &[0x48, 0x83, 0xc4, 0x28], "next", &[JOIN + 4]),
             record(JOIN + 4, &[0xc3], "return", &[]),
         ],
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     };
     let head = Block {
         start: H,
@@ -643,12 +643,12 @@ fn two_continuations() -> FunctionGraph {
             record(H, &[0x48, 0x3d, 0xf7, 0xff, 0xff, 0xff], "next", &[H + 6]),
             record(H + 6, &[0x73, 0x08], "conditional_branch", &[THROW, H_ELSE]),
         ],
-        successors: vec![THROW, H_ELSE],
+        successors: smallvec::smallvec![THROW, H_ELSE],
     };
     let otherwise = Block {
         start: H_ELSE,
         instructions: vec![record(H_ELSE, &[0xeb, 0xe6], "branch", &[JOIN])],
-        successors: vec![JOIN],
+        successors: smallvec::smallvec![JOIN],
     };
     let arm = Block {
         start: THROW,
@@ -658,7 +658,7 @@ fn two_continuations() -> FunctionGraph {
             "call",
             &[CATCH2],
         )],
-        successors: vec![CATCH2],
+        successors: smallvec::smallvec![CATCH2],
     };
     // The second continuation is a block of its own, as the analyzer's
     // continuation leader split makes it.
@@ -673,7 +673,7 @@ fn two_continuations() -> FunctionGraph {
             ),
             record(CATCH2 + 5, &[0xc3], "return", &[]),
         ],
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     };
     FunctionGraph {
         schema_version: 1,
@@ -732,7 +732,7 @@ fn a_continuation_ends_where_another_continuation_starts() {
         .find(|block| block.start == THROW)
         .expect("the arm");
     assert_eq!(arm.instructions.len(), 1, "{:?}", arm.instructions);
-    assert_eq!(arm.successors, [CATCH2]);
+    assert_eq!(arm.successors[..], [CATCH2]);
     assert!(
         !first
             .blocks

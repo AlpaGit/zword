@@ -70,7 +70,7 @@ pub(crate) struct SsaScratch {
     symbols: FastHashMap<String, Symbol>,
     body: Vec<ValueId>,
     pending: Vec<(VarId, Reach)>,
-    unknown_values: FastHashMap<(InsnIx, VarId), ValueId>,
+    unknown_values: std::collections::HashMap<(InsnIx, VarId), ValueId>,
     deferred: Vec<(ValueId, ValueId)>,
     pushed: Vec<VarId>,
     phi_candidates_bits: Vec<u64>,
@@ -248,6 +248,11 @@ pub(crate) const MICROSOFT_X64_FLOAT_ARGUMENTS: [&str; 4] = ["xmm0", "xmm1", "xm
 pub(crate) const SYSV_AMD64_FLOAT_ARGUMENTS: [&str; 8] = [
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
 ];
+
+/// D0 to D3 (S0 to S7), where the hard-float AAPCS32 returns a
+/// floating-point or homogeneous floating-point aggregate result (AAPCS32
+/// 6.1.2.2).
+const ARM32_VFP_RESULTS: [&str; 4] = ["arm_d0", "arm_d1", "arm_d2", "arm_d3"];
 
 /// [`build_with_call_contracts`] that also observes the floating-point
 /// values of `float_sites` (semantic row 74, `xmm_results`): the listed
@@ -2339,6 +2344,7 @@ impl<S: Sink> Lower<'_, S> {
                     | X86SystemOp::Breakpoint
                     | X86SystemOp::Halt
             } | Effect::Aarch64System { .. }
+                | Effect::Arm32System { .. }
         );
         let name = self.sink.intrinsic(|| IntrinsicDef::Effect {
             effect: Box::new(effect.clone()),
@@ -2680,7 +2686,70 @@ impl<S: Sink> Lower<'_, S> {
             } if self.ccmp_flags => {
                 self.conditional_compare(effect, *code, *op, left, right, *bits, *fallback)
             }
+            Effect::Arm32Float {
+                op,
+                bits,
+                fixed_bits,
+                fraction_bits,
+                operands,
+                destination,
+            } if *op != crate::ir::Arm32FloatOp::TransferFlags => self.arm32_float(
+                *op,
+                *bits,
+                (*fixed_bits, *fraction_bits),
+                operands,
+                destination.as_ref(),
+            ),
             _ => self.intrinsic_effect(effect),
+        }
+    }
+
+    /// A VFP operation (`Effect::Arm32Float`) as two pure values of its
+    /// operands and FPSCR's controls: the result, written to the
+    /// destination's slice (the other word of an S register's root kept)
+    /// or, for a comparison, to FPSCR.NZCV; and the exception bits it
+    /// raises, ORed into FPSCR's cumulative flags. Both read the state
+    /// before the instruction.
+    fn arm32_float(
+        &mut self,
+        op: crate::ir::Arm32FloatOp,
+        bits: u16,
+        (fixed_bits, fraction_bits): (Option<u8>, Option<u8>),
+        operands: &[Value],
+        destination: Option<&RegisterSlice>,
+    ) -> Result<(), Stop> {
+        use crate::ir::{ARM32_FPSCR, ARM32_FPSCR_NZCV, ARM32_FPSCR_STATUS};
+        if !crate::ir::arm32_float_valid(op, bits, fixed_bits, fraction_bits, operands, destination)
+        {
+            return Err(Stop::Malformed);
+        }
+        let mut args = Vec::with_capacity(operands.len() + 1);
+        for operand in operands {
+            let value = self.value(operand, 0)?;
+            args.push(self.fit(value, op.operand_bits(bits))?);
+        }
+        let control = self.sink.register(ARM32_FPSCR)?;
+        args.push(self.sink.read(control)?);
+        let value_op = |exceptions| ValueOp::Arm32Float {
+            op,
+            bits,
+            fixed_bits,
+            fraction_bits,
+            exceptions,
+        };
+        let result_bits = destination.map_or(32, |slice| u16::from(slice.bits));
+        let result = self.value_op(value_op(false), &args, result_bits)?;
+        let raised = self.value_op(value_op(true), &args, 32)?;
+        let status = self.sink.register(ARM32_FPSCR_STATUS)?;
+        let old = self.sink.read(status)?;
+        let new = self.binary(BinaryOp::Or, old, raised)?;
+        self.sink.write(status, new)?;
+        match destination {
+            Some(slice) => self.write_slice(slice, result, false),
+            None => {
+                let nzcv = self.sink.register(ARM32_FPSCR_NZCV)?;
+                self.sink.write(nzcv, result)
+            }
         }
     }
 
@@ -3257,6 +3326,49 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 writes.push(register("fpsr"));
             }
         }
+        // A VFP operation reads its operands and FPSCR's controls, and
+        // writes the root of its destination (keeping the other word of an
+        // S register, so reading it too) or FPSCR.NZCV, then adds to the
+        // cumulative flags. `TransferFlags` copies FPSCR.NZCV to APSR.
+        Effect::Arm32Float {
+            op,
+            bits,
+            fixed_bits,
+            fraction_bits,
+            operands,
+            destination,
+        } => {
+            if !crate::ir::arm32_float_valid(
+                *op,
+                *bits,
+                *fixed_bits,
+                *fraction_bits,
+                operands,
+                destination.as_ref(),
+            ) {
+                return Err(Stop::Malformed);
+            }
+            value_reads(operands, &mut reads)?;
+            if *op == crate::ir::Arm32FloatOp::TransferFlags {
+                reads.insert(register(crate::ir::ARM32_FPSCR_NZCV));
+                writes.push(Variable::Nzcv);
+            } else {
+                let status = register(crate::ir::ARM32_FPSCR_STATUS);
+                reads.insert(register(crate::ir::ARM32_FPSCR));
+                reads.insert(status.clone());
+                match destination {
+                    Some(slice) => {
+                        let root = register(&slice.root);
+                        if slice.bits != 64 {
+                            reads.insert(root.clone());
+                        }
+                        writes.push(root);
+                    }
+                    None => writes.push(register(crate::ir::ARM32_FPSCR_NZCV)),
+                }
+                writes.push(status);
+            }
+        }
         Effect::Aarch64FloatFixed {
             op,
             source,
@@ -3612,6 +3724,39 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                 writes.push(Variable::Memory);
             }
         }
+        // An ARM32 system instruction (IR schema 61): a side effect that
+        // reads its source and the registers it passes, and writes its
+        // destination and the state its handler defines.
+        Effect::Arm32System {
+            op,
+            name,
+            immediate,
+            source,
+            destination,
+        } => {
+            if !op.valid(name, *immediate, source.as_ref(), destination.as_ref()) {
+                return Err(Stop::Malformed);
+            }
+            if let Some(source) = source {
+                value_reads([source], &mut reads)?;
+            }
+            for root in op.reads() {
+                reads.insert(register(root));
+            }
+            if op.writes_memory() {
+                reads.insert(Variable::Memory);
+            }
+            if let Some(slice) = destination {
+                writes.push(register(&slice.root));
+            }
+            writes.extend(op.results(name).iter().map(|root| register(root)));
+            if op.writes_nzcv(name) {
+                writes.push(Variable::Nzcv);
+            }
+            if op.writes_memory() {
+                writes.push(Variable::Memory);
+            }
+        }
         // Every other effect has a first-class lowering.
         _ => return Err(Stop::Internal("effect has no intrinsic form")),
     }
@@ -3828,14 +3973,18 @@ struct Plan {
     downgraded: Option<&'static str>,
     /// Even its control effects could not be lowered.
     control_failed: bool,
-    uses: Vec<VarId>,
-    defs: Vec<VarId>,
+    uses: VarList,
+    defs: VarList,
     /// Bounded opaque writes or observed additional call clobbers.
     bounded: Vec<VarId>,
     /// Go's stack-growth call, whose continuation restarts the function:
     /// what follows it keeps nothing the call could have changed.
     restarts: bool,
 }
+
+/// The variables one instruction reads or writes: almost always a few,
+/// held inline.
+type VarList = smallvec::SmallVec<[VarId; 8]>;
 
 const VECTOR_REGISTER_START: usize = 31;
 const STACK_POINTER_REGISTER: usize = VECTOR_REGISTER_START + 32;
@@ -3949,8 +4098,8 @@ impl Vars {
 struct Recorder<'a> {
     vars: &'a mut Vars,
     budget: &'a mut Budget,
-    uses: Vec<VarId>,
-    defs: Vec<VarId>,
+    uses: VarList,
+    defs: VarList,
     conflict: bool,
     go_call: bool,
     /// The effect whose stores are staged.
@@ -4149,8 +4298,12 @@ struct Builder<'a> {
     origin: OriginId,
     body: Vec<ValueId>,
     pending: Vec<(VarId, Reach)>,
+    /// Scratch of `commit`: the state words needed after an instruction,
+    /// and the variables it changes.
+    needed_scratch: Vec<u64>,
+    changed_scratch: Vec<usize>,
     /// Unknown values created so far, by cause and variable.
-    unknown_values: FastHashMap<(InsnIx, VarId), ValueId>,
+    unknown_values: std::collections::HashMap<(InsnIx, VarId), ValueId>,
     /// Staged stores of the current instruction: address and value.
     deferred: Vec<(ValueId, ValueId)>,
     pushed: Vec<VarId>,
@@ -4222,6 +4375,7 @@ impl<'a> Builder<'a> {
                 issues: Vec::new(),
                 omitted_issues: 0,
                 fragment_exits: Vec::new(),
+                function_ends: Vec::new(),
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: std::mem::take(&mut scratch.phi_inputs),
@@ -4240,6 +4394,8 @@ impl<'a> Builder<'a> {
             unknown_values: std::mem::take(&mut scratch.unknown_values),
             deferred: std::mem::take(&mut scratch.deferred),
             pushed: std::mem::take(&mut scratch.pushed),
+            needed_scratch: Vec::new(),
+            changed_scratch: Vec::new(),
             last_call: None,
             cfg,
         }
@@ -4313,8 +4469,8 @@ impl<'a> Builder<'a> {
                 let mut recorder = Recorder {
                     vars: &mut self.vars,
                     budget: &mut self.budget,
-                    uses: Vec::new(),
-                    defs: Vec::new(),
+                    uses: VarList::new(),
+                    defs: VarList::new(),
                     conflict: false,
                     go_call: false,
                     store_effect: None,
@@ -4570,6 +4726,8 @@ impl<'a> Builder<'a> {
         for block in 0..blocks {
             for index in self.block_first[block]..self.block_first[block + 1] {
                 self.budget.spend(words + 1)?;
+                // The fields are borrowed apart, so the plan's lists are
+                // read in place. Every call mask was made above.
                 let plan = &self.plans[index as usize];
                 for &var in &plan.uses {
                     let var = usize::from(var);
@@ -4661,6 +4819,24 @@ impl<'a> Builder<'a> {
                 if let Some(var) = integer {
                     result.push((RetLoc::Integer(var), var));
                 }
+                // The second integer return register at a return of a
+                // function that leaves a value it wrote there (the
+                // pair-results layer, `pair_results`).
+                let second = match kind {
+                    ReturnKind::X86 => Some("rdx"),
+                    ReturnKind::Register => Some("x1"),
+                    _ => None,
+                };
+                if let Some(root) = second
+                    && self
+                        .instructions(block)
+                        .last()
+                        .is_some_and(|last| self.float_sites.second_returns.contains(&last.address))
+                    && let Some(var) = lookup(root)
+                    && !result.iter().any(|(_, seen)| *seen == var)
+                {
+                    result.push((RetLoc::Second(var), var));
+                }
                 // V0 at an AArch64 return that a floating-point value
                 // reaches unshown (`FloatSites`), under the AAPCS64
                 // convention. Every other return keeps the register live
@@ -4679,6 +4855,34 @@ impl<'a> Builder<'a> {
                     };
                     if !result.iter().any(|(_, seen)| *seen == var) {
                         result.push((loc, var));
+                    }
+                }
+                // S0-S3 (D0-D3) at an ARM32 return of IR schema 61, which
+                // lifts VFP arithmetic: where the hard-float AAPCS32
+                // returns a floating-point result. Observed so that a value
+                // the function leaves there is reported
+                // (`arm32_vfp_result`), not lost.
+                if kind == ReturnKind::Arm32
+                    && self.ir.schema_version >= crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION
+                {
+                    // Under the hard-float AAPCS32 (`FloatSites::returns`,
+                    // `calls::arm32_vfp_returns`) D0 is the floating-point
+                    // return register, shown where the function wrote it.
+                    if self
+                        .instructions(block)
+                        .last()
+                        .is_some_and(|last| self.float_sites.returns.contains(&last.address))
+                        && let Some(var) = lookup("arm_d0")
+                        && !result.iter().any(|(_, seen)| *seen == var)
+                    {
+                        result.push((RetLoc::Vector(var), var));
+                    }
+                    for root in ARM32_VFP_RESULTS {
+                        if let Some(var) = lookup(root)
+                            && !result.iter().any(|(_, seen)| *seen == var)
+                        {
+                            result.push((RetLoc::Live(var), var));
+                        }
                     }
                 }
                 // XMM0 at a return it reaches with a value nothing else
@@ -4917,35 +5121,44 @@ impl<'a> Builder<'a> {
         let darwin_stack_check = self.plans[self.current as usize]
             .darwin_stack_check
             .is_some();
+        let mut needed = std::mem::take(&mut self.needed_scratch);
+        let mut changed = std::mem::take(&mut self.changed_scratch);
         let words = self.live.live_out.words();
         // Only state something may read later needs a definition.
-        let mut needed: Vec<u64> = self.live.live_out.row(block).to_vec();
+        needed.clear();
+        needed.extend_from_slice(self.live.live_out.row(block));
         for (slot, &word) in needed.iter_mut().zip(self.any_reads.row(block)) {
             *slot |= word;
         }
         self.budget.spend(words as u64 + 1)?;
-        let changed: Vec<usize> = match unknowns {
-            Unknowns::None => Vec::new(),
-            Unknowns::Bounded => plan_bounded
+        changed.clear();
+        fn bounded_needed<'a>(
+            bounded: &'a [VarId],
+            needed: &'a [u64],
+        ) -> impl Iterator<Item = usize> + 'a {
+            bounded
                 .iter()
                 .map(|&var| usize::from(var))
                 .filter(|&var| needed[var / 64] >> (var % 64) & 1 == 1)
-                .collect(),
-            Unknowns::Call(_) if restarts => iter_bits(&needed).collect(),
+        }
+        match unknowns {
+            Unknowns::None => {}
+            Unknowns::Bounded => changed.extend(bounded_needed(&plan_bounded, &needed)),
+            Unknowns::Call(_) if restarts => changed.extend(iter_bits(&needed)),
             Unknowns::Call(convention) => {
-                let extra: Vec<_> = plan_bounded
-                    .iter()
-                    .map(|&var| usize::from(var))
-                    .filter(|&var| needed[var / 64] >> (var % 64) & 1 == 1)
-                    .collect();
+                // The bounded writes, chosen before the mask, follow the
+                // masked state.
+                changed.extend(bounded_needed(&plan_bounded, &needed));
+                let extra = changed.len();
                 let mask = self.call_mask(convention, darwin_stack_check);
                 for (slot, &word) in needed.iter_mut().zip(&self.call_masks[mask].1) {
                     *slot &= word;
                 }
-                iter_bits(&needed).chain(extra).collect()
+                changed.extend(iter_bits(&needed));
+                changed.rotate_left(extra);
             }
-            Unknowns::All => iter_bits(&needed).collect(),
-        };
+            Unknowns::All => changed.extend(iter_bits(&needed)),
+        }
         self.budget.spend(changed.len() as u64)?;
         let vector_low_halves = unknowns == Unknowns::Call(CallConvention::Aapcs64);
         // What the callee returns is a result of the call, not an unknown.
@@ -4979,7 +5192,7 @@ impl<'a> Builder<'a> {
             (Unknowns::Call(convention), Some(_)) => go_further_result_registers(convention),
             _ => &[],
         };
-        for var in changed {
+        for &var in &changed {
             let id = var as VarId;
             if keeps_writes && pending.iter().any(|(written, _)| *written == id) {
                 continue;
@@ -5084,6 +5297,8 @@ impl<'a> Builder<'a> {
         if keeps_writes && !keeps_unwritten {
             self.publish_writes(pending);
         }
+        self.needed_scratch = needed;
+        self.changed_scratch = changed;
         Ok(())
     }
 
@@ -5094,6 +5309,36 @@ impl<'a> Builder<'a> {
             }
             self.stats.effect_definitions += 1;
             self.push_definition(var, reach);
+        }
+    }
+
+    /// IR schema 61 lifts VFP arithmetic, while ARM32 calls and returns
+    /// follow the integer AAPCS32: a value the function leaves in D0-D3,
+    /// where the hard-float variant returns a floating-point result, is not
+    /// shown as the result. A return it reaches with a value an instruction
+    /// of the function wrote (not the entry value or what a call left) is
+    /// reported, as `xmm_results` reports one for the conventions it knows,
+    /// so the function is not presented as complete.
+    fn arm32_vfp_result(&mut self, block: usize, values: &[(RetLoc, ValueId)]) {
+        let Some(last) = self.instructions(block).last() else {
+            return;
+        };
+        if return_kind(last) != Some(ReturnKind::Arm32)
+            || self.ir.schema_version < crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION
+        {
+            return;
+        }
+        let address = last.address;
+        let written = values.iter().any(|&(loc, value)| {
+            matches!(loc, RetLoc::Live(var)
+                if ARM32_VFP_RESULTS.iter().any(|root| self.function.var_is(var, root)))
+                && !matches!(
+                    self.function.values[value as usize].op,
+                    Op::LiveIn(_) | Op::Unknown { .. }
+                )
+        });
+        if written {
+            self.add_issue(IssueKind::FloatReturnNotRendered, Some(address));
         }
     }
 
@@ -5363,6 +5608,7 @@ impl<'a> Builder<'a> {
             }
             NodeExit::Return => {
                 let values = self.observed(block)?;
+                self.arm32_vfp_result(block, &values);
                 if self.return_assumption.is_none() {
                     let id = self.function.assumptions.len() as AssumptionId;
                     self.function.assumptions.push(Assumption {
@@ -5844,6 +6090,7 @@ impl<'a> Builder<'a> {
             function: std::mem::replace(
                 &mut self.function,
                 Function {
+                    function_ends: Vec::new(),
                     entry: 0,
                     source_schema_version: 0,
                     status: Status::Complete,
@@ -5928,6 +6175,7 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         CallConvention::Sparc32 => Some("sparc32_o0"),
         CallConvention::Sparc64 => Some("sparc_o0"),
         CallConvention::AvrGcc => Some("avr_w24"),
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some("arm_r0"),
         CallConvention::XtensaCall0 | CallConvention::XtensaWindowed => Some("xt_a2"),
         CallConvention::XtensaCall4 => Some("xt_a6"),
         CallConvention::XtensaCall8 => Some("xt_a10"),

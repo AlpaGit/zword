@@ -7,7 +7,9 @@ use iced_x86::{FlowControl, Mnemonic, OpCodeOperandKind, OpKind};
 use serde::Serialize;
 
 use crate::{
-    analysis::{DecodedInstruction, InstructionDecoder, InstructionSet, hex, observed_arm_mode},
+    analysis::{
+        DecodedInstruction, InstructionDecoder, InstructionSet, hex, observed_arm_mode_with,
+    },
     decompile::{
         callees::{CalleeNames, NameSource},
         calls::CalleeSource,
@@ -258,7 +260,7 @@ pub fn decode_window(
     } else if image.info.architecture == "arm"
         && (image.is_arm32_elf() || image.info.format == "macho")
     {
-        let Some(mode) = observed_arm_mode(image, address) else {
+        let Some(mode) = observed_arm_mode_with(image, address, true) else {
             return Ok(window.stop(
                 Unsupported,
                 UnknownArmMode,

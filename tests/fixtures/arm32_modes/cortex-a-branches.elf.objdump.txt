@@ -1,0 +1,68 @@
+
+cortex-a-branches.elf:	file format elf32-littlearm
+
+Disassembly of section .text:
+
+00010054 <_start>:
+   10054: e92d4010     	push	{r4, lr}
+   10058: e3a00003     	mov	r0, #3
+   1005c: eb00000d     	bl	0x10098 <arm_caller>    @ imm = #0x34
+   10060: fa000013     	blx	0x100b4 <thumb_caller>  @ imm = #0x4c
+   10064: eb000014     	bl	0x100bc <next_caller>   @ imm = #0x50
+   10068: eb000017     	bl	0x100cc <framed_caller> @ imm = #0x5c
+   1006c: eb00001b     	bl	0x100e0 <unpopped_caller> @ imm = #0x6c
+   10070: e8bd8010     	pop	{r4, pc}
+
+00010074 <arm_tail>:
+   10074: e280002a     	add	r0, r0, #42
+   10078: e12fff1e     	bx	lr
+
+0001007c <arm_cond_tail>:
+   1007c: e2400005     	sub	r0, r0, #5
+   10080: e12fff1e     	bx	lr
+
+00010084 <popped_tail>:
+   10084: e2600009     	rsb	r0, r0, #9
+   10088: e12fff1e     	bx	lr
+
+0001008c <unpopped_target>:
+   1008c: e3800030     	orr	r0, r0, #48
+   10090: e12fff1e     	bx	lr
+
+00010094 <thumb_tail>:
+   10094: 00c0         	lsls	r0, r0, #0x3
+   10096: 4770         	bx	lr
+
+00010098 <arm_caller>:
+   10098: e3a01000     	mov	r1, #0
+   1009c: e2811001     	add	r1, r1, #1
+   100a0: e1510000     	cmp	r1, r0
+   100a4: bafffffc     	blt	0x1009c <arm_caller+0x4> @ imm = #-0x10
+   100a8: e3500007     	cmp	r0, #7
+   100ac: 1afffff2     	bne	0x1007c <arm_cond_tail> @ imm = #-0x38
+   100b0: eaffffef     	b	0x10074 <arm_tail>      @ imm = #-0x44
+
+000100b4 <thumb_caller>:
+   100b4: 3001         	adds	r0, #0x1
+   100b6: f7ff bfed    	b.w	0x10094 <thumb_tail>    @ imm = #-0x26
+   100ba: bf00         	nop
+
+000100bc <next_caller>:
+   100bc: e0800000     	add	r0, r0, r0
+   100c0: eaffffff     	b	0x100c4 <next_tail>     @ imm = #-0x4
+
+000100c4 <next_tail>:
+   100c4: e2200055     	eor	r0, r0, #85
+   100c8: e12fff1e     	bx	lr
+
+000100cc <framed_caller>:
+   100cc: e92d4010     	push	{r4, lr}
+   100d0: ebfffff9     	bl	0x100bc <next_caller>   @ imm = #-0x1c
+   100d4: e8bd4010     	pop	{r4, lr}
+   100d8: e2800001     	add	r0, r0, #1
+   100dc: eaffffe8     	b	0x10084 <popped_tail>   @ imm = #-0x60
+
+000100e0 <unpopped_caller>:
+   100e0: e92d4010     	push	{r4, lr}
+   100e4: ebfffff4     	bl	0x100bc <next_caller>   @ imm = #-0x30
+   100e8: eaffffe7     	b	0x1008c <unpopped_target> @ imm = #-0x64

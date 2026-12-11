@@ -23,6 +23,102 @@ fn ret() -> Effect {
     Effect::Return { stack_pop_bytes: 0 }
 }
 
+/// Control-only AArch64 IR: each block `(start, kind, successors)` is one
+/// four-byte instruction that ends in a conditional branch on `w0` to the
+/// first successor (`C`), a jump (`J`), nothing (`F`) or a return (`R`). A
+/// branch or a block without control falls through to its last successor,
+/// wherever that is: the instruction's size reaches it.
+fn control_only(spec: &[(u64, char, &[u64])]) -> FunctionIr {
+    use crate::decompile::ssa_build::tests::{instruction, read_bits};
+    use crate::ir::{Aarch64Condition, IrBlock, LiftStatus};
+    let blocks = spec
+        .iter()
+        .map(|&(start, kind, successors)| {
+            let mut last = instruction(start, LiftStatus::Exact, Vec::new());
+            last.size = 4;
+            if matches!(kind, 'C' | 'F') {
+                last.size = (successors[successors.len() - 1] - start) as u32;
+            }
+            last.effects = match kind {
+                'C' => vec![Effect::Aarch64Branch {
+                    target: successors[0],
+                    condition: Aarch64Condition::Zero {
+                        value: read_bits("x0", 32),
+                        negate: false,
+                    },
+                }],
+                'J' => vec![branch(successors[0], None)],
+                'R' => vec![ret()],
+                _ => Vec::new(),
+            };
+            IrBlock {
+                start,
+                successors: successors.to_vec(),
+                instructions: vec![last],
+            }
+        })
+        .collect();
+    function(blocks)
+}
+
+/// Issue #4: a copied region whose branch's post-dominator lies behind it.
+///
+/// ```text
+/// 0x00 -> 0x04             0x10: if (w0 == 0) goto 0x30; else 0x14
+/// 0x04: if (w0 == 0)       0x14: if (w0 == 0) goto 0x30; else 0x18  (loop)
+///         goto 0x30;       0x18: if (w0 == 0) goto 0x38; else 0x1c
+///       else goto 0x38     0x1c: goto 0x14
+/// 0x30: (falls to 0x34)    0x38: goto 0x34
+/// 0x34: if (w0 == 0) goto 0x10; else return (0x40)
+/// ```
+/// This is the control flow of the function the sweep of issue #4 stopped
+/// on, reduced while the defect remained (the reduction kept no other
+/// instruction). Inside the loop at 0x14, the jump from 0x18 to 0x38 is laid
+/// out as a copy of the short region 0x38, 0x34, 0x10. Every path from the
+/// branch at 0x10 meets again at 0x34, its post-dominator, which the copy
+/// has already laid out; both arms leave the copy before they get there
+/// (0x30 is where the loop exits, 0x14 continues it). The copy went on from
+/// 0x34 anyway, met the branch at 0x10 again and recursed until the stack
+/// overflowed, which aborted the sweep and the one-call decompilation of
+/// such a function alike.
+#[test]
+fn a_region_copy_that_returns_to_its_own_blocks_stops() {
+    let ir = control_only(&[
+        (0x00, 'J', &[0x04]),
+        (0x04, 'C', &[0x30, 0x38]),
+        (0x10, 'C', &[0x30, 0x14]),
+        (0x14, 'C', &[0x30, 0x18]),
+        (0x18, 'C', &[0x38, 0x1c]),
+        (0x1c, 'J', &[0x14]),
+        (0x30, 'F', &[0x34]),
+        (0x34, 'C', &[0x10, 0x40]),
+        (0x38, 'J', &[0x34]),
+        (0x40, 'R', &[]),
+    ]);
+    use crate::decompile::profile::{before_source_structure, current, without_merged_exits};
+    // Neither arm reaches the join inside this copy. The layout now
+    // rejects it before recursion would hit the copy-path guard.
+    let cycles = || crate::decompile::emit::COPY_CYCLES.with(std::cell::Cell::get);
+    for profile in [
+        without_merged_exits(before_source_structure()),
+        without_merged_exits(current()),
+        before_source_structure(),
+        current(),
+    ] {
+        let before = cycles();
+        let output = crate::decompile::emit::tests::run_profile(
+            &ir,
+            Some(side("macho", "aarch64")),
+            profile,
+        );
+        assert_eq!(cycles(), before);
+        assert!(output.fallback.is_none(), "{:?}", output.fallback);
+        assert!(output.emitted.is_some());
+        assert_eq!(check_traces("cyclic region", &ir, &output), 6);
+        check_citations("cyclic region", &output);
+    }
+}
+
 fn masked(root: &str, mask: u64) -> Effect {
     write(
         root,

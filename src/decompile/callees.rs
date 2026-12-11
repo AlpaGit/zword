@@ -325,7 +325,7 @@ pub(crate) fn recorded_answers_digest_on_float_results(
 
 /// The profile whose rules rendered the output of a sweep plan or a stored
 /// artifact of `profile` with callee digest `callee_sources`: the
-/// recorded-answers twin for a bit-45 profile with the digest Iteration 23D
+/// recorded-answers twin for a bit-52 profile with the digest Iteration 23D
 /// gave it (`recorded_answers_digest_on_float_results`), so what that build
 /// wrote reads and resumes as it was written; `profile` itself otherwise.
 pub(crate) fn rendering_profile(
@@ -392,6 +392,83 @@ fn source_digest_before_use_types(profile: super::profile::ProfileId) -> &'stati
 }
 
 fn source_digest_before_callee_arity(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_source_structure(profile);
+    if !super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::has_source_structure)
+    {
+        return digest;
+    }
+    // The source-structure layer also asks whether a caller that returns a
+    // function's result hands it to callers that ignore it
+    // (`CalleeSource::unread_result_handed_on`).
+    static SOURCE_STRUCTURE_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = SOURCE_STRUCTURE_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0source-structure/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// The digest before the source-structure layer: the valid-C layer's
+/// sources and those before it. A profile with the source-structure layer
+/// alone over mixed Boolean-arithmetic (a plan made before the layers were
+/// merged) gets the digest the layer gave it then.
+fn source_digest_before_source_structure(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_valid_c(profile);
+    if !super::profile::profile(profile).is_some_and(super::profile::SemanticProfile::has_valid_c) {
+        return digest;
+    }
+    // The valid-C layer also asks whether a callee's own body is closed
+    // (`CalleeSource::closed_argument_reads`).
+    static VALID_C_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
+    let mut digests = VALID_C_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0valid-c/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// The digest before the valid-C layer: the pair-results layer's sources
+/// and those before it. A profile with the valid-C layer and without pair
+/// results (a valid-C plan made before the two layers were merged) gets the
+/// digest the valid-C layer gave it then.
+fn source_digest_before_valid_c(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_pair_results(profile);
+    if !super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::has_pair_results)
+    {
+        return digest;
+    }
+    // The pair-results layer also asks the image whether a callee's second
+    // integer return register is returned.
+    static PAIR_RESULTS_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = PAIR_RESULTS_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0pair-results/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// The digest before the pair-results layer: the return-types layer's
+/// sources and those before it.
+fn source_digest_before_pair_results(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_return_types(profile);
     if !super::profile::profile(profile)
         .is_some_and(super::profile::SemanticProfile::has_return_types)
@@ -481,7 +558,7 @@ fn source_digest_before_callee_types(profile: super::profile::ProfileId) -> &'st
     digests.entry(digest).or_insert_with(|| {
         let mut hasher = Sha256::new();
         hasher.update(digest.as_bytes());
-        hasher.update(b"\0readable-structure/v1");
+        hasher.update(b"\x00readable-structure/v1");
         Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
     })
 }
@@ -702,6 +779,9 @@ struct Entry {
 pub struct CalleeNames {
     format: String,
     architecture: String,
+    /// The image is a linked ARM ELF that declares the hard-float AAPCS32
+    /// (`Image::arm32_vfp_arguments`).
+    arm32_vfp_arguments: bool,
     functions: HashMap<u64, Entry>,
     slots: HashMap<u64, Entry>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
@@ -1823,6 +1903,10 @@ impl std::fmt::Debug for DyldView {
 }
 
 impl CalleeSource for CalleeNames {
+    fn arm32_vfp_arguments(&self) -> bool {
+        self.arm32_vfp_arguments
+    }
+
     fn name(&self, address: u64) -> Option<String> {
         self.functions
             .get(&address)
@@ -2100,6 +2184,25 @@ impl CalleeSource for CalleeNames {
         self.slot_local_targets.get(&slot).copied()
     }
 
+    fn closed_argument_reads(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<u32> {
+        // The registers an import reads are its prototype's parameters; a
+        // variadic import's variable part is not counted.
+        self.reads
+            .as_ref()?
+            .closed_argument_reads(address, convention, |thunk| {
+                let prototype = self.prototype(&super::calls::Callee::Address(thunk))?;
+                Some(match prototype.parameters {
+                    0 => 0,
+                    count @ 1..=31 => (1u32 << count) - 1,
+                    _ => u32::MAX,
+                })
+            })
+    }
+
     fn body_signature(
         &self,
         address: u64,
@@ -2113,6 +2216,20 @@ impl CalleeSource for CalleeNames {
         address: u64,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         self.reads.as_ref()?.unread_result(address)
+    }
+
+    fn second_result(
+        &self,
+        address: u64,
+    ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
+        self.reads.as_ref()?.second_result(address)
+    }
+
+    fn unread_result_handed_on(
+        &self,
+        address: u64,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        self.reads.as_ref()?.unread_result_handed_on(address)
     }
 
     fn string_at(&self, address: u64) -> Option<(String, bool)> {
@@ -2141,6 +2258,13 @@ impl CalleeSource for CalleeNames {
 }
 
 impl CalleeNames {
+    /// The callee-types layer's stored reader of this image's function
+    /// bodies (`CalleeSource::body_signature`), when the names were read
+    /// from a store.
+    pub(crate) fn stored_reads(&self) -> Option<&super::callee_reads::StoredReads> {
+        self.reads.as_ref()
+    }
+
     /// What the image holds at `address` (`CalleeSource::address_name`):
     /// an import stub's import, else what the address book says.
     fn names_layer_address(&self, address: u64) -> Option<super::names::AddressName> {
@@ -4302,6 +4426,7 @@ impl Builder {
         CalleeNames {
             format: image.info.format.clone(),
             architecture: image.info.architecture.clone(),
+            arm32_vfp_arguments: image.arm32_vfp_arguments(),
             functions,
             slots,
             objc_arc_registers: self.objc_arc_registers,
@@ -4357,7 +4482,47 @@ type Slot = Arc<OnceLock<Arc<CalleeNames>>>;
 
 /// Names and body reads retained by one complete sweep run.
 #[derive(Default)]
-pub(crate) struct SweepCalleeNames(Mutex<Option<Arc<CalleeNames>>>);
+pub(crate) struct SweepCalleeNames(
+    Mutex<Option<Arc<CalleeNames>>>,
+    /// The order the image's direct calls give the run's candidates
+    /// (`return_uses::CallOrder`), once known; `None` without a caller
+    /// index.
+    OnceLock<Option<super::return_uses::CallOrder>>,
+);
+
+impl SweepCalleeNames {
+    /// The order of the run's candidates (see `return_uses::CallOrder`),
+    /// once a candidate has read the names, when `wanted`; `entries` are
+    /// the candidates' entries by index.
+    pub(crate) fn call_order(
+        &self,
+        entries: &[u64],
+        wanted: impl FnOnce() -> bool,
+    ) -> Option<&super::return_uses::CallOrder> {
+        if let Some(order) = self.1.get() {
+            return order.as_ref();
+        }
+        if !wanted() {
+            return self.1.get_or_init(|| None).as_ref();
+        }
+        let names = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()?;
+        self.1
+            .get_or_init(|| {
+                let index = names.reads.as_ref()?.caller_index()?;
+                Some(index.call_order(entries))
+            })
+            .as_ref()
+    }
+
+    /// The order, if a candidate has already computed it.
+    pub(crate) fn known_call_order(&self) -> Option<&super::return_uses::CallOrder> {
+        self.1.get()?.as_ref()
+    }
+}
 
 pub(crate) fn for_sweep(
     root: &Path,
@@ -4516,6 +4681,37 @@ fn build_stored(
         names.resources = Some((root.to_path_buf(), binary_id.to_owned()));
     }
     (names, opened)
+}
+
+#[cfg(test)]
+pub(crate) fn prime_macho_arc_stub_for_tests(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    symbol: &str,
+) {
+    let contract = ObjcArcRegister::from_symbol(symbol).expect("an ARC entry symbol");
+    let mut names = CalleeNames {
+        format: "macho".to_owned(),
+        architecture: "aarch64".to_owned(),
+        ..CalleeNames::default()
+    };
+    names.functions.insert(
+        address,
+        Entry {
+            name: display_name(symbol, "macho").into_boxed_str(),
+            raw: symbol.into(),
+            library: Some("/usr/lib/libobjc.A.dylib".into()),
+            source: NameSource::ImportStub,
+        },
+    );
+    names.objc_arc_registers.insert(address, contract);
+    let slot: Slot = Arc::default();
+    let _ = slot.set(Arc::new(names));
+    let key = format!("{}\0{binary_id}", root.display());
+    let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+    cache.retain(|(id, _)| *id != key);
+    cache.push((key, slot));
 }
 
 #[cfg(test)]

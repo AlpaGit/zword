@@ -9,7 +9,7 @@ use anyhow::Result;
 use super::{Destination, OutputTiming, flat};
 
 fn required() -> bool {
-    std::env::var_os("ZWORD_BENCH_UNNAMED_REQUIRED").is_some_and(|value| value == "1")
+    bench_switch!("ZWORD_BENCH_UNNAMED_REQUIRED").is_some_and(|value| value == "1")
 }
 
 #[cfg(all(zword_linux, target_arch = "x86_64"))]

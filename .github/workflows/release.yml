@@ -350,7 +350,8 @@ jobs:
         run: |
           # PE: ASLR, high-entropy ASLR, DEP. ELF: PIE, full RELRO (BIND_NOW),
           # no executable stack, no text relocations. Mach-O: PIE, no
-          # executable stack. All: the system allocator, not mimalloc.
+          # executable stack. All: the system allocator, not mimalloc, and
+          # no ZWORD_BENCH_* switch name (the bench-switches feature is off).
           # Control Flow Guard and the macOS hardened runtime are reported,
           # not required (SECURITY.md, "Build and release hardening").
           ext=""

@@ -248,8 +248,8 @@ fn elf_block(rest: &[&[u8]]) -> crate::analysis::FunctionGraph {
         let mut record = template.clone();
         record.address = address;
         record.size = bytes.len() as u32;
-        record.bytes = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        record.flow = "next".to_owned();
+        record.bytes = crate::analysis::RecordBytes::new(&bytes);
+        record.flow = "next".into();
         record.text = String::new();
         record.successors.clear();
         address += bytes.len() as u64;
@@ -259,7 +259,7 @@ fn elf_block(rest: &[&[u8]]) -> crate::analysis::FunctionGraph {
     graph.blocks = vec![crate::analysis::Block {
         start: 0x1000,
         instructions: records,
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     }];
     graph.limits.max_instructions = 4096;
     graph.limits.max_blocks = 256;

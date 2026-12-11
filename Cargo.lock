@@ -1725,6 +1725,9 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "smol_str"
@@ -2221,7 +2224,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zword"
-version = "0.2.0-alpagit"
+version = "0.2.1-alpagit"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2249,6 +2252,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sha2 0.11.1",
+ "smallvec",
  "tokio",
  "wasmparser",
  "windows-sys",

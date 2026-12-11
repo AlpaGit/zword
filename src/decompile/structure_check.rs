@@ -373,6 +373,15 @@ impl Parser<'_> {
         }
         let text = self.lines[line];
         skip_spaces(text, position);
+        // Statements printed before a test as the operands of a comma
+        // expression (`(s, c)`): what they run is that test's `pre`.
+        if let Some(end) = self.runs[line].iter().find_map(|piece| match piece {
+            Piece::Comma { start, end } if *start as usize == *position => Some(*end as usize),
+            _ => None,
+        }) {
+            *position = end;
+            return self.unary(line, atoms, used, position, depth + 1);
+        }
         if let Some(index) = atoms.iter().position(|atom| atom.0 == *position) {
             if used[index] {
                 return err(line, "a condition is read twice");
@@ -797,14 +806,31 @@ struct Program {
 }
 
 fn parse(recorded: &Recorded) -> Result<Program, String> {
-    let lines: Vec<&str> = recorded
-        .lines
-        .iter()
-        .map(|line| line.text.as_str())
-        .collect();
-    if lines.len() != recorded.runs.len() {
+    if recorded.lines.len() != recorded.runs.len() {
         return Err("the record does not cover every line".to_owned());
     }
+    // A long control line prints on several lines, each continuation
+    // starting with its `&&` or `||` (`emit_text::wrap_headers`), and
+    // runs nothing: joined to the line before with one space, it gives back
+    // the line its pieces describe.
+    let mut texts: Vec<String> = Vec::with_capacity(recorded.lines.len());
+    let mut joined: Vec<Vec<Piece>> = Vec::with_capacity(recorded.runs.len());
+    for (line, run) in recorded.lines.iter().zip(&recorded.runs) {
+        let trimmed = line.text.trim_start();
+        if let Some(last) = texts.last_mut()
+            && (trimmed.starts_with("&& ") || trimmed.starts_with("|| "))
+        {
+            if !run.is_empty() {
+                return Err("a continued line runs something".to_owned());
+            }
+            last.push(' ');
+            last.push_str(trimmed);
+            continue;
+        }
+        texts.push(line.text.clone());
+        joined.push(run.clone());
+    }
+    let lines: Vec<&str> = texts.iter().map(String::as_str).collect();
     // The body follows the header line, the first line at the left margin
     // that opens a block, and ends at the last line.
     let header = lines
@@ -817,7 +843,7 @@ fn parse(recorded: &Recorded) -> Result<Program, String> {
     }
     let mut parser = Parser {
         lines,
-        runs: &recorded.runs,
+        runs: &joined,
         at: header + 1,
         end: last,
         steps: Vec::new(),
@@ -836,7 +862,7 @@ fn parse(recorded: &Recorded) -> Result<Program, String> {
     // The final `}` runs what waits for it, then control would run off the
     // end of the function, unless the brace stands for a `void`
     // function's last `return;`.
-    let (prefix, rest) = split_prefix(&recorded.runs[last]);
+    let (prefix, rest) = split_prefix(&joined[last]);
     parser.pieces(prefix);
     if let [Piece::Exit { block }] = rest[..] {
         parser.push(Step::Exit(block));

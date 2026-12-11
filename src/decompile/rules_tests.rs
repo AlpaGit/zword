@@ -53,6 +53,7 @@ impl Sketch {
                 issues: Vec::new(),
                 omitted_issues: 0,
                 fragment_exits: Vec::new(),
+                function_ends: Vec::new(),
             },
             block: 0,
             current: 0,
@@ -624,6 +625,64 @@ fn arithmetic_cases() -> Vec<Case> {
         let and = s.bin(BinaryOp::And, x, y, bits);
         Some(s.bin(BinaryOp::Add, or, and, bits))
     }));
+    // The doubled AND as compilers write it: a shift by one, a product by
+    // two on either side (`lea` with scale 2), or the AND added to itself.
+    for form in [
+        "(x & y) << 1",
+        "(x & y) * 2",
+        "2 * (x & y)",
+        "(x & y) + (x & y)",
+    ] {
+        for reverse_add in [false, true] {
+            for reverse_and in [false, true] {
+                let carry = if reverse_and {
+                    form.replace("x & y", "y & x")
+                } else {
+                    form.to_owned()
+                };
+                cases.push(case(
+                    MBA_CARRY_ADD,
+                    if reverse_add {
+                        format!("({carry}) + (x ^ y)")
+                    } else {
+                        format!("(x ^ y) + ({carry})")
+                    },
+                    0,
+                    move |s, bits, _| {
+                        // A constant 2 needs two bits.
+                        if form.contains('2') && bits < 2 {
+                            return None;
+                        }
+                        let (x, y) = (s.int(bits), s.int(bits));
+                        let xor = s.bin(BinaryOp::Xor, x, y, bits);
+                        let (a, b) = if reverse_and { (y, x) } else { (x, y) };
+                        let and = s.bin(BinaryOp::And, a, b, bits);
+                        let doubled = match form {
+                            "(x & y) << 1" => {
+                                let one = s.k(1, 8);
+                                s.bin(BinaryOp::ShiftLeft, and, one, bits)
+                            }
+                            "(x & y) * 2" => {
+                                let two = s.k(2, bits);
+                                s.bin(BinaryOp::Multiply, and, two, bits)
+                            }
+                            "2 * (x & y)" => {
+                                let two = s.k(2, bits);
+                                s.bin(BinaryOp::Multiply, two, and, bits)
+                            }
+                            _ => s.bin(BinaryOp::Add, and, and, bits),
+                        };
+                        let (left, right) = if reverse_add {
+                            (doubled, xor)
+                        } else {
+                            (xor, doubled)
+                        };
+                        Some(s.bin(BinaryOp::Add, left, right, bits))
+                    },
+                ));
+            }
+        }
+    }
     for op in SHIFTS {
         cases.push(case(
             SHIFT_ZERO_COUNT,
@@ -1557,6 +1616,7 @@ fn exhaustive(case: &Case, bits: u16, constants: &[u128]) -> Option<u64> {
     let options = Options {
         aarch64_signed_add: case.rule == COND_AARCH64_SIGNED_ADD,
         mba_add: case.rule == MBA_ADD,
+        mba_carry_add: case.rule == MBA_CARRY_ADD,
         ..rules_only()
     };
     let pair = simplify_pattern_with_options(sketch.returning(root), &options);
@@ -1660,6 +1720,7 @@ fn random(
     let options = Options {
         aarch64_signed_add: case.rule == COND_AARCH64_SIGNED_ADD,
         mba_add: case.rule == MBA_ADD,
+        mba_carry_add: case.rule == MBA_CARRY_ADD,
         ..rules_only()
     };
     let pair = simplify_pattern_with_options(sketch.returning(root), &options);
@@ -1867,6 +1928,166 @@ fn fired_on(root_of: impl FnOnce(&mut Sketch) -> ValueId) -> (Function, Stats) {
     let root = root_of(&mut sketch);
     let pair = simplify_pattern(sketch.returning(root));
     (pair.after, pair.stats)
+}
+
+/// The XOR-and-carry rule fires only on its pattern and only where its
+/// layer asks for it: a carry shifted by another count or the other way,
+/// an AND of another value, or an AND at another width is no sum.
+#[test]
+fn carry_add_requires_matching_operands_and_a_one_bit_left_shift() {
+    for (count, op, different, narrow) in [
+        (1, BinaryOp::ShiftLeft, false, false),
+        (2, BinaryOp::ShiftLeft, false, false),
+        (1, BinaryOp::ShiftRight, false, false),
+        (1, BinaryOp::ShiftLeft, true, false),
+        (1, BinaryOp::ShiftLeft, false, true),
+    ] {
+        let mut s = Sketch::new();
+        let (x, y) = (s.int(64), s.int(64));
+        let xor = s.bin(BinaryOp::Xor, x, y, 64);
+        let other = if different { s.int(64) } else { y };
+        let and = if narrow {
+            let a = s.op(Op::Extract { v: x, lo: 0 }, 32);
+            let b = s.op(Op::Extract { v: other, lo: 0 }, 32);
+            let inner = s.bin(BinaryOp::And, a, b, 32);
+            s.op(
+                Op::Ext {
+                    signed: false,
+                    v: inner,
+                },
+                64,
+            )
+        } else {
+            s.bin(BinaryOp::And, x, other, 64)
+        };
+        let shift_count = s.k(count, 8);
+        let shift = s.bin(op, and, shift_count, 64);
+        let root = s.bin(BinaryOp::Add, xor, shift, 64);
+        let function = s.returning(root);
+        let disabled = simplify_pattern(function.clone());
+        assert_eq!(disabled.stats.fired(MBA_CARRY_ADD), 0);
+        let enabled = simplify_pattern_with_options(
+            function,
+            &Options {
+                mba_carry_add: true,
+                ..rules_only()
+            },
+        );
+        assert_eq!(
+            enabled.stats.fired(MBA_CARRY_ADD),
+            u64::from(count == 1 && op == BinaryOp::ShiftLeft && !different && !narrow)
+        );
+    }
+}
+
+/// The products and sums compilers write for the doubled AND fire only as
+/// a doubling of the AND of the XOR's two values: a product by another
+/// constant, a sum of two different values, or a product at another width
+/// is no sum.
+#[test]
+fn carry_add_takes_products_by_two_and_self_sums_only() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Carry {
+        Times(u128),
+        TimesOnLeft(u128),
+        SelfSum,
+        SumOfTwo,
+        NarrowTimesTwo,
+    }
+    for (carry, fires) in [
+        (Carry::Times(2), true),
+        (Carry::TimesOnLeft(2), true),
+        (Carry::SelfSum, true),
+        (Carry::Times(3), false),
+        (Carry::TimesOnLeft(4), false),
+        (Carry::SumOfTwo, false),
+        (Carry::NarrowTimesTwo, false),
+    ] {
+        let mut s = Sketch::new();
+        let (x, y) = (s.int(64), s.int(64));
+        let xor = s.bin(BinaryOp::Xor, x, y, 64);
+        let and = s.bin(BinaryOp::And, x, y, 64);
+        let doubled = match carry {
+            Carry::Times(k) => {
+                let k = s.k(k, 64);
+                s.bin(BinaryOp::Multiply, and, k, 64)
+            }
+            Carry::TimesOnLeft(k) => {
+                let k = s.k(k, 64);
+                s.bin(BinaryOp::Multiply, k, and, 64)
+            }
+            Carry::SelfSum => s.bin(BinaryOp::Add, and, and, 64),
+            Carry::SumOfTwo => {
+                let z = s.int(64);
+                let other = s.bin(BinaryOp::And, x, z, 64);
+                s.bin(BinaryOp::Add, and, other, 64)
+            }
+            Carry::NarrowTimesTwo => {
+                let a = s.op(Op::Extract { v: and, lo: 0 }, 32);
+                let two = s.k(2, 32);
+                let product = s.bin(BinaryOp::Multiply, a, two, 32);
+                s.op(
+                    Op::Ext {
+                        signed: false,
+                        v: product,
+                    },
+                    64,
+                )
+            }
+        };
+        let root = s.bin(BinaryOp::Add, doubled, xor, 64);
+        let function = s.returning(root);
+        assert_eq!(
+            simplify_pattern(function.clone())
+                .stats
+                .fired(MBA_CARRY_ADD),
+            0
+        );
+        let enabled = simplify_pattern_with_options(
+            function,
+            &Options {
+                mba_carry_add: true,
+                ..rules_only()
+            },
+        );
+        assert_eq!(enabled.stats.fired(MBA_CARRY_ADD), u64::from(fires));
+        if fires {
+            let root = enabled.after.value(returned(&enabled.after, 0));
+            assert_eq!(root.op, Op::Bin(BinaryOp::Add, x, y));
+        }
+    }
+}
+
+/// At 1 and 128 bits the sum reads the XOR's two values and cites the
+/// instructions of the XOR, the AND, the shift and the addition.
+#[test]
+fn carry_add_supports_one_and_128_bit_values_and_consumes_origins() {
+    for bits in [1, 128] {
+        let mut s = Sketch::new();
+        let (x, y) = (s.int(bits), s.int(bits));
+        let xor = s.bin(BinaryOp::Xor, x, y, bits);
+        let and_insn = s.insn();
+        let and = s.bin(BinaryOp::And, y, x, bits);
+        let shift_insn = s.insn();
+        let one = s.k(1, 8);
+        let shift = s.bin(BinaryOp::ShiftLeft, and, one, bits);
+        let add_insn = s.insn();
+        let root = s.bin(BinaryOp::Add, shift, xor, bits);
+        let pair = simplify_pattern_with_options(
+            s.returning(root),
+            &Options {
+                mba_carry_add: true,
+                ..rules_only()
+            },
+        );
+        let root = pair.after.value(returned(&pair.after, 0));
+        assert_eq!(root.op, Op::Bin(BinaryOp::Add, x, y));
+        assert_eq!(root.rule, Some(MBA_CARRY_ADD));
+        assert_eq!(
+            pair.after.origins.members(root.origin),
+            [0, and_insn, shift_insn, add_insn]
+        );
+    }
 }
 
 #[test]

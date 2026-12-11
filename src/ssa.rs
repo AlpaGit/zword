@@ -811,7 +811,7 @@ fn flags_guarded(effect: &Effect, schema_version: u32) -> Result<bool, SsaIssue>
         return Err(SsaIssue::SourceSchema);
     }
     if *rule == FlagRule::X86VectorTest
-        && (schema_version < crate::ir::X86_SIMD_IR_SCHEMA_VERSION || guarded || *bits != 128)
+        && (!crate::ir::has_x86_simd(schema_version) || guarded || *bits != 128)
     {
         return Err(SsaIssue::SourceSchema);
     }
@@ -1351,7 +1351,9 @@ fn effect_access(
         | Effect::Aarch64CompareAndSwap { .. }
         | Effect::Aarch64StoreExclusive { .. }
         | Effect::Aarch64ReverseBits { .. }
-        | Effect::Aarch64System { .. } => return Err(SsaIssue::SourceSchema),
+        | Effect::Aarch64System { .. }
+        | Effect::Arm32System { .. }
+        | Effect::Arm32Float { .. } => return Err(SsaIssue::SourceSchema),
     }
     Ok(access)
 }

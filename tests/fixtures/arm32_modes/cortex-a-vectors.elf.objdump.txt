@@ -1,0 +1,109 @@
+
+cortex-a-vectors.elf:	file format elf32-littlearm
+
+Disassembly of section .text:
+
+000001bc <_start>:
+     1bc: ea000011     	b	0x208 <reset>           @ imm = #0x44
+     1c0: e59ff014     	ldr	pc, [pc, #0x14]         @ 0x1dc <_undefined>
+     1c4: e59ff014     	ldr	pc, [pc, #0x14]         @ 0x1e0 <_supervisor>
+     1c8: e59ff014     	ldr	pc, [pc, #0x14]         @ 0x1e4 <_prefetch>
+     1cc: e59ff014     	ldr	pc, [pc, #0x14]         @ 0x1e8 <_data>
+     1d0: e320f000     	nop
+     1d4: e59ff010     	ldr	pc, [pc, #0x10]         @ 0x1ec <_irq>
+     1d8: e59ff010     	ldr	pc, [pc, #0x10]         @ 0x1f0 <_fiq>
+
+000001dc <_undefined>:
+     1dc: f4 01 00 00  	.word	0x000001f4
+
+000001e0 <_supervisor>:
+     1e0: 04 02 00 00  	.word	0x00000204
+
+000001e4 <_prefetch>:
+     1e4: 04 02 00 00  	.word	0x00000204
+
+000001e8 <_data>:
+     1e8: 04 02 00 00  	.word	0x00000204
+
+000001ec <_irq>:
+     1ec: 04 02 00 00  	.word	0x00000204
+
+000001f0 <_fiq>:
+     1f0: 04 02 00 00  	.word	0x00000204
+
+000001f4 <undefined_handler>:
+     1f4: e24dd048     	sub	sp, sp, #72
+     1f8: e88d1fff     	stm	sp, {r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12}
+     1fc: e1a0000d     	mov	r0, sp
+     200: eb00000d     	bl	0x23c <do_undefined>    @ imm = #0x34
+
+00000204 <hang>:
+     204: eafffffe     	b	0x204 <hang>            @ imm = #-0x8
+
+00000208 <reset>:
+     208: e10f0000     	mrs	r0, apsr
+     20c: e38000c0     	orr	r0, r0, #192
+     210: e121f000     	msr	CPSR_c, r0
+     214: ee110f10     	mrc	p15, #0x0, r0, c1, c0, #0x0
+     218: e3c00a02     	bic	r0, r0, #8192
+     21c: ee010f10     	mcr	p15, #0x0, r0, c1, c0, #0x0
+     220: e3a00000     	mov	r0, #0
+     224: ee070fd5     	mcr	p15, #0x0, r0, c7, c5, #0x6
+     228: eb000010     	bl	0x270 <board_init>      @ imm = #0x40
+     22c: e51ff004     	ldr	pc, [pc, #-0x4]         @ 0x230 <reset+0x28>
+     230: c0 02 00 00  	.word	0x000002c0
+
+00000234 <via_table>:
+     234: e280004d     	add	r0, r0, #77
+     238: e12fff1e     	bx	lr
+
+0000023c <do_undefined>:
+     23c: e59f200c     	ldr	r2, [pc, #0xc]          @ 0x250 <do_undefined+0x14>
+     240: e5903000     	ldr	r3, [r0]
+     244: e2833001     	add	r3, r3, #1
+     248: e5823000     	str	r3, [r2]
+     24c: e12fff1e     	bx	lr
+     250: 78 13 00 00  	.word	0x00001378
+
+00000254 <low_byte>:
+     254: e2800003     	add	r0, r0, #3
+     258: e6ef0070     	uxtb	r0, r0
+     25c: e12fff1e     	bx	lr
+
+00000260 <read_sctlr>:
+     260: ee110f10     	mrc	p15, #0x0, r0, c1, c0, #0x0
+     264: e12fff1e     	bx	lr
+
+00000268 <write_vbar>:
+     268: ee0c0f10     	mcr	p15, #0x0, r0, c12, c0, #0x0
+     26c: e12fff1e     	bx	lr
+
+00000270 <board_init>:
+     270: e92d4070     	push	{r4, r5, r6, lr}
+     274: e59f503c     	ldr	r5, [pc, #0x3c]         @ 0x2b8 <board_init+0x48>
+     278: e59f303c     	ldr	r3, [pc, #0x3c]         @ 0x2bc <board_init+0x4c>
+     27c: e5950000     	ldr	r0, [r5]
+     280: ebfffff3     	bl	0x254 <low_byte>        @ imm = #-0x34
+     284: e5933000     	ldr	r3, [r3]
+     288: e1a04000     	mov	r4, r0
+     28c: e3a00005     	mov	r0, #5
+     290: e12fff33     	blx	r3
+     294: e1a03000     	mov	r3, r0
+     298: ebfffff0     	bl	0x260 <read_sctlr>      @ imm = #-0x40
+     29c: e1a02000     	mov	r2, r0
+     2a0: e0833002     	add	r3, r3, r2
+     2a4: e3a00a01     	mov	r0, #4096
+     2a8: e0833004     	add	r3, r3, r4
+     2ac: e5853000     	str	r3, [r5]
+     2b0: e8bd4070     	pop	{r4, r5, r6, lr}
+     2b4: eaffffeb     	b	0x268 <write_vbar>      @ imm = #-0x54
+     2b8: 78 13 00 00  	.word	0x00001378
+     2bc: 74 13 00 00  	.word	0x00001374
+
+000002c0 <finish>:
+     2c0: e59f200c     	ldr	r2, [pc, #0xc]          @ 0x2d4 <finish+0x14>
+     2c4: e5923000     	ldr	r3, [r2]
+     2c8: e2833002     	add	r3, r3, #2
+     2cc: e5823000     	str	r3, [r2]
+     2d0: eafffffb     	b	0x2c4 <finish+0x4>      @ imm = #-0x14
+     2d4: 78 13 00 00  	.word	0x00001378

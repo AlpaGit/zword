@@ -1643,6 +1643,14 @@ pub(crate) fn read_macho_slice(file: &mut File, index: usize) -> Result<FatSlice
         .context("slice index out of range")
 }
 
+/// Every slice of a universal Mach-O, after checking that every declared
+/// range is disjoint, as [`read_macho_slice`] checks before selecting one.
+pub(crate) fn read_macho_slices(file: &mut File) -> Result<Vec<FatSlice>> {
+    Ok(parse_fat_macho(file, 0, usize::MAX, true)?
+        .context("file is not a fat Mach-O image")?
+        .slices)
+}
+
 fn parse_fat_macho(
     file: &mut File,
     page_offset: usize,

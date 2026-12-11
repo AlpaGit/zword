@@ -716,11 +716,17 @@ impl DyldFiles {
             inspection.status,
             DyldCacheStatus::Failed | DyldCacheStatus::Unsupported
         ) {
-            bail!(
+            let message = format!(
                 "dyld cache is {:?}: {}",
                 inspection.status,
                 inspection.issues.join(", ")
             );
+            // An unsupported cache is an explicit unsupported state (the
+            // CLI reports status unsupported), not a failed read.
+            if inspection.status == DyldCacheStatus::Unsupported {
+                return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, message).into());
+            }
+            bail!(message);
         }
         let architecture = inspection
             .architecture

@@ -495,7 +495,7 @@ fn a_call_shown_as_question_mark_keeps_its_candidate_argument_unknowns() {
     ]);
     let (now, before) = both(&ir, "elf");
     assert_eq!(
-        now.matches("(?)").count(),
+        now.matches("(/* unknown arguments */)").count(),
         before.matches("(?)").count(),
         "now:\n{now}\nbefore:\n{before}"
     );

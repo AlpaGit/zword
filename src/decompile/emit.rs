@@ -45,7 +45,8 @@ use crate::ssa::Variable;
 use super::calls::{CallTable, Frame, entry_stack_offset, stack_pointer};
 use super::dom::{self, DomTree, NONE};
 use super::hir::{
-    BlockId, Class, Function, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId, ValueOp, VarId,
+    BlockId, Class, Function, IntrinsicDef, IssueKind, Op, RetLoc, Target, Terminator, ValueId,
+    ValueOp, VarId,
 };
 use super::limits::{Budget, LimitHit, Stage};
 use super::liveness::{self, BitMatrix};
@@ -291,6 +292,10 @@ pub struct Tree {
     /// Jump table bytes the switches of the tree take as the image's
     /// read-only memory, by address.
     pub image: Vec<(u64, u8)>,
+    /// The source-returns layer laid the function out as an unoptimized
+    /// frame (`source_returns`): the text prints the statements a test runs
+    /// first in its condition.
+    pub source_returns: bool,
 }
 
 impl Tree {
@@ -497,7 +502,10 @@ pub fn terminator_operands(
         Terminator::Switch { sel, .. } => out.push(*sel),
         Terminator::Return { target, values, .. } => {
             out.extend(pac_lr_return_target(function, *target));
-            out.extend(returned(function, values));
+            match pair_returned(function, values) {
+                Some((low, high)) => out.extend([low, high]),
+                None => out.extend(returned(function, values)),
+            }
         }
         Terminator::TailCall { site, .. } => {
             let call = calls.of_block(block);
@@ -569,19 +577,29 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
 /// (`returned_value`): whether that path returns the function's first
 /// floating-point parameter or nothing is not known, and the function
 /// keeps its issue.
+///
+/// A return that observes the second integer return register (the
+/// pair-results layer) shows the integer register's value whatever it is:
+/// it is the low half of the pair, and the register as the function
+/// received it is a value the pair hands on.
 pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<(RetLoc, ValueId)> {
+    let pair = values
+        .iter()
+        .any(|(loc, _)| matches!(loc, RetLoc::Second(_)));
     let integer = values.iter().find_map(|&(loc, value)| match loc {
-        RetLoc::Integer(var) if returned_value(function, var, value) => Some((loc, value)),
+        RetLoc::Integer(var) if pair || returned_value(function, var, value) => Some((loc, value)),
         _ => None,
     });
     let float = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Vector(var)
-            if (function.var_is(var, "xmm0") || function.var_is(var, "v0"))
+            if (function.var_is(var, "xmm0")
+                || function.var_is(var, "v0")
+                || function.var_is(var, "arm_d0"))
                 && returned_value(function, var, value) =>
         {
             // The lane itself where the register holds it zero-extended;
             // nothing where it holds a vector.
-            super::calls::float_lane(function, value).map(|(shown, _)| (loc, shown))
+            vector_lane(function, var, value).map(|(shown, _)| (loc, shown))
         }
         _ => None,
     });
@@ -596,6 +614,69 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
         (None, float) => float,
         (integer, None) => integer,
     }
+}
+
+/// The two halves a return statement shows as a pair (the pair-results
+/// layer, `pair_results`): the integer return register's value and the
+/// second integer return register's, when the return observes the second
+/// and shows the first, not a floating-point value.
+pub fn pair_returned(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<(ValueId, ValueId)> {
+    let high = values.iter().find_map(|&(loc, value)| match loc {
+        RetLoc::Second(_) => Some(value),
+        _ => None,
+    })?;
+    match returned_at(function, values)? {
+        (RetLoc::Integer(_), low) => Some((low, high)),
+        _ => None,
+    }
+}
+
+/// Whether the pairs the function's returns hold are proven: the
+/// pair-results layer (`pair_results::settle`) left no issue of a second
+/// register that may or may not hold a result.
+pub fn pair_proven(function: &Function) -> bool {
+    !function.issues.iter().any(|issue| {
+        matches!(
+            issue.kind,
+            IssueKind::SecondResultInX1 | IssueKind::SecondResultInRdx
+        )
+    })
+}
+
+/// The halves a return statement prints as `zw_pair(low, high)`: a
+/// [`pair_returned`] pair the evidence proves.
+pub fn shown_pair(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<(ValueId, ValueId)> {
+    pair_returned(function, values).filter(|_| pair_proven(function))
+}
+
+/// The second register's value and name at a return whose pair is not
+/// proven: the return statement prints the first register's value as
+/// before and names this one in a comment after it.
+pub fn unproven_second(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<(ValueId, String)> {
+    let (_, high) = pair_returned(function, values)?;
+    if pair_proven(function) {
+        return None;
+    }
+    let register = values.iter().find_map(|&(loc, _)| match loc {
+        RetLoc::Second(var) => Some(function.var_name(var)),
+        _ => None,
+    })?;
+    Some((high, register))
+}
+
+/// Whether some return of the function prints a pair ([`shown_pair`]):
+/// the function is declared `uint128_t`.
+pub fn returns_pair(function: &Function) -> bool {
+    function.blocks.iter().any(|block| {
+        matches!(&block.term, Terminator::Return { values, .. }
+            if shown_pair(function, values).is_some())
+    })
 }
 
 /// The value a return statement shows when it is XMM0's.
@@ -613,9 +694,62 @@ pub fn float_returned_lane(
 ) -> Option<super::calls::FloatLane> {
     float_returned(function, values)?;
     values.iter().find_map(|&(loc, value)| match loc {
-        RetLoc::Vector(_) => super::calls::float_lane(function, value).map(|(_, lane)| lane),
+        RetLoc::Vector(var) => vector_lane(function, var, value).map(|(_, lane)| lane),
         _ => None,
     })
+}
+
+/// The value a return shows from its floating-point return register and
+/// the value's lane: `calls::float_lane` for XMM0 and V0; for the AAPCS32
+/// VFP register D0, [`arm32_d0_lane`].
+fn vector_lane(
+    function: &Function,
+    var: VarId,
+    value: ValueId,
+) -> Option<(ValueId, super::calls::FloatLane)> {
+    if function.var_is(var, "arm_d0") {
+        arm32_d0_lane(function, value, 0)
+    } else {
+        super::calls::float_lane(function, value)
+    }
+}
+
+/// The result the hard-float AAPCS32 returns in D0, and its lane: the
+/// single-precision S0 (the low word) where the function last wrote S0
+/// alone, the double-precision D0 where it wrote the whole register; at a
+/// join, the lane every path agrees on, shown as the joined register.
+/// Nothing where the last write was of S1 alone, or the paths disagree.
+fn arm32_d0_lane(
+    function: &Function,
+    value: ValueId,
+    depth: u8,
+) -> Option<(ValueId, super::calls::FloatLane)> {
+    use super::calls::FloatLane;
+    if function.value(value).bits != 64 {
+        return None;
+    }
+    match &function.value(value).op {
+        Op::Insert { lo: 0, v, .. } if function.value(*v).bits == 32 => {
+            Some((*v, FloatLane::Float))
+        }
+        Op::Insert { .. } | Op::LiveIn(_) | Op::Unknown { .. } => None,
+        Op::Phi { inputs, .. } if depth < 4 && inputs.len() <= 16 => {
+            let mut lane = None;
+            for &(_, input) in inputs.iter() {
+                if input == value {
+                    continue;
+                }
+                let (_, here) = arm32_d0_lane(function, input, depth + 1)?;
+                if lane.is_some_and(|lane| lane != here) {
+                    return None;
+                }
+                lane = Some(here);
+            }
+            lane.map(|lane| (value, lane))
+        }
+        Op::Phi { .. } => None,
+        _ => Some((value, FloatLane::Double)),
+    }
 }
 
 /// The name of the floating-point return register a return statement
@@ -1154,8 +1288,10 @@ fn hide_saves(
             );
             let mips = crate::mips64_ir::convention_variant(convention);
             let width: u16 = if convention == CallConvention::Ppc32Sysv
-                || matches!(convention, CallConvention::I386(_))
-            {
+                || matches!(
+                    convention,
+                    CallConvention::I386(_) | CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp
+                ) {
                 32
             } else if let Some(variant) = mips {
                 u16::from(variant.gpr_bits())
@@ -1166,12 +1302,17 @@ fn hide_saves(
             // The link register holds the return address at entry: its save
             // is the return address's, which only the return reads back,
             // as the stack slot a `call` pushes is on x86-64.
-            // AArch64 X30, RISC-V `ra` and the PowerPC LR are link registers.
+            // AArch64 X30, RISC-V `ra`, the PowerPC LR, MIPS `$ra` and the
+            // AAPCS32 LR (r14) are link registers.
             let link = ((root == "x30"
                 || (root == "ra" && convention == CallConvention::RiscvLp64))
                 && stack_pointer(convention) == Some("sp"))
                 || (power && matches!(root.as_str(), "ppc_lr" | "ppc32_lr"))
-                || (mips.is_some() && matches!(root.as_str(), "mips32_r31" | "mips64_r31"));
+                || (mips.is_some() && matches!(root.as_str(), "mips32_r31" | "mips64_r31"))
+                || (matches!(
+                    convention,
+                    CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp
+                ) && root == "arm_r14");
             // PowerPC's back chain: the entry stack pointer stored at the
             // new stack pointer by `stdu`/`stwu`, read only by unwinders.
             let back_chain = power && var == sp;
@@ -1238,6 +1379,7 @@ fn plan(
     switches: &Switches,
     aliasing: Option<&super::condense_alias::Aliasing>,
     home_spills: bool,
+    read_once: bool,
     budget: &mut Budget,
 ) -> Result<Plan, LimitHit> {
     let count = function.values.len();
@@ -1433,6 +1575,7 @@ fn plan(
         &mut var_of,
         &vars,
         aliasing,
+        read_once,
         budget,
     )?;
     Ok(Plan {
@@ -2021,6 +2164,19 @@ struct Builder<'a> {
     /// arm-dominated jump targets inside their enclosing branch arm before
     /// the join, preventing dead-looking code after `return`.
     clean_loops: bool,
+    /// The source-structure layer (`build_shaped`).
+    source: bool,
+    /// The source-returns layer found an unoptimized frame
+    /// (`source_returns`): returns stand where the binary has them.
+    source_returns: bool,
+    /// Under that layer, the arm each two-way branch falls through to
+    /// (`NONE` where unknown).
+    fall: Vec<u32>,
+    /// Under that layer, the short tails and passing blocks as they are
+    /// without it: where the only other way to reach one is a `goto`, it
+    /// is printed again instead (`transfer`, `goto`).
+    fallback_tail: Vec<bool>,
+    fallback_passing: Vec<Option<BlockId>>,
 }
 
 /// Whether a pending tree must be written out before `store` runs: it
@@ -2298,7 +2454,11 @@ impl Builder<'_> {
         // A short tail that only leads out of the function is cheaper to
         // repeat than to jump to: its statements and its return are
         // printed here again, which is what running it from here does.
-        if self.tail[target as usize] {
+        // Under the source-returns layer a tail it does not copy is copied
+        // here all the same: the jump would be a `goto`.
+        if self.tail[target as usize]
+            || (self.source_returns && self.fallback_tail[target as usize])
+        {
             if self.bare_exit[target as usize] {
                 self.stats.repeated_returns += 1;
             } else {
@@ -2523,13 +2683,165 @@ impl Builder<'_> {
                 out.push(Node::Continue { block: from });
                 return Ok(());
             }
-            if ctx.exit == Some(to) {
+            if let Some(exit) = ctx.exit
+                && self.same_exit(to, exit)
+            {
+                // The blocks that only jump on from `to` to where the exit
+                // goes print nothing: the `break` stands for them, and they
+                // need no text of their own unless a jump names them.
+                let mut block = to;
+                for _ in 0..MAX_EMPTY_JUMPS {
+                    if block == exit {
+                        break;
+                    }
+                    match self.empty_jump(block) {
+                        Some(next) => {
+                            self.copied[block as usize] = true;
+                            block = next;
+                        }
+                        None => break,
+                    }
+                }
                 self.stats.breaks += 1;
                 out.push(Node::Break { block: from });
                 return Ok(());
             }
         }
         self.goto(from, to, out)
+    }
+
+    /// Whether every path from `block` ends in one and the same call that
+    /// does not return (`Terminator::NoReturn`), without passing a block
+    /// twice: an error path, however it chooses what to report before it
+    /// stops. Paths that end in two different such calls (a usage message
+    /// and an exit) are not one error path.
+    fn stops_at_one(&self, block: BlockId) -> bool {
+        let function = self.function;
+        let mut stop = NONE;
+        let mut work = vec![block];
+        let mut seen: Vec<BlockId> = Vec::new();
+        while let Some(current) = work.pop() {
+            if seen.contains(&current) {
+                continue;
+            }
+            if seen.len() == MAX_STOP_BLOCKS {
+                return false;
+            }
+            seen.push(current);
+            let next = &function.blocks[current as usize];
+            match next.term {
+                Terminator::NoReturn => {
+                    if stop != NONE && stop != current {
+                        return false;
+                    }
+                    stop = current;
+                }
+                Terminator::Jump(_) | Terminator::Branch { .. } => {
+                    for &successor in &next.succs {
+                        // A path back to a block it came through is a cycle.
+                        if successor == block || self.graph.dom.dominates(successor, current) {
+                            return false;
+                        }
+                        work.push(successor);
+                    }
+                }
+                _ => return false,
+            }
+        }
+        stop != NONE
+    }
+
+    /// Whether leaving for `to` is leaving for `exit`: the same block, or
+    /// under the source-structure layer two blocks that print nothing and
+    /// only jump on, without copies, to the same block. A compiler places
+    /// such a block where a `break` and a loop's own test leave for one
+    /// place by different jumps.
+    fn same_exit(&self, to: BlockId, exit: BlockId) -> bool {
+        (to == exit || (self.source && self.through_empty(to) == self.through_empty(exit)))
+            && !self.returns_where_set(to)
+    }
+
+    /// Under the source-structure layer, a short tail that only returns the
+    /// join of the values its ways in set, through blocks that print nothing
+    /// and only jump on: a `return` is printed where each value is set, as a
+    /// source writes `return x;` where it has `x`, instead of the paths
+    /// meeting before one `return`. A compiler that joins the returns of a
+    /// function into one epilogue leaves such a join.
+    fn returns_where_set(&self, block: BlockId) -> bool {
+        if !self.source || !self.tail[block as usize] {
+            return false;
+        }
+        let function = self.function;
+        if function.blocks[block as usize].preds.len() < 2 {
+            return false;
+        }
+        let quiet = |id: &ValueId| matches!(self.plan.kind[*id as usize], Kind::Skip | Kind::Mem);
+        let mut end = block;
+        for _ in 0..MAX_EMPTY_JUMPS {
+            let current = &function.blocks[end as usize];
+            match current.term {
+                Terminator::Return { .. } => break,
+                Terminator::Jump(next) if next != end && current.body.iter().all(quiet) => {
+                    end = next;
+                }
+                _ => return false,
+            }
+        }
+        if !self.bare_exit[end as usize] {
+            return false;
+        }
+        let Terminator::Return { values, .. } = &function.blocks[end as usize].term else {
+            return false;
+        };
+        let Some(value) = returned(function, values) else {
+            return false;
+        };
+        function.blocks[block as usize].phis.contains(&value)
+            && self.plan.kind[value as usize] == Kind::Phi
+    }
+
+    /// The block control reaches from `block` through blocks that print
+    /// nothing, join nothing and jump on with no copies.
+    fn through_empty(&self, mut block: BlockId) -> BlockId {
+        for _ in 0..MAX_EMPTY_JUMPS {
+            match self.empty_jump(block) {
+                Some(next) => block = next,
+                None => break,
+            }
+        }
+        block
+    }
+
+    /// The successor of a block that prints nothing, has no join of its
+    /// own and passes every variable on as it is.
+    fn empty_jump(&self, block: BlockId) -> Option<BlockId> {
+        let function = self.function;
+        let source = &function.blocks[block as usize];
+        let next = match source.term {
+            Terminator::Jump(next) => next,
+            Terminator::Branch { then_, else_, .. } if then_ == else_ => then_,
+            _ => return None,
+        };
+        if block == 0 || next == block || self.graph.loops[block as usize].is_some() {
+            return None;
+        }
+        let quiet = |id: &ValueId| matches!(self.plan.kind[*id as usize], Kind::Skip | Kind::Mem);
+        if !source.body.iter().all(quiet) || !source.phis.iter().all(quiet) {
+            return None;
+        }
+        for &phi in &function.blocks[next as usize].phis {
+            if self.plan.kind[phi as usize] != Kind::Phi {
+                continue;
+            }
+            let Op::Phi { inputs, .. } = &function.value(phi).op else {
+                return None;
+            };
+            let (_, input) = inputs.iter().find(|(pred, _)| *pred == block)?;
+            if self.plan.var_of[*input as usize] != self.plan.var_of[phi as usize] {
+                return None;
+            }
+        }
+        Some(next)
     }
 
     /// Continue from `from` to `to`, whose edge copies are already out.
@@ -2549,7 +2861,8 @@ impl Builder<'_> {
                 return Ok(Flow::Done);
             }
             if let Some(ctx) = self.loops.last().copied()
-                && ((ctx.continue_ok && ctx.header == to) || ctx.exit == Some(to))
+                && ((ctx.continue_ok && ctx.header == to)
+                    || ctx.exit.is_some_and(|exit| self.same_exit(to, exit)))
             {
                 self.explicit(from, to, out)?;
                 return Ok(Flow::Done);
@@ -2604,10 +2917,11 @@ impl Builder<'_> {
             // also end where the loop is left or continued, which the copy
             // does by `break` or `continue`.
             let end = follow.unwrap_or(NONE);
-            if (follow.is_some() || !self.loops.is_empty() || self.short_circuit(from, to))
+            let short = self.short_circuit(from, to);
+            if (follow.is_some() || !self.loops.is_empty() || short)
                 && !self.tail[to as usize]
                 && self.depth < MAX_NESTING
-                && self.region_copyable(to, end)
+                && self.region_copyable(to, end, short)
             {
                 self.stats.duplicated_blocks += 1;
                 self.depth += 1;
@@ -2615,6 +2929,47 @@ impl Builder<'_> {
                 self.depth -= 1;
                 result?;
                 return Ok(Flow::Done);
+            }
+            // Under the source-returns layer a block with statements is
+            // printed once where it can be. Where the only other way to
+            // reach it from here is a `goto`, a short block or region is
+            // printed again instead, as without the layer: up to the end
+            // of the enclosing construct where there is one, as the other
+            // paths there run it, else a short tail to the function's exits
+            // (`goto`).
+            let bounded = follow.is_some() || !self.loops.is_empty();
+            if self.source_returns
+                && self.depth < MAX_NESTING
+                && !self.tail[to as usize]
+                && (bounded || !self.fallback_tail[to as usize])
+            {
+                if let Some(next) = self.fallback_passing[to as usize]
+                    && copies < MAX_PASSING_COPIES
+                {
+                    copies += 1;
+                    self.copied[to as usize] = true;
+                    self.stats.duplicated_blocks += 1;
+                    // The copy names the block it copies, as a copied
+                    // region does.
+                    if self.structured {
+                        out.push(Node::Label(to | super::structure_merge::COPY_MARK));
+                    }
+                    self.block_statements(to, out)?;
+                    let edge = self.edge_copies(to, next)?;
+                    self.flush_all(out);
+                    out.extend(edge);
+                    (from, to, inline) = (to, next, false);
+                    continue;
+                }
+                // The bounds a copy has without the layer.
+                if bounded && self.region_copyable(to, end, true) {
+                    self.stats.duplicated_blocks += 1;
+                    self.depth += 1;
+                    let result = self.copy_region(to, end, out);
+                    self.depth -= 1;
+                    result?;
+                    return Ok(Flow::Done);
+                }
             }
             self.goto(from, to, out)?;
             return Ok(Flow::Done);
@@ -2668,7 +3023,13 @@ impl Builder<'_> {
     /// such copies stay within half the function's own statements (at
     /// least one such copy), so that copies do not grow a function's text
     /// much in place of its `goto`s.
-    fn region_copyable(&mut self, start: BlockId, end: BlockId) -> bool {
+    fn region_copyable(&mut self, start: BlockId, end: BlockId, short: bool) -> bool {
+        // Under the source-returns layer no block with statements is
+        // printed twice: only the other arm of a short-circuit condition,
+        // which the text prints once, is copied.
+        if self.source_returns && !short && self.region_states(start, end) {
+            return false;
+        }
         if self.region_fits(start, end, MAX_REGION_COST) {
             return true;
         }
@@ -2682,6 +3043,41 @@ impl Builder<'_> {
             }
             _ => false,
         }
+    }
+
+    /// Whether a block of the region at `start`, up to `end`, prints a
+    /// statement or a copy into a join (or the region cannot be walked).
+    fn region_states(&self, start: BlockId, end: BlockId) -> bool {
+        let function = self.function;
+        let mut work = vec![start];
+        let mut seen = vec![start];
+        while let Some(block) = work.pop() {
+            if seen.len() > MAX_JOIN_WALK {
+                return true;
+            }
+            let source = &function.blocks[block as usize];
+            let prints = source
+                .body
+                .iter()
+                .any(|&id| matches!(self.plan.kind[id as usize], Kind::Var | Kind::Effect));
+            if prints {
+                return true;
+            }
+            for &next in &source.succs {
+                if function.blocks[next as usize]
+                    .phis
+                    .iter()
+                    .any(|&phi| self.plan.kind[phi as usize] == Kind::Phi)
+                {
+                    return true;
+                }
+                if !self.region_stops(next, end) && !seen.contains(&next) {
+                    seen.push(next);
+                    work.push(next);
+                }
+            }
+        }
+        false
     }
 
     /// The lines the region at `start`, up to `end`, prints along all of
@@ -3115,7 +3511,8 @@ impl Builder<'_> {
             // An arm that reaches what follows the construct anyway falls
             // through to it instead.
             let leaves = |to: BlockId| {
-                ((ctx.continue_ok && ctx.header == to) || ctx.exit == Some(to))
+                ((ctx.continue_ok && ctx.header == to)
+                    || ctx.exit.is_some_and(|exit| self.same_exit(to, exit)))
                     && follow != Some(to)
             };
             let leave_then = leaves(then_) && !leaves(else_) && follow != Some(else_)
@@ -3144,7 +3541,22 @@ impl Builder<'_> {
         if let Some(shape) = self.compound_shape(block, then_, else_, follow) {
             return self.compound(block, cond, shape, then_copies, else_copies, follow, out);
         }
-        let join = self.branch_join(block, then_, else_, follow);
+        let mut join = self.branch_join(block, then_, else_, follow);
+        // Under the source-returns layer an arm that is only the jump to a
+        // void return's `nop` block, where the other arm does not meet it,
+        // is `if (c) return;`: it is nested, and the other arm goes on.
+        let early = if self.source_returns && join != NONE {
+            self.early_return(then_, else_, join)
+        } else {
+            None
+        };
+        if early.is_some() {
+            join = NONE;
+        }
+        if join != NONE && follow != Some(join) && self.returns_where_set(join) {
+            // Each arm returns its own value where it has it.
+            join = NONE;
+        }
         if join != NONE {
             // Both arms run until the block where they meet again.
             self.reserve(join);
@@ -3240,9 +3652,35 @@ impl Builder<'_> {
             self.tail[target as usize] && self.function.blocks[target as usize].preds.len() > 1
         };
         let (tail_then, tail_else) = (shared(then_), shared(else_));
+        // Under the source-structure layer an arm all of whose paths end in
+        // one call that does not return is the one nested, as a source writes
+        // an error path (`if (bad) { report(); exit(1); }`), and the path
+        // that goes on continues after it.
+        let noreturn_arm = if self.source {
+            match (self.stops_at_one(then_), self.stops_at_one(else_)) {
+                (true, false) if nest_then => Some(true),
+                (false, true) if nest_else => Some(false),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // Under the source-returns layer the arm nested is a return the
+        // layout prints again where several places reach it, else the arm
+        // the branch falls through to, where an unoptimized compiler lays
+        // out the arm of an `if` (`source_arm`).
+        let source_arm = if early.is_some() {
+            early
+        } else if self.source_returns {
+            self.source_arm(block, then_, else_, nest_then, nest_else, follow)
+        } else {
+            None
+        };
         // A short tail reached from elsewhere too is the arm: it is copied
         // under the condition, and the rest continues at this level.
         let then_is_arm = match (nest_then, nest_else) {
+            _ if source_arm.is_some() => source_arm == Some(true),
+            _ if noreturn_arm.is_some() => noreturn_arm == Some(true),
             _ if tail_then != tail_else && follow != Some(then_) && follow != Some(else_) => {
                 tail_then
             }
@@ -3279,6 +3717,67 @@ impl Builder<'_> {
         self.transfer(block, rest, follow, inline, out)
     }
 
+    /// Under the source-returns layer, whether the `then` arm of a branch
+    /// whose arms meet at `join` is a jump to a void return's `nop` block
+    /// that is not that join (`if (c) return;`), or the `else` arm is.
+    fn early_return(&self, then_: BlockId, else_: BlockId, join: BlockId) -> Option<bool> {
+        let nop = |target: BlockId| {
+            target != join
+                && self.tail[target as usize]
+                && source_returns::nop_block(self.function, &self.plan, target)
+        };
+        match (nop(then_), nop(else_)) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Under the source-returns layer, whether the `then` arm of the branch
+    /// that ends `block`, whose arms never meet, is the one nested: a bare
+    /// return printed again where it is reached from several places (a void
+    /// return's `nop` block, which a test whose arm is `return;` jumps to,
+    /// or the return a chain of tests shares), else the arm the branch falls
+    /// through to when it can be nested, else a bare return. `None` leaves
+    /// the choice to the readability rules.
+    fn source_arm(
+        &self,
+        block: BlockId,
+        then_: BlockId,
+        else_: BlockId,
+        nest_then: bool,
+        nest_else: bool,
+        follow: Option<BlockId>,
+    ) -> Option<bool> {
+        if follow == Some(then_) || follow == Some(else_) {
+            return None;
+        }
+        let bare = |target: BlockId| self.tail[target as usize] && self.leaving[target as usize];
+        let empty = |target: BlockId| {
+            self.tail[target as usize]
+                && (source_returns::nop_block(self.function, &self.plan, target)
+                    || (self.leaving[target as usize]
+                        && self.function.blocks[target as usize].preds.len() > 1))
+        };
+        match (empty(then_), empty(else_)) {
+            (true, false) => return Some(true),
+            (false, true) => return Some(false),
+            _ => {}
+        }
+        let fall = self.fall.get(block as usize).copied().unwrap_or(NONE);
+        if fall == then_ && nest_then {
+            return Some(true);
+        }
+        if fall == else_ && nest_else {
+            return Some(false);
+        }
+        match (bare(then_), bare(else_)) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+
     fn jump(
         &mut self,
         block: BlockId,
@@ -3289,6 +3788,16 @@ impl Builder<'_> {
         let copies = self.edge_copies(block, target)?;
         self.flush_all(out);
         out.extend(copies);
+        // Under the source-returns layer a void return's `nop` block is a
+        // `return;` where it stands, even where the arms around it meet in
+        // the epilogue it jumps to.
+        if self.source_returns
+            && self.tail[target as usize]
+            && source_returns::nop_block(self.function, &self.plan, block)
+        {
+            self.goto(block, target, out)?;
+            return Ok(Flow::Done);
+        }
         let inline = self.dominated_child(block, target);
         self.transfer(block, target, follow, inline, out)
     }
@@ -3369,15 +3878,24 @@ impl Builder<'_> {
                 continue;
             };
             let target = &function.blocks[shared as usize];
-            let quiet = test.body.iter().all(|&id| {
-                !matches!(
-                    self.plan.kind[id as usize],
-                    Kind::Var | Kind::Effect | Kind::HiddenSave
-                )
-            }) && test
-                .phis
+            // Under the source-returns layer a second test may run
+            // statements first where it falls through to `shared`, as an
+            // unoptimized compiler lays out `if (a || (s, b)) shared`: the
+            // text prints them in its condition.
+            let led =
+                self.source_returns && self.fall.get(second as usize).copied() == Some(shared);
+            let quiet = test
+                .body
                 .iter()
-                .all(|&phi| self.plan.kind[phi as usize] != Kind::Phi);
+                .all(|&id| match self.plan.kind[id as usize] {
+                    Kind::Var | Kind::Effect => led,
+                    Kind::HiddenSave => false,
+                    _ => true,
+                })
+                && test
+                    .phis
+                    .iter()
+                    .all(|&phi| self.plan.kind[phi as usize] != Kind::Phi);
             let mut preds = target.preds.clone();
             preds.sort_unstable();
             let mut expected = vec![block, second];
@@ -3634,12 +4152,16 @@ impl Builder<'_> {
             return None;
         }
         let source = &self.function.blocks[dispatch as usize];
+        // The dispatch's own read of the selector (unoptimized switches)
+        // prints in the switch's head, not as a statement of its own.
+        let sel = self.switches.get(&dispatch).map(|switch| switch.sel);
         let quiet = source.phis.is_empty()
             && source.body.iter().all(|&id| {
-                matches!(
-                    self.plan.kind[id as usize],
-                    Kind::Skip | Kind::Leaf | Kind::Trivial | Kind::Mem
-                )
+                Some(id) == sel
+                    || matches!(
+                        self.plan.kind[id as usize],
+                        Kind::Skip | Kind::Leaf | Kind::Trivial | Kind::Mem
+                    )
             });
         let loop_edge = self.loops.last().is_some_and(|ctx| {
             ctx.exit == Some(default) || (ctx.continue_ok && ctx.header == default)
@@ -4311,6 +4833,11 @@ const MAX_POST_DOMINATOR_WALK: usize = 256;
 const MAX_PASSING_COST: u32 = 3;
 /// Copied blocks laid out one after another in place of one `goto`.
 const MAX_PASSING_COPIES: u32 = 4;
+/// Blocks that print nothing followed to where they jump (`through_empty`).
+const MAX_EMPTY_JUMPS: usize = 8;
+/// Blocks of one error path followed to the call that does not return
+/// (`stops_at_one`).
+const MAX_STOP_BLOCKS: usize = 32;
 /// Blocks walked to check that the arms of a branch in a copied region
 /// meet again before the region ends (`region_join`).
 const MAX_JOIN_WALK: usize = 256;
@@ -4756,6 +5283,64 @@ pub fn build_with_layout_options(
     merged_exits: bool,
     use_types: bool,
 ) -> Result<Tree, EmitError> {
+    build_shaped(
+        function,
+        calls,
+        convention,
+        switches,
+        budget,
+        readable,
+        structured,
+        declared,
+        clean_loops,
+        merged_exits,
+        use_types,
+        false,
+        false,
+        false,
+    )
+}
+
+/// As `build_declared`; `source` is the source-structure layer
+/// (`PassSet::SOURCE_STRUCTURE`), which only a profile with the
+/// readable-structure layer has: a rotated loop is a `while`
+/// (`structure_loops`), a loop left through a block that only jumps on to
+/// where the loop's exit goes is left by `break`, an arm every path of which
+/// ends in one call that does not return is nested under its test while
+/// the arm that returns goes on after it, and a short tail that only
+/// returns a value each way into it sets is a `return` at each of them.
+///
+/// `source_returns` is the source-returns layer (`PassSet::SOURCE_RETURNS`)
+/// for a frame with the evidence of unoptimized code
+/// (`source_returns::unoptimized_frame`), which only a readable profile
+/// applies: returns stand where the binary has them and no block with
+/// statements is copied. It applies over the source-structure layer where
+/// both are asked for; where the two choose different arms to nest, the
+/// source-returns layer's choice stands. Should the builder reject that
+/// layout, the tree is made as without the source-returns layer, and then
+/// as without the source-structure layer.
+///
+/// `read_once` is the loads-read-once layer (`PassSet::LOADS_READ_ONCE`):
+/// a load is not printed again at each reader when one of them is written
+/// out to a temporary (`condense_loads::rematerialize`). It changes which
+/// values are variables, not the layout, so every layout tried keeps it.
+#[allow(clippy::too_many_arguments)]
+pub fn build_shaped(
+    function: &Function,
+    calls: &CallTable,
+    convention: Option<CallConvention>,
+    switches: &Switches,
+    budget: Budget,
+    readable: bool,
+    structured: bool,
+    declared: bool,
+    clean_loops: bool,
+    merged_exits: bool,
+    use_types: bool,
+    source: bool,
+    source_returns: bool,
+    read_once: bool,
+) -> Result<Tree, EmitError> {
     let structured = structured && readable;
     if !readable {
         return build_inner(
@@ -4771,7 +5356,56 @@ pub fn build_with_layout_options(
             clean_loops,
             merged_exits,
             false,
+            false,
+            false,
+            read_once,
         );
+    }
+    if source_returns {
+        match build_inner(
+            function,
+            calls,
+            convention,
+            switches,
+            budget.clone(),
+            true,
+            true,
+            structured,
+            declared,
+            clean_loops,
+            merged_exits,
+            use_types,
+            structured && source,
+            true,
+            read_once,
+        ) {
+            Err(EmitError::Internal(_)) => {}
+            result => return result,
+        }
+    }
+    if structured && source {
+        // The layer's tree is checked like any other; should it meet a
+        // layout the builder rejects, the tree is made as without it.
+        match build_inner(
+            function,
+            calls,
+            convention,
+            switches,
+            budget.clone(),
+            true,
+            true,
+            true,
+            declared,
+            clean_loops,
+            merged_exits,
+            use_types,
+            true,
+            false,
+            read_once,
+        ) {
+            Err(EmitError::Internal(_)) => {}
+            result => return result,
+        }
     }
     if structured {
         // The layer's tree is checked like any other; should it meet a
@@ -4789,6 +5423,9 @@ pub fn build_with_layout_options(
             clean_loops,
             merged_exits,
             use_types,
+            false,
+            false,
+            read_once,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -4811,6 +5448,9 @@ pub fn build_with_layout_options(
         clean_loops,
         merged_exits,
         false,
+        false,
+        false,
+        read_once,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -4828,6 +5468,9 @@ pub fn build_with_layout_options(
         clean_loops,
         merged_exits,
         false,
+        false,
+        false,
+        read_once,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -4845,6 +5488,9 @@ pub fn build_with_layout_options(
         clean_loops,
         merged_exits,
         false,
+        false,
+        false,
+        read_once,
     )
 }
 
@@ -4862,7 +5508,11 @@ fn build_inner(
     clean_loops: bool,
     merged_exits: bool,
     use_types: bool,
+    source: bool,
+    source_returns: bool,
+    read_once: bool,
 ) -> Result<Tree, EmitError> {
+    let source = source && structured;
     let mut budget = budget;
     budget.enter(Stage::Emit);
     if function.blocks.is_empty() {
@@ -4878,13 +5528,59 @@ fn build_inner(
         switches,
         declared.then_some(&aliasing),
         use_types,
+        read_once,
         &mut budget,
     )?;
     let blocks = function.blocks.len();
     let order = readable.then_some(graph.dom.rpo.as_slice());
     let joins = post_dominators(function, None, &[], &[], order, &mut budget)?;
-    let (tail, leaving) = tails(function, &plan, &graph, &joins, readable, &mut budget)?;
-    let passing = passing_blocks(function, &plan, &graph);
+    // A block whose text is one return or trap statement: no statement of
+    // its own, and at most a small expression without a load folded into
+    // the returned value. Such an expression means the same wherever the
+    // statement is printed after the block's own copies.
+    let bare_exit: Vec<bool> = function
+        .blocks
+        .iter()
+        .map(|block| {
+            let mut folded = 0;
+            matches!(block.term, Terminator::Return { .. } | Terminator::NoReturn)
+                && block.body.iter().all(|&id| match plan.kind[id as usize] {
+                    Kind::Skip | Kind::Mem | Kind::Trivial => true,
+                    Kind::Fold => {
+                        folded += 1;
+                        folded <= MAX_REPEATED_RETURN_NODES
+                            && !matches!(function.value(id).op, Op::Load { .. })
+                    }
+                    _ => false,
+                })
+        })
+        .collect();
+    let (mut tail, mut leaving) = tails(function, &plan, &graph, &joins, readable, &mut budget)?;
+    let mut passing = passing_blocks(function, &plan, &graph);
+    let (fallback_tail, fallback_passing) = if source_returns && readable {
+        (tail.clone(), passing.clone())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    // The source-returns layer: an unoptimized frame's returns where the
+    // binary has them.
+    let shape = if source_returns && readable {
+        source_returns::reshape(
+            function,
+            &plan,
+            &graph,
+            &bare_exit,
+            readable,
+            &mut tail,
+            &mut leaving,
+            &mut passing,
+            &mut budget,
+        )?
+    } else {
+        None
+    };
+    let source_returns = shape.is_some();
+    let fall = shape.map(|shape| shape.fall).unwrap_or_default();
     // The innermost loop of each block.
     let mut innermost = vec![NONE; blocks];
     let mut by_size: Vec<(usize, u32)> = graph
@@ -4941,27 +5637,6 @@ fn build_inner(
         &mut iteration,
         &mut budget,
     )?;
-    // A block whose text is one return or trap statement: no statement of
-    // its own, and at most a small expression without a load folded into
-    // the returned value. Such an expression means the same wherever the
-    // statement is printed after the block's own copies.
-    let bare_exit: Vec<bool> = function
-        .blocks
-        .iter()
-        .map(|block| {
-            let mut folded = 0;
-            matches!(block.term, Terminator::Return { .. } | Terminator::NoReturn)
-                && block.body.iter().all(|&id| match plan.kind[id as usize] {
-                    Kind::Skip | Kind::Mem | Kind::Trivial => true,
-                    Kind::Fold => {
-                        folded += 1;
-                        folded <= MAX_REPEATED_RETURN_NODES
-                            && !matches!(function.value(id).op, Op::Load { .. })
-                    }
-                    _ => false,
-                })
-        })
-        .collect();
     // A two-test condition lays its shared region out twice in the tree
     // and once in the text. Should a jump from elsewhere name a block of
     // that region, the text would hold its label twice: the tree is then
@@ -5027,6 +5702,11 @@ fn build_inner(
                 Vec::new()
             },
             clean_loops,
+            source,
+            source_returns,
+            fall: fall.clone(),
+            fallback_tail: fallback_tail.clone(),
+            fallback_passing: fallback_passing.clone(),
         };
         let nodes = builder.layout(&graph)?;
         if compound_ok && (builder.compound_overflow || labels_repeat(&nodes, &builder.label_used))
@@ -5068,11 +5748,20 @@ fn build_inner(
         stats.gotos = (stats.gotos + merged).saturating_sub(folded);
         stats.merged_tails += merged;
     }
-    super::condense_layout::guard_clauses(function, &mut nodes, &label_used);
+    // An unoptimized frame keeps the order and the returns the binary has:
+    // no guard clause is moved first and no return is hoisted out of the
+    // arms that print it.
+    if !source_returns {
+        super::condense_layout::guard_clauses(function, &mut nodes, &label_used, source);
+    }
     // What the merges left copied that ends both ways out of an `if`,
     // guard clauses included.
-    if structured && use_types {
+    if structured && use_types && !source_returns {
         super::structure_merge::hoist_tails(&mut nodes, &label_used);
+    }
+    // Rotated loops as the `while` a source wrote.
+    if source {
+        super::structure_loops::unrotate(function, &builder.plan.var_of, &mut nodes, &label_used);
     }
     stats.variables = builder.plan.vars.len() as u32;
     stats.join_variables = builder.plan.vars.iter().filter(|var| var.web).count() as u32;
@@ -5092,6 +5781,7 @@ fn build_inner(
         label_used,
         hidden_saves: builder.plan.hidden_saves,
         stats,
+        source_returns,
     })
 }
 
@@ -5195,6 +5885,9 @@ impl Builder<'_> {
     }
 }
 
+#[path = "source_returns.rs"]
+pub(crate) mod source_returns;
+
 #[cfg(test)]
 #[path = "emit_tests.rs"]
 pub(crate) mod tests;
@@ -5202,3 +5895,11 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "structure_layout_tests.rs"]
 mod layout_tests;
+
+#[cfg(test)]
+#[path = "structure_loops_tests.rs"]
+mod source_structure_tests;
+
+#[cfg(test)]
+#[path = "source_returns_tests.rs"]
+mod source_returns_tests;

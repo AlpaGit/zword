@@ -41,7 +41,7 @@ fn graph(format: &str, architecture: &str, instructions: &[Vec<u8>]) -> Function
         let mut record = template.clone();
         record.address = address;
         record.size = bytes.len() as u32;
-        record.bytes = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        record.bytes = crate::analysis::RecordBytes::new(&bytes);
         record.text = String::new();
         record.successors.clear();
         record.flow = if index + 1 == instructions.len() {
@@ -51,7 +51,7 @@ fn graph(format: &str, architecture: &str, instructions: &[Vec<u8>]) -> Function
         } else {
             "next"
         }
-        .to_owned();
+        .into();
         address += bytes.len() as u64;
         records.push(record);
     }
@@ -59,7 +59,7 @@ fn graph(format: &str, architecture: &str, instructions: &[Vec<u8>]) -> Function
     graph.blocks = vec![Block {
         start: ENTRY,
         instructions: records,
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     }];
     graph.limits.max_instructions = 4096;
     graph.limits.max_blocks = 256;
@@ -83,7 +83,14 @@ fn x86_64(format: &str, instructions: &[&[u8]]) -> FunctionGraph {
 
 /// The output under the profile `dispatcher` selects for the graph.
 fn run(graph: &FunctionGraph, dispatcher: &'static SemanticProfile) -> Output {
-    let selected = profile::for_graph(dispatcher, graph);
+    // Compare the pre-system-float AArch64 row with its current successor.
+    let selected = if graph.architecture == "aarch64" && !dispatcher.has_aapcs64_float_results() {
+        let earlier = profile::for_graph(profile::pe_resource_calls(), graph);
+        profile::profile(dispatcher.id - profile::base_profile_id(dispatcher.id) + earlier.id)
+            .unwrap()
+    } else {
+        profile::for_graph(dispatcher, graph)
+    };
     let options = BuildOptions {
         call_results: true,
         ..BuildOptions::default()
@@ -96,7 +103,7 @@ fn run(graph: &FunctionGraph, dispatcher: &'static SemanticProfile) -> Output {
 /// The text with the layer (`current()`) and without it.
 fn texts(graph: &FunctionGraph) -> (String, String) {
     let before = run(graph, profile::before_aapcs64_float_results());
-    let after = run(graph, profile::current());
+    let after = run(graph, profile::before_recorded_answers());
     assert!(after.profile.has_aapcs64_float_results());
     assert!(!before.profile.has_aapcs64_float_results());
     (before.decompilation.text(), after.decompilation.text())
@@ -127,7 +134,7 @@ fn an_aarch64_double_left_in_v0_is_what_the_return_shows() {
         return_line(&after),
         concat!(
             "return /*double*/ (uint64_t)__aarch64_float_fixed_floating_bits64_",
-            "fractional_bits0_integer_bits32_from(fpcr=fpcr, v0=v0, x0=x0).v0;"
+            "fractional_bits0_integer_bits32_from(fpcr=fpcr, x0=x0).v0;"
         ),
         "{after}"
     );
@@ -178,7 +185,10 @@ fn an_aarch64_function_without_such_a_value_keeps_its_text() {
         (&[0x5280_0000, RET64][..], "integer only"),
     ] {
         let (before, after) = texts(&aarch64(words));
-        assert_eq!(body(&before), body(&after), "{case}");
+        // Schema 60 no longer reads the overwritten destination of SCVTF.
+        let expected =
+            body(&before).replace("_from(fpcr=fpcr, v0=v0, x0=x0)", "_from(fpcr=fpcr, x0=x0)");
+        assert_eq!(expected, body(&after), "{case}");
     }
 }
 

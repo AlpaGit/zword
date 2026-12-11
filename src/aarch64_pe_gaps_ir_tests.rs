@@ -95,12 +95,12 @@ fn row_80_is_selected_only_for_graphs_with_a_schema_60_lift() {
     let instructions = &mut graph.blocks[0].instructions;
     instructions.truncate(1);
     instructions[0].size = 4;
-    instructions[0].flow = "next".to_owned();
-    instructions[0].bytes = "0080400c".to_owned(); // ld2 {v0.8b, v1.8b}, [x0]
+    instructions[0].flow = "next".into();
+    instructions[0].bytes = crate::analysis::RecordBytes::from_hex("0080400c").unwrap(); // ld2 {v0.8b, v1.8b}, [x0]
     let row = aarch64_pe_gaps();
     assert_eq!((row.id, row.ir_schema), (AARCH64_PE_GAPS_PROFILE, 60));
     assert_eq!(for_graph(row, &graph), row);
-    assert_eq!(base_profile_id(for_graph(current(), &graph).id), 80);
+    assert_eq!(base_profile_id(for_graph(current(), &graph).id), 83);
     // The dispatcher before v121 keeps its selection.
     assert_ne!(
         base_profile_id(for_graph(pe_catch_continuation(), &graph).id),
@@ -113,7 +113,8 @@ fn row_80_is_selected_only_for_graphs_with_a_schema_60_lift() {
         ("elf", "0040400c"),
     ] {
         graph.format = format.to_owned();
-        graph.blocks[0].instructions[0].bytes = bytes.to_owned();
+        graph.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex(bytes).unwrap();
         assert_eq!(
             for_graph(row, &graph),
             for_graph(pe_catch_continuation(), &graph),
@@ -295,9 +296,10 @@ fn lifts_pairwise_extrema_advsimd_fp_converts_and_extra_fmov() {
     graph.blocks.truncate(1);
     graph.blocks[0].instructions.truncate(1);
     graph.blocks[0].instructions[0].size = 4;
-    graph.blocks[0].instructions[0].flow = "next".to_owned();
+    graph.blocks[0].instructions[0].flow = "next".into();
     for bytes in ["20a4226e", "20d8615e", "20b8e15e", "2000ae9e"] {
-        graph.blocks[0].instructions[0].bytes = bytes.to_owned();
+        graph.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex(bytes).unwrap();
         let rec = &graph.blocks[0].instructions[0];
         assert_eq!(
             crate::ir::lift_aarch64_record(
@@ -345,10 +347,10 @@ fn schema_61_bounds_pure_compute_and_models_fp_status_without_clobbering_sp() {
             insns.push(InstructionRecord {
                 address: addr,
                 size: 4,
-                bytes: crate::analysis::hex(&word.to_le_bytes()),
+                bytes: crate::analysis::RecordBytes::new(&word.to_le_bytes()),
                 text: String::new(),
-                flow: flow.to_owned(),
-                successors,
+                flow: flow.to_owned().into(),
+                successors: successors.into(),
                 thumb_it: None,
                 jump_table: None,
                 go_call: None,
@@ -374,7 +376,7 @@ fn schema_61_bounds_pure_compute_and_models_fp_status_without_clobbering_sp() {
             blocks: vec![Block {
                 start: 0x4000,
                 instructions: insns,
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             }],
             exception_cleanup: None,
             call_targets: Vec::new(),

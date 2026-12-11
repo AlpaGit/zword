@@ -32,8 +32,8 @@ fn block(instructions: &[&[u8]]) -> FunctionGraph {
         let mut record = template.clone();
         record.address = address;
         record.size = bytes.len() as u32;
-        record.bytes = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        record.flow = "next".to_owned();
+        record.bytes = crate::analysis::RecordBytes::new(&bytes);
+        record.flow = "next".into();
         record.text = String::new();
         record.successors.clear();
         address += bytes.len() as u64;
@@ -43,7 +43,7 @@ fn block(instructions: &[&[u8]]) -> FunctionGraph {
     graph.blocks = vec![Block {
         start: ENTRY,
         instructions: records,
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     }];
     graph.limits.max_instructions = 4096;
     graph.limits.max_blocks = 256;

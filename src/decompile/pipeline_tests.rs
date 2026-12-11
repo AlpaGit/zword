@@ -55,8 +55,8 @@ fn terminal_fail_graph() -> FunctionGraph {
     graph.blocks[0].start = graph.entry;
     let call = &mut graph.blocks[0].instructions[0];
     call.address = graph.entry;
-    call.bytes = "055c0094".to_owned(); // bl 0x100034284
-    call.flow = "call".to_owned();
+    call.bytes = crate::analysis::RecordBytes::from_hex("055c0094").unwrap(); // bl 0x100034284
+    call.flow = "call".into();
     call.successors.clear();
     graph.instruction_count = 1;
     graph.call_targets = vec![0x100034284];
@@ -74,7 +74,8 @@ fn terminal_noreturn_abi_requires_byte_target_and_exact_binding() {
     );
     assert!(terminal_noreturn_zero_args(&graph, &OneArgFailStub).is_empty());
     let mut false_target = graph.clone();
-    false_target.blocks[0].instructions[0].bytes = "045c0094".to_owned();
+    false_target.blocks[0].instructions[0].bytes =
+        crate::analysis::RecordBytes::from_hex("045c0094").unwrap();
     assert!(terminal_noreturn_zero_args(&false_target, &source).is_empty());
     let mut false_binding = graph.clone();
     false_binding.warnings[0] = false_binding.warnings[0].replace("__stack_chk_fail", "abort");

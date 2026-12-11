@@ -336,8 +336,12 @@ fn a_resolver_thunk_that_reloads_its_spilled_arguments_tail_calls_the_result() {
     );
     let text = text(&output);
     // The entry values pass on untouched: the callee takes what the
-    // caller passed, as `(?)` says.
-    assert!(text.contains("(*v1)(?)); /* tail call */"), "{text}");
+    // caller passed, which the text does not know (valid-C layer: a
+    // comment, and the target called through a function pointer).
+    assert!(
+        text.contains("((uint64_t (*)())v1)(/* unknown arguments */)); /* tail call */"),
+        "{text}"
+    );
     assert!(!text.contains("__jump_indirect"), "{text}");
     // The spills nothing printed reads are saves the header names.
     assert!(!text.contains("rsp + 8"), "{text}");
@@ -381,7 +385,7 @@ fn a_resolver_thunk_that_reloads_its_spilled_arguments_tail_calls_the_result() {
     }
     assert!(
         before.contains(
-            "(*v1)(*(uint64_t*)(rsp + 8), *(uint64_t*)(rsp + 0x10), *(uint64_t*)(rsp + 0x18), *(uint64_t*)(rsp + 0x20))"
+            "((uint64_t (*)())v1)(*(uint64_t*)(rsp + 8), *(uint64_t*)(rsp + 0x10), *(uint64_t*)(rsp + 0x18), *(uint64_t*)(rsp + 0x20))"
         ),
         "{before}"
     );
@@ -404,10 +408,14 @@ fn a_resolver_thunk_whose_slots_may_change_tail_calls_what_they_hold() {
         (
             "given",
             given,
-            "(*v1)(local_res8.field_0, local_res8.field_8, local_res8.field_10, local_res8.field_18)",
+            "((uint64_t (*)())v1)(local_res8.field_0, local_res8.field_8, local_res8.field_10, local_res8.field_18)",
         ),
         // Only the second slot is written after the call.
-        ("written", written, "(*v1)(rcx, local_res10, r8, r9)"),
+        (
+            "written",
+            written,
+            "((uint64_t (*)())v1)(rcx, local_res10, r8, r9)",
+        ),
     ] {
         let output =
             crate::decompile::emit::tests::run_profile(&ir, Some(side("pe", "x86_64")), current);

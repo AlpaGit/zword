@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Check the exploit mitigations of built zword executables.
 
-    python scripts/release_hardening.py check [--require-cfg] [--allow-mimalloc] FILE...
+    python scripts/release_hardening.py check [--require-cfg] [--allow-mimalloc]
+        [--allow-bench-switches] FILE...
 
 Reads the headers of each PE, ELF or Mach-O executable, prints what it found as JSON, and
 exits 1 unless every file has the mitigations its format requires:
@@ -14,7 +15,9 @@ exits 1 unless every file has the mitigations its format requires:
           code signature made with the runtime option, which release builds do not have yet.
 
 Release executables must also use the system allocator: a file that contains mimalloc's
-message prefix fails unless --allow-mimalloc is given.
+message prefix fails unless --allow-mimalloc is given. They must also be built without the
+`bench-switches` Cargo feature: a file that contains the name of a ZWORD_BENCH_* environment
+switch fails unless --allow-bench-switches is given.
 
 The check reads bytes only; it never runs the files.
 """
@@ -27,6 +30,8 @@ import sys
 
 
 MIMALLOC_MARKERS = (b"mimalloc: ", b"mimalloc_", b"MIMALLOC_")
+# Every switch name starts with this, and a build without the feature holds none of them.
+BENCH_SWITCH_MARKER = b"ZWORD_BENCH_"
 
 PE_RELOCS_STRIPPED = 0x0001
 PE_HIGH_ENTROPY_VA = 0x0020
@@ -205,7 +210,7 @@ def inspect_macho(data):
     return facts, ["executable", "pie", "no_stack_execution"]
 
 
-def inspect(path, require_cfg=False, allow_mimalloc=False):
+def inspect(path, require_cfg=False, allow_mimalloc=False, allow_bench_switches=False):
     """Return (facts, failures) for one executable."""
     data = Path(path).read_bytes()
     if data[:2] == b"MZ":
@@ -221,6 +226,9 @@ def inspect(path, require_cfg=False, allow_mimalloc=False):
     facts["system_allocator"] = not any(marker in data for marker in MIMALLOC_MARKERS)
     if not allow_mimalloc:
         required.append("system_allocator")
+    facts["no_bench_switches"] = BENCH_SWITCH_MARKER not in data
+    if not allow_bench_switches:
+        required.append("no_bench_switches")
     facts["required"] = required
     return facts, [name for name in required if facts[name] is not True]
 
@@ -235,12 +243,15 @@ def main():
                        help="require Control Flow Guard in PE files")
     check.add_argument("--allow-mimalloc", action="store_true",
                        help="accept a build that links the mimalloc allocator")
+    check.add_argument("--allow-bench-switches", action="store_true",
+                       help="accept a build with the bench-switches Cargo feature")
     args = parser.parse_args()
     report = {}
     failed = False
     for path in args.files:
         try:
-            facts, failures = inspect(path, args.require_cfg, args.allow_mimalloc)
+            facts, failures = inspect(path, args.require_cfg, args.allow_mimalloc,
+                                      args.allow_bench_switches)
         except (OSError, Malformed, struct.error) as error:
             facts, failures = {"error": str(error)}, ["readable"]
         facts["missing"] = failures

@@ -41,7 +41,7 @@ use crate::fast_hash::{FastHashMap, FastHashSet};
 
 use super::calls::{ArgPlace, CallTable, Callee, CalleeSource, Source};
 use super::hir::{Function, ValueId};
-use super::literals::{Shape, Shown, StringWindow, Uses};
+use super::literals::{Reserved, Shape, Shown, StringWindow, Uses};
 use super::protos;
 
 /// Bytes of the code scanned for landing instructions per image.
@@ -267,11 +267,7 @@ pub(crate) fn resolve(
     // Addresses of data however they are used, for the field-types layer
     // (`Constants::image_address`): an offset added to one is an index.
     let data = std::cell::RefCell::new(FastHashSet::default());
-    let hook = |id: ValueId,
-                address: u64,
-                bits: u16,
-                uses: Uses,
-                reserved: &super::literals::ReservedNames| {
+    let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &Reserved<'_>| {
         if uses.other {
             return None;
         }
@@ -399,7 +395,7 @@ fn shown(
     address: u64,
     bits: u16,
     uses: Uses,
-    reserved: &super::literals::ReservedNames,
+    reserved: &Reserved<'_>,
 ) -> Option<Shown> {
     let as_value = uses.value || uses.compare;
     let cast = |text: String| {

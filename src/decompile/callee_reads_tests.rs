@@ -195,7 +195,11 @@ fn registers_in_place_at_a_jump_out_are_forwarded() {
 
 #[test]
 fn forwarding_is_followed_through_chains_without_looping() {
-    let body = |direct: u32, forwarded: Vec<(u64, u32)>| BodyReads { direct, forwarded };
+    let body = |direct: u32, forwarded: Vec<(u64, u32)>| BodyReads {
+        direct,
+        forwarded,
+        exact: false,
+    };
     // A hands RCX and RDX to B; B reads RDX and hands RCX back to A. Only
     // RDX is read anywhere on the chain.
     let table = |address: u64| match address {
@@ -265,11 +269,13 @@ fn one_answer_looks_at_a_bounded_number_of_bodies() {
                 BodyReads {
                     direct: 0,
                     forwarded: (1..=200).map(|destination| (destination, 1)).collect(),
+                    exact: false,
                 }
             } else {
                 BodyReads {
                     direct: u32::from(address == reader),
                     forwarded: Vec::new(),
+                    exact: false,
                 }
             })
         }
@@ -439,6 +445,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
     let found = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11)],
             },
@@ -450,6 +457,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0b01,
                 forwarded: Vec::new(),
             },
@@ -475,6 +483,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
     let partial = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11)],
             },
@@ -486,6 +495,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b01,
                 forwarded: Vec::new(),
             },
@@ -556,6 +566,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
         0x1000 => Some(helper_arity.clone()),
         0x9000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0001,
                 forwarded: Vec::new(),
             },
@@ -581,6 +592,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
     let forwarding = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0,
                 forwarded: vec![(0x9000, 0b1111)],
             },
@@ -607,6 +619,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
     let ordinary_arg1_forward = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0,
                 forwarded: vec![(0x9000, 0b1110)],
             },
@@ -633,6 +646,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
     let nested_noreturn = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b1110)],
             },
@@ -644,6 +658,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0,
                 forwarded: vec![(0x9000, 0b1110)],
             },
@@ -676,6 +691,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
         match addr {
             0x1000 => Some(BodyArity {
                 reads: BodyReads {
+                    exact: false,
                     direct: 0,
                     forwarded: vec![(0x2000, 0)],
                 },
@@ -715,6 +731,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
     let mixed_exits = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b1110), (0x3000, 0b1110)],
             },
@@ -734,6 +751,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
         }),
         0x3000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0,
                 forwarded: vec![(0x9000, 0b1110)],
             },
@@ -760,6 +778,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
     let all_noreturn = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b1110), (0x3000, 0b1110)],
             },
@@ -771,6 +790,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
         }),
         0x2000 | 0x3000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0,
                 forwarded: vec![(0x9000, 0b1110)],
             },
@@ -801,6 +821,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
     let tail_wrapper = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1000)],
             },
@@ -812,6 +833,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0b00_0111,
                 forwarded: vec![(0x3000, 0b11_1000)],
             },
@@ -823,6 +845,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
         }),
         0x3000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0b00_0011,
                 forwarded: Vec::new(),
             },
@@ -850,6 +873,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
     let unkilled_grandchild = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1110)],
             },
@@ -861,6 +885,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0b00_0001,
                 forwarded: vec![(0x3000, 0b11_1110)],
             },
@@ -872,6 +897,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
         }),
         0x3000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0,
                 forwarded: Vec::new(),
             },
@@ -897,6 +923,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
     let unclosed_target = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1000)],
             },
@@ -908,6 +935,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b00_0111,
                 forwarded: Vec::new(),
             },
@@ -934,6 +962,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
     let reads_unwritten = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1110)],
             },
@@ -945,6 +974,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0b00_0011,
                 forwarded: vec![(0x3000, 0b11_1100)],
             },
@@ -1064,6 +1094,7 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
     let forwards_real_rsi = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1110)],
             },
@@ -1075,6 +1106,7 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b00_0011,
                 forwarded: Vec::new(),
             },
@@ -1100,6 +1132,7 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
     let zero_arg_with_big_callee = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1110)],
             },
@@ -1192,6 +1225,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
         0x1000 => Some(pb_with_slot.clone()),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0111,
                 forwarded: vec![(0x3000, 0b11_1110)],
             },
@@ -1203,6 +1237,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
         }),
         0x3000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0001,
                 forwarded: Vec::new(),
             },
@@ -1226,6 +1261,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
     let fail_at_unclosed = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0001,
                 forwarded: vec![(0x4000, 0b11_1110)],
             },
@@ -1252,6 +1288,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
     let forwards_arg0 = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0001,
                 forwarded: vec![(0x2000, 0b00_0011)],
             },
@@ -1276,6 +1313,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
     let gapped_noreturn = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0010,
                 forwarded: vec![(0x2000, 0b11_1100)],
             },
@@ -1301,6 +1339,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
     let tail_jump_noreturn = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0001,
                 forwarded: vec![(0x2000, 0b11_1110)],
             },
@@ -1593,6 +1632,7 @@ fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
 
     let sdsnewlen_exact = BodyArity {
         reads: BodyReads {
+            exact: false,
             direct: 0b0111,
             forwarded: Vec::new(),
         },
@@ -1618,6 +1658,7 @@ fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
 
     let sdsnewlen_reads_rcx = BodyArity {
         reads: BodyReads {
+            exact: false,
             direct: 0b1111,
             forwarded: Vec::new(),
         },
@@ -1760,6 +1801,7 @@ fn b5_b6_i2_i8_soundness_phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
         0x1000 => Some(phi_arity.clone()),
         0x9000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0b01,
                 forwarded: Vec::new(),
             },
@@ -1966,6 +2008,7 @@ fn b5_b6_i2_i8_soundness_phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
         0x1000 => Some(sysv_6int_arity.clone()),
         0x9000 => Some(BodyArity {
             reads: BodyReads {
+                exact: true,
                 direct: 0b11_1111,
                 forwarded: Vec::new(),
             },
@@ -1988,6 +2031,7 @@ fn b5_b6_i2_i8_soundness_phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
         0x1000 => Some(sysv_6int_arity.clone()),
         0x9000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b11_1111,
                 forwarded: Vec::new(),
             },
@@ -2052,6 +2096,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         0x1000 => Some(throw_body.clone()),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b01,
                 forwarded: Vec::new(),
             },
@@ -2076,6 +2121,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         0x1000 => Some(throw_body.clone()),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b11,
                 forwarded: Vec::new(),
             },
@@ -2234,6 +2280,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
     let panic_chain = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0011,
                 forwarded: vec![(0x2000, 0b11_1100)],
             },
@@ -2242,6 +2289,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         }),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0111,
                 forwarded: vec![(0x3000, 0b11_1110)],
             },
@@ -2250,6 +2298,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         }),
         0x3000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0001,
                 forwarded: vec![(0x4000, 0b11_1110)],
             },
@@ -2258,6 +2307,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         }),
         0x4000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0,
                 forwarded: vec![(0x5000, 0b11_1111)],
             },
@@ -2266,6 +2316,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         }),
         0x5000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0001,
                 forwarded: vec![(0x6000, 0b10_0000)],
             },
@@ -2274,6 +2325,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         }),
         0x6000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b01_1111,
                 forwarded: vec![(0x7000, 0b10_0000)],
             },
@@ -2282,6 +2334,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         }),
         0x7000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b0001,
                 forwarded: Vec::new(),
             },
@@ -2363,6 +2416,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         0x1000 => Some(b3_wrapper_body.clone()),
         0x2000 => Some(BodyArity {
             reads: BodyReads {
+                exact: false,
                 direct: 0b1,
                 forwarded: Vec::new(),
             },
@@ -2429,6 +2483,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
             let next_base = 0x100 + (level + 1) * 0x10;
             Some(BodyArity {
                 reads: BodyReads {
+                    exact: false,
                     direct: 0b1,
                     forwarded: vec![(next_base, 0b10), (next_base + 1, 0b10)],
                 },
@@ -2439,6 +2494,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         } else {
             Some(BodyArity {
                 reads: BodyReads {
+                    exact: false,
                     direct: 0b11,
                     forwarded: Vec::new(),
                 },
@@ -2474,6 +2530,7 @@ fn shown_arity_reads_a_call_cycle_as_its_least_fixpoint() {
         move |address: u64| match address {
             0x1000 => Some(BodyArity {
                 reads: BodyReads {
+                    exact: false,
                     direct: 0b01,
                     forwarded: vec![(0x2000, 0b10)],
                 },
@@ -2485,6 +2542,7 @@ fn shown_arity_reads_a_call_cycle_as_its_least_fixpoint() {
             }),
             0x2000 => Some(BodyArity {
                 reads: BodyReads {
+                    exact: false,
                     direct: second_reads,
                     forwarded: vec![(0x1000, 0b10)],
                 },
@@ -2727,4 +2785,43 @@ fn strict_shown_arity_keeps_a_wrapper_open_while_later_arguments_hold_entry_valu
             .expect("answers")
             .exact
     );
+}
+
+/// An exact empty answer needs every body on the way to be exact: one
+/// that only hands its registers on to a function reading none of them
+/// reads none; an inexact body anywhere leaves no exact answer.
+#[test]
+fn exact_reads_follow_only_exact_bodies() {
+    let body = |direct: u32, forwarded: Vec<(u64, u32)>, exact: bool| BodyReads {
+        direct,
+        forwarded,
+        exact,
+    };
+    let table = |inexact: u64| {
+        move |address: u64| {
+            Some(match address {
+                // Hands r1 and r2 to 2 and r0 to 3.
+                1 => body(0, vec![(2, 0b0110), (3, 0b0001)], inexact != 1),
+                // Reads nothing and hands r1 back to 1 (a cycle).
+                2 => body(0, vec![(1, 0b0010)], inexact != 2),
+                3 => body(0, Vec::new(), inexact != 3),
+                _ => return None,
+            })
+        }
+    };
+    assert_eq!(resolve_exact_reads(1, table(0)), Some(0));
+    for inexact in [1, 2, 3] {
+        assert_eq!(resolve_exact_reads(1, table(inexact)), None, "{inexact}");
+    }
+    // A read anywhere on the chain is in the answer.
+    let reads_r2 = |address: u64| {
+        Some(match address {
+            1 => body(0, vec![(2, 0b0110)], true),
+            _ => body(0b0100, Vec::new(), true),
+        })
+    };
+    assert_eq!(resolve_exact_reads(1, reads_r2), Some(0b0100));
+    // A destination without an answer leaves none.
+    let missing = |address: u64| (address == 1).then(|| body(0, vec![(9, 1)], true));
+    assert_eq!(resolve_exact_reads(1, missing), None);
 }

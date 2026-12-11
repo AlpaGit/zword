@@ -694,12 +694,13 @@ fn build_with_limits(
                     }
                 }
                 crate::analysis::SPARC_BEFORE_SLOT => {
-                    let decoded = crate::sparc::record_word(&instruction.bytes).and_then(|word| {
-                        let InstructionSet::Sparc(variant) = isa else {
-                            return None;
-                        };
-                        crate::sparc::decode_word(variant, instruction.address, word)
-                    });
+                    let decoded =
+                        crate::sparc::record_word(&instruction.bytes.as_str()).and_then(|word| {
+                            let InstructionSet::Sparc(variant) = isa else {
+                                return None;
+                            };
+                            crate::sparc::decode_word(variant, instruction.address, word)
+                        });
                     match decoded.map(|i| i.flow) {
                         Some(crate::sparc::Flow::Call) => (FlowControl::Call, ReferenceKind::Call),
                         Some(crate::sparc::Flow::Branch) => {
@@ -1008,7 +1009,7 @@ fn decode_source(
         || record.address >= isa.address_space_end()
         || !(1..=15).contains(&record.size)
         || u64::from(record.size) > isa.address_space_end() - record.address
-        || record.bytes.len() != record.size as usize * 2
+        || record.bytes.byte_len() != record.size as usize
     {
         return None;
     }
@@ -1157,7 +1158,7 @@ fn table_references(
     }
     targets.sort_unstable();
     targets.dedup();
-    if targets != record.successors {
+    if targets[..] != record.successors[..] {
         return None;
     }
 
@@ -1260,7 +1261,17 @@ fn open_index(
     binary_id: &str,
     index_id: &str,
 ) -> Result<(BufReader<File>, Manifest)> {
-    let stat = fs::symlink_metadata(path)?;
+    // Issue #39: an ID nothing built here (most often the quick index ID
+    // that `xrefs` and `find-string` report) is named as such instead of
+    // surfacing the file system's "not found".
+    let stat = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => anyhow::bail!(
+            "no reference index {index_id} for this binary: reference index IDs come from \
+             xref-build (build_reference_index) over a sweep; the quick_decode_scan index ID that \
+             xrefs and find-string report is not one, and that index is read with xrefs"
+        ),
+        stat => stat?,
+    };
     ensure!(
         !is_redirect(&stat) && stat.is_file(),
         "invalid reference index file"
@@ -1491,14 +1502,14 @@ mod tests {
     fn table_rows_deduplicate_cases_and_reject_inconsistent_evidence() {
         let block = |address, bytes: &str, flow: &str, successors: Vec<u64>| Block {
             start: address,
-            successors: successors.clone(),
+            successors: successors.clone().into(),
             instructions: vec![InstructionRecord {
                 address,
-                bytes: bytes.to_owned(),
+                bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
                 size: (bytes.len() / 2) as u32,
                 text: String::new(),
-                flow: flow.to_owned(),
-                successors,
+                flow: flow.to_owned().into(),
+                successors: successors.into(),
                 jump_table: None,
                 go_call: None,
                 thumb_it: None,
@@ -1538,7 +1549,7 @@ mod tests {
             assumptions: Vec::new(),
         };
         let mut dispatch = block(0x1259, "ffe0", "indirect_branch", vec![0x1290, 0x12b0]);
-        dispatch.instructions[0].jump_table = Some(evidence);
+        dispatch.instructions[0].jump_table = Some(Box::new(evidence));
         let mut graph = FunctionGraph {
             schema_version: 2,
             exception_cleanup: None,
@@ -1691,6 +1702,16 @@ mod tests {
             .open(index_path(&directory, &index.index_id))?;
         file.write_all(b"!")?;
         assert!(page(root, &binary_id, &index.index_id, 0x2000, start, 3).is_err());
+        // Issue #39: an ID with no index here, such as a quick index ID,
+        // says which index it would have to be instead of "not found".
+        let error = page(root, &binary_id, &"d".repeat(64), 0x2000, 0, 3).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no reference index")
+                && message.contains("quick_decode_scan")
+                && message.contains("xrefs"),
+            "{message}"
+        );
         Ok(())
     }
 
@@ -1877,14 +1898,14 @@ mod tests {
         let slot = 0x140004080;
         let mut block = Block {
             start: source,
-            successors: vec![],
+            successors: smallvec::smallvec![],
             instructions: vec![InstructionRecord {
                 address: source,
                 size: 6,
-                bytes: "ff1572300000".to_owned(),
+                bytes: crate::analysis::RecordBytes::from_hex("ff1572300000").unwrap(),
                 text: String::new(),
-                flow: "indirect_call".to_owned(),
-                successors: vec![],
+                flow: "indirect_call".into(),
+                successors: smallvec::smallvec![],
                 jump_table: None,
                 go_call: None,
                 thumb_it: None,
@@ -1927,13 +1948,16 @@ mod tests {
             (slot, source, ReferenceKind::ImportCall)
         );
         assert_eq!(&row.bytes[..6], &[0xff, 0x15, 0x72, 0x30, 0, 0]);
-        block.instructions[0].bytes = "ff2572300000".to_owned();
+        block.instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("ff2572300000").unwrap();
         assert!(read(&block).is_none());
-        block.instructions[0].flow = "indirect_branch".to_owned();
+        block.instructions[0].flow = "indirect_branch".into();
         assert_eq!(read(&block).unwrap().kind, ReferenceKind::ImportJump);
-        block.instructions[0].bytes = "ff2573300000".to_owned();
+        block.instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("ff2573300000").unwrap();
         assert!(read(&block).is_none());
-        block.instructions[0].bytes = "ff2572300000".to_owned();
+        block.instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("ff2572300000").unwrap();
         let annotation = block.instructions[0].pe_import.as_mut().unwrap();
         annotation.target.slot_address += 1;
         assert!(read(&block).is_none());
@@ -1949,14 +1973,14 @@ mod tests {
 
         let mut block = Block {
             start: 0x11414,
-            successors: vec![],
+            successors: smallvec::smallvec![],
             instructions: vec![InstructionRecord {
                 address: 0x11414,
                 size: 6,
-                bytes: "ff15e4401f00".to_owned(),
+                bytes: crate::analysis::RecordBytes::from_hex("ff15e4401f00").unwrap(),
                 text: String::new(),
-                flow: "indirect_call".to_owned(),
-                successors: vec![0x1141a],
+                flow: "indirect_call".into(),
+                successors: smallvec::smallvec![0x1141a],
                 jump_table: None,
                 go_call: None,
                 thumb_it: None,
@@ -2007,13 +2031,16 @@ mod tests {
             )
             .is_none()
         );
-        block.instructions[0].bytes = "ff25e4401f00".to_owned();
+        block.instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("ff25e4401f00").unwrap();
         assert!(read(&block).is_none());
-        block.instructions[0].flow = "indirect_branch".to_owned();
+        block.instructions[0].flow = "indirect_branch".into();
         assert_eq!(read(&block).unwrap().kind, ReferenceKind::ImportJump);
-        block.instructions[0].bytes = "ff25e5401f00".to_owned();
+        block.instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("ff25e5401f00").unwrap();
         assert!(read(&block).is_none());
-        block.instructions[0].bytes = "ff25e4401f00".to_owned();
+        block.instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("ff25e4401f00").unwrap();
         block.instructions[0]
             .xbe_kernel_import
             .as_mut()

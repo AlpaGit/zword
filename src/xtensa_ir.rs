@@ -165,7 +165,7 @@ pub(crate) fn lift_block(block: &Block, convention: CallConvention) -> Vec<Instr
         .instructions
         .iter()
         .map(|record| {
-            match crate::xtensa::record_instruction(record.address, &record.bytes)
+            match crate::xtensa::record_instruction(record.address, &record.bytes.as_str())
                 .filter(|_| record.flow != "invalid")
             {
                 Some(instruction) => lift(record, &instruction, convention),
@@ -564,10 +564,10 @@ mod tests {
         InstructionRecord {
             address,
             size: bytes.len() as u32,
-            bytes: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(bytes),
             text: String::new(),
-            flow: "next".to_owned(),
-            successors: Vec::new(),
+            flow: "next".into(),
+            successors: smallvec::SmallVec::new(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -580,7 +580,7 @@ mod tests {
         let block = Block {
             start: 0x4000_0000,
             instructions: vec![record(0x4000_0000, bytes)],
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         };
         lift_block(&block, convention).remove(0)
     }

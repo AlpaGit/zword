@@ -381,7 +381,7 @@ fn routine(
             })
             .map(|position| position + 1);
         let (instructions, successors) = match cut {
-            Some(end) => (rest[..end].to_vec(), vec![rest[end].address]),
+            Some(end) => (rest[..end].to_vec(), smallvec::smallvec![rest[end].address]),
             None => (rest.to_vec(), block.successors.clone()),
         };
         instruction_count += instructions.len();

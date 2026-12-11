@@ -16,9 +16,10 @@ use crate::ir::{
     AARCH64_AES_IR_SCHEMA_VERSION, AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION,
     AARCH64_DIT_IR_SCHEMA_VERSION, AARCH64_PAC_LR_IR_SCHEMA_VERSION,
     AARCH64_PE_GAPS_IR_SCHEMA_VERSION, AARCH64_SYSTEM_IR_SCHEMA_VERSION,
-    AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION, I386_ABI_IR_SCHEMA_VERSION, IR_SCHEMA_VERSION,
-    LEGACY_IR_SCHEMA_VERSION, MIPS_HI_LO_IR_SCHEMA_VERSION, MIPS_I_IR_SCHEMA_VERSION,
-    MIPS_O32_IR_SCHEMA_VERSION, NATIVE_COVERAGE_IR_SCHEMA_VERSION, PPU_CONDITION_IR_SCHEMA_VERSION,
+    AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION, ARM32_INDIRECT_IR_SCHEMA_VERSION,
+    I386_ABI_IR_SCHEMA_VERSION, IR_SCHEMA_VERSION, LEGACY_IR_SCHEMA_VERSION,
+    MIPS_HI_LO_IR_SCHEMA_VERSION, MIPS_I_IR_SCHEMA_VERSION, MIPS_O32_IR_SCHEMA_VERSION,
+    NATIVE_COVERAGE_IR_SCHEMA_VERSION, PPU_CONDITION_IR_SCHEMA_VERSION,
     R5900_CONDITIONAL_MOVE_IR_SCHEMA_VERSION, R5900_FLOAT_MEMORY_IR_SCHEMA_VERSION,
     R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION, SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
     X86_AVX512_X87_IR_SCHEMA_VERSION, X86_PACKED_CONVERT_IR_SCHEMA_VERSION,
@@ -192,33 +193,33 @@ impl PassSet {
     /// pointer may step by its own size, take a field's address and keep
     /// accesses the layout cannot hold under their casts. Archived profiles
     /// keep their old text. Applied over `RETURN_TYPES` (profile bit 46).
-    pub const FIELD_TYPES: Self = Self(1 << 30);
+    pub const FIELD_TYPES: Self = Self(1 << 39);
     /// Internal-callee arity read from the callee's own body (`callee_reads`):
     /// cross-register argument forwarding and known prototypes of forwarded
     /// calls count as reads, and a complete closed callee fixes its exact
     /// argument count (including zero-argument callees and trimming caller
     /// register writes the callee never reads). Archived profiles keep their
     /// old text. Applied over `FIELD_TYPES` (profile bit 47).
-    pub const CALLEE_ARITY: Self = Self(1 << 31);
+    pub const CALLEE_ARITY: Self = Self(1 << 40);
     /// Length-sliced string literals (`names::sliced_string`): a computed
     /// read-only data pointer passed alongside a consistent constant byte
     /// length in the adjacent ABI argument slot (such as Rust `&str` or Go
     /// `string` slices) renders those exact bytes as a C string literal when
     /// NUL-terminated detection fails or truncates a packed string pool.
     /// Applied over `CALLEE_ARITY` (profile bit 48).
-    pub const SLICED_STRINGS: Self = Self(1 << 32);
+    pub const SLICED_STRINGS: Self = Self(1 << 41);
     /// Merged exit epilogues and loop-header cleanup (`structure_merge`,
     /// `emit::build_with_layout_options`): repeated 4-to-7 line exit epilogues
     /// (such as duplicated drop/free blocks) are merged before forward-jump
     /// folding, intervening named labels are guarded during folding, and
     /// `clean_loops` applies to non-SIMD functions as well. Applied last, over
     /// `SLICED_STRINGS` (profile bit 49).
-    pub const MERGED_EXITS: Self = Self(1 << 33);
+    pub const MERGED_EXITS: Self = Self(1 << 42);
     /// Per-variable storage comments on declarations (`emit_text`): each
     /// variable, frame slot, and global declaration carries a trailing comment
     /// naming its observed register and memory backing (`// eax | ram 0x4060`).
     /// Applied over `MERGED_EXITS` (profile bit 50).
-    pub const VAR_STORAGE: Self = Self(1 << 34);
+    pub const VAR_STORAGE: Self = Self(1 << 43);
     /// Extended Go ABI and noreturn callee arity (`calls`, `summary`,
     /// `callee_reads`): recovers Go floating-point parameters and arguments
     /// (`xmm0` to `xmm14` on amd64, `v0` to `v15` on arm64), recognizes Go
@@ -226,7 +227,7 @@ impl PassSet {
     /// calls, and recovers exact arity for closed `NoReturn`/trap helpers and
     /// zero-read wrappers that overwrite the first argument register before
     /// forwarding. Applied over `VAR_STORAGE` (profile bit 51).
-    pub const EXTENDED_ABI_ARITY: Self = Self(1 << 35);
+    pub const EXTENDED_ABI_ARITY: Self = Self(1 << 44);
     /// Types read from how values are used (`use_types`): a parameter
     /// whose every read is signed is `int32_t` (`int64_t`), and a bit
     /// field or arithmetic shift the text prints with an unsigned cast is
@@ -239,18 +240,74 @@ impl PassSet {
     /// names of their data symbols, and typed pointer steps print in
     /// elements. Archived profiles keep their old text. Applied over
     /// `EXTENDED_ABI_ARITY` (profile bit 37).
-    pub const USE_TYPES: Self = Self(1 << 36);
+    pub const USE_TYPES: Self = Self(1 << 30);
     /// Mixed Boolean-arithmetic in the simplifier: `(x & y) + (x | y)`
     /// is `x + y` when both bitwise operations read the same two values
     /// at the addition's width. Archived profiles keep their old text.
-    /// Applied over `USE_TYPES` (profile bit 38).
-    pub const MBA_ADD: Self = Self(1 << 46);
+    /// Applied last, over `USE_TYPES` (profile bit 38).
+    pub const MBA_ADD: Self = Self(1 << 31);
+    /// The second integer return register (X1 under AAPCS64, RDX under
+    /// System V AMD64): a function that leaves a value it wrote there at a
+    /// return shows it as the second half of a pair result where the
+    /// evidence says it is returned, and is partial otherwise
+    /// (`pair_results`). Archived profiles keep their old text. Applied
+    /// last, over `MBA_ADD` (profile bit 39).
+    pub const PAIR_RESULTS: Self = Self(1 << 32);
+    /// Valid C where the meaning is known (`valid_c`): a call shows the
+    /// argument count the callee's own body or a format string gives it, an
+    /// argument list nothing gives prints a comment instead of `?`, an x86
+    /// division, wide multiplication or arithmetic shift whose C form is
+    /// exact prints as `/`, `%`, `*` or `>>`, another multi-register
+    /// intrinsic prints as a call without member access, a call through an
+    /// integer is cast to a function pointer, and the x87 clearing sequence
+    /// is modeled. Archived profiles keep their old text. Applied last, over
+    /// `PAIR_RESULTS` (profile bit 40).
+    pub const VALID_C: Self = Self(1 << 33);
+    /// Control flow as source code writes it (`emit`, `structure_loops`,
+    /// docs/pseudocode-semantics.md "Source structure"): a loop whose guard
+    /// before it and test at its end are one condition is a `while`, an
+    /// error path that ends in a call that does not return is nested under
+    /// its test while the path that returns goes on after it, a loop left
+    /// through a block that only jumps on is left by `break`, a joined
+    /// return value is returned where it is set, and a result a caller
+    /// only hands on to callers that ignore it is no result
+    /// (`return_uses`). Archived profiles keep their old text. Applied last,
+    /// over `VALID_C` (profile bit 41).
+    pub const SOURCE_STRUCTURE: Self = Self(1 << 34);
+    /// Returns where the binary has them in a frame built without
+    /// optimization (`emit::source_returns`): only the bare epilogue is
+    /// printed again at each return, a block that sets the return value or
+    /// a void return's `nop` block is a `return`, a block with statements
+    /// is never copied, and a branch nests the arm it falls through to.
+    /// Archived profiles keep their old text. Applied last, over
+    /// `SOURCE_STRUCTURE` (profile bit 42).
+    pub const SOURCE_RETURNS: Self = Self(1 << 35);
+    /// `switch` statements of unoptimized code (`switch`,
+    /// docs/pseudocode-semantics.md "Switch statements"): a jump table whose
+    /// dispatch reads its selector again from the memory the guard compared
+    /// is a `switch` on that selector. Archived profiles keep their old
+    /// text. Applied last, over `SOURCE_RETURNS` (profile bit 43).
+    pub const UNOPTIMIZED_SWITCHES: Self = Self(1 << 36);
+    /// Addition recovered from XOR and carry terms in the simplifier:
+    /// `(x ^ y) + 2 * (x & y)` is `x + y` when the XOR and the AND read the
+    /// same two values and every value has the addition's width, with the
+    /// doubling written `<< 1`, `* 2` or as the AND added to itself. The
+    /// XOR is the sum without carries and the doubled AND the carries.
+    /// Archived profiles keep their old text. Applied last, over
+    /// `UNOPTIMIZED_SWITCHES` (profile bit 44).
+    pub const MBA_CARRY_ADD: Self = Self(1 << 37);
+    /// A load is read once (`condense_loads`, issue #46): a load whose
+    /// reader is written out to a temporary before a memory write keeps a
+    /// variable of its own when the text would read it again at another
+    /// reader. Archived profiles keep their old text. Applied last, over
+    /// `MBA_CARRY_ADD` (profile bit 45).
+    pub const LOADS_READ_ONCE: Self = Self(1 << 38);
     /// AAPCS64 floating-point results: a value an AArch64 function leaves
     /// in V0 for its return, which nothing else in the text shows, is the
     /// value its return statement shows (`xmm_results::sites_for`), under
     /// the type its writer's width gives. Archived profiles keep their old
     /// text. Applied last, over `MBA_ADD` (profile bit 52).
-    pub const AAPCS64_FLOAT_RESULTS: Self = Self(1 << 47);
+    pub const AAPCS64_FLOAT_RESULTS: Self = Self(1 << 45);
     /// Recorded answers: a recorded run gives and keeps in its callee log
     /// every answer the direct decompile reads (`callees::records_every_answer`),
     /// under the `recorded-answers/v1` callee digest. The layer also carries
@@ -260,7 +317,7 @@ impl PassSet {
     /// floating-point results, and those results cover AArch64 ILP32.
     /// Archived profiles keep their old text. Applied last, over
     /// `AAPCS64_FLOAT_RESULTS` (profile bit 53).
-    pub const RECORDED_ANSWERS: Self = Self(1 << 48);
+    pub const RECORDED_ANSWERS: Self = Self(1 << 46);
     /// Shown arity: a callee's argument count is proved against what the
     /// text shows (`callee_reads::StoredReads::shown_arity`). A call cycle
     /// is read as its least fixpoint, an unresolved indirect call reads the
@@ -269,7 +326,7 @@ impl PassSet {
     /// caller wrote over the register's entry value is those bits. Archived
     /// profiles keep their old text. Applied last, over `RECORDED_ANSWERS`
     /// (profile bit 54).
-    pub const SHOWN_ARITY: Self = Self(1 << 49);
+    pub const SHOWN_ARITY: Self = Self(1 << 47);
     /// Strict shown arity: the shown-arity layer's proofs without what the
     /// review of `895fd36` found they over-read (B2, I2, I3). An unresolved
     /// indirect call or tail jump that leaves an argument register past the
@@ -279,7 +336,7 @@ impl PassSet {
     /// jump to a callee with a prototype is no forward of the body.
     /// Archived profiles keep their old text. Applied last, over
     /// `SHOWN_ARITY` (profile bit 55).
-    pub const STRICT_SHOWN_ARITY: Self = Self(1 << 50);
+    pub const STRICT_SHOWN_ARITY: Self = Self(1 << 48);
     /// Unknown bits nothing reads: a register an x86-64 call left unknown
     /// and the function then wrote in its low 8 or 16 bits only is an
     /// argument or result of that width to the bit demand (both x86-64
@@ -293,14 +350,14 @@ impl PassSet {
     /// demands no bit provably zero in the other operand. Archived profiles
     /// keep their old text. Applied last, over `STRICT_SHOWN_ARITY` (profile
     /// bit 56).
-    pub const UNREAD_UNKNOWN_BITS: Self = Self(1 << 51);
+    pub const UNREAD_UNKNOWN_BITS: Self = Self(1 << 49);
     /// Proved callee-preserved registers across local, non-interposable direct
     /// callees (integer and vector/FP registers never written on any
     /// return-reaching path or saved full-width to a private frame slot and
     /// restored, solved as a bounded greatest fixed point across transitive
     /// calls, local direct tail calls, and call cycles). Applied last, over
     /// `UNREAD_UNKNOWN_BITS` (profile bit 57).
-    pub const CALLEE_PRESERVED_REGS: Self = Self(1 << 37);
+    pub const CALLEE_PRESERVED_REGS: Self = Self(1 << 50);
     /// Jump tables whose base or selector stays in a register the calling
     /// convention has a callee preserve, across calls to local,
     /// non-interposable direct callees proved to keep it (the proof of
@@ -308,7 +365,7 @@ impl PassSet {
     /// takes nothing beyond the table's bytes for granted, and the dispatch
     /// is a switch. Applied last, over `CALLEE_PRESERVED_REGS` (profile bit
     /// 51).
-    pub const CALLEE_SAVED_TABLE_BASES: Self = Self(1 << 38);
+    pub const CALLEE_SAVED_TABLE_BASES: Self = Self(1 << 51);
     /// The callee proofs of `CALLEE_PRESERVED_REGS` and
     /// `CALLEE_SAVED_TABLE_BASES` under strict rules (the strict
     /// `PreservedAbi` layouts, callee log tags 11 to 16): `cpuid`, `rdtsc` and
@@ -399,7 +456,6 @@ impl SemanticProfile {
                 | X86_GUARD_DISPATCH_PROFILE
                 | PE_RESOURCE_CALLS_PROFILE
                 | X86_SIMD_PROFILE
-                | AARCH64_BOUNDED_OPAQUE_PROFILE
                 | X86_AVX512_X87_PROFILE
         )
     }
@@ -416,9 +472,35 @@ impl SemanticProfile {
                 | X86_GUARD_DISPATCH_PROFILE
                 | PE_RESOURCE_CALLS_PROFILE
                 | X86_SIMD_PROFILE
-                | AARCH64_BOUNDED_OPAQUE_PROFILE
                 | X86_AVX512_X87_PROFILE
         )
+    }
+
+    /// Whether this profile shows the floating-point value a function of
+    /// the System V AMD64 or AAPCS64 convention leaves in its return
+    /// register (`xmm_results`): row 83, and the Microsoft x64 rows, which
+    /// also show arguments.
+    pub const fn renders_float_returns(&self) -> bool {
+        self.renders_xmm_values()
+            || matches!(
+                base_profile_id(self.id),
+                SYSTEM_FLOAT_VALUES_PROFILE | AARCH64_BOUNDED_OPAQUE_PROFILE
+            )
+    }
+
+    /// Whether this profile lists a floating-point parameter, read from an
+    /// argument register the body does not also read as the integer
+    /// register of its position.
+    pub const fn renders_float_parameters(&self) -> bool {
+        self.renders_float_returns()
+    }
+
+    /// Whether this profile names the frame slots of an ARM32 function by
+    /// their offset from the stack pointer at entry (`arm_r13`), as the
+    /// frame of an x86 or AArch64 function is named: row 85 and its twins,
+    /// which only ARM32 graphs select.
+    pub const fn names_arm32_frame(&self) -> bool {
+        base_profile_id(self.id) == ARM32_INDIRECT_PROFILE
     }
 
     /// Whether this profile renders the continuations of a PE32+ x86-64
@@ -434,7 +516,6 @@ impl SemanticProfile {
                 | X86_GUARD_DISPATCH_PROFILE
                 | PE_RESOURCE_CALLS_PROFILE
                 | X86_SIMD_PROFILE
-                | AARCH64_BOUNDED_OPAQUE_PROFILE
                 | X86_AVX512_X87_PROFILE
         )
     }
@@ -450,7 +531,6 @@ impl SemanticProfile {
                 | X86_GUARD_DISPATCH_PROFILE
                 | PE_RESOURCE_CALLS_PROFILE
                 | X86_SIMD_PROFILE
-                | AARCH64_BOUNDED_OPAQUE_PROFILE
                 | X86_AVX512_X87_PROFILE
         )
     }
@@ -468,7 +548,6 @@ impl SemanticProfile {
             X86_GUARD_DISPATCH_PROFILE
                 | PE_RESOURCE_CALLS_PROFILE
                 | X86_SIMD_PROFILE
-                | AARCH64_BOUNDED_OPAQUE_PROFILE
                 | X86_AVX512_X87_PROFILE
         )
     }
@@ -479,10 +558,7 @@ impl SemanticProfile {
     pub const fn annotates_pe_resource_calls(&self) -> bool {
         matches!(
             base_profile_id(self.id),
-            PE_RESOURCE_CALLS_PROFILE
-                | X86_SIMD_PROFILE
-                | AARCH64_BOUNDED_OPAQUE_PROFILE
-                | X86_AVX512_X87_PROFILE
+            PE_RESOURCE_CALLS_PROFILE | X86_SIMD_PROFILE | X86_AVX512_X87_PROFILE
         )
     }
 
@@ -751,7 +827,50 @@ impl SemanticProfile {
     /// twins. An earlier profile leaves such a pointer an integer, so an
     /// artifact stored under it keeps its text.
     pub const fn scales_typed_pointer_steps(&self) -> bool {
-        self.has_use_types()
+        self.has_use_types() || base_profile_id(self.id) == SYSTEM_FLOAT_VALUES_PROFILE
+    }
+
+    /// Whether this profile shows a value left in the second integer
+    /// return register as the second half of a pair result: the twins at
+    /// offset `1 << 39`.
+    pub(crate) const fn has_pair_results(&self) -> bool {
+        self.passes.contains(PassSet::PAIR_RESULTS)
+    }
+
+    /// Whether this profile prints valid C where the meaning is known: the
+    /// twins at offset `1 << 40`.
+    pub(crate) const fn has_valid_c(&self) -> bool {
+        self.passes.contains(PassSet::VALID_C)
+    }
+
+    /// Whether this profile lays control flow out as source code writes it:
+    /// the twins at offset `1 << 41`.
+    pub(crate) const fn has_source_structure(&self) -> bool {
+        self.passes.contains(PassSet::SOURCE_STRUCTURE)
+    }
+
+    /// Whether this profile prints returns where an unoptimized frame has
+    /// them: the twins at offset `1 << 42`.
+    pub(crate) const fn has_source_returns(&self) -> bool {
+        self.passes.contains(PassSet::SOURCE_RETURNS)
+    }
+
+    /// Whether this profile prints the switches of unoptimized code: the
+    /// twins at offset `1 << 43`.
+    pub(crate) const fn has_unoptimized_switches(&self) -> bool {
+        self.passes.contains(PassSet::UNOPTIMIZED_SWITCHES)
+    }
+
+    /// Whether this profile recovers additions from XOR and carry terms:
+    /// the twins at offset `1 << 44`.
+    pub(crate) const fn has_mba_carry_add(&self) -> bool {
+        self.passes.contains(PassSet::MBA_CARRY_ADD)
+    }
+
+    /// Whether this profile reads a load once where a reader is written
+    /// out to a temporary: the twins at offset `1 << 45`.
+    pub(crate) const fn has_loads_read_once(&self) -> bool {
+        self.passes.contains(PassSet::LOADS_READ_ONCE)
     }
 }
 
@@ -829,12 +948,8 @@ pub const X86_FLOAT_VALUES_PROFILE: ProfileId = 74;
 /// carried return register whose value is a load is shown whatever came
 /// before the load in memory. It lifts with IR schema 48.
 pub const X86_CARRIED_LOAD_PROFILE: ProfileId = 75;
-/// Ids 76 to 78 were never assigned: no landing claimed them. Ids 83 and
-/// 85 are upstream's (its System V AMD64 and AAPCS64 float-values row,
-/// which this tree does not carry, and its 32-bit Arm indirect row, not
-/// merged yet). No profile has them, and `twin_slot` refuses them and
-/// their twins.
-const UNASSIGNED_ROWS: [ProfileId; 5] = [76, 77, 78, 83, 85];
+/// Rows 76 to 78 were never assigned. Their twins are also invalid.
+const UNASSIGNED_ROWS: [ProfileId; 3] = [76, 77, 78];
 /// The dispatcher of `current()` from sweep profile v120, and the profile
 /// it selects for a PE32 i386 graph whose selection is the plain native
 /// row: 32-bit x86 calls modeled under their conventions (IR schema 49,
@@ -862,9 +977,11 @@ pub const X86_GUARD_DISPATCH_PROFILE: ProfileId = 81;
 /// selection otherwise. It does what rows 73 to 75 and 81 do and names the
 /// resource a call with constant arguments loads.
 pub const PE_RESOURCE_CALLS_PROFILE: ProfileId = 82;
+/// System V AMD64 and AAPCS64 floating-point arguments and results.
+pub const SYSTEM_FLOAT_VALUES_PROFILE: ProfileId = 83;
 /// The dispatcher of `current()` from IR schema 50, and the profile it
 /// selects for any x86-64 graph (PE, ELF or Mach-O) with a SIMD or AVX
-/// instruction that schema 50 lifts (`graph_has_x86_simd`): row 82's
+/// instruction that schema 50 lifts (`graph_has_x86_simd`): row 83's
 /// selection otherwise. It keeps every PE x64 feature of rows 72 to 82 on PE
 /// graphs and lifts x86-64 vector instructions as Intel intrinsics.
 pub const X86_SIMD_PROFILE: ProfileId = 86;
@@ -872,7 +989,7 @@ pub const X86_SIMD_PROFILE: ProfileId = 86;
 /// the profile it selects for a PE or ELF AArch64 graph with an instruction
 /// IR schema 62 lifts or bounds (`graph_has_aarch64_bounded_opaque`): row 86's
 /// selection otherwise. Every x86-64 graph and every AArch64 graph without a
-/// schema-61-only instruction keeps its earlier selection byte for byte.
+/// schema-62-only instruction keeps its earlier selection byte for byte.
 pub const AARCH64_BOUNDED_OPAQUE_PROFILE: ProfileId = 87;
 /// x86-64 graphs with an EVEX AVX-512 integer or basic x87 FPU instruction
 /// that IR schema 51 lifts (`graph_has_x86_avx512_or_x87`): row 87's
@@ -885,6 +1002,14 @@ pub const X86_AVX512_X87_PROFILE: ProfileId = 88;
 /// (`pe32_thunks`, upstream's row 84, tester report H6). Every other graph
 /// keeps row 88's selection byte for byte.
 pub const PE_I386_IMPORT_THUNKS_PROFILE: ProfileId = 84;
+/// The dispatcher of `current()` after row 84, and the profile it selects
+/// for an ARM32 graph whose selection is the plain native row: the
+/// selection of row 84 otherwise. IR schema 61 lifts ARM32 register calls
+/// and branches and Thumb table branches (`arm32_indirect_ir`), and the
+/// frame slots of the function are named by their offset from the stack
+/// pointer at entry (`local_8`) as on x86 and AArch64. Every other
+/// architecture lifts under schema 61 as under schema 60.
+pub const ARM32_INDIRECT_PROFILE: ProfileId = 85;
 /// Native ids are below 0x1000; a twin's id is its native row's id plus the
 /// offsets of what it adds. Call-site evidence (0x1000), readability
 /// (0x2000), and explicit call arguments (0x8000) apply to all native rows.
@@ -1046,6 +1171,38 @@ const INDIRECT_TAIL_TARGETS_PROFILE_OFFSET: ProfileId = 1 << 60;
 /// row, for every format, applied last, over the indirect-tail-targets
 /// layer (bit 61).
 const STATIC_JUMP_TARGETS_PROFILE_OFFSET: ProfileId = 1 << 61;
+/// The pair-results layer (`PassSet::PAIR_RESULTS`), from the sweep
+/// semantic key after the mixed Boolean-arithmetic key: a twin of every
+/// row, for every format, applied last, over the mixed Boolean-arithmetic
+/// layer (bit 39).
+const PAIR_RESULTS_PROFILE_OFFSET: ProfileId = 1 << 39;
+/// The valid-C layer (`PassSet::VALID_C`), from the sweep semantic key
+/// after the pair-results key: a twin of every row, for every format,
+/// applied last, over the pair-results layer (bit 40).
+const VALID_C_PROFILE_OFFSET: ProfileId = 1 << 40;
+/// The source-structure layer (`PassSet::SOURCE_STRUCTURE`), from the
+/// sweep semantic key after the valid-C key: a twin of every row, for
+/// every format, applied last, over the valid-C layer (bit 41).
+const SOURCE_STRUCTURE_PROFILE_OFFSET: ProfileId = 1 << 41;
+/// The source-returns layer (`PassSet::SOURCE_RETURNS`), from the sweep
+/// semantic key after the source-structure key: a twin of every row, for
+/// every format, applied last, over the source-structure layer (bit 42).
+const SOURCE_RETURNS_PROFILE_OFFSET: ProfileId = 1 << 42;
+/// The unoptimized-switches layer (`PassSet::UNOPTIMIZED_SWITCHES`), from
+/// the sweep semantic key after the source-returns key: a twin of every
+/// row, for every format, applied last, over the source-returns layer (bit
+/// 43).
+const UNOPTIMIZED_SWITCHES_PROFILE_OFFSET: ProfileId = 1 << 43;
+/// The XOR-and-carry addition layer (`PassSet::MBA_CARRY_ADD`), from the
+/// sweep semantic key after the unoptimized-switches key: a twin of every
+/// row, for every format, applied last, over the unoptimized-switches layer
+/// (bit 44).
+const MBA_CARRY_ADD_PROFILE_OFFSET: ProfileId = 1 << 44;
+/// The loads-read-once layer (`PassSet::LOADS_READ_ONCE`), from the sweep
+/// semantic key after the XOR-and-carry addition key: a twin of every row,
+/// for every format, applied last, over the XOR-and-carry addition layer
+/// (bit 45).
+const LOADS_READ_ONCE_PROFILE_OFFSET: ProfileId = 1 << 45;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// (`1 << 62`, then `1 << 63`; bits 39 to 45 are upstream 0.2.1's) here
 /// and its pass in `lazy_twin`.
@@ -1071,7 +1228,14 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | CALLEE_SAVED_TABLE_BASES_PROFILE_OFFSET
     | STRICT_CALLEE_PROOFS_PROFILE_OFFSET
     | INDIRECT_TAIL_TARGETS_PROFILE_OFFSET
-    | STATIC_JUMP_TARGETS_PROFILE_OFFSET;
+    | STATIC_JUMP_TARGETS_PROFILE_OFFSET
+    | PAIR_RESULTS_PROFILE_OFFSET
+    | VALID_C_PROFILE_OFFSET
+    | SOURCE_STRUCTURE_PROFILE_OFFSET
+    | SOURCE_RETURNS_PROFILE_OFFSET
+    | UNOPTIMIZED_SWITCHES_PROFILE_OFFSET
+    | MBA_CARRY_ADD_PROFILE_OFFSET
+    | LOADS_READ_ONCE_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1304,13 +1468,28 @@ static X86_AVX512_X87: SemanticProfile =
 static AARCH64_PE_GAPS: SemanticProfile =
     native_row(AARCH64_PE_GAPS_PROFILE, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
 
+static SYSTEM_FLOAT_VALUES: SemanticProfile = native_row(
+    SYSTEM_FLOAT_VALUES_PROFILE,
+    AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
+);
+
 /// Row 84 lifts a PE32 i386 graph as row 79 does.
-static PE_I386_IMPORT_THUNKS: SemanticProfile =
-    native_row(PE_I386_IMPORT_THUNKS_PROFILE, I386_ABI_IR_SCHEMA_VERSION);
+static PE_I386_IMPORT_THUNKS: SemanticProfile = native_row(
+    PE_I386_IMPORT_THUNKS_PROFILE,
+    AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
+);
+static ARM32_INDIRECT: SemanticProfile =
+    native_row(ARM32_INDIRECT_PROFILE, ARM32_INDIRECT_IR_SCHEMA_VERSION);
 
 /// The native row of an id below 0x1000 with twins: 36 to `LAST_TWIN_ROW`.
 /// The slots of the unassigned ids hold row 75 and are never served.
 const fn twin_base(index: usize) -> SemanticProfile {
+    if index == (ARM32_INDIRECT_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return ARM32_INDIRECT;
+    }
+    if index == (SYSTEM_FLOAT_VALUES_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return SYSTEM_FLOAT_VALUES;
+    }
     if index == (AARCH64_PE_GAPS_PROFILE - NATIVE_HIR_PROFILE) as usize {
         return AARCH64_PE_GAPS;
     }
@@ -1573,6 +1752,27 @@ fn lazy_twin_shared(
         }
         if lazy & STATIC_JUMP_TARGETS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::STATIC_JUMP_TARGETS);
+        }
+        if lazy & PAIR_RESULTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::PAIR_RESULTS);
+        }
+        if lazy & VALID_C_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::VALID_C);
+        }
+        if lazy & SOURCE_STRUCTURE_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SOURCE_STRUCTURE);
+        }
+        if lazy & SOURCE_RETURNS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SOURCE_RETURNS);
+        }
+        if lazy & UNOPTIMIZED_SWITCHES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::UNOPTIMIZED_SWITCHES);
+        }
+        if lazy & MBA_CARRY_ADD_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::MBA_CARRY_ADD);
+        }
+        if lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::LOADS_READ_ONCE);
         }
         Box::leak(Box::new(twin))
     })
@@ -2073,6 +2273,77 @@ pub(crate) fn without_static_jump_targets(
     with_offsets(base, 0, STATIC_JUMP_TARGETS_PROFILE_OFFSET)
 }
 
+/// The pair-results twin of a native profile; any other profile as it is.
+pub(crate) fn with_pair_results(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, PAIR_RESULTS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_pair_results(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, PAIR_RESULTS_PROFILE_OFFSET)
+}
+
+/// The valid-C twin of a native profile; any other profile as it is.
+pub(crate) fn with_valid_c(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, VALID_C_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_valid_c(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, VALID_C_PROFILE_OFFSET)
+}
+
+/// The source-structure twin of a native profile; any other profile as it
+/// is.
+pub(crate) fn with_source_structure(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, SOURCE_STRUCTURE_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_source_structure(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, SOURCE_STRUCTURE_PROFILE_OFFSET)
+}
+
+/// The source-returns twin of a native profile; any other profile as it is.
+pub(crate) fn with_source_returns(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, SOURCE_RETURNS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_source_returns(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, SOURCE_RETURNS_PROFILE_OFFSET)
+}
+
+/// The unoptimized-switches twin of a native profile; any other profile as it
+/// is.
+pub(crate) fn with_unoptimized_switches(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, UNOPTIMIZED_SWITCHES_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_unoptimized_switches(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, UNOPTIMIZED_SWITCHES_PROFILE_OFFSET)
+}
+
+/// The XOR-and-carry addition twin of a native profile; any other profile
+/// as it is.
+pub(crate) fn with_mba_carry_add(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, MBA_CARRY_ADD_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_mba_carry_add(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, MBA_CARRY_ADD_PROFILE_OFFSET)
+}
+
+/// The loads-read-once twin of a native profile; any other profile as it
+/// is.
+pub(crate) fn with_loads_read_once(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, LOADS_READ_ONCE_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_loads_read_once(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, LOADS_READ_ONCE_PROFILE_OFFSET)
+}
+
 /// The Objective-C message twin of a selection for a Mach-O graph, the
 /// only format whose calls the annotation reads; any other graph keeps the
 /// selection, and so the bytes, of its earlier profile.
@@ -2136,7 +2407,9 @@ fn signed_add_dispatch_base(
             | X86_SIMD_PROFILE
             | AARCH64_BOUNDED_OPAQUE_PROFILE
             | X86_AVX512_X87_PROFILE
+            | SYSTEM_FLOAT_VALUES_PROFILE
             | PE_I386_IMPORT_THUNKS_PROFILE
+            | ARM32_INDIRECT_PROFILE
     )
     .then(|| with_offsets(requested, 0, AARCH64_SIGNED_ADD_PROFILE_OFFSET))
 }
@@ -2230,6 +2503,7 @@ pub(crate) fn with_x86_avx512_x87(
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
     if (base == native()
+        || base == system_float_values()
         || base == x86_vex_extract()
         || base == x86_packed_convert()
         || base == pe_catch_continuation()
@@ -2291,6 +2565,7 @@ pub(crate) fn with_aarch64_bounded_opaque(
     let eligible = matches!(
         base_profile_id(base.id),
         MIPS_O32_PROFILE
+            | SYSTEM_FLOAT_VALUES_PROFILE
             | AARCH64_VECTOR_COMPARE_ADD_PROFILE
             | AARCH64_AES_PROFILE
             | AARCH64_PE_GAPS_PROFILE
@@ -2320,6 +2595,7 @@ pub(crate) fn with_x86_simd(
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
     if (base == native()
+        || base == system_float_values()
         || base == x86_vex_extract()
         || base == x86_packed_convert()
         || base == pe_catch_continuation()
@@ -2351,6 +2627,7 @@ pub(crate) fn with_pe_resource_calls(
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
     if (base == native()
+        || base == system_float_values()
         || base == x86_vex_extract()
         || base == x86_packed_convert()
         || base == pe_catch_continuation()
@@ -2369,6 +2646,79 @@ pub(crate) fn with_pe_resource_calls(
 /// readability (IR schema 48).
 pub(crate) fn x86_guard_dispatch() -> &'static SemanticProfile {
     &TWINS[0][(X86_GUARD_DISPATCH_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// `current()`'s dispatcher after row 82, without call-site evidence or
+/// readability (IR schema 60, floating-point return values of the System V
+/// AMD64 and AAPCS64 conventions rendered).
+pub(crate) fn system_float_values() -> &'static SemanticProfile {
+    &TWINS[0][(SYSTEM_FLOAT_VALUES_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// `current()`'s dispatcher after row 84, without call-site evidence or
+/// readability (IR schema 61, ARM32 register transfers and frame names).
+pub(crate) fn arm32_indirect() -> &'static SemanticProfile {
+    &TWINS[0][(ARM32_INDIRECT_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// Whether `graph` is one an ARM32 lift reads: a graph of the `arm`
+/// architecture with a verified code mode, of a format `ir` lifts ARM32
+/// code for (ELF, raw firmware, and a Thumb Mach-O of the ARMv7 schema).
+fn is_arm32_graph(graph: &crate::analysis::FunctionGraph) -> bool {
+    graph.architecture == "arm"
+        && graph.arm_mode.is_some()
+        && (matches!(graph.format.as_str(), "elf" | "raw_firmware")
+            || graph.format == "macho"
+                && graph.schema_version == crate::analysis::MACHO_ARMV7_THUMB_SCHEMA
+                && graph.arm_mode == Some(crate::arm32::ArmMode::Thumb))
+}
+
+/// Row 85 for an ARM32 graph whose earlier selection is the plain native
+/// row; otherwise the profile itself, so any other function keeps the
+/// bytes of its earlier profile (a Go ARM32 graph keeps its recovery row).
+pub(crate) fn with_arm32_indirect(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if base == native() && is_arm32_graph(graph) {
+        arm32_indirect()
+    } else {
+        base
+    }
+}
+
+/// Row 83 for a System V AMD64 or AAPCS64 graph whose earlier selection is
+/// a plain row of its format and architecture; otherwise the profile
+/// itself, so any other function keeps the bytes of its earlier profile.
+/// The rows the earlier selection can be are those whose lift and passes
+/// row 83's schema 60 includes. PE32+ x86-64 graphs keep their Microsoft
+/// x64 selection (rows 72 to 82), and a Mach-O AArch64 graph keeps an ARC
+/// or cleanup row's selection and its document.
+pub(crate) fn with_system_float_values(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    let base_id = base_profile_id(base.id);
+    let plain = if graph.architecture == "x86_64" {
+        // Not PE: a PE32+ x86-64 graph is Microsoft x64 and rows 72 to 82
+        // already render or report its floating-point values.
+        graph.format != "pe" && base_id == MIPS_O32_PROFILE
+    } else if crate::aarch64::is_aarch64(&graph.architecture) {
+        // A Go panic-recovery function keeps row 40: its document is stored
+        // only under that row (`decomp_store`), so replacing it would lose
+        // the recovery document.
+        matches!(
+            base_id,
+            MIPS_O32_PROFILE
+                | AARCH64_DIT_PROFILE
+                | AARCH64_VECTOR_COMPARE_ADD_PROFILE
+                | AARCH64_AES_PROFILE
+                | AARCH64_PE_GAPS_PROFILE
+        )
+    } else {
+        false
+    };
+    if plain { system_float_values() } else { base }
 }
 
 /// Row 81 where row 75 was selected (a PE32+ x86-64 graph with a call);
@@ -2451,6 +2801,7 @@ pub(crate) fn with_x86_float_values(
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
     if (base == native()
+        || base == system_float_values()
         || base == x86_vex_extract()
         || base == x86_packed_convert()
         || base == pe_catch_continuation())
@@ -2473,6 +2824,7 @@ pub(crate) fn with_x86_carried_load(
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
     if (base == native()
+        || base == system_float_values()
         || base == x86_vex_extract()
         || base == x86_packed_convert()
         || base == pe_catch_continuation()
@@ -2555,6 +2907,48 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_loads_read_once(before_loads_read_once())
+}
+
+/// The dispatcher of `current()` before the loads-read-once layer: the
+/// XOR-and-carry addition twin of the one before.
+pub(crate) fn before_loads_read_once() -> &'static SemanticProfile {
+    with_mba_carry_add(before_mba_carry_add())
+}
+
+/// The dispatcher of `current()` before the XOR-and-carry addition layer:
+/// the unoptimized-switches twin of the one before.
+pub(crate) fn before_mba_carry_add() -> &'static SemanticProfile {
+    with_unoptimized_switches(before_unoptimized_switches())
+}
+
+/// The dispatcher of `current()` before the unoptimized-switches layer: the
+/// source-returns twin of the one before.
+pub(crate) fn before_unoptimized_switches() -> &'static SemanticProfile {
+    with_source_returns(before_source_returns())
+}
+
+/// The dispatcher of `current()` before the source-returns layer: the
+/// source-structure twin of the one before.
+pub(crate) fn before_source_returns() -> &'static SemanticProfile {
+    with_source_structure(before_source_structure())
+}
+
+/// The dispatcher of `current()` before the source-structure layer: the
+/// valid-C twin of the one before.
+pub(crate) fn before_source_structure() -> &'static SemanticProfile {
+    with_valid_c(before_valid_c())
+}
+
+/// The dispatcher of `current()` before the valid-C layer: the pair-results
+/// twin of the one before.
+pub(crate) fn before_valid_c() -> &'static SemanticProfile {
+    with_pair_results(before_pair_results())
+}
+
+/// The dispatcher of `current()` before the pair-results layer: the mixed
+/// Boolean-arithmetic twin of the one before.
+pub(crate) fn before_pair_results() -> &'static SemanticProfile {
     with_static_jump_targets(before_static_jump_targets())
 }
 
@@ -2781,7 +3175,7 @@ pub fn before_constant_literals() -> &'static SemanticProfile {
 pub(crate) fn before_objc_messages() -> &'static SemanticProfile {
     with_qualified_abi_header(with_terminal_noreturn_abi(with_objc_arc_contracts(
         with_precise_noreturn(with_aarch64_signed_add(with_explicit_call_arguments(
-            with_readable(with_call_site_evidence(pe_i386_import_thunks())),
+            with_readable(with_call_site_evidence(arm32_indirect())),
         ))),
     )))
 }
@@ -2975,7 +3369,9 @@ pub(crate) const fn uses_darwin_stack_check_sources(id: ProfileId) -> bool {
                 | X86_SIMD_PROFILE
                 | AARCH64_BOUNDED_OPAQUE_PROFILE
                 | X86_AVX512_X87_PROFILE
+                | SYSTEM_FLOAT_VALUES_PROFILE
                 | PE_I386_IMPORT_THUNKS_PROFILE
+                | ARM32_INDIRECT_PROFILE
         )
 }
 
@@ -3138,6 +3534,10 @@ pub(crate) fn for_graph_with_callees(
         }
         return requested;
     }
+    if requested == arm32_indirect() {
+        let base = for_graph_with_callees(pe_i386_import_thunks(), graph, callees);
+        return with_arm32_indirect(base, graph);
+    }
     if requested == pe_i386_import_thunks() {
         let base = for_graph_with_callees(x86_avx512_x87(), graph, callees);
         return with_pe_i386_import_thunks(base, graph);
@@ -3151,8 +3551,12 @@ pub(crate) fn for_graph_with_callees(
         return with_aarch64_bounded_opaque(base, graph);
     }
     if requested == x86_simd() {
-        let base = for_graph_with_callees(pe_resource_calls(), graph, callees);
+        let base = for_graph_with_callees(system_float_values(), graph, callees);
         return with_x86_simd(base, graph);
+    }
+    if requested == system_float_values() {
+        let base = for_graph_with_callees(pe_resource_calls(), graph, callees);
+        return with_system_float_values(base, graph);
     }
     if requested == pe_resource_calls() {
         let base = for_graph_with_callees(x86_guard_dispatch(), graph, callees);
@@ -3351,9 +3755,9 @@ pub(crate) fn with_aarch64_signed_add_for_graph(
         if record.size != 4
             || !record.address.is_multiple_of(4)
             || record.flow == "invalid"
-            || record.bytes.len() != 8
+            || record.bytes.byte_len() != 4
             || !matches!(
-                record.bytes.as_bytes()[7],
+                record.bytes.as_str().as_bytes()[7],
                 b'1' | b'4' | b'a' | b'A' | b'e' | b'E'
             )
         {
@@ -3435,6 +3839,10 @@ pub(crate) fn for_graph(
         return requested;
     }
     match requested.id {
+        ARM32_INDIRECT_PROFILE => {
+            let base = for_graph(pe_i386_import_thunks(), graph);
+            with_arm32_indirect(base, graph)
+        }
         PE_I386_IMPORT_THUNKS_PROFILE => {
             let base = for_graph(x86_avx512_x87(), graph);
             with_pe_i386_import_thunks(base, graph)
@@ -3448,8 +3856,12 @@ pub(crate) fn for_graph(
             with_aarch64_bounded_opaque(base, graph)
         }
         X86_SIMD_PROFILE => {
-            let base = for_graph(pe_resource_calls(), graph);
+            let base = for_graph(system_float_values(), graph);
             with_x86_simd(base, graph)
+        }
+        SYSTEM_FLOAT_VALUES_PROFILE => {
+            let base = for_graph(pe_resource_calls(), graph);
+            with_system_float_values(base, graph)
         }
         PE_RESOURCE_CALLS_PROFILE => {
             let base = for_graph(x86_guard_dispatch(), graph);
@@ -3587,12 +3999,12 @@ mod tests {
     const SIMD_U32_ID: ProfileId = 0xffff_b056;
     const AARCH64_BOUNDED_U32_ID: ProfileId = 0xffff_b057;
     const X86_AVX512_X87_U32_ID: ProfileId = 0xffff_b058;
-    const PE_I386_IMPORT_THUNKS_U32_ID: ProfileId = 0xffff_b054;
+    const ARM32_INDIRECT_U32_ID: ProfileId = 0xffff_b055;
 
     #[test]
     fn every_u32_id_keeps_its_profile_and_its_persisted_digits() {
         assert_eq!(LAZY_OFFSETS & 0xffff_ffff, U32_LAZY_OFFSETS);
-        assert_eq!(before_callee_types().id, PE_I386_IMPORT_THUNKS_U32_ID);
+        assert_eq!(before_callee_types().id, ARM32_INDIRECT_U32_ID);
         assert_eq!(
             profile(X86_AVX512_X87_U32_ID).map(|p| p.id),
             Some(X86_AVX512_X87_U32_ID)
@@ -3600,6 +4012,10 @@ mod tests {
         assert_eq!(
             profile(AARCH64_BOUNDED_U32_ID).map(|p| p.id),
             Some(AARCH64_BOUNDED_U32_ID)
+        );
+        assert_eq!(
+            base_profile_id(before_callee_types().id),
+            ARM32_INDIRECT_PROFILE
         );
         assert_eq!(profile(SIMD_U32_ID).map(|p| p.id), Some(SIMD_U32_ID));
         assert_eq!(profile(CURRENT_U32_ID).map(|p| p.id), Some(CURRENT_U32_ID));
@@ -3657,6 +4073,10 @@ mod tests {
                 ))))
             ))))
         );
+        assert_eq!(
+            super::current(),
+            with_loads_read_once(with_mba_carry_add(before_mba_carry_add()))
+        );
         assert_eq!(probe.id, current.id | CALLEE_TYPES_PROFILE_OFFSET);
         assert!(probe.id > ProfileId::from(u32::MAX));
         // The layer adds its pass and nothing else.
@@ -3692,9 +4112,7 @@ mod tests {
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
         assert_eq!(profile(current.id | (1 << 62)), None);
-        // Upstream 0.2.1's layer bits (39 to 45) are not this tree's.
-        assert_eq!(profile(current.id | (1 << 39)), None);
-        assert_eq!(profile(current.id | (1 << 45)), None);
+        assert_eq!(profile(current.id | (1 << 63)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -3718,6 +4136,13 @@ mod tests {
         assert_eq!(profile(1 << 59), None);
         assert_eq!(profile(1 << 60), None);
         assert_eq!(profile(1 << 61), None);
+        assert_eq!(profile(1 << 39), None);
+        assert_eq!(profile(1 << 40), None);
+        assert_eq!(profile(1 << 41), None);
+        assert_eq!(profile(1 << 42), None);
+        assert_eq!(profile(1 << 43), None);
+        assert_eq!(profile(1 << 44), None);
+        assert_eq!(profile(1 << 45), None);
     }
 
     #[test]
@@ -3732,8 +4157,8 @@ mod tests {
             ))))
         );
         assert_eq!(now.id, before.id | NAMES_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x7_ffff_b054);
-        assert_eq!(now.id, 0xf_ffff_b054);
+        assert_eq!(before.id, 0x7_ffff_b055);
+        assert_eq!(now.id, 0xf_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::NAMES));
         assert!(now.has_names() && !before.has_names());
         assert!(now.has_cast_types() && now.has_array_types() && now.has_callee_types());
@@ -3752,14 +4177,14 @@ mod tests {
         );
         assert!(without_array_types(now).has_names());
         assert!(!without_array_types(now).has_array_types());
-        assert_eq!(with_array_types(before_array_types()).id, 0x3_ffff_b054);
+        assert_eq!(with_array_types(before_array_types()).id, 0x3_ffff_b055);
         // The names twin over array types alone keeps its id.
         let names_over_arrays = with_names(before_cast_types());
-        assert_eq!(names_over_arrays.id, 0xb_ffff_b054);
-        assert_eq!(profile(0xb_ffff_b054), Some(names_over_arrays));
+        assert_eq!(names_over_arrays.id, 0xb_ffff_b055);
+        assert_eq!(profile(0xb_ffff_b055), Some(names_over_arrays));
         assert!(names_over_arrays.has_names() && !names_over_arrays.has_cast_types());
         let text = serde_json::to_string(&now.id).unwrap();
-        assert_eq!(text, "68719456340");
+        assert_eq!(text, "68719456341");
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
 
@@ -3775,8 +4200,8 @@ mod tests {
             ))))
         );
         assert_eq!(now.id, before.id | RETURN_TYPES_PROFILE_OFFSET);
-        assert_eq!(before.id, 0xf_ffff_b054);
-        assert_eq!(now.id, 0x1f_ffff_b054);
+        assert_eq!(before.id, 0xf_ffff_b055);
+        assert_eq!(now.id, 0x1f_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::RETURN_TYPES));
         assert!(now.has_return_types() && !before.has_return_types());
         assert!(now.has_names() && now.has_cast_types() && now.has_array_types());
@@ -3791,11 +4216,11 @@ mod tests {
         assert!(!without_names(now).has_names());
         // The return-types twin over array types alone keeps its id.
         let returns_over_arrays = with_return_types(before_cast_types());
-        assert_eq!(returns_over_arrays.id, 0x13_ffff_b054);
-        assert_eq!(profile(0x13_ffff_b054), Some(returns_over_arrays));
+        assert_eq!(returns_over_arrays.id, 0x13_ffff_b055);
+        assert_eq!(profile(0x13_ffff_b055), Some(returns_over_arrays));
         assert!(!returns_over_arrays.has_names() && !returns_over_arrays.has_cast_types());
         let text = serde_json::to_string(&now.id).unwrap();
-        assert_eq!(text, "137438933076");
+        assert_eq!(text, "137438933077");
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
 
@@ -3811,8 +4236,8 @@ mod tests {
             ))))
         );
         assert_eq!(now.id, before.id | FIELD_TYPES_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x1f_ffff_b054);
-        assert_eq!(now.id, 0x401f_ffff_b054);
+        assert_eq!(before.id, 0x1f_ffff_b055);
+        assert_eq!(now.id, 0x401f_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::FIELD_TYPES));
         assert!(now.has_field_types() && !before.has_field_types());
         assert!(now.has_return_types() && now.has_struct_types() && now.has_array_types());
@@ -3826,7 +4251,7 @@ mod tests {
         assert!(without_return_types(now).has_field_types());
         assert!(!without_return_types(now).has_return_types());
         let text = serde_json::to_string(&now.id).unwrap();
-        assert_eq!(text, "70506183110740");
+        assert_eq!(text, "70506183110741");
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
 
@@ -3842,8 +4267,8 @@ mod tests {
             ))))
         );
         assert_eq!(now.id, before.id | CALLEE_ARITY_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x401f_ffff_b054);
-        assert_eq!(now.id, 0xc01f_ffff_b054);
+        assert_eq!(before.id, 0x401f_ffff_b055);
+        assert_eq!(now.id, 0xc01f_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::CALLEE_ARITY));
         assert!(now.has_callee_arity() && !before.has_callee_arity());
         assert!(now.has_field_types() && now.has_return_types());
@@ -3869,8 +4294,8 @@ mod tests {
             with_extended_abi_arity(with_var_storage(with_merged_exits(now)))
         );
         assert_eq!(now.id, before.id | SLICED_STRINGS_PROFILE_OFFSET);
-        assert_eq!(before.id, 0xc01f_ffff_b054);
-        assert_eq!(now.id, 0x1_c01f_ffff_b054);
+        assert_eq!(before.id, 0xc01f_ffff_b055);
+        assert_eq!(now.id, 0x1_c01f_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::SLICED_STRINGS));
         assert!(now.has_sliced_strings() && !before.has_sliced_strings());
         assert!(now.has_callee_arity() && now.has_field_types());
@@ -3896,8 +4321,8 @@ mod tests {
             with_extended_abi_arity(with_var_storage(now))
         );
         assert_eq!(now.id, before.id | MERGED_EXITS_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x1_c01f_ffff_b054);
-        assert_eq!(now.id, 0x3_c01f_ffff_b054);
+        assert_eq!(before.id, 0x1_c01f_ffff_b055);
+        assert_eq!(now.id, 0x3_c01f_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::MERGED_EXITS));
         assert!(now.has_merged_exits() && !before.has_merged_exits());
         assert!(now.has_sliced_strings() && now.has_callee_arity());
@@ -3920,8 +4345,8 @@ mod tests {
         assert_eq!(now, before_extended_abi_arity());
         assert_eq!(before_use_types(), with_extended_abi_arity(now));
         assert_eq!(now.id, before.id | VAR_STORAGE_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x3_c01f_ffff_b054);
-        assert_eq!(now.id, 0x7_c01f_ffff_b054);
+        assert_eq!(before.id, 0x3_c01f_ffff_b055);
+        assert_eq!(now.id, 0x7_c01f_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::VAR_STORAGE));
         assert!(now.has_var_storage() && !before.has_var_storage());
         assert!(now.has_merged_exits() && now.has_sliced_strings());
@@ -3938,7 +4363,7 @@ mod tests {
     }
 
     #[test]
-    fn the_use_types_and_mba_add_layers_are_bits_43_and_44() {
+    fn the_use_types_and_mba_add_layers_are_bits_37_and_38() {
         let before = before_use_types();
         let middle = with_use_types(before);
         let now = with_mba_add(middle);
@@ -4007,7 +4432,7 @@ mod tests {
     #[test]
     fn the_static_jump_targets_layer_is_bit_61_over_indirect_tail_targets() {
         let before = before_static_jump_targets();
-        let now = current();
+        let now = before_pair_results();
         assert_eq!(now, with_static_jump_targets(before));
         assert_eq!(now.id, before.id | STATIC_JUMP_TARGETS_PROFILE_OFFSET);
         assert_eq!(
@@ -4126,8 +4551,8 @@ mod tests {
         let now = with_extended_abi_arity(before);
         assert_eq!(now, before_use_types());
         assert_eq!(now.id, before.id | EXTENDED_ABI_ARITY_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x7_c01f_ffff_b054);
-        assert_eq!(now.id, 0xf_c01f_ffff_b054);
+        assert_eq!(before.id, 0x7_c01f_ffff_b055);
+        assert_eq!(now.id, 0xf_c01f_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::EXTENDED_ABI_ARITY));
         assert!(now.has_extended_abi_arity() && !before.has_extended_abi_arity());
         assert!(now.has_var_storage() && now.has_callee_arity());
@@ -4149,7 +4574,7 @@ mod tests {
         let now = with_array_types(before);
         assert_eq!(now, before_cast_types());
         assert_eq!(now.id, before.id | ARRAY_TYPES_PROFILE_OFFSET);
-        assert_eq!(now.id, 0x3_ffff_b054);
+        assert_eq!(now.id, 0x3_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::ARRAY_TYPES));
         assert!(now.has_array_types() && !before.has_array_types());
         assert!(now.has_callee_types());
@@ -4178,14 +4603,14 @@ mod tests {
             ))))
         );
         assert_eq!(now.id, before.id | CAST_TYPES_PROFILE_OFFSET);
-        assert_eq!(now.id, 0x7_ffff_b054);
+        assert_eq!(now.id, 0x7_ffff_b055);
         assert_eq!(now.passes, before.passes.union(PassSet::CAST_TYPES));
         assert!(now.has_cast_types() && !before.has_cast_types());
         assert!(now.has_array_types() && now.has_callee_types());
         assert_eq!(profile(now.id), Some(now));
         assert_eq!(without_cast_types(now), before);
         // The ids below it keep their numbers and their passes.
-        assert_eq!(before.id, 0x3_ffff_b054);
+        assert_eq!(before.id, 0x3_ffff_b055);
         assert!(!before_array_types().has_cast_types());
         // It composes with the array-types layer below it.
         assert_eq!(
@@ -4257,7 +4682,7 @@ mod tests {
             base_profile_id(before_readable().id),
             X86_VEX_EXTRACT_PROFILE
         );
-        assert_eq!(base_profile_id(current().id), PE_I386_IMPORT_THUNKS_PROFILE);
+        assert_eq!(base_profile_id(current().id), ARM32_INDIRECT_PROFILE);
         assert!(current().is_readable() && current().has_call_site_evidence());
         assert_eq!(profile(74), Some(x86_float_values()));
         let arc = arc_variant(native).unwrap();
@@ -4291,9 +4716,7 @@ mod tests {
         assert_eq!(macho_darwin_stack_check_x12_dispatch().ir_schema, 44);
         assert_eq!(aarch64_aes_dispatch().ir_schema, 45);
         assert_eq!(before_readable().ir_schema, 46);
-        // Row 84 lifts the PE32 i386 graphs it selects as row 79 does; every
-        // other graph keeps the schema of the row it selects (51 for row 88).
-        assert_eq!(current().ir_schema, 49);
+        assert_eq!(current().ir_schema, ARM32_INDIRECT_IR_SCHEMA_VERSION);
         assert_eq!(x86_avx512_x87().ir_schema, 51);
         assert_eq!(go_recovery().ir_schema, native.ir_schema);
         assert_eq!(before_readable().ssa_schema, native.ssa_schema);
@@ -4316,15 +4739,17 @@ mod tests {
             .chain(std::iter::once(i386_abi()))
             .chain(std::iter::once(x86_guard_dispatch()))
             .chain(std::iter::once(pe_resource_calls()))
+            .chain(std::iter::once(system_float_values()))
             .chain(std::iter::once(x86_simd()))
             .chain(std::iter::once(aarch64_bounded_opaque()))
             .chain(std::iter::once(x86_avx512_x87()))
             .chain(std::iter::once(pe_i386_import_thunks()))
+            .chain(std::iter::once(arm32_indirect()))
             .map(|p| p.id)
             .collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), LEGACY_COUNT + NATIVE.len() + 15);
+        assert_eq!(ids.len(), LEGACY_COUNT + NATIVE.len() + 17);
     }
 
     #[test]
@@ -4345,9 +4770,9 @@ mod tests {
             without_terminal_noreturn_abi(without_qualified_abi_header(before_objc_messages())),
         ));
         let prior = signed_add_dispatch_base(previous).unwrap();
-        assert_eq!(without_explicit_call_arguments(prior).id, 0x3054);
-        assert_eq!(prior.id, 0xb054);
-        assert_eq!(previous.id, 0x1_b054);
+        assert_eq!(without_explicit_call_arguments(prior).id, 0x3055);
+        assert_eq!(prior.id, 0xb055);
+        assert_eq!(previous.id, 0x1_b055);
         // The twins of row 70, the dispatcher before IR schema 48, keep
         // their published ids, and so do those of row 72, the dispatcher
         // before sweep profile v114, and of row 73, the dispatcher of v114.
@@ -4378,10 +4803,17 @@ mod tests {
             assert!(!row.carries_registers_through_loads());
         }
         // The published dispatcher before the lazy twins keeps its id.
-        assert_eq!(before_objc_messages().id, 0x1f_b054);
+        assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            STATIC_JUMP_TARGETS_PROFILE_OFFSET
+            LOADS_READ_ONCE_PROFILE_OFFSET
+                + MBA_CARRY_ADD_PROFILE_OFFSET
+                + UNOPTIMIZED_SWITCHES_PROFILE_OFFSET
+                + SOURCE_RETURNS_PROFILE_OFFSET
+                + SOURCE_STRUCTURE_PROFILE_OFFSET
+                + VALID_C_PROFILE_OFFSET
+                + PAIR_RESULTS_PROFILE_OFFSET
+                + STATIC_JUMP_TARGETS_PROFILE_OFFSET
                 + INDIRECT_TAIL_TARGETS_PROFILE_OFFSET
                 + STRICT_CALLEE_PROOFS_PROFILE_OFFSET
                 + CALLEE_SAVED_TABLE_BASES_PROFILE_OFFSET
@@ -4476,12 +4908,12 @@ mod tests {
         graph.exception_cleanup = None;
         graph.call_targets.clear();
         let add = &mut graph.blocks[0].instructions[0];
-        add.bytes = "1F1C00B1".to_owned(); // cmn x0, #7 (ADDS XZR, X0, #7)
-        add.flow = "next".to_owned();
+        add.bytes = crate::analysis::RecordBytes::from_hex("1F1C00B1").unwrap(); // cmn x0, #7 (ADDS XZR, X0, #7)
+        add.flow = "next".into();
         add.text = "unrelated disassembly".to_owned();
         let mut cond = add.clone();
         cond.address += 4;
-        cond.bytes = "20b18a9a".to_owned(); // csel x0, x9, x10, lt
+        cond.bytes = crate::analysis::RecordBytes::from_hex("20b18a9a").unwrap(); // csel x0, x9, x10, lt
 
         for request in [
             current(),
@@ -4502,25 +4934,36 @@ mod tests {
             assert_eq!(for_graph(prior, &graph), old);
 
             let last = graph.blocks[0].instructions.last_mut().unwrap();
-            last.bytes = "0b000054".to_owned(); // b.lt with an immediate target
+            last.bytes = crate::analysis::RecordBytes::from_hex("0b000054").unwrap(); // b.lt with an immediate target
             assert_eq!(for_graph(request, &graph), selected);
-            graph.blocks[0].instructions.last_mut().unwrap().flow = "invalid".to_owned();
+            graph.blocks[0].instructions.last_mut().unwrap().flow = "invalid".into();
             assert_eq!(for_graph(request, &graph), old);
             let last = graph.blocks[0].instructions.last_mut().unwrap();
-            last.flow = "next".to_owned();
-            last.bytes = "20218a9a".to_owned(); // csel x0, x9, x10, hs
+            last.flow = "next".into();
+            last.bytes = crate::analysis::RecordBytes::from_hex("20218a9a").unwrap(); // csel x0, x9, x10, hs
             assert_eq!(for_graph(request, &graph), old);
-            graph.blocks[0].instructions.last_mut().unwrap().bytes = "zzb18a9a".to_owned();
+            graph.blocks[0].instructions.last_mut().unwrap().bytes =
+                crate::analysis::RecordBytes::from_hex("b18a9a").unwrap();
             assert_eq!(for_graph(request, &graph), old);
             *graph.blocks[0].instructions.last_mut().unwrap() = cond.clone();
             graph.architecture = "x86_64".to_owned();
             assert_eq!(for_graph(request, &graph), for_graph(prior, &graph));
             graph.architecture = "aarch64".to_owned();
             graph.blocks[0].instructions.pop();
-            assert_eq!(for_graph(selected, &graph), selected);
+            // A twin whose base is a dispatcher is re-evaluated from the
+            // graph: without the original condition bytes the signed-add
+            // pass is dropped (row 83's selection, which current() names).
+            // A twin of an already-selected native row is returned as it
+            // is; its base is outside the dispatchers this pass revisits.
+            let expected = if signed_add_dispatch_base(selected).is_some() {
+                old
+            } else {
+                selected
+            };
+            assert_eq!(for_graph(selected, &graph), expected);
             assert_eq!(
                 for_graph_with_callees(selected, &graph, &NoCallees),
-                selected
+                expected
             );
         }
         assert_eq!(
@@ -4544,8 +4987,8 @@ mod tests {
         let instructions = &mut graph.blocks[0].instructions;
         instructions.truncate(1);
         instructions[0].size = 4;
-        instructions[0].bytes = "C5F97EC0".to_owned();
-        instructions[0].flow = "next".to_owned();
+        instructions[0].bytes = crate::analysis::RecordBytes::from_hex("C5F97EC0").unwrap();
+        instructions[0].flow = "next".into();
         instructions[0].text = "unrelated disassembly".to_owned();
         assert_eq!(
             for_graph(before_readable(), &graph),
@@ -4553,12 +4996,14 @@ mod tests {
         );
         assert_eq!(for_graph(pre_ppu_condition(), &graph), native());
 
-        graph.blocks[0].instructions[0].bytes = "c5f97e00".to_owned(); // memory destination
+        graph.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("c5f97e00").unwrap(); // memory destination
         assert_eq!(
             for_graph(before_readable(), &graph),
             with_call_site_evidence(native())
         );
-        graph.blocks[0].instructions[0].bytes = "c5f97ec0".to_owned();
+        graph.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("c5f97ec0").unwrap();
         graph.format = "elf".to_owned();
         assert_eq!(
             for_graph(before_readable(), &graph),
@@ -4577,8 +5022,8 @@ mod tests {
         let instructions = &mut graph.blocks[0].instructions;
         instructions.truncate(1);
         instructions[0].size = 5;
-        instructions[0].bytes = "E800000000".to_owned(); // call rel32
-        instructions[0].flow = "call".to_owned();
+        instructions[0].bytes = crate::analysis::RecordBytes::from_hex("E800000000").unwrap(); // call rel32
+        instructions[0].flow = "call".into();
         graph.blocks[0].successors.clear();
 
         let row = x86_carried_load();
@@ -4619,7 +5064,7 @@ mod tests {
         }
         // Without a call, or outside PE32+ x86-64, row 73's selection.
         let mut leaf = graph.clone();
-        leaf.blocks[0].instructions[0].flow = "next".to_owned();
+        leaf.blocks[0].instructions[0].flow = "next".into();
         assert!(!graph_has_pe_x64_call(&leaf));
         assert_eq!(for_graph(x86_carried_load(), &leaf), native());
         let mut elf = graph.clone();
@@ -4639,7 +5084,7 @@ mod tests {
         let instructions = &mut graph.blocks[0].instructions;
         instructions.truncate(1);
         instructions[0].size = 4;
-        instructions[0].flow = "next".to_owned();
+        instructions[0].flow = "next".into();
         instructions[0].text = String::new();
 
         let row = x86_float_values();
@@ -4684,7 +5129,8 @@ mod tests {
             ("f30f1101", false), // movss [rcx], xmm0
             ("8d041190", false), // lea eax, [rcx+rdx]; nop
         ] {
-            graph.blocks[0].instructions[0].bytes = bytes.to_owned();
+            graph.blocks[0].instructions[0].bytes =
+                crate::analysis::RecordBytes::from_hex(bytes).unwrap();
             // Row 74 exactly where the earlier dispatcher gives row 72.
             assert_eq!(for_graph(before, &graph) == before, selected, "{bytes}");
             let expected = if selected { row } else { native() };
@@ -4711,7 +5157,8 @@ mod tests {
             }
         }
         // Other formats keep their earlier profile.
-        graph.blocks[0].instructions[0].bytes = "f20f2ac1".to_owned();
+        graph.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("f20f2ac1").unwrap();
         graph.format = "elf".to_owned();
         assert_eq!(for_graph(row, &graph), native());
         assert!(!for_graph(current(), &graph).renders_xmm_values());
@@ -4850,6 +5297,41 @@ mod tests {
             let now = for_graph(before_use_types(), &graph);
             assert_eq!(now, with_extended_abi_arity(storage));
             assert!(now.has_extended_abi_arity() && !storage.has_extended_abi_arity());
+            // The pair-results twin of that.
+            let prior = for_graph(before_pair_results(), &graph);
+            let pairs = for_graph(before_valid_c(), &graph);
+            assert_eq!(pairs, with_pair_results(prior));
+            assert!(pairs.has_pair_results() && !prior.has_pair_results());
+            assert_eq!(profile(pairs.id), Some(pairs));
+            // The valid-C twin of that.
+            let valid = for_graph(before_source_structure(), &graph);
+            assert_eq!(valid, with_valid_c(pairs));
+            assert!(valid.has_valid_c() && !pairs.has_valid_c());
+            assert_eq!(profile(valid.id), Some(valid));
+            // The source-structure twin of that.
+            let structure = for_graph(before_source_returns(), &graph);
+            assert_eq!(structure, with_source_structure(valid));
+            assert!(structure.has_source_structure() && !valid.has_source_structure());
+            assert_eq!(profile(structure.id), Some(structure));
+            // The source-returns twin of that.
+            let returns = for_graph(before_unoptimized_switches(), &graph);
+            assert_eq!(returns, with_source_returns(structure));
+            assert!(returns.has_source_returns() && !structure.has_source_returns());
+            assert_eq!(profile(returns.id), Some(returns));
+            // The unoptimized-switches twin of that.
+            let switches = for_graph(before_mba_carry_add(), &graph);
+            assert_eq!(switches, with_unoptimized_switches(returns));
+            assert!(switches.has_unoptimized_switches() && !returns.has_unoptimized_switches());
+            assert_eq!(profile(switches.id), Some(switches));
+            // The XOR-and-carry addition twin of that.
+            let carry = for_graph(before_loads_read_once(), &graph);
+            assert_eq!(carry, with_mba_carry_add(switches));
+            assert!(carry.has_mba_carry_add() && !switches.has_mba_carry_add());
+            assert_eq!(profile(carry.id), Some(carry));
+            // And today's: the loads-read-once twin of that.
+            let now = for_graph(current(), &graph);
+            assert_eq!(now, with_loads_read_once(carry));
+            assert!(now.has_loads_read_once() && !carry.has_loads_read_once());
             assert_eq!(profile(now.id), Some(now));
         }
         // Legacy rows have no twin; an unknown id stays unknown.
@@ -4898,6 +5380,13 @@ mod tests {
             STRICT_CALLEE_PROOFS_PROFILE_OFFSET,
             INDIRECT_TAIL_TARGETS_PROFILE_OFFSET,
             STATIC_JUMP_TARGETS_PROFILE_OFFSET,
+            PAIR_RESULTS_PROFILE_OFFSET,
+            VALID_C_PROFILE_OFFSET,
+            SOURCE_STRUCTURE_PROFILE_OFFSET,
+            SOURCE_RETURNS_PROFILE_OFFSET,
+            UNOPTIMIZED_SWITCHES_PROFILE_OFFSET,
+            MBA_CARRY_ADD_PROFILE_OFFSET,
+            LOADS_READ_ONCE_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -5059,16 +5548,64 @@ mod tests {
                     twin.has_static_jump_targets(),
                     lazy & STATIC_JUMP_TARGETS_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_pair_results(),
+                    lazy & PAIR_RESULTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::PAIR_RESULTS),
+                    lazy & PAIR_RESULTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(twin.has_valid_c(), lazy & VALID_C_PROFILE_OFFSET != 0);
+                assert_eq!(
+                    twin.passes.contains(PassSet::VALID_C),
+                    lazy & VALID_C_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_source_structure(),
+                    lazy & SOURCE_STRUCTURE_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::SOURCE_STRUCTURE),
+                    lazy & SOURCE_STRUCTURE_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_source_returns(),
+                    lazy & SOURCE_RETURNS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::SOURCE_RETURNS),
+                    lazy & SOURCE_RETURNS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_unoptimized_switches(),
+                    lazy & UNOPTIMIZED_SWITCHES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::UNOPTIMIZED_SWITCHES),
+                    lazy & UNOPTIMIZED_SWITCHES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_mba_carry_add(),
+                    lazy & MBA_CARRY_ADD_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::MBA_CARRY_ADD),
+                    lazy & MBA_CARRY_ADD_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_loads_read_once(),
+                    lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::LOADS_READ_ONCE),
+                    lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0
+                );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
         }
-        // Fixed order in current(): callee arity over field types over return
-        // types over names over cast types over array types over callee types
-        // over propagated types over struct types over exact casts over named
-        // types over readable declarations over readable structure over
-        // inferred types over readable text over library types over literals
-        // over Objective-C messages; the ids do not depend on the order.
+        // The dispatch order is fixed, but adding the same layers in another order gives the same id.
         assert_eq!(
             before_use_types(),
             with_extended_abi_arity(with_var_storage(with_merged_exits(with_sliced_strings(
@@ -5105,39 +5642,40 @@ mod tests {
             ))),
             before_use_types()
         );
-        assert_eq!(before_objc_messages().id, 0x1f_b054);
-        assert_eq!(before_readable_text().id, 0xff_b054);
-        assert_eq!(before_inferred_types().id, 0x1ff_b054);
-        assert_eq!(before_readable_structure().id, 0x3ff_b054);
-        assert_eq!(before_readable_declarations().id, 0x7ff_b054);
-        assert_eq!(before_named_types().id, 0xfff_b054);
-        assert_eq!(before_exact_casts().id, 0x1fff_b054);
-        assert_eq!(before_struct_types().id, 0x3fff_b054);
-        assert_eq!(before_propagated_types().id, 0x7fff_b054);
-        assert_eq!(before_callee_types().id, 0xffff_b054);
-        assert_eq!(before_array_types().id, 0x1_ffff_b054);
-        assert_eq!(before_cast_types().id, 0x3_ffff_b054);
-        assert_eq!(before_names().id, 0x7_ffff_b054);
-        assert_eq!(before_return_types().id, 0xf_ffff_b054);
-        assert_eq!(before_field_types().id, 0x1f_ffff_b054);
-        assert_eq!(before_callee_arity().id, 0x401f_ffff_b054);
-        assert_eq!(before_sliced_strings().id, 0xc01f_ffff_b054);
-        assert_eq!(before_merged_exits().id, 0x1_c01f_ffff_b054);
-        assert_eq!(before_var_storage().id, 0x3_c01f_ffff_b054);
-        assert_eq!(before_extended_abi_arity().id, 0x7_c01f_ffff_b054);
-        assert_eq!(before_use_types().id, 0xf_c01f_ffff_b054);
-        assert_eq!(before_mba_add().id, 0xf_c03f_ffff_b054);
-        assert_eq!(before_aapcs64_float_results().id, 0xf_c07f_ffff_b054);
-        assert_eq!(before_recorded_answers().id, 0x1f_c07f_ffff_b054);
-        assert_eq!(before_shown_arity().id, 0x3f_c07f_ffff_b054);
-        assert_eq!(before_strict_shown_arity().id, 0x7f_c07f_ffff_b054);
-        assert_eq!(before_unread_unknown_bits().id, 0xff_c07f_ffff_b054);
-        assert_eq!(before_callee_preserved_regs().id, 0x1ff_c07f_ffff_b054);
-        assert_eq!(before_callee_saved_table_bases().id, 0x3ff_c07f_ffff_b054);
-        assert_eq!(before_strict_callee_proofs().id, 0x7ff_c07f_ffff_b054);
-        assert_eq!(before_indirect_tail_targets().id, 0xfff_c07f_ffff_b054);
-        assert_eq!(before_static_jump_targets().id, 0x1fff_c07f_ffff_b054);
-        assert_eq!(current().id, 0x3fff_c07f_ffff_b054);
+        assert_eq!(before_objc_messages().id, 0x1f_b055);
+        assert_eq!(before_readable_text().id, 0xff_b055);
+        assert_eq!(before_inferred_types().id, 0x1ff_b055);
+        assert_eq!(before_readable_structure().id, 0x3ff_b055);
+        assert_eq!(before_readable_declarations().id, 0x7ff_b055);
+        assert_eq!(before_named_types().id, 0xfff_b055);
+        assert_eq!(before_exact_casts().id, 0x1fff_b055);
+        assert_eq!(before_struct_types().id, 0x3fff_b055);
+        assert_eq!(before_propagated_types().id, 0x7fff_b055);
+        assert_eq!(before_callee_types().id, 0xffff_b055);
+        assert_eq!(before_array_types().id, 0x1_ffff_b055);
+        assert_eq!(before_cast_types().id, 0x3_ffff_b055);
+        assert_eq!(before_names().id, 0x7_ffff_b055);
+        assert_eq!(before_return_types().id, 0xf_ffff_b055);
+        assert_eq!(before_field_types().id, 0x1f_ffff_b055);
+        assert_eq!(before_callee_arity().id, 0x401f_ffff_b055);
+        assert_eq!(before_sliced_strings().id, 0xc01f_ffff_b055);
+        assert_eq!(before_merged_exits().id, 0x1_c01f_ffff_b055);
+        assert_eq!(before_var_storage().id, 0x3_c01f_ffff_b055);
+        assert_eq!(before_extended_abi_arity().id, 0x7_c01f_ffff_b055);
+        assert_eq!(before_use_types().id, 0xf_c01f_ffff_b055);
+        assert_eq!(before_mba_add().id, 0xf_c03f_ffff_b055);
+        assert_eq!(before_aapcs64_float_results().id, 0xf_c07f_ffff_b055);
+        assert_eq!(before_recorded_answers().id, 0x1f_c07f_ffff_b055);
+        assert_eq!(before_shown_arity().id, 0x3f_c07f_ffff_b055);
+        assert_eq!(before_strict_shown_arity().id, 0x7f_c07f_ffff_b055);
+        assert_eq!(before_unread_unknown_bits().id, 0xff_c07f_ffff_b055);
+        assert_eq!(before_callee_preserved_regs().id, 0x1ff_c07f_ffff_b055);
+        assert_eq!(before_callee_saved_table_bases().id, 0x3ff_c07f_ffff_b055);
+        assert_eq!(before_strict_callee_proofs().id, 0x7ff_c07f_ffff_b055);
+        assert_eq!(before_indirect_tail_targets().id, 0xfff_c07f_ffff_b055);
+        assert_eq!(before_static_jump_targets().id, 0x1fff_c07f_ffff_b055);
+        assert_eq!(before_pair_results().id, 0x3fff_c07f_ffff_b055);
+        assert_eq!(current().id, 0x3fff_ffff_ffff_b055);
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -5250,9 +5788,31 @@ mod tests {
             before_indirect_tail_targets()
         );
         assert_eq!(
-            without_static_jump_targets(current()),
+            without_static_jump_targets(before_pair_results()),
             before_static_jump_targets()
         );
+        assert_eq!(
+            without_pair_results(before_valid_c()),
+            before_pair_results()
+        );
+        assert_eq!(without_valid_c(before_source_structure()), before_valid_c());
+        assert_eq!(
+            without_source_structure(before_source_returns()),
+            before_source_structure()
+        );
+        assert_eq!(
+            without_source_returns(before_unoptimized_switches()),
+            before_source_returns()
+        );
+        assert_eq!(
+            without_unoptimized_switches(before_mba_carry_add()),
+            before_unoptimized_switches()
+        );
+        assert_eq!(
+            without_mba_carry_add(before_loads_read_once()),
+            before_mba_carry_add()
+        );
+        assert_eq!(without_loads_read_once(current()), before_loads_read_once());
     }
 
     #[test]
@@ -5293,8 +5853,144 @@ mod tests {
         assert_eq!(for_graph(row, &graph), for_graph(aarch64_pe_gaps(), &graph));
     }
 
+    /// Row 85 is selected only for an ARM32 graph whose selection is the
+    /// plain native row; every other graph keeps row 84's selection, and
+    /// row 84 and earlier keep the native row for an ARM32 graph, so the
+    /// artifacts stored under them keep their bytes.
+    #[test]
+    fn row_84_selects_pe_i386_graphs_with_a_direct_call() {
+        use crate::x86_32_abi::tests::{block, graph};
+        let row = pe_i386_import_thunks();
+        assert_eq!(row.id, PE_I386_IMPORT_THUNKS_PROFILE);
+        assert_eq!(row.ir_schema, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
+        assert_eq!(profile(PE_I386_IMPORT_THUNKS_PROFILE), Some(row));
+        assert!(row.names_pe32_import_thunks());
+        assert!(with_readable(with_call_site_evidence(row)).names_pe32_import_thunks());
+        // The dispatcher after it (row 85) selects it for such a graph.
+        assert!(!current().names_pe32_import_thunks());
+        for earlier in [
+            system_float_values(),
+            pe_resource_calls(),
+            i386_abi(),
+            native(),
+        ] {
+            assert!(!earlier.names_pe32_import_thunks(), "{}", earlier.id);
+        }
+        // call 0x401010; ret
+        let mut calls = graph(vec![block(0x401000, &[0xe8, 0x0b, 0, 0, 0, 0xc3], &[])]);
+        let selected = for_graph(current(), &calls);
+        assert_eq!(base_profile_id(selected.id), PE_I386_IMPORT_THUNKS_PROFILE);
+        assert_eq!(profile(selected.id), Some(selected));
+        assert_eq!(for_graph(selected, &calls), selected);
+        assert_eq!(for_graph(row, &calls), row);
+        let callees = super::super::calls::NoCallees;
+        assert_eq!(for_graph_with_callees(row, &calls, &callees), row);
+        // Row 83 and earlier keep row 79 for it.
+        assert_eq!(for_graph(system_float_values(), &calls), i386_abi());
+        // A graph without a direct call keeps row 79.
+        let ret = graph(vec![block(0x401000, &[0xc3], &[])]);
+        assert_eq!(for_graph(row, &ret), i386_abi());
+        // Another format or architecture keeps row 83's selection.
+        calls.format = "elf".to_owned();
+        assert_eq!(
+            for_graph(row, &calls),
+            for_graph(system_float_values(), &calls)
+        );
+        calls.format = "pe".to_owned();
+        calls.architecture = "x86_64".to_owned();
+        assert_eq!(
+            for_graph(row, &calls),
+            for_graph(system_float_values(), &calls)
+        );
+    }
+
+    #[test]
+    fn row_85_selects_arm32_graphs_and_earlier_rows_keep_the_native_row() {
+        let row = arm32_indirect();
+        assert_eq!(row.id, ARM32_INDIRECT_PROFILE);
+        assert_eq!(row.ir_schema, ARM32_INDIRECT_IR_SCHEMA_VERSION);
+        assert_eq!(profile(ARM32_INDIRECT_PROFILE), Some(row));
+        assert!(row.names_arm32_frame());
+        assert!(with_readable(with_call_site_evidence(row)).names_arm32_frame());
+        assert!(current().names_arm32_frame());
+        for earlier in [
+            pe_i386_import_thunks(),
+            system_float_values(),
+            i386_abi(),
+            native(),
+        ] {
+            assert!(!earlier.names_arm32_frame(), "{}", earlier.id);
+        }
+        // bx lr, in a Thumb graph.
+        let mut graph = super::super::macho_cleanup::tests::fixture();
+        graph.exception_cleanup = None;
+        graph.call_targets.clear();
+        graph.architecture = "arm".to_owned();
+        graph.arm_mode = Some(crate::arm32::ArmMode::Thumb);
+        graph.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("7047").unwrap();
+        graph.blocks[0].instructions[0].size = 2;
+        let callees = super::super::calls::NoCallees;
+        for format in ["elf", "raw_firmware"] {
+            graph.format = format.to_owned();
+            let selected = for_graph(current(), &graph);
+            assert_eq!(base_profile_id(selected.id), ARM32_INDIRECT_PROFILE);
+            assert_eq!(profile(selected.id), Some(selected));
+            assert_eq!(for_graph(selected, &graph), selected);
+            assert_eq!(
+                for_graph_with_callees(current(), &graph, &callees),
+                selected
+            );
+            assert_eq!(for_graph(row, &graph), row);
+            assert_eq!(for_graph_with_callees(row, &graph, &callees), row);
+            // Row 84, the dispatcher before it, keeps the native row.
+            assert_eq!(for_graph(pe_i386_import_thunks(), &graph), native());
+            assert_eq!(
+                for_graph_with_callees(pe_i386_import_thunks(), &graph, &callees),
+                native()
+            );
+        }
+        // A Mach-O ARM32 graph is lifted only as Thumb of the ARMv7 schema.
+        graph.format = "macho".to_owned();
+        assert_eq!(for_graph(row, &graph), native());
+        graph.schema_version = crate::analysis::MACHO_ARMV7_THUMB_SCHEMA;
+        assert_eq!(for_graph(row, &graph), row);
+        graph.arm_mode = Some(crate::arm32::ArmMode::Arm);
+        assert_eq!(for_graph(row, &graph), native());
+        // A graph without a verified mode, or of another architecture,
+        // keeps row 84's selection.
+        graph.format = "elf".to_owned();
+        graph.arm_mode = None;
+        assert_eq!(
+            for_graph(row, &graph),
+            for_graph(pe_i386_import_thunks(), &graph)
+        );
+        graph.arm_mode = Some(crate::arm32::ArmMode::Arm);
+        assert_eq!(for_graph(row, &graph), row);
+        let previous =
+            profile(current().id - ARM32_INDIRECT_PROFILE + PE_I386_IMPORT_THUNKS_PROFILE).unwrap();
+        assert_eq!(base_profile_id(previous.id), PE_I386_IMPORT_THUNKS_PROFILE);
+        assert!(!previous.names_arm32_frame());
+        for architecture in ["aarch64", "x86_64", "i386", "mipsel"] {
+            graph.architecture = architecture.to_owned();
+            graph.arm_mode = None;
+            assert_eq!(
+                for_graph(row, &graph),
+                for_graph(pe_i386_import_thunks(), &graph),
+                "{architecture}"
+            );
+            // current() selects for it what the same twin of row 84
+            // selects: the published dispatcher before row 85.
+            assert_eq!(
+                for_graph(current(), &graph),
+                for_graph(previous, &graph),
+                "{architecture}"
+            );
+        }
+    }
+
     /// Row 80 layers over row 75: a graph without an instruction schema 60
-    /// lifts gets row 75's selection, whatever its format; ids 76 to 79
+    /// lifts gets row 75's selection, whatever its format. Ids 76 to 78
     /// name no profile.
     #[test]
     fn row_80_dispatches_over_row_75_and_unassigned_ids_have_no_profile() {
@@ -5325,8 +6021,8 @@ mod tests {
             graph.blocks[0].instructions.truncate(1);
             let instruction = &mut graph.blocks[0].instructions[0];
             instruction.size = (bytes.len() / 2) as u32;
-            instruction.bytes = bytes.to_owned();
-            instruction.flow = flow.to_owned();
+            instruction.bytes = crate::analysis::RecordBytes::from_hex(bytes).unwrap();
+            instruction.flow = flow.to_owned().into();
             let callees = super::super::calls::NoCallees;
             assert_eq!(
                 for_graph(row, &graph),
@@ -5403,8 +6099,8 @@ mod tests {
         let instructions = &mut graph.blocks[0].instructions;
         instructions.truncate(1);
         instructions[0].size = 4;
-        instructions[0].bytes = "F30FE6C8".to_owned(); // cvtdq2pd xmm1, xmm0
-        instructions[0].flow = "next".to_owned();
+        instructions[0].bytes = crate::analysis::RecordBytes::from_hex("F30FE6C8").unwrap(); // cvtdq2pd xmm1, xmm0
+        instructions[0].flow = "next".into();
         instructions[0].text = "unrelated disassembly".to_owned();
 
         // The dispatcher of sweep profile v113 selects row 72 and today's
@@ -5480,7 +6176,7 @@ mod tests {
         let mut both = graph.clone();
         let mut extract = both.blocks[0].instructions[0].clone();
         extract.address += 4;
-        extract.bytes = "c5f97ec0".to_owned(); // vmovd eax, xmm0
+        extract.bytes = crate::analysis::RecordBytes::from_hex("c5f97ec0").unwrap(); // vmovd eax, xmm0
         both.blocks[0].instructions.push(extract);
         assert_eq!(for_graph(x86_vex_extract(), &both), x86_vex_extract());
         assert_eq!(for_graph(row, &both), row);
@@ -5499,7 +6195,8 @@ mod tests {
             "0f2ac800", // cvtpi2ps xmm1, mm0 and a stray byte: does not decode whole
             "0f58c890", // addps xmm1, xmm0; the record is one byte too long
         ] {
-            graph.blocks[0].instructions[0].bytes = bytes.to_owned();
+            graph.blocks[0].instructions[0].bytes =
+                crate::analysis::RecordBytes::from_hex(bytes).unwrap();
             assert_eq!(for_graph(row, &graph), native(), "{bytes}");
             assert_eq!(
                 for_graph(with_readable(row), &graph),
@@ -5518,7 +6215,8 @@ mod tests {
             ("f20f2cc8", false), // cvttsd2si ecx, xmm0
             ("f30f1101", false), // movss [rcx], xmm0
         ] {
-            graph.blocks[0].instructions[0].bytes = bytes.to_owned();
+            graph.blocks[0].instructions[0].bytes =
+                crate::analysis::RecordBytes::from_hex(bytes).unwrap();
             let expected = if selected { row } else { native() };
             assert_eq!(for_graph(row, &graph), expected, "{bytes}");
             assert_eq!(for_graph(aarch64_system_dispatch(), &graph), native());
@@ -5531,12 +6229,13 @@ mod tests {
         assert!(with_readable(row).reports_unrendered_xmm_results());
         assert!(!with_readable(row).renders_xmm_values());
         // Other formats and architectures keep their earlier profile.
-        graph.blocks[0].instructions[0].bytes = "f30fe6c8".to_owned();
+        graph.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("f30fe6c8").unwrap();
         assert_eq!(for_graph(row, &graph), row);
         graph.format = "elf".to_owned();
         assert_eq!(for_graph(row, &graph), native());
         graph.format = "pe".to_owned();
-        graph.blocks[0].instructions[0].flow = "invalid".to_owned();
+        graph.blocks[0].instructions[0].flow = "invalid".into();
         assert_eq!(for_graph(row, &graph), native());
     }
 
@@ -5552,9 +6251,9 @@ mod tests {
         let instruction = &mut graph.blocks[0].instructions[0];
         instruction.address = 0x1000;
         instruction.size = 4;
-        instruction.flow = "next".to_owned();
+        instruction.flow = "next".into();
         instruction.text = "unrelated disassembly".to_owned();
-        instruction.bytes = "238c206E".to_owned(); // register CMEQ
+        instruction.bytes = crate::analysis::RecordBytes::from_hex("238c206E").unwrap(); // register CMEQ
         assert_eq!(select(&graph), aarch64_vector_compare_add());
         assert_eq!(for_graph(pre_ppu_condition(), &graph), native());
 
@@ -5565,15 +6264,17 @@ mod tests {
         assert_eq!(select(&graph), native());
         graph.architecture = "aarch64".to_owned();
 
-        graph.blocks[0].instructions[0].flow = "invalid".to_owned();
+        graph.blocks[0].instructions[0].flow = "invalid".into();
         assert_eq!(select(&graph), native());
-        graph.blocks[0].instructions[0].flow = "next".to_owned();
+        graph.blocks[0].instructions[0].flow = "next".into();
         graph.blocks[0].instructions[0].address = 0x1001;
         assert_eq!(select(&graph), native());
         graph.blocks[0].instructions[0].address = 0x1000;
-        graph.blocks[0].instructions[0].bytes = "c58ce72e".to_owned(); // reserved 1D
+        graph.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("c58ce72e").unwrap(); // reserved 1D
         assert_eq!(select(&graph), native());
-        graph.blocks[0].instructions[0].bytes = "a0423bd5".to_owned(); // DIT
+        graph.blocks[0].instructions[0].bytes =
+            crate::analysis::RecordBytes::from_hex("a0423bd5").unwrap(); // DIT
         assert_eq!(select(&graph), aarch64_dit());
     }
 
@@ -5587,11 +6288,11 @@ mod tests {
         let instruction = &mut graph.blocks[0].instructions[0];
         instruction.address = 0x1000;
         instruction.size = 4;
-        instruction.flow = "next".to_owned();
-        instruction.bytes = "238c206e".to_owned();
+        instruction.flow = "next".into();
+        instruction.bytes = crate::analysis::RecordBytes::from_hex("238c206e").unwrap();
         let mut aes = instruction.clone();
         aes.address = 0x1004;
-        aes.bytes = "4048284e".to_owned();
+        aes.bytes = crate::analysis::RecordBytes::from_hex("4048284e").unwrap();
         graph.blocks[0].instructions.push(aes);
         for (format, old_id, new_id) in [
             (
@@ -5621,7 +6322,7 @@ mod tests {
             for_graph(macho_darwin_stack_check_x12_dispatch(), &graph)
         );
         graph.call_targets.clear();
-        graph.blocks[0].instructions[1].flow = "invalid".to_owned();
+        graph.blocks[0].instructions[1].flow = "invalid".into();
         assert_eq!(
             for_graph(aarch64_aes_dispatch(), &graph).id,
             MACHO_VECTOR_COMPARE_ADD_PROFILE
@@ -5645,19 +6346,41 @@ mod tests {
         let cleanup = graph.exception_cleanup.take();
         graph.call_targets.clear();
         let instruction = &mut graph.blocks[0].instructions[0];
-        instruction.bytes = "238c206e".to_owned(); // register CMEQ
-        instruction.flow = "next".to_owned();
+        instruction.bytes = crate::analysis::RecordBytes::from_hex("238c206e").unwrap(); // register CMEQ
+        instruction.flow = "next".into();
         // The dispatcher `current()` used before IR schema 47; `current()`
         // selects the same profile, or its system twin when schema 47 lifts
         // an instruction the selected profile's schema leaves opaque.
         let selected = |graph: &crate::analysis::FunctionGraph| {
             let earlier = for_graph_with_callees(before_readable(), graph, &ArcImport);
             let now = without_readable(for_graph_with_callees(current(), graph, &ArcImport));
-            assert_eq!(base_profile_id(now.id), base_profile_id(earlier.id));
-            assert_eq!(
-                is_system_twin(now.id),
-                earlier.ir_schema < AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION
+            // current() selects row 83 over a plain AArch64 selection (the
+            // native row, the DIT row, the vector compare-add row); its
+            // schema 60 includes the earlier lift. Every other selection,
+            // such as an ARC or cleanup row, is kept.
+            let plain = matches!(
+                base_profile_id(earlier.id),
+                MIPS_O32_PROFILE
+                    | AARCH64_DIT_PROFILE
+                    | AARCH64_VECTOR_COMPARE_ADD_PROFILE
+                    | AARCH64_AES_PROFILE
+                    | AARCH64_PE_GAPS_PROFILE
             );
+            if plain {
+                assert_eq!(
+                    base_profile_id(now.id),
+                    SYSTEM_FLOAT_VALUES_PROFILE,
+                    "{}",
+                    graph.format
+                );
+                assert_eq!(now.ir_schema, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
+            } else {
+                assert_eq!(base_profile_id(now.id), base_profile_id(earlier.id));
+                assert_eq!(
+                    is_system_twin(now.id),
+                    earlier.ir_schema < AARCH64_VECTOR_COMPARE_ADD_IR_SCHEMA_VERSION
+                );
+            }
             earlier
         };
         let archived = |graph: &crate::analysis::FunctionGraph| {
@@ -5671,8 +6394,8 @@ mod tests {
 
         let mut indirect_call = graph.blocks[0].instructions[0].clone();
         indirect_call.address += 4;
-        indirect_call.bytes = "00003fd6".to_owned(); // blr x0
-        indirect_call.flow = "indirect_call".to_owned();
+        indirect_call.bytes = crate::analysis::RecordBytes::from_hex("00003fd6").unwrap(); // blr x0
+        indirect_call.flow = "indirect_call".into();
         graph.blocks[0].instructions.push(indirect_call);
         assert_eq!(selected(&graph), with_call_site_evidence(native()));
         graph.blocks[0].instructions.pop();
@@ -5686,7 +6409,7 @@ mod tests {
 
         let mut dit = graph.blocks[0].instructions[0].clone();
         dit.address += 4;
-        dit.bytes = "a0423bd5".to_owned(); // MRS X0, DIT
+        dit.bytes = crate::analysis::RecordBytes::from_hex("a0423bd5").unwrap(); // MRS X0, DIT
         graph.blocks[0].instructions.push(dit);
         assert_eq!(archived(&graph), macho_arc());
         assert_eq!(selected(&graph), with_call_site_evidence(archived(&graph)));
@@ -5694,7 +6417,13 @@ mod tests {
         graph.call_targets.clear();
         graph.exception_cleanup = None;
         assert_eq!(archived(&graph), aarch64_dit());
-        assert_eq!(selected(&graph), with_call_site_evidence(archived(&graph)));
+        // current() selects row 83 over the plain AArch64 DIT row (its
+        // schema 60 lifts the DIT read), so the system twin of the earlier
+        // selection is not what it keeps.
+        let now = without_readable(for_graph_with_callees(current(), &graph, &ArcImport));
+        assert_eq!(base_profile_id(now.id), SYSTEM_FLOAT_VALUES_PROFILE);
+        assert_eq!(now.ir_schema, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
+        assert!(now.has_call_site_evidence());
     }
 
     #[test]
@@ -5729,8 +6458,8 @@ mod tests {
             let cleanup = graph.exception_cleanup.take();
             assert_eq!(for_graph(with_dit, &graph), native());
             let instruction = &mut graph.blocks[0].instructions[0];
-            instruction.bytes = "a0423bd5".to_owned(); // MRS X0, DIT
-            instruction.flow = "next".to_owned();
+            instruction.bytes = crate::analysis::RecordBytes::from_hex("a0423bd5").unwrap(); // MRS X0, DIT
+            instruction.flow = "next".into();
             assert_eq!(for_graph(with_dit, &graph), aarch64_dit());
 
             graph.exception_cleanup = cleanup;
@@ -5748,20 +6477,30 @@ mod tests {
         let instruction = &mut graph.blocks[0].instructions[0];
         instruction.address = 0x1000;
         instruction.size = 4;
-        instruction.flow = "next".to_owned();
-        instruction.bytes = "238c206e".to_owned(); // register CMEQ
+        instruction.flow = "next".into();
+        instruction.bytes = crate::analysis::RecordBytes::from_hex("238c206e").unwrap(); // register CMEQ
         for format in ["elf", "macho"] {
             graph.format = format.to_owned();
-            // Without a system instruction: the earlier selection, unchanged.
-            assert_eq!(
-                without_readable(for_graph(before_objc_messages(), &graph)),
-                with_qualified_abi_header(with_terminal_noreturn_abi(with_objc_arc_contracts(
-                    with_explicit_call_arguments(for_graph(
-                        with_call_site_evidence(x86_vex_extract()),
-                        &graph,
-                    ))
-                )))
-            );
+            let selected = without_readable(for_graph(before_objc_messages(), &graph));
+            if format == "elf" {
+                // Row 83 supersedes the dispatcher's earlier selection for a
+                // plain AArch64 ELF graph; its schema 60 lifts the system
+                // instruction the earlier row left opaque.
+                assert_eq!(base_profile_id(selected.id), SYSTEM_FLOAT_VALUES_PROFILE);
+                assert_eq!(selected.ir_schema, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
+            } else {
+                // Without a system instruction: the earlier selection,
+                // unchanged.
+                assert_eq!(
+                    selected,
+                    with_qualified_abi_header(with_terminal_noreturn_abi(with_objc_arc_contracts(
+                        with_explicit_call_arguments(for_graph(
+                            with_call_site_evidence(x86_vex_extract()),
+                            &graph,
+                        ))
+                    )))
+                );
+            }
             assert_eq!(
                 for_graph(macho_aarch64_system_dispatch(), &graph),
                 for_graph(macho_darwin_stack_check_x12_dispatch(), &graph)
@@ -5769,16 +6508,14 @@ mod tests {
         }
         let mut mrs = graph.blocks[0].instructions[0].clone();
         mrs.address = 0x1004;
-        mrs.bytes = "81d038d5".to_owned(); // mrs x1, tpidr_el1
+        mrs.bytes = crate::analysis::RecordBytes::from_hex("81d038d5").unwrap(); // mrs x1, tpidr_el1
         graph.blocks[0].instructions.push(mrs);
         for format in ["elf", "macho"] {
             graph.format = format.to_owned();
             let earlier = for_graph(with_call_site_evidence(x86_vex_extract()), &graph);
             let selected = without_readable(for_graph(before_objc_messages(), &graph));
             assert_ne!(selected, earlier);
-            assert_eq!(selected.ir_schema, AARCH64_SYSTEM_IR_SCHEMA_VERSION);
             assert!(selected.has_call_site_evidence());
-            assert_eq!(base_profile_id(selected.id), base_profile_id(earlier.id));
             assert_eq!(
                 selected.passes,
                 earlier
@@ -5791,10 +6528,23 @@ mod tests {
             assert_eq!(profile(selected.id), Some(selected));
             assert_eq!(with_call_site_evidence(selected), selected);
             let plain = without_call_site_evidence(selected).expect("plain twin");
-            assert!(is_system_twin(plain.id) && !plain.has_call_site_evidence());
+            assert!(!plain.has_call_site_evidence());
             assert_eq!(with_call_site_evidence(plain), selected);
             // A twin is terminal: selecting again keeps it.
             assert_eq!(for_graph(selected, &graph), selected);
+            if format == "elf" {
+                // Row 83 supersedes the system twin and lifts the system
+                // instruction with schema 60.
+                assert_eq!(selected.ir_schema, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
+                assert_eq!(base_profile_id(selected.id), SYSTEM_FLOAT_VALUES_PROFILE);
+                assert!(!is_system_twin(plain.id));
+            } else {
+                // The Mach-O graph keeps its cleanup selection and its
+                // schema 47 system twin.
+                assert_eq!(selected.ir_schema, AARCH64_SYSTEM_IR_SCHEMA_VERSION);
+                assert_eq!(base_profile_id(selected.id), base_profile_id(earlier.id));
+                assert!(is_system_twin(plain.id));
+            }
             let macho = for_graph(macho_aarch64_system_dispatch(), &graph);
             assert_eq!(
                 base_profile_id(macho.id),
@@ -5803,7 +6553,7 @@ mod tests {
             assert_eq!(macho.ir_schema, AARCH64_SYSTEM_IR_SCHEMA_VERSION);
         }
         // An undecodable record, or another architecture, keeps the base.
-        graph.blocks[0].instructions[1].flow = "invalid".to_owned();
+        graph.blocks[0].instructions[1].flow = "invalid".into();
         assert_eq!(
             without_readable(for_graph(before_objc_messages(), &graph)),
             with_qualified_abi_header(with_terminal_noreturn_abi(with_objc_arc_contracts(
@@ -5813,7 +6563,7 @@ mod tests {
                 ))
             )))
         );
-        graph.blocks[0].instructions[1].flow = "next".to_owned();
+        graph.blocks[0].instructions[1].flow = "next".into();
         graph.architecture = "x86_64".to_owned();
         assert!(!is_system_twin(
             without_readable(for_graph(before_objc_messages(), &graph)).id

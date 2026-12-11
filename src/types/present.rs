@@ -2195,7 +2195,7 @@ impl Context<'_> {
             }
             // A field of an inferred structure through a typed pointer.
             if matches!(token.kind, TokenKind::Param | TokenKind::Local)
-                && let Some(edit) = self.inferred_field(text, &tokens, index)
+                && let Some(edit) = self.inferred_field(text, &tokens, index, false)
             {
                 covered = edit.end;
                 edits.push(edit);
@@ -2365,12 +2365,15 @@ impl Context<'_> {
         text: &str,
         tokens: &[&crate::decompile::tokens::Token],
         index: usize,
+        planning: bool,
     ) -> Option<LineEdit> {
         let base = tokens[index];
         let start = base.start as usize;
         let arrow_at = start + usize::from(base.len);
         let ident = text.get(start..arrow_at)?;
-        if self.struct_fields.is_empty() || !self.vars.contains_key(ident) {
+        if self.struct_fields.is_empty()
+            || (!planning && self.vars.get(ident)?.applied && !self.declared_vars.contains(ident))
+        {
             return None;
         }
         let (arrow, field) = (tokens.get(index + 1)?, tokens.get(index + 2)?);
@@ -2398,8 +2401,15 @@ impl Context<'_> {
         } else {
             shown
         };
-        let (member, _) = self.member(&base_text, &pointee, offset, size)?;
-        self.note_used(ident);
+        let element = self.size_of(&pointee)?;
+        if u64::try_from(offset).ok()?.checked_add(size)? > element {
+            return None;
+        }
+        let def = self.aggregate(&pointee)?;
+        let (member, _) = self.member_in(&base_text, &pointee, &def, element, offset, size)?;
+        if !planning {
+            self.note_used(ident);
+        }
         Some(LineEdit {
             start,
             end,
@@ -2925,12 +2935,13 @@ impl Context<'_> {
         if lines.iter().all(|line| line.tokens.is_empty()) {
             return Err("the stored pseudocode has no tokens, so its declaration cannot be read");
         }
-        let element = *self.printed_pointers.get(ident).ok_or(
-            "the stored text does not declare it as a pointer whose element type is known",
-        )?;
-        // A parameter whose declared pointer steps by the elements the
-        // stored text counts in keeps every use as printed.
-        if parameter && pointee.is_none() && self.pointer_element_size(&var.ty) == Some(element) {
+        let element = self.printed_pointers.get(ident).copied();
+        let unknown_element =
+            "the stored text does not declare it as a pointer whose element type is known";
+        if element.is_none() && (parameter || self.struct_fields.is_empty()) {
+            return Err(unknown_element);
+        }
+        if parameter && pointee.is_none() && self.pointer_element_size(&var.ty) == element {
             return Ok(None);
         }
         let rendered = c::render(&safe_ty(&var.ty), "");
@@ -2944,7 +2955,7 @@ impl Context<'_> {
         } else {
             format!("{rendered} ")
         };
-        let element_i64 = i64::try_from(element).map_err(|_| "its element size is not usable")?;
+        let mut proved_field = false;
         // The structure, resolved once for every use.
         let layout = match &pointee {
             Some(pointee) => {
@@ -3025,6 +3036,18 @@ impl Context<'_> {
                     continue;
                 }
                 // `p[k]` with a constant k in elements of the stored type.
+                // An inferred struct has field widths, but no proven array stride.
+                // Commit its new declaration only if each access has a matching member.
+                let Some(element) = element else {
+                    if let Some(edit) = self.inferred_field(text, tokens, index, true) {
+                        proved_field = true;
+                        edits.push((line_index, edit));
+                        continue;
+                    }
+                    return Err(unknown_element);
+                };
+                let element_i64 =
+                    i64::try_from(element).map_err(|_| "its element size is not usable")?;
                 if let Some((close, elements)) = subscript(text, tokens, index) {
                     let offset = elements.checked_mul(element_i64);
                     match field(self, offset, element) {
@@ -3170,6 +3193,9 @@ impl Context<'_> {
                     "a use of it depends on its element type (a dynamic index or other arithmetic)"
                         .to_owned(),
                 ));
+            }
+            if element.is_none() && !proved_field {
+                return Err(unknown_element);
             }
             if occurrences.is_empty() {
                 return Err(if lines.iter().all(|line| line.tokens.is_empty()) {
@@ -3332,7 +3358,7 @@ impl Context<'_> {
         line: &SourceLine,
         tokens: &[&crate::decompile::tokens::Token],
         index: usize,
-        element: u64,
+        element: Option<u64>,
     ) -> Option<(usize, usize, String)> {
         let token = tokens[index];
         let start = token.start as usize;
@@ -3345,6 +3371,7 @@ impl Context<'_> {
                 && let Some(text) = line.text.get(previous_start..start)
                 && text.ends_with('*')
                 && !text.starts_with('(')
+                && (element.is_some() || text.starts_with("struct s_"))
             {
                 return Some((previous_start, start, text.to_owned()));
             }
@@ -3353,7 +3380,7 @@ impl Context<'_> {
         if token.kind == TokenKind::Param
             && let Some((type_start, ty)) = header_parameter_type(line, start, end)
         {
-            return (element_size(pointee_type(ty), &self.abi, &self.resolvers) == Some(element))
+            return (element_size(pointee_type(ty), &self.abi, &self.resolvers) == Some(element?))
                 .then(|| (type_start, start, ty.to_owned()));
         }
         let raw = line.text.get(..start)?;
@@ -3369,7 +3396,9 @@ impl Context<'_> {
             return None;
         }
         let head = pointee_type(prefix);
-        if element_size(head, &self.abi, &self.resolvers) != Some(element) {
+        if (element.is_none() && !head.starts_with("struct s_"))
+            || element_size(head, &self.abi, &self.resolvers) != element
+        {
             return None;
         }
         let type_start = raw.len() - raw.trim_start().len();
@@ -4619,6 +4648,46 @@ mod tests {
 
     /// A page that is not the whole function keeps the declaration and the
     /// subscripts: a later page's uses are not here to be rewritten too.
+    #[test]
+    fn inferred_pointer_requires_the_member_offset_and_width() {
+        let set = pointer_set(
+            "struct account { unsigned pad; unsigned balance; };",
+            "v1",
+            "struct account *",
+        );
+        for (decl, field, expected) in [
+            ("    uint32_t field_4;", "field_4", true),
+            ("    uint64_t field_4;", "field_4", false),
+            ("    uint32_t field_8;", "field_8", false),
+        ] {
+            let input = [
+                tokened("struct s_1000_1 {", &[]),
+                tokened(decl, &[]),
+                tokened("};", &[]),
+                tokened(
+                    "    struct s_1000_1 *v1;",
+                    &[(4, 17, TokenKind::Type), (21, 2, TokenKind::Local)],
+                ),
+                tokened(
+                    &format!("    return v1->{field};"),
+                    &[
+                        (11, 2, TokenKind::Local),
+                        (13, 2, TokenKind::Operator),
+                        (15, 7, TokenKind::Field),
+                    ],
+                ),
+            ];
+            let (shown, info) = shown_lines(&set, &input, true);
+            if expected {
+                assert_eq!(shown[3], "    struct account *v1;", "{info}");
+                assert_eq!(shown[4], "    return v1->balance;");
+            } else {
+                assert_eq!(shown[3], input[3].text);
+                assert_eq!(shown[4], input[4].text);
+            }
+        }
+    }
+
     #[test]
     fn a_partial_page_leaves_declarations_and_subscripts_alone() {
         let set = pointer_set(

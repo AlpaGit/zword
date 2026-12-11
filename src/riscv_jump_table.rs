@@ -513,17 +513,17 @@ mod tests {
             instructions: vec![InstructionRecord {
                 address: start,
                 size: 4,
-                bytes: "13000000".to_owned(),
+                bytes: crate::analysis::RecordBytes::from_hex("13000000").unwrap(),
                 text: String::new(),
-                flow: String::new(),
-                successors: successors.to_vec(),
+                flow: Default::default(),
+                successors: successors.into(),
                 thumb_it: None,
                 jump_table: None,
                 go_call: None,
                 pe_import: None,
                 xbe_kernel_import: None,
             }],
-            successors: successors.to_vec(),
+            successors: successors.into(),
         }
     }
 
@@ -575,7 +575,7 @@ mod tests {
         let top = u64::MAX - 3;
         for bytes in ["97020000", "b7120000"] {
             let mut last = block(top, &[]);
-            last.instructions[0].bytes = bytes.to_owned();
+            last.instructions[0].bytes = crate::analysis::RecordBytes::from_hex(bytes).unwrap();
             graph.blocks.push(last);
             let constants = Constants::of(&graph, Xlen::Rv64);
             assert!(constants.values[5].is_some(), "{bytes}");

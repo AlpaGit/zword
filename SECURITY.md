@@ -120,20 +120,19 @@ These environment variables change behaviour in shipped binaries:
 | Variable | Effect |
 | --- | --- |
 | `ZWORD_FULL_VERIFY=1` | Verifies stored snapshots in full instead of by sampling (stronger, slower). |
-| `ZWORD_BENCH_AUTO_CAPSULE_STORE`, `ZWORD_BENCH_TWO_WORKER_CAPSULE`, `ZWORD_BENCH_UNNAMED_CAPSULE_STORE`, `ZWORD_BENCH_FLAT_CAPSULE_STORE`, `ZWORD_BENCH_PRESEAL_STORE_DIRECTORY` | Switch the store to experimental capsule publication modes used for benchmarks. Not for normal use. |
 | `ZWORD_WINDOWS_MCP_PATCH_WRITE_EXPERIMENTAL` | Enables the experimental Windows patch-write path for MCP clients. |
 | `ZWORD_TRUST_WINDOWS_SIDS` | Windows: SIDs, separated by commas, that the store and output folder check treats as trusted principals (the operator override; `zword-mcp --trust-windows-sid` does the same). Broad groups are refused; a value that does not parse fails every check. |
 | `ZWORD_STRICT_PATH_TRUST` | Windows: any value but empty, `0`, `false`, `no` or `off` turns strict path trust on (`--strict-path-trust` does the same): a store or output folder is refused when a parent can be changed by a principal Zword does not trust. Read once at start-up. |
 | `ZWORD_RESOURCE_LANG` | Picks the language folder whose `.mui` files are stored beside a PE imported from a path, and so the resource text that resource-loading calls are annotated with (semantic row 82). |
 
-Recommended, not done yet: compile the `ZWORD_BENCH_*` switches only into benchmark builds, so that release binaries cannot be put into these modes by the environment.
+The `ZWORD_BENCH_*` switches are not in this table. They select experimental store writers and measurement paths that the benchmark harnesses compare, and they are compiled only into a build made with the `bench-switches` Cargo feature (`cargo build --features bench-switches`). The feature is off by default and no release build enables it: a shipped binary never reads those variables, takes the default path whatever the environment holds, and does not contain their names. `tests/bench_switches.rs` checks this for every executable of the package, and `scripts/release_hardening.py` fails a release executable that contains a switch name.
 
 ## Off by default, and why
 
-- **HTTP listener** (`zword-mcp --listen`): every request needs the bearer token printed at start-up (or given in `ZWORD_MCP_HTTP_TOKEN`, or in `--http-token-file` on Unix), and every holder of that token can drive the server. Any local process or user that can read the token or reach the loopback port with it has the same access. stdio, used by one client, is the default.
+- **HTTP listener** (`zword-mcp --listen`): stdio, used by one client, is the default. The HTTP listener binds loopback only and requires a bearer token on every request: the one in `--http-token-file` (Unix only), else the one in `ZWORD_MCP_HTTP_TOKEN`, else one generated from the operating system's random source and printed to standard error at start-up. The token is the only authentication there is: any local process or user that obtains it can drive the server, so treat it as a credential.
 - **Debugger pipe transport** (`ZWORD_DEBUG_COMMANDS`): a listed program is started with arguments chosen by the MCP client, so listing one grants that client code execution as the server user.
 - **`mimalloc` Cargo feature**: replaces the platform allocator with the mimalloc C library compiled from source, adding C code to every process that parses hostile input. Release builds do not enable it, and the release mitigation check fails an executable that contains it.
-- **`ZWORD_BENCH_*` environment switches**: experimental store writers and measurement paths for benchmarks, not reviewed for normal use.
+- **`bench-switches` Cargo feature**: compiles in the `ZWORD_BENCH_*` environment switches, which select experimental store writers and measurement paths for benchmarks, not reviewed for normal use. Release builds do not enable it, and the release mitigation check fails an executable that contains a switch name.
 
 ## What has and has not been reviewed
 
@@ -141,7 +140,7 @@ Internal code reviews of the parsers, the MCP surface, execution features, the s
 
 ## Build and release hardening
 
-- **`unsafe` code.** `Cargo.toml` denies `unsafe_code` for every target. Only code that calls operating-system APIs the standard library does not cover opts out, each with a one-line justification beside it. Whole modules: `capsule` and `capsule::unnamed`, `patch` (with `patch::write`), `source_index`, `store` (with `store::import_paths` and `store::trust`: file identity, ownership and the effective user ID), `secret` (wiping key material), `isolation::os_limits` (Job Objects, `setrlimit`, `proc_pid_rusage`), `macos_path_trust` (macOS only) and `windows_path_trust::windows_profile` (Windows security APIs). Single functions: the effective user ID in `annotations` (macOS) and `artifact` (Unix), the Windows file ID in `artifact`, the macOS export folder in `sweep::export`, and in the MCP server the trusted debugger path check (Unix) and the system random generator for the HTTP bearer token (Windows). Test builds may use `unsafe` (the emulator compares results with instructions run on the host CPU; a test allocator counts allocations). Parsers, loaders, the emulator and the decompiler cannot gain `unsafe` without a visible change. CI runs clippy on Linux, Windows and macOS and fails on the denied lints.
+- **`unsafe` code.** `Cargo.toml` denies `unsafe_code` for every target. The code that opts out makes foreign calls the standard library does not cover, except `secret`, which clears key material with volatile writes. Whole modules: `capsule`, `patch`, `source_index` and `store` (the `allow` is on their declaration in `lib.rs`, so it covers their submodules too), and `capsule::unnamed`, `isolation::os_limits` (Job Objects, `setrlimit`, `proc_pid_rusage`), `macos_path_trust`, `patch::write`, `secret`, `store::import_paths`, `store::trust` and `windows_path_trust::windows_profile`. Single functions: in `annotations` (one), `artifact` (two), `patch::write` (one more), `sweep::export` (six) and the MCP server's security module (two). The comment above `[lints.rust]` in `Cargo.toml` keeps the same list. Test builds may use `unsafe` (the emulator compares results with instructions run on the host CPU; a test allocator counts allocations). Everything else, the format parsers, loaders, emulator and decompiler included, cannot gain `unsafe` without a visible change. CI runs clippy on Linux, Windows and macOS and fails on the denied lints.
 - **Dependencies.** All crates come from crates.io with checksums, pinned by the committed `Cargo.lock` and built with `--locked`. `cargo audit` (vulnerable, unmaintained, unsound and yanked crates) and `cargo deny` (`deny.toml`: advisories, banned crates, sources, licences) run in CI and gate every release build: no archive is built while either fails.
 - **Workflows.** Every GitHub Action is pinned to a full commit SHA. Workflow tokens default to `contents: read`; only the attestation job (`id-token`, `attestations`) and the draft upload (`contents: write`) get more. Pull-request runs receive no secrets. The release build restores no cache.
 - **Toolchain.** `rust-toolchain.toml` names the release compiler; CI checks that it matches the release workflow pin.
@@ -153,7 +152,7 @@ Internal code reviews of the parsers, the MCP surface, execution features, the s
   | Linux (gnu, x64 and arm64) | PIE, full RELRO (`-z relro -z now`), non-executable stack, no text relocations, no writable and executable segment (rustc defaults) | |
   | macOS (arm64 and x86-64) | PIE, non-executable stack | Code signature, hardened runtime (releases are not signed yet) |
 
-  All targets must use the system allocator.
+  All targets must use the system allocator and contain no `ZWORD_BENCH_*` switch name (the `bench-switches` Cargo feature is off).
 - **Verifying a download.** Each release has a `SHA256SUMS` manifest and GitHub build provenance; `docs/install.md` shows the `gh attestation verify` command.
 
 Not done yet, and recommended:

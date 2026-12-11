@@ -1,0 +1,28 @@
+
+cortex-a.elf:	file format elf32-littlearm
+
+Disassembly of section .text:
+
+00010094 <add_bias>:
+   10094: e2800c12     	add	r0, r0, #4608
+   10098: e2800034     	add	r0, r0, #52
+   1009c: e12fff1e     	bx	lr
+
+000100a0 <thumb_mix>:
+   100a0: ebc1 0080    	rsb	r0, r1, r0, lsl #2
+   100a4: 4770         	bx	lr
+   100a6: bf00         	nop
+
+000100a8 <_start>:
+   100a8: e92d4010     	push	{r4, lr}
+   100ac: e59f4020     	ldr	r4, [pc, #0x20]         @ 0x100d4 <_start+0x2c>
+   100b0: e08f4004     	add	r4, pc, r4
+   100b4: e5940000     	ldr	r0, [r4]
+   100b8: ebfffff5     	bl	0x10094 <add_bias>      @ imm = #-0x2c
+   100bc: e5840000     	str	r0, [r4]
+   100c0: e5940000     	ldr	r0, [r4]
+   100c4: e3a01009     	mov	r1, #9
+   100c8: fafffff4     	blx	0x100a0 <thumb_mix>     @ imm = #-0x30
+   100cc: e5840000     	str	r0, [r4]
+   100d0: eafffffe     	b	0x100d0 <_start+0x28>   @ imm = #-0x8
+   100d4: 20 10 00 00  	.word	0x00001020

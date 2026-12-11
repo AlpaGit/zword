@@ -358,8 +358,12 @@ fn a_terminal_crt_throw_witnesses_the_fh4_catch_without_a_continuation() {
 
     let examine = |bytes: &[u8], suffix: &str, enabled| {
         let image = open(bytes, suffix);
-        let found =
-            super::scope_table_by_kind_with_rethrows(&image.0, BASE + SCOPE_BEGIN, enabled, false);
+        let found = super::scope_table_by_kind_with_rethrows(
+            &image.0,
+            BASE + SCOPE_BEGIN,
+            enabled,
+            false.into(),
+        );
         let PeOwnerEvidence::Table { table, .. } = found.unwrap() else {
             panic!("the FH4 owner has a table");
         };

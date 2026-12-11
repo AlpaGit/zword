@@ -47,7 +47,7 @@ pub(super) fn prove(
         || original.op0_register() != compare.op0_register()
         || original.op1_register() != compare.op1_register()
         || original.next_ip() != branch_record.address
-        || compare_record.successors != [branch_record.address]
+        || compare_record.successors[..] != [branch_record.address]
     {
         return None;
     }
@@ -88,7 +88,7 @@ pub(super) fn prove(
             remaining = remaining.checked_sub(1)?;
             let instruction = decode_any(record)?;
             if let Some(next) = previous
-                && (instruction.next_ip() != next || record.successors != [next])
+                && (instruction.next_ip() != next || record.successors[..] != [next])
             {
                 return None;
             }
@@ -203,10 +203,10 @@ mod tests {
         InstructionRecord {
             address,
             size: bytes.len() as u32,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(&bytes),
             text: String::new(),
-            flow: String::new(),
-            successors: successors.to_vec(),
+            flow: Default::default(),
+            successors: successors.into(),
             thumb_it: None,
             jump_table: None,
             go_call: None,

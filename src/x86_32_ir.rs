@@ -595,10 +595,10 @@ mod tests {
             &InstructionRecord {
                 address: 0x401000,
                 size: (bytes.len() / 2) as u32,
-                bytes: bytes.to_owned(),
+                bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
                 text: String::new(),
-                flow: String::new(),
-                successors: Vec::new(),
+                flow: Default::default(),
+                successors: smallvec::SmallVec::new(),
                 jump_table: None,
                 go_call: None,
                 thumb_it: None,

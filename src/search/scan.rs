@@ -649,7 +649,7 @@ impl<'a> GraphStream<'a> {
             .blocks
             .iter()
             .flat_map(|block| &block.instructions)
-            .filter_map(|record| Some((record.address, hex_bytes(&record.bytes)?)))
+            .filter_map(|record| Some((record.address, hex_bytes(&record.bytes.as_str())?)))
             .collect();
         insns.sort_unstable_by_key(|(address, _)| *address);
         insns.dedup_by_key(|(address, _)| *address);
@@ -1117,7 +1117,7 @@ impl Cursor {
     }
 
     pub fn decode(text: &str, fingerprint: &str) -> Result<Self> {
-        let fields: Vec<&str> = text.trim().split('.').collect();
+        let fields: Vec<&str> = text.trim().splitn(11, '.').collect();
         anyhow::ensure!(
             text.len() <= 256 && fields.len() == 10 && fields[0] == "c1",
             "cursor is malformed: pass next_cursor of a previous reply unchanged"
@@ -1424,9 +1424,16 @@ mod tests {
             "c1",
             "c2.abcd.0.0.0.0.0.0.0.0",
             "c1.abcd.0.0.0.0.0.0.0.zz",
+            "c1.abcd.0.0.0.0.0.0.0.0.0",
+            "c1.abcd.0.0.0.0.0.0.0.0.",
         ] {
             assert!(Cursor::decode(bad, "abcd").is_err(), "{bad}");
         }
+        // PR #43: a cursor with many fields is refused like one with eleven,
+        // without splitting every field first.
+        let dots = format!("{text}{}", ".".repeat(1 << 16));
+        let error = Cursor::decode(&dots, "abcd").unwrap_err();
+        assert!(error.to_string().contains("malformed"), "{error}");
         let backwards = Cursor {
             count_pos: Pos::START,
             ..cursor

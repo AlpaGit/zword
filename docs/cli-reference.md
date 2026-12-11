@@ -12,6 +12,8 @@ zword fileset-image <binary-id> <ordinal> [--store DIR]
 zword fileset-select <binary-id> <ordinal> [--store DIR]
 zword fileset-bytes <binary-id> <ordinal> <segment-index> [--store DIR] [--offset N] [--limit N]
 zword macho-slice-select <universal-binary-id> <slice-index> [--store DIR]
+zword define-function <binary-or-path> (--address 0xADDRESS [--name NAME] | --from FILE) [--remove] [--by user|agent] [--author TEXT] [--store DIR]
+zword remove-function-definition <binary-or-path> (--address 0xADDRESS | --from FILE) [--store DIR]
 zword macho-slice-bytes <slice-view-id> [--store DIR] [--offset N] [--limit N]
 zword pe-imports <binary-id> [--store DIR] [--offset N] [--limit N]
 zword pe-delay-imports <binary-id> [--store DIR] [--offset N] [--limit N]
@@ -139,6 +141,8 @@ For dyld caches, `dyld-image` reports the selected embedded Mach-O header, comma
 
 For universal Mach-O, `macho-slice-select` and the `select_macho_slice` MCP tool create an 80-byte view backed by the imported universal binary. Use the view ID for targeted analysis and sweeps at the original virtual addresses. `macho-slice-bytes` and `read_macho_slice_bytes` return bounded pages with offsets into both the slice and the parent. Use `materialize-slice` when you need a standalone thin file.
 
+A universal file (or its binary ID) given directly to `sweep-prepare`, `sweep-run`, `sweep-export`, `functions` or a one-call command is analyzed through one slice, and the reply's `image_selection` says which: `slice_index`, `architecture`, the view's `binary_id`, `selected_by` (`default` or `request`), and every slice with `cpu_type`, `cpu_subtype` and `analyzable` (`yes`, `no` with a `reason`, or `not_checked`). With no slice named, the default is the first slice that opens as a thin image in the order arm64e, arm64, x86_64, x86_64h, then the others in table order; the order does not depend on the host, so a file selects the same slice and the same results on every machine. Name a slice with `--image <architecture or index>` on a one-call command (MCP: `image`), or with `macho-slice-select` for the sweep and navigation commands. An arm64e.x1 slice (`cpu_subtype` 0x8000000c, macOS 27) is listed but never selected by default; named explicitly, or as a thin file, it is `unsupported` with the reason (its pointer-authentication and fixup formats have not been checked against arm64e) and the slices that can be analyzed instead.
+
 For a clear ARMv7 Mach-O, an `armv7_macho_entry` record identifies the observed tagged entry and a verified Thumb interval. Pass its canonical `start` to `decompile` or `decompile-at` on the thin image or retained view. This route analyzes the bounded entry and records direct calls without following their off-window destinations. The result remains partial where ARMv7 Darwin arguments or ABI effects are unresolved. Use the canonical address and returned pins to reopen the graph and pseudocode.
 
 For PE32 and PE32+ images, `pe-imports`, `pe-delay-imports`, and `pe-exports` page their respective tables with original file offsets. For an ARM64X, ARM64EC or x86 CHPE hybrid image, `inspect` adds a `pe_hybrid` section: the code map with each range's architecture (ARM64, ARM64EC, x64, x86) and file offset, the entry-point ranges, redirections, auxiliary IATs, the extra x64 runtime functions and the x64 view that the ARM64X dynamic relocations describe, with `partial_reasons` for rows that do not check. Sweeps of ARM64X images from profile v121, `analyze`, `decompile` and `instructions-at` decode each range with its own instruction set and label candidates with `code_architecture`. Delay imports include both the encoded lookup and address table values. Exports include aliases and forwarder strings. The managed `cil-control-flow` command pages transfers and target validation for one method. For Mach-O filesets, `inspect` lists embedded images. Use `fileset-image` and `fileset-bytes` for original segment mappings and bytes. Use `fileset-select` to create a member-specific binary ID for the native analysis and sweep commands.
@@ -203,7 +207,7 @@ Each command prepares what it needs inside the call: a function index from disco
 `find-function` prints its rows in `matches`, which was called `functions` before. Each row has a `kind`, a `section` (or `null` when the header tables name none), and `decompilable`, plus `decompilable_reason` when that is false. `kind` is one of four values:
 
 - `function`: a function start in the function index.
-- `import_thunk`: a stub or PLT entry that jumps through an import slot.
+- `import_thunk`: a stub or PLT entry that jumps through an import slot. An ELF x86-64 PLT stub is also a `function` row named `<symbol>@plt`: `find-function memcpy` lists the slot and the stub, and `find-function memcpy@plt` the stub.
 - `import`: an import slot that the loader fills with the imported address. It is not code.
 - `data`: a symbol-table name for an address that no table or discovery marks as a function start, such as a variable, a constant or a pointer. It is not code.
 
@@ -222,6 +226,22 @@ To describe every recorded exit, check the reachability and completeness of the 
 If a decompilation reports `macho_cleanup_available`, pass its decompilation artifact ID to `read-semantic-document` with `macho_cleanup`. The document traces action-zero AArch64 Mach-O landing pads from unknown entry register and memory values. It carries original LSDA rows, instruction addresses and bytes, direct branch targets, and the X0–X7 values at modeled calls. Schema 2 also carries symbolic immediate-offset memory accesses and any base writeback. A `memory_read_result` refers to the value assigned by the named load in the current trace. A signed load to W extends to 32 bits and clears the upper half of X. Follow `next_offset` and assemble the verified JSON from its base64 pages. The status remains partial because landing-pad selection, memory contents, and callee effects remain unresolved.
 
 Schema 3 can end a trace segment with `conditional_branch`. The stop records the original word, the value and test, and the `taken` and `fallthrough` segments. Those paths inherit the preceding steps and the corresponding branch condition. Each path has an explicit stop, including `infeasible_branch` when a constant rules it out and `branch_depth_limit` when nesting is capped.
+
+## Defining function starts
+
+`define-function` makes addresses you know to be function starts (from a symbol list another tool trusts, for example) into functions of the binary. `--from FILE` reads up to 4,096 starts: a JSON array of `{"address": "0x...", "name": "..."}` objects or address strings, or text with one `address [name]` per line (tab- or space-separated, `#` starts a comment). Each address is checked against the image: inside an executable segment and the code discovery reads, aligned for the architecture (on ARM32 bit 0 selects a Thumb start), and not inside a decoded instruction of an indexed function. A refused entry is listed under `refused` with its reason; the others are saved together. A start on a known function's decoded body or inside its declared extent is listed under `inside_function` (a conflict) and becomes a start without shortening that function; one that only an inferred next-start extent held is listed under `follows_function`. The starts are saved with the binary's annotations (`zword annotations <target> --kind function_definition` lists them), seed discovery, and appear in `function-at`, `find-function`, `decompile` and new sweeps with `confidence: "user"` and evidence `user_definition`. The function index is rebuilt on its next use; run `sweep-prepare` for a sweep that includes them. `remove-function-definition` (or `define-function --remove`) deletes definitions. When every entry is refused, the reply's status is `failed` and the command exits 1.
+
+## Exit status
+
+Every command prints one JSON document on stdout (sweep commands print progress lines on stderr first).
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The command produced its answer. The top-level `status` may still be `partial` (bounded, or some code was not decoded), `preparing` (run the same command again), or another state the reply explains. |
+| 1 | Nothing was produced. The document has `status` `error` (bad arguments, missing input, store failure), `failed`, `unsupported`, `read_only` or `stale`, and a `message`. |
+| 2 | The argument parser rejected the command line; its message is on stderr. |
+
+The analysis commands report a failure inside an answer with exit 1 as well: `sweep-prepare`, `sweep-run` (with or without `--all`) and `sweep-export` exit 1 when the sweep's `status` is `failed` or `unsupported`, which happens when discovery failed or found the input unsupported and left no function candidate (the reply then has a `message` with discovery's warnings), or when every candidate failed or was unsupported. `functions` exits 1 when its sweep's discovery left no candidate (`status` `failed` or `unsupported`). The one-call commands (`decompile`, `function-at`, `find-function`, `xrefs`, `callers`, `callees`, `find-string` and the others that take a target path or ID) exit 1 when their answer's `status` is `failed`, `unsupported` or `error`. A `partial` answer exits 0. Other listing commands print explicit `unsupported` or `partial` states with exit 0.
 
 ## Work from Ghidra and IDA
 
@@ -262,7 +282,7 @@ For Windows x86-64, use `python` and the Rust target that built the executables 
 
 ## MCP headless mode
 
-`zword-mcp setup` adds a stdio entry for this server to the Claude Code, Claude Desktop and Cursor configurations it finds, creating a store and an import root; `--print` is a dry run, and an existing entry is replaced only with `--force`. See the [one-step setup](quickstart-agents.md#one-step-setup).
+`zword-mcp setup` adds a stdio entry for this server to the Claude Code, Claude Desktop, Cursor and Pi configurations it finds, creating a store and an import root; `--print` is a dry run, and an existing entry is replaced only with `--force`. See the [one-step setup](quickstart-agents.md#one-step-setup).
 
 Build and run the shared local server:
 
@@ -323,4 +343,4 @@ The native renderer structures verified branch diamonds and single-entry loops. 
 
 Saved native pseudocode lines can include inferred stack reads and writes relative to the entry stack pointer. Each record gives its width, displacement and SSA base definition. The existing memory state and source span remain available for verification.
 
-Build a pinned reference index from the published graphs of any sweep. A target query returns direct calls, direct branches, and inferred jump table edges with their instruction bytes and graph pins. Overlapping graph evidence is retained per function. Pending candidates, indirect sites with or without table evidence, partial graphs, and unexplored bytes appear in the coverage summary.
+Build a pinned reference index from the published graphs of any sweep. A target query returns direct calls, direct branches, and inferred jump table edges with their instruction bytes and graph pins. Overlapping graph evidence is retained per function. Pending candidates, indirect sites with or without table evidence, partial graphs, and unexplored bytes appear in the coverage summary. `xref-to` takes the index ID that `xref-build` prints. The quick reference index that `xrefs` and `find-string` report (kind `quick_decode_scan`) is a different index: query it with `xrefs`. An ID with no reference index for the binary is refused with a message that says so.

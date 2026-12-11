@@ -242,6 +242,7 @@ fn aes_record_shape(record: &InstructionRecord) -> bool {
         && record.flow == "next"
         && record
             .bytes
+            .as_str()
             .as_bytes()
             .get(4..)
             .is_some_and(|hi| hi.eq_ignore_ascii_case(b"284e"))
@@ -1204,7 +1205,7 @@ mod tests {
         ];
         for (word, opcode, dest, data, key) in cases {
             let mut record = instruction_record(word, 0x1000);
-            record.flow = "next".to_owned();
+            record.flow = "next".into();
             record.text = "unrelated disassembly".to_owned();
             assert!(is_aes_record(&record));
             let old = lift_record(
@@ -1218,7 +1219,7 @@ mod tests {
             assert_eq!(lifted.status, LiftStatus::Exact);
             assert_eq!(
                 (lifted.address, lifted.size, lifted.bytes.as_str()),
-                (record.address, record.size, record.bytes.as_str())
+                (record.address, record.size, &*record.bytes.as_str())
             );
             let [
                 Effect::Write {
@@ -1248,7 +1249,7 @@ mod tests {
     fn aarch64_aes_match_rejects_other_words_and_bad_records() {
         for word in [0x0e28_4840, 0x4e68_4840, 0x5e28_0840, 0xce28_4840] {
             let mut record = instruction_record(word, 0x1000);
-            record.flow = "next".to_owned();
+            record.flow = "next".into();
             assert!(!is_aes_record(&record), "{word:08x}");
             let lifted = lift_record(&record, true, true, AARCH64_AES_IR_SCHEMA_VERSION);
             assert!(!lifted.effects.iter().any(|effect| matches!(
@@ -1265,12 +1266,11 @@ mod tests {
             (0x1000, 4, "call", "4048284e"),
             (0x1000, 4, "invalid", "4048284e"),
             (0x1000, 4, "next", "40484e"),
-            (0x1000, 4, "next", "zz48284e"),
         ] {
             let mut record = instruction_record(0x4e28_4840, address);
             record.size = size;
-            record.flow = flow.to_owned();
-            record.bytes = bytes.to_owned();
+            record.flow = flow.to_owned().into();
+            record.bytes = crate::analysis::RecordBytes::from_hex(bytes).unwrap();
             assert!(!is_aes_record(&record), "{bytes}");
         }
     }
@@ -1866,10 +1866,11 @@ mod tests {
         InstructionRecord {
             address,
             size: INSTRUCTION_BYTES as u32,
-            bytes: format!("{:08x}", word.swap_bytes()),
+            bytes: crate::analysis::RecordBytes::from_hex(&format!("{:08x}", word.swap_bytes()))
+                .unwrap(),
             text: String::new(),
-            flow: String::new(),
-            successors: Vec::new(),
+            flow: Default::default(),
+            successors: smallvec::SmallVec::new(),
             jump_table: None,
             go_call: None,
             thumb_it: None,
@@ -1910,7 +1911,7 @@ mod tests {
             );
             let current = lift_record(&record, true, true, AARCH64_PACKED_FP_IR_SCHEMA_VERSION);
             assert_eq!(current.status, LiftStatus::Exact);
-            assert_eq!(current.bytes, record.bytes);
+            assert_eq!(current.bytes.as_str(), &*record.bytes.as_str());
         }
     }
 

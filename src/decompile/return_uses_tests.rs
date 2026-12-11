@@ -130,6 +130,88 @@ fn a_callee_that_keeps_rax_hands_the_result_on() {
 }
 
 #[test]
+fn data_scanned_in_pieces_takes_what_it_takes_whole() {
+    let base = 0x1_4000_0000_u64;
+    let code = vec![(base + 0x1000, vec![0xcc_u8; 0x200])];
+    let ranges = code_ranges(&code);
+    let executable = |address: u64| ranges.iter().any(|range| range.contains(&address));
+    // Pointers and relative addresses into the code at shifting offsets,
+    // ending with a word of four bytes.
+    let mut bytes = Vec::new();
+    for step in 0..40_u64 {
+        bytes.extend_from_slice(&(base + 0x1000 + step * 8).to_le_bytes());
+        bytes.extend_from_slice(&(0x1000 + step as u32 * 4).to_le_bytes());
+        bytes.extend(std::iter::repeat_n(0, step as usize % 3));
+    }
+    bytes.extend_from_slice(&0x1010_u32.to_le_bytes());
+    let start = base + 0x3000;
+    let layout = PeLayout {
+        image_base: base,
+        exception_directory: Some(start + 0x10..start + 0x20),
+    };
+    // Every word of the segment, held whole.
+    let mut whole = Vec::new();
+    let mut offset = 0;
+    while offset + 4 <= bytes.len() {
+        let address = start + offset as u64;
+        if let Some(value) = bytes.get(offset..offset + 8) {
+            let value = u64::from_le_bytes(value.try_into().unwrap());
+            if executable(value) {
+                whole.push(value);
+            }
+        }
+        if !(start + 0x10..start + 0x20).contains(&address) {
+            let rva = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            if executable(base + u64::from(rva)) {
+                whole.push(base + u64::from(rva));
+            }
+        }
+        offset += 4;
+    }
+    assert!(whole.len() > 10);
+    for piece in [1, 3, 4, 5, 7, 8, 13, 64, bytes.len()] {
+        let mut taken = Vec::new();
+        let mut words = DataWords::new(start, Some(&layout));
+        for chunk in bytes.chunks(piece) {
+            words.feed(chunk, &executable, &mut taken);
+        }
+        words.finish(&executable, &mut taken);
+        assert_eq!(taken, whole, "pieces of {piece} bytes");
+    }
+}
+
+#[test]
+fn code_more_than_4_gib_apart_keeps_its_rows_whole() {
+    let far = 0x2_0000_1000_u64;
+    let mut segments = code(far, &[0x31, 0xc0, 0xc3], &[]);
+    segments.insert(0, (0x1000, vec![0xcc_u8; 0x100]));
+    let index = CallerIndex::scan(segments, &[], None, 0);
+    assert!(matches!(index.calls, Sites::Wide(_)));
+    let unread = index.unread_result(far + CALLEE).expect("unread");
+    assert_eq!(unread.calls, [far]);
+    assert!(index.is_direct_target(far + CALLEE) && !index.is_direct_target(far + 1));
+    // Within 4 GiB the rows are offsets, with the same answers.
+    let near = CallerIndex::scan(code(far, &[0x31, 0xc0, 0xc3], &[]), &[], None, 0);
+    assert!(matches!(near.calls, Sites::Narrow { .. }));
+    assert_eq!(near.unread_result(far + CALLEE), Some(unread));
+}
+
+#[test]
+fn a_row_outside_its_code_keeps_every_row_whole() {
+    let mut sites = Sites::for_code(0x1000, 0x2000);
+    sites.push(0x1800, 0x1010);
+    sites.push(0x1100, 0x1020);
+    // Below the code's lowest address: no offset holds it.
+    sites.push(0x1800, 0x10);
+    sites.finish();
+    assert!(matches!(sites, Sites::Wide(_)));
+    let rows: Vec<(u64, u64)> = sites.all().iter().collect();
+    assert_eq!(rows, [(0x1100, 0x1020), (0x1800, 0x10), (0x1800, 0x1010)]);
+    let to: Vec<(u64, u64)> = sites.targeting(0x1800).iter().collect();
+    assert_eq!(to, [(0x1800, 0x10), (0x1800, 0x1010)]);
+}
+
+#[test]
 fn a_function_whose_address_may_be_taken_has_no_answer() {
     // lea rcx, [rip + f] at 0x1010.
     let displacement = (CALLEE as i64 - 0x17) as i32;
@@ -314,6 +396,8 @@ fn unread(calls: &[u64], jumps: &[u64]) -> Option<UnreadResult> {
         calls: calls.to_vec(),
         jumps: jumps.to_vec(),
         float_handed_on: false,
+        vector: None,
+        handed_on: Vec::new(),
     })
 }
 
@@ -485,6 +569,82 @@ fn the_return_types_layer_is_bit_36_over_array_types() {
     let before = profile::before_return_types();
     let now = profile::before_field_types();
     assert_eq!(now, profile::with_return_types(before));
+    assert_eq!(
+        profile::before_mba_add(),
+        profile::with_use_types(profile::before_use_types())
+    );
+    assert_eq!(
+        profile::before_aapcs64_float_results(),
+        profile::with_mba_add(profile::before_mba_add())
+    );
+    assert_eq!(
+        profile::before_recorded_answers(),
+        profile::with_aapcs64_float_results(profile::before_aapcs64_float_results())
+    );
+    assert_eq!(
+        profile::before_shown_arity(),
+        profile::with_recorded_answers(profile::before_recorded_answers())
+    );
+    assert_eq!(
+        profile::before_strict_shown_arity(),
+        profile::with_shown_arity(profile::before_shown_arity())
+    );
+    assert_eq!(
+        profile::before_unread_unknown_bits(),
+        profile::with_strict_shown_arity(profile::before_strict_shown_arity())
+    );
+    assert_eq!(
+        profile::before_callee_preserved_regs(),
+        profile::with_unread_unknown_bits(profile::before_unread_unknown_bits())
+    );
+    assert_eq!(
+        profile::before_callee_saved_table_bases(),
+        profile::with_callee_preserved_regs(profile::before_callee_preserved_regs())
+    );
+    assert_eq!(
+        profile::before_strict_callee_proofs(),
+        profile::with_callee_saved_table_bases(profile::before_callee_saved_table_bases())
+    );
+    assert_eq!(
+        profile::before_indirect_tail_targets(),
+        profile::with_strict_callee_proofs(profile::before_strict_callee_proofs())
+    );
+    assert_eq!(
+        profile::before_static_jump_targets(),
+        profile::with_indirect_tail_targets(profile::before_indirect_tail_targets())
+    );
+    assert_eq!(
+        profile::before_pair_results(),
+        profile::with_static_jump_targets(profile::before_static_jump_targets())
+    );
+    assert_eq!(
+        profile::before_valid_c(),
+        profile::with_pair_results(profile::before_pair_results())
+    );
+    assert_eq!(
+        profile::before_source_structure(),
+        profile::with_valid_c(profile::before_valid_c())
+    );
+    assert_eq!(
+        profile::before_source_returns(),
+        profile::with_source_structure(profile::before_source_structure())
+    );
+    assert_eq!(
+        profile::before_unoptimized_switches(),
+        profile::with_source_returns(profile::before_source_returns())
+    );
+    assert_eq!(
+        profile::before_mba_carry_add(),
+        profile::with_unoptimized_switches(profile::before_unoptimized_switches())
+    );
+    assert_eq!(
+        profile::before_loads_read_once(),
+        profile::with_mba_carry_add(profile::before_mba_carry_add())
+    );
+    assert_eq!(
+        profile::current(),
+        profile::with_loads_read_once(profile::before_loads_read_once())
+    );
     assert_eq!(now.id, before.id | (1 << 36));
     assert!(now.has_return_types() && !before.has_return_types());
     assert!(now.has_array_types() && now.has_callee_types());
@@ -495,4 +655,80 @@ fn the_return_types_layer_is_bit_36_over_array_types() {
         crate::decompile::callees::source_digest_for_profile(now.id),
         crate::decompile::callees::source_digest_for_profile(before.id)
     );
+}
+
+/// The stripped Cortex-M3 fixture's vector table names `reset_handler`
+/// (`0x08000011`) and `spin_handler` twice; nothing in the code calls or
+/// jumps to either, so neither result is read: exception return restores
+/// R0. `scale`, which the reset handler calls, has no such answer.
+#[test]
+fn cortex_m_vector_only_handlers_have_unread_results() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/arm32_modes/cortex-m.elf");
+    let image = crate::image::Image::open(&path).expect("open the fixture");
+    let index = CallerIndex::build(&image).expect("a Cortex-M handler index");
+    let reset = index.unread_result(0x0800_0010).expect("reset_handler");
+    assert_eq!(reset.vector, Some(0x0800_0004));
+    assert!(reset.calls.is_empty() && reset.jumps.is_empty());
+    assert_eq!(index.unread_result(0x0800_0038), None);
+    assert_eq!(index.unread_result(0x0800_0048), None);
+}
+
+/// `f` at the base calls the callee and returns at once, handing on what it
+/// left in RAX; `h` at base + 0x20 calls `f` and overwrites RAX. Under the
+/// source-structure layer the callee's result is unread through `f`, which
+/// the unwind table's ranges name; without the ranges, or with the return
+/// outside `f`, it is read.
+#[test]
+fn a_caller_that_hands_the_result_to_callers_that_ignore_it_does_not_read_it() {
+    let extra: &[(u64, &[u8])] = &[(0x20, &call(0x1020, 0x1000)), (0x25, &[0x31, 0xc0, 0xc3])];
+    let functions = vec![(0x1000, 0x1006), (0x1020, 0x1028), (0x1100, 0x1101)];
+    let mut index = CallerIndex::scan(code(0x1000, &[0xc3], extra), &[], None, 0);
+    let callee = 0x1000 + CALLEE;
+    // The return-types layer's own answer: `f` hands the result on.
+    assert_eq!(index.unread_result(callee), None);
+    // Without the unwind table the caller is not known.
+    assert_eq!(index.unread_result_handed_on(callee), None);
+    index.set_functions(functions.clone());
+    let unread = index.unread_result_handed_on(callee).expect("unread");
+    assert_eq!(unread.calls, [0x1000]);
+    assert_eq!(unread.handed_on, [0x1000]);
+    assert!(unread.handed_on_clause().contains("0x1000"));
+    // `f`'s own result is unread as before, and the plain answer about
+    // the callee is unchanged.
+    assert!(index.unread_result(0x1000).is_some());
+    assert_eq!(index.unread_result(callee), None);
+    // A return outside the function the call lies in is no evidence.
+    index.set_functions(vec![(0x1000, 0x1005), (0x1020, 0x1028), (0x1100, 0x1101)]);
+    assert_eq!(index.unread_result_handed_on(callee), None);
+    // Overlapping rows leave no table.
+    index.set_functions(vec![(0x1000, 0x1030), (0x1020, 0x1028), (0x1100, 0x1101)]);
+    assert_eq!(index.unread_result_handed_on(callee), None);
+    // A caller of `f` that hands its result on too, with no caller of its
+    // own: read.
+    let extra: &[(u64, &[u8])] = &[(0x20, &call(0x1020, 0x1000)), (0x25, &[0xc3])];
+    let mut index = CallerIndex::scan(code(0x1000, &[0xc3], extra), &[], None, 0);
+    index.set_functions(functions);
+    assert_eq!(index.unread_result_handed_on(callee), None);
+}
+
+#[test]
+fn callees_rank_before_their_callers() {
+    let entries = [0x1000, 0x2000, 0x3000, 0x4000];
+    // 0x1000 calls 0x3000, which jumps to 0x2000; 0x4000 calls itself, and
+    // a call reaches 0x5000, which is no candidate.
+    let calls = [(0x3000, 0x1015), (0x4000, 0x4015), (0x5000, 0x1025)];
+    let jumps = [(0x2000, 0x3010)];
+    let order = CallOrder::new(&entries, &calls, &jumps);
+    assert!(order.rank(1) < order.rank(2) && order.rank(2) < order.rank(0));
+    let mut ranks: Vec<u32> = (0..4).map(|index| order.rank(index)).collect();
+    ranks.sort_unstable();
+    assert_eq!(ranks, [0, 1, 2, 3]);
+    // Each candidate with a caller awaits it until the caller starts.
+    assert!(order.awaits_caller(1) && order.awaits_caller(2));
+    assert!(!order.awaits_caller(0) && !order.awaits_caller(3));
+    order.start(0);
+    assert!(order.awaits_caller(1) && !order.awaits_caller(2));
+    order.start(2);
+    assert!(!order.awaits_caller(1));
 }

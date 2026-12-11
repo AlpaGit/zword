@@ -257,14 +257,14 @@ fn virtual_calls_are_named_in_decompile_callees_and_callers() {
         // A tail jump hands on its argument registers, XMM0 among them, and
         // the stub's own code does not say whether the callee takes a
         // floating-point argument. The text says so: it shows the call's
-        // arguments as unknown (`use_animal(?)`), claiming none of them, so
+        // arguments as unknown (`use_animal(/* unknown arguments */)`), claiming none of them, so
         // semantic row 83 does not report XMM0 as an argument left out
         // (`xmm_results::excuse`) and the answer is complete.
         assert_eq!(thunk["status"], "complete", "{thunk}");
         assert!(
-            thunk["pseudocode"]
-                .as_str()
-                .is_some_and(|text| text.contains("_Z10use_animalPK6Animal(?)")),
+            thunk["pseudocode"].as_str().is_some_and(
+                |text| text.contains("_Z10use_animalPK6Animal(/* unknown arguments */)")
+            ),
             "{thunk}"
         );
     }

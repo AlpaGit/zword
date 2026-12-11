@@ -52,6 +52,7 @@ mod decl_folds_tests;
 #[cfg(test)]
 mod declaration_order_tests;
 pub mod dom;
+pub(crate) mod elf_plt_exports;
 pub mod emit;
 pub mod emit_text;
 #[cfg(test)]
@@ -74,6 +75,8 @@ pub mod limits;
 pub mod listing;
 pub mod literals;
 pub mod liveness;
+#[cfg(test)]
+mod load_reuse_tests;
 pub mod macho_cleanup;
 pub mod names;
 pub mod narrow_args;
@@ -82,6 +85,7 @@ pub mod objc_messages;
 mod objc_messages_tests;
 pub mod origin;
 pub mod pac;
+pub mod pair_results;
 #[cfg(test)]
 mod partial_causes_tests;
 pub(crate) mod pe32_thunks;
@@ -108,16 +112,20 @@ mod structure;
 #[cfg(test)]
 mod structure_causes_tests;
 pub mod structure_check;
+mod structure_loops;
 mod structure_merge;
 pub mod structure_tail;
 pub mod summary;
 pub mod switch;
+#[cfg(test)]
+mod system_float_values_tests;
 mod table_bases;
 mod table_rows;
 pub mod tailcall;
 pub mod tokens;
 #[cfg(test)]
 mod use_types_tests;
+mod x87;
 mod xmm_results;
 #[cfg(test)]
 mod xmm_values_tests;
@@ -887,6 +895,7 @@ fn render_instructions(
                         FlagRule::Arm32LogicKeepCv => "arm32_logic_keep_cv",
                         FlagRule::Arm32LogicClearC => "arm32_logic_clear_c",
                         FlagRule::Arm32LogicSetC => "arm32_logic_set_c",
+                        FlagRule::Arm32ShiftCarry => "arm32_shift_carry",
                         FlagRule::X86Add => "x86_add_flags",
                         FlagRule::X86Subtract => "x86_sub_flags",
                         FlagRule::X86AddCarry => "x86_adc_flags",
@@ -1436,7 +1445,9 @@ fn render_instructions(
                 | Effect::Aarch64CompareAndSwap { .. }
                 | Effect::Aarch64StoreExclusive { .. }
                 | Effect::Aarch64ReverseBits { .. }
-                | Effect::Aarch64System { .. } => {
+                | Effect::Aarch64System { .. }
+                | Effect::Arm32System { .. }
+                | Effect::Arm32Float { .. } => {
                     output.result.unknown(
                         Some(instruction.address),
                         "IR schema 33 effect outside the legacy renderer",
@@ -2264,10 +2275,10 @@ mod tests {
                 let record = InstructionRecord {
                     address,
                     size: bytes.len() as u32,
-                    bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+                    bytes: crate::analysis::RecordBytes::new(&bytes),
                     text: String::new(),
-                    flow: String::new(),
-                    successors: Vec::new(),
+                    flow: Default::default(),
+                    successors: smallvec::SmallVec::new(),
                     jump_table: None,
                     go_call: None,
                     thumb_it: None,
@@ -2281,7 +2292,7 @@ mod tests {
         Block {
             start,
             instructions,
-            successors,
+            successors: successors.into(),
         }
     }
 
@@ -3434,17 +3445,17 @@ mod tests {
                 instructions: vec![crate::analysis::InstructionRecord {
                     address: 0x1000,
                     size: 4,
-                    bytes: bytes.to_owned(),
+                    bytes: crate::analysis::RecordBytes::from_hex(&bytes.to_owned()).unwrap(),
                     text: text.to_owned(),
-                    flow: flow.to_owned(),
-                    successors: Vec::new(),
+                    flow: flow.to_owned().into(),
+                    successors: smallvec::SmallVec::new(),
                     thumb_it: None,
                     jump_table: None,
                     go_call: None,
                     pe_import: None,
                     xbe_kernel_import: None,
                 }],
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             }],
             exception_cleanup: None,
             call_targets: Vec::new(),
@@ -3496,6 +3507,54 @@ mod tests {
         );
     }
 
+    /// The callee-types layer reads a function's own signature by
+    /// decompiling it again under the profile without that layer
+    /// (`callee_reads::body_signature`). A run that answers the read from
+    /// its own recovered function (`pipeline::SignatureFork`) gives the
+    /// read's answer and leaves its own output as it was.
+    #[test]
+    fn a_run_answers_the_signature_read_of_its_own_function() {
+        use crate::decompile::calls::NoCallees;
+        let corpus = instruction_corpus(64, 2048);
+        let current = pipeline::Context::current();
+        assert!(current.profile.has_callee_types());
+        let mut answered = 0;
+        for format in ["elf", "pe"] {
+            for graph in corpus_graphs("x86_64", format, &corpus) {
+                let plain = pipeline::run_owned_with(graph.clone(), &current, &NoCallees);
+                let selected = profile::for_graph_with_callees(current.profile, &graph, &NoCallees);
+                let shadow = profile::without_callee_types(selected);
+                let read = pipeline::run_owned_with(
+                    graph.clone(),
+                    &pipeline::Context::for_profile(shadow),
+                    &NoCallees,
+                );
+                let expected = callee_reads::signature_of_output(
+                    &read,
+                    graph.entry,
+                    &graph.format,
+                    &graph.architecture,
+                );
+                let mut fork = pipeline::SignatureFork::new(shadow, &NoCallees);
+                let forked = pipeline::run_owned_with_signature(
+                    graph.clone(),
+                    &current,
+                    &NoCallees,
+                    Some(&mut fork),
+                );
+                assert_eq!(format!("{forked:?}"), format!("{plain:?}"));
+                // No answer where the run cannot give the read's (PE x64
+                // rows annotate resource calls after the text) or does not
+                // reach the typed text.
+                if let Some(answer) = fork.answer() {
+                    answered += 1;
+                    assert_eq!(answer, expected, "0x{:x} ({format})", graph.entry);
+                }
+            }
+        }
+        assert!(answered > 0);
+    }
+
     #[test]
     fn pipeline_reproduces_every_legacy_profile_byte_for_byte() {
         let x86_64 = instruction_corpus(64, 2048);
@@ -3516,7 +3575,7 @@ mod tests {
         assert_eq!(pipeline::Context::legacy_for_ir(32).profile.id, 35);
         assert_eq!(
             profile::base_profile_id(pipeline::Context::current().profile.id),
-            profile::PE_I386_IMPORT_THUNKS_PROFILE
+            profile::ARM32_INDIRECT_PROFILE
         );
         let previous = profile::profile(profile::MACHO_VECTOR_COMPARE_ADD_PROFILE).unwrap();
         assert_eq!(previous.id, 59);
@@ -3555,12 +3614,17 @@ mod tests {
             let mut built = ssa_build::build(&output.ir, &options)
                 .expect("the pipeline built it")
                 .function;
-            crate::decompile::calls::prepare(&mut built, output.side.as_ref());
+            crate::decompile::calls::prepare(
+                &mut built,
+                output.side.as_ref(),
+                output.ir.schema_version,
+            );
             crate::decompile::structure_tail::indirect_tail_calls(
                 &mut built,
                 output.side.as_ref(),
                 false,
                 None,
+                output.ir.schema_version,
             );
             built.validate().unwrap();
             let simplify = output.simplify.as_ref().expect("profile 36 simplifies");
@@ -3597,7 +3661,10 @@ mod tests {
             for line in &output.decompilation.lines {
                 let Some(span) = &line.source else { continue };
                 let record = records[&span.address];
-                assert_eq!((span.size, &span.bytes), (record.size, &record.bytes));
+                assert_eq!(
+                    (span.size, &span.bytes),
+                    (record.size, &record.bytes.to_hex())
+                );
                 let lowest = line
                     .tokens
                     .iter()
@@ -3828,6 +3895,8 @@ mod tests {
                     calls: vec![0x1000],
                     jumps: Vec::new(),
                     float_handed_on: false,
+                    vector: None,
+                    handed_on: Vec::new(),
                 }))
             }
         }

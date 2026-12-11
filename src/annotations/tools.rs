@@ -36,11 +36,12 @@ pub const EXPORT_FORMAT: &str = "zword-annotations";
 /// Pseudocode lines read to check a variable identifier.
 const MAX_CHECKED_LINES: usize = 1 << 20;
 
-const ADDRESS_KINDS: [&str; 4] = [
+const ADDRESS_KINDS: [&str; 5] = [
     FUNCTION_NAME,
     FUNCTION_COMMENT,
     ADDRESS_COMMENT,
     GLOBAL_NAME,
+    super::FUNCTION_DEFINITION,
 ];
 
 fn parse_address(text: &str) -> Result<u64> {
@@ -112,6 +113,12 @@ fn parse_item(item: &Value) -> Result<Requested> {
     let kind = text_field(item, "kind")?
         .ok_or_else(|| anyhow::anyhow!("kind is required"))?
         .to_owned();
+    // A definition is checked against the image before it is saved.
+    ensure!(
+        kind != super::FUNCTION_DEFINITION,
+        "function starts are defined with define-function (MCP define_function), which checks \
+         each address against the image"
+    );
     // value, or the alias that reads naturally for the kind.
     let mut value = None;
     for name in ["value", "name", "comment", "text"] {

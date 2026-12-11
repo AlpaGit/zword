@@ -452,12 +452,17 @@ fn measure(path: &Path, trace_check: bool) -> serde_json::Value {
                 continue;
             };
             let mut built = build.function;
-            zword::decompile::calls::prepare(&mut built, output.side.as_ref());
+            zword::decompile::calls::prepare(
+                &mut built,
+                output.side.as_ref(),
+                output.ir.schema_version,
+            );
             zword::decompile::structure_tail::indirect_tail_calls(
                 &mut built,
                 output.side.as_ref(),
                 false,
                 None,
+                output.ir.schema_version,
             );
             trace_functions += 1;
             let mut any = false;

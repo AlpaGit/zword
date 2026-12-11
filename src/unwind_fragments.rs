@@ -35,6 +35,11 @@ pub(crate) struct UnwindFacts {
     /// Rows whose FDE was read completely and names no language-specific
     /// data area: no exception handler or landing pad covers the range.
     pub without_handlers: BTreeSet<u64>,
+    /// Every row whose FDE was read and covers a nonempty range starting at
+    /// the row's address, with the exclusive end of that range: the
+    /// function (or, where `fragments` holds the row, the part) the unwind
+    /// table describes there.
+    pub ranges: BTreeMap<u64, u64>,
 }
 
 /// The facts of `rows` (function start, FDE address). `read(address,
@@ -72,6 +77,11 @@ pub(crate) fn facts(
         }
         if !entry.lsda {
             found.without_handlers.insert(start);
+        }
+        if entry.range > 0 {
+            found
+                .ranges
+                .insert(start, start.saturating_add(entry.range));
         }
         if entry.mid_frame && cie.standard_entry && entry.range > 0 {
             found
@@ -367,6 +377,16 @@ fn cie_of(bytes: &[u8], address: u64) -> Option<u64> {
 }
 
 fn parse_cie(bytes: &[u8]) -> Option<Cie> {
+    parse_cie_of(bytes, true)
+}
+
+/// A CIE. With `x86_64_frame`, only one whose alignment factors and return
+/// column are those of x86-64 code (what [`facts`] reads); without it, the
+/// CIE of any 64-bit little-endian target, for the fields an FDE's range
+/// and language-specific data pointer need ([`cover`]): AArch64 has code
+/// alignment 4 and return column 30, and its augmentation may name the
+/// B key (`B`) or memory tagging (`G`), neither of which adds data.
+fn parse_cie_of(bytes: &[u8], x86_64_frame: bool) -> Option<Cie> {
     let mut cursor = Cursor { bytes, at: 0 };
     let length = cursor.u32()?;
     if length == 0 || length == u32::MAX || cursor.u32()? != 0 {
@@ -393,7 +413,7 @@ fn parse_cie(bytes: &[u8]) -> Option<Cie> {
     } else {
         cursor.uleb()?
     };
-    if code_align != 1 || data_align != -8 || return_column != RETURN_ADDRESS {
+    if x86_64_frame && (code_align != 1 || data_align != -8 || return_column != RETURN_ADDRESS) {
         return None;
     }
     let mut pointer_encoding = 0;
@@ -417,6 +437,7 @@ fn parse_cie(bytes: &[u8]) -> Option<Cie> {
                     aug.skip(pointer_size(encoding)?)?;
                 }
                 b'S' => {}
+                b'B' | b'G' if !x86_64_frame => {}
                 _ => return None,
             }
         }
@@ -528,6 +549,98 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
         lsda,
         mid_frame,
     })
+}
+
+/// The address ranges the frame description entries of an unwind index
+/// cover, and whether a handler may cover each: what [`cover`] reads.
+///
+/// The C++ and Rust personality routines find a function's landing pads
+/// through the language-specific data area its FDE names, and the unwinder
+/// finds the FDE by the address of the call that raised. A call at an
+/// address inside an FDE without such an area, or inside no FDE at all,
+/// therefore has no landing pad in its own function: what it raises leaves
+/// the function.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UnwindCover {
+    /// `(start, end, handler)` in start order. `handler` is set for an FDE
+    /// with a language-specific data area and for a row that could not be
+    /// read, which then reaches to the next row's start.
+    rows: Vec<(u64, u64, bool)>,
+    /// For each row, the greatest end of the rows up to it that may hold a
+    /// handler: rows of a well-formed index do not overlap, and this keeps
+    /// the answer right when they do.
+    handler_ends: Vec<u64>,
+}
+
+impl UnwindCover {
+    /// The row with the greatest start at or below `address`.
+    fn row_at(&self, address: u64) -> Option<usize> {
+        self.rows
+            .partition_point(|row| row.0 <= address)
+            .checked_sub(1)
+    }
+
+    /// Whether no row that may hold a handler covers `address`.
+    pub(crate) fn handler_free(&self, address: u64) -> bool {
+        self.row_at(address)
+            .is_none_or(|index| self.handler_ends[index] <= address)
+    }
+
+    /// The range `[start, end)` of the row that covers `address`, when the
+    /// row was read and no other row overlaps it there.
+    pub(crate) fn range(&self, address: u64) -> Option<(u64, u64)> {
+        let index = self.row_at(address)?;
+        let (start, end, _) = self.rows[index];
+        let before = index
+            .checked_sub(1)
+            .is_none_or(|previous| self.rows[previous].1 <= start);
+        let after = self.rows.get(index + 1).is_none_or(|next| next.0 >= end);
+        (address < end && before && after).then_some((start, end))
+    }
+}
+
+/// The cover of `rows` (function start, FDE address) of an unwind index,
+/// for x86-64 and AArch64 alike. `read(address, limit)` returns up to
+/// `limit` mapped bytes at a virtual address.
+pub(crate) fn cover(
+    rows: &[(u64, u64)],
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> UnwindCover {
+    let mut cies: BTreeMap<u64, Option<Cie>> = BTreeMap::new();
+    let mut found = UnwindCover::default();
+    for (index, &(start, fde)) in rows.iter().enumerate() {
+        let entry = read(fde, ENTRY_BYTES).and_then(|bytes| {
+            let cie_address = cie_of(&bytes, fde)?;
+            let cie = cies
+                .entry(cie_address)
+                .or_insert_with(|| {
+                    read(cie_address, ENTRY_BYTES).and_then(|bytes| parse_cie_of(&bytes, false))
+                })
+                .clone()?;
+            parse_fde(&bytes, fde, &cie)
+        });
+        let row = match entry {
+            Some(entry) if entry.begin == start && entry.range > 0 => {
+                (start, start.saturating_add(entry.range), entry.lsda)
+            }
+            // Not read: anything up to the next row may be covered.
+            _ => (
+                start,
+                rows.get(index + 1).map_or(u64::MAX, |next| next.0),
+                true,
+            ),
+        };
+        found.rows.push(row);
+    }
+    found.rows.sort_unstable();
+    let mut greatest = 0;
+    for &(_, end, handler) in &found.rows {
+        if handler {
+            greatest = greatest.max(end);
+        }
+        found.handler_ends.push(greatest);
+    }
+    found
 }
 
 #[cfg(test)]
@@ -851,5 +964,128 @@ mod tests {
             standard_entry: true,
         };
         assert!(parse_fde(&zero_len_fde, 0x2000, &cie_ok).is_none());
+    }
+
+    /// A CIE with an LSDA pointer, as a C++ compiler writes it ("zPLR"),
+    /// with the alignment factors and return column given.
+    fn cie_with_lsda(code_align: u8, return_column: u8) -> Vec<u8> {
+        let body = [
+            0,
+            0,
+            0,
+            0, // CIE id
+            1,
+            b'z',
+            b'P',
+            b'L',
+            b'R',
+            0,
+            code_align,
+            0x78,
+            return_column,
+            7,    // augmentation data length
+            0x9b, // personality: indirect pcrel sdata4
+            0,
+            0,
+            0,
+            0,    // personality pointer
+            0x1b, // LSDA: pcrel sdata4
+            0x1b, // FDE pointers: pcrel sdata4
+            0,
+            0,
+            0,
+        ];
+        let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(body);
+        bytes
+    }
+
+    /// An FDE under [`cie_with_lsda`], with the LSDA pointer given.
+    fn fde_with_lsda(address: u64, cie: u64, begin: u64, range: u32, lsda: i32) -> Vec<u8> {
+        let mut body = ((address + 4 - cie) as u32).to_le_bytes().to_vec();
+        let field = address + 8;
+        body.extend(((begin as i64 - field as i64) as i32).to_le_bytes());
+        body.extend(range.to_le_bytes());
+        body.push(4); // augmentation data length
+        body.extend(lsda.to_le_bytes());
+        let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(body);
+        bytes
+    }
+
+    /// The cover names, for x86-64 and AArch64 frame descriptions alike,
+    /// which addresses a handler may cover: those of an FDE with a
+    /// language-specific data area and those of a row that was not read.
+    /// An address in an FDE without one, or in no row, is free of handlers.
+    #[test]
+    fn the_cover_tells_addresses_a_handler_may_cover_from_the_rest() {
+        // AArch64: code alignment 4, return column 30. `facts` reads no
+        // such CIE; the cover does.
+        for (code_align, return_column) in [(1, 16), (4, 30)] {
+            let plain = fde(0x1100, 0x1000, 0x4000, 0x20, &[]);
+            let handled = fde_with_lsda(0x1200, 0x1080, 0x5000, 0x40, 0x1234);
+            let unhandled = fde_with_lsda(0x1300, 0x1080, 0x6000, 0x10, 0);
+            let read = |address: u64, _limit: usize| -> Option<Vec<u8>> {
+                match address {
+                    0x1000 => {
+                        let mut plain_cie = cie();
+                        // Version, "zR", then the two factors and the column.
+                        plain_cie[12] = code_align;
+                        plain_cie[14] = return_column;
+                        Some(plain_cie)
+                    }
+                    0x1080 => Some(cie_with_lsda(code_align, return_column)),
+                    0x1100 => Some(plain.clone()),
+                    0x1200 => Some(handled.clone()),
+                    0x1300 => Some(unhandled.clone()),
+                    // The row at 0x7000 names an FDE that cannot be read.
+                    _ => None,
+                }
+            };
+            let found = cover(
+                &[
+                    (0x4000, 0x1100),
+                    (0x5000, 0x1200),
+                    (0x6000, 0x1300),
+                    (0x7000, 0x1400),
+                    (0x8000, 0x1100),
+                ],
+                read,
+            );
+            // No row below 0x4000; a row without an LSDA; the gap after it.
+            for free in [
+                0x3fff, 0x4000, 0x401f, 0x4020, 0x4fff, 0x6000, 0x600f, 0x6010,
+            ] {
+                assert!(found.handler_free(free), "{code_align} 0x{free:x}");
+            }
+            // The FDE with an LSDA, and the unread row up to the next one.
+            for covered in [0x5000, 0x503f, 0x7000, 0x7fff] {
+                assert!(!found.handler_free(covered), "{code_align} 0x{covered:x}");
+            }
+            assert!(found.handler_free(0x5040));
+            // The row at 0x8000 names the FDE of 0x4000: its start does not
+            // match, so it is not read and reaches to the end.
+            assert!(!found.handler_free(0x8000) && !found.handler_free(u64::MAX - 1));
+            assert_eq!(found.range(0x4010), Some((0x4000, 0x4020)));
+            assert_eq!(found.range(0x4020), None);
+            assert_eq!(found.range(0x5001), Some((0x5000, 0x5040)));
+            assert_eq!(found.range(0x3000), None);
+        }
+        // Without rows nothing is covered.
+        let empty = cover(&[], |_, _| None);
+        assert!(empty.handler_free(0x1000));
+        assert_eq!(empty.range(0x1000), None);
+    }
+
+    /// The x86-64 reader still refuses a CIE of another machine: its
+    /// fragment rule is about the x86-64 entry frame.
+    #[test]
+    fn the_fragment_reader_still_refuses_a_cie_of_another_machine() {
+        let mut other = cie();
+        other[12] = 4;
+        other[14] = 30;
+        assert!(parse_cie(&other).is_none());
+        assert!(parse_cie_of(&other, false).is_some());
+        assert!(parse_cie(&cie()).is_some());
     }
 }

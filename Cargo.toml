@@ -1,6 +1,6 @@
 [package]
 name = "zword"
-version = "0.2.0-alpagit"
+version = "0.2.1-alpagit"
 edition = "2024"
 # The oldest toolchain that builds every target with the locked dependencies
 # (ra_ap_* 0.0.360 declare 1.98); checked with `cargo +1.98.1 check --all-targets`.
@@ -24,14 +24,30 @@ exclude = [
 # mimalloc as the global allocator: 10 to 17% less sweep CPU, 24 to 46% more
 # peak RSS (benchmarks/results/speed-batch7). Off by default.
 mimalloc = ["dep:mimalloc"]
+# The ZWORD_BENCH_* environment switches: experimental store writers and
+# measurement paths that the benchmark harnesses compare (`bench_switch!` in
+# src/capsule.rs). Off by default and in every release build. Without it the
+# variables are never read and their names are not in the executables
+# (tests/bench_switches.rs; scripts/release_hardening.py fails a release
+# executable that contains one).
+bench-switches = []
 
-# Lint levels for every target of the package. `unsafe` is confined to the
-# five modules that call operating-system file APIs (capsule,
-# capsule::unnamed, patch::write, source_index, store::import_paths) and the
-# worker process limits (isolation::os_limits: Job Objects, setrlimit); each
-# opts out with a module-level `#![allow(unsafe_code)]`. Parsers, loaders,
-# the emulator and the decompiler cannot use `unsafe` without an edit here
-# or a visible `allow`.
+# Lint levels for every target of the package. `unsafe` is denied except
+# where an `allow(unsafe_code)` opts out, for foreign calls the standard
+# library does not cover (secret: volatile writes that clear key material):
+# - on a module declaration in lib.rs, which covers every submodule too:
+#   capsule, patch, source_index, store;
+# - at the top of a module: capsule::unnamed, isolation::os_limits (Job
+#   Objects, setrlimit, proc_pid_rusage), macos_path_trust, patch::write,
+#   secret, store::import_paths, store::trust, and the inline module
+#   windows_path_trust::windows_profile;
+# - on single functions: annotations (one), artifact (two), patch::write
+#   (one more), sweep::export (six), and the MCP server's security module
+#   (src/bin/zword_mcp/security.rs, two).
+# The library's unit tests (lib.rs) and two integration test files
+# (tests/common/mod.rs, tests/parser_alloc_limits.rs) may use `unsafe`.
+# Everything else, the format parsers, loaders, emulator and decompiler
+# included, cannot use `unsafe` without an edit here or a visible `allow`.
 #
 # The clippy lints below are ones the whole tree (all targets) already
 # satisfies, checked on Windows and Linux; CI runs clippy on Windows, Linux
@@ -86,6 +102,10 @@ rmcp = { version = "3.12", default-features = false, features = ["base64", "macr
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 sha2 = "0.10"
+# Inline storage for the short per-instruction lists and byte strings of
+# analysis records (src/analysis/record_fields.rs). Already in the tree
+# through hyper and ra_ap_syntax; `union` keeps a SmallVec as small as a Vec.
+smallvec = { version = "1.16", features = ["serde", "union"] }
 sha2_fast = { package = "sha2", version = "0.11" }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync"] }
 wasmparser = { version = "0.263.0", default-features = false, features = ["std", "validate", "features", "simd"] }

@@ -51,7 +51,8 @@ pub struct WriterArgs {
 }
 
 impl WriterArgs {
-    fn writer(&self) -> Result<Writer> {
+    /// Who writes, as the shared annotation tools take it.
+    pub fn writer(&self) -> Result<Writer> {
         Ok(Writer {
             by: self.by.parse::<Source>()?,
             author: self.author.clone(),

@@ -110,7 +110,11 @@ fn measure(path: &Path, out: &Path, every: usize, trace: bool) -> serde_json::Va
             continue;
         };
         let mut built = build.function;
-        zword::decompile::calls::prepare(&mut built, output.side.as_ref());
+        zword::decompile::calls::prepare(
+            &mut built,
+            output.side.as_ref(),
+            output.ir.schema_version,
+        );
         let fail = |level: usize, seed: u64, error: String, checks: &mut Checks| {
             checks.mismatches[level] += 1;
             if checks.examples.len() < 40 {

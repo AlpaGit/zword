@@ -2150,10 +2150,10 @@ fn own_graph(ir: &crate::ir::FunctionIr) -> Option<FunctionGraph> {
             let record = InstructionRecord {
                 address: instruction.address,
                 size: instruction.size,
-                bytes: instruction.bytes.as_str().to_owned(),
+                bytes: crate::analysis::RecordBytes::from_hex(instruction.bytes.as_str())?,
                 text: String::new(),
-                flow: String::new(),
-                successors: Vec::new(),
+                flow: crate::analysis::Flow::default(),
+                successors: crate::analysis::Successors::new(),
                 thumb_it: None,
                 jump_table: None,
                 go_call: None,
@@ -2168,7 +2168,7 @@ fn own_graph(ir: &crate::ir::FunctionIr) -> Option<FunctionGraph> {
         blocks.push(crate::analysis::Block {
             start: block.start,
             instructions,
-            successors: block.successors.clone(),
+            successors: block.successors.as_slice().into(),
         });
     }
     Some(FunctionGraph {

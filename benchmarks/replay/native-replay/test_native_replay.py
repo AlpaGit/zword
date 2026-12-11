@@ -705,6 +705,31 @@ class DialectFairness(unittest.TestCase):
         with self.assertRaises(T.TranslationError):
             T.zword_unit(lines, L.ABI_A64, lambda n: "unresolved:" + n, set())
 
+    def test_valid_c_effect_spelling_is_the_member_and_result_spelling(self):
+        # The valid-C layer names an effect's results after its name instead
+        # of `.reg` and `&reg=var`; both translate to the same state reads.
+        lines = ["uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+                 "    uint64_t v1 = __x86_divide_bits64__rax(rax=rdi, rdx=0, rsi=rsi);",
+                 "    return v1;",
+                 "}"]
+        single = T.zword_unit(lines, L.ABI_SYSV, lambda n: "unresolved:" + n, set()).source
+        lines[1] = "    uint64_t v1 = __x86_divide_bits64(rax=rdi, rdx=0, rsi=rsi).rax;"
+        member = T.zword_unit(lines, L.ABI_SYSV, lambda n: "unresolved:" + n, set()).source
+        self.assertIn('(zw_effect("x86_divide_bits64"', single)
+        self.assertIn(").rax", single)
+        self.assertEqual(single.replace("(zw_effect", "zw_effect").replace(")).rax", ").rax"),
+                         member.replace("(zw_effect", "zw_effect").replace(")).rax", ").rax"))
+        lines = ["uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {",
+                 "    uint64_t v1, v2;",
+                 "    __x86_divide_bits64__rax__rdx(rax=rdi, rdx=0, rsi=rsi, &v1, &v2);",
+                 "    return v1 + v2;",
+                 "}"]
+        pointers = T.zword_unit(lines, L.ABI_SYSV, lambda n: "unresolved:" + n, set()).source
+        lines[2] = "    __x86_divide_bits64(rax=rdi, rdx=0, rsi=rsi, &rax=v1, &rdx=v2);"
+        assigned = T.zword_unit(lines, L.ABI_SYSV, lambda n: "unresolved:" + n, set()).source
+        self.assertIn("v1 = zw_o_.rax; v2 = zw_o_.rdx;", pointers)
+        self.assertEqual(pointers, assigned)
+
     def test_unrecorded_aarch64_state_is_an_unknown_input(self):
         # macho-arm64-gofmt 0x1000025f0 (internal/runtime/sys.DITEnabled): `mrs x0, DIT`.
         lines = ["uint64_t sub_1000025f0() {",

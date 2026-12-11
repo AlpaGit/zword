@@ -152,6 +152,27 @@ pub enum LookupStatus {
     /// Candidates are still pending, discovery was partial, or a body search
     /// stopped at its probe limit.
     Partial,
+    /// Discovery failed and the sweep has no candidate: nothing was found
+    /// because nothing could be analyzed, not because nothing matched.
+    Failed,
+    /// Discovery found the input unsupported and the sweep has no candidate.
+    Unsupported,
+}
+
+impl LookupStatus {
+    /// The status of a lookup in a sweep: failed or unsupported when its
+    /// discovery produced no candidate for that reason, otherwise complete
+    /// when `exhaustive` and every candidate is published after complete
+    /// discovery, and partial when not.
+    fn of(progress: &SweepProgress, exhaustive: bool) -> Self {
+        use crate::discovery::DiscoveryStatus;
+        match progress.discovery_status {
+            DiscoveryStatus::Failed if progress.candidate_count == 0 => Self::Failed,
+            DiscoveryStatus::Unsupported if progress.candidate_count == 0 => Self::Unsupported,
+            DiscoveryStatus::Complete if exhaustive && progress.pending == 0 => Self::Complete,
+            _ => Self::Partial,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -370,13 +391,7 @@ pub fn find_functions(
             Vec::new()
         };
         return Ok(FunctionLookup {
-            status: if progress.pending == 0
-                && progress.discovery_status == crate::discovery::DiscoveryStatus::Complete
-            {
-                LookupStatus::Complete
-            } else {
-                LookupStatus::Partial
-            },
+            status: LookupStatus::of(&progress, true),
             binary_id: binary_id.to_owned(),
             sweep_id: sweep_id.to_owned(),
             sweep: SweepSummary::from(&progress),
@@ -491,14 +506,7 @@ pub fn find_functions(
         probe.exhausted && probe.candidates_without_graph == 0 && probe.unreadable_graphs == 0
     });
     Ok(FunctionLookup {
-        status: if exhaustive
-            && progress.pending == 0
-            && progress.discovery_status == crate::discovery::DiscoveryStatus::Complete
-        {
-            LookupStatus::Complete
-        } else {
-            LookupStatus::Partial
-        },
+        status: LookupStatus::of(&progress, exhaustive),
         binary_id: binary_id.to_owned(),
         sweep_id: sweep_id.to_owned(),
         sweep: SweepSummary::from(&progress),
@@ -877,6 +885,7 @@ pub fn decompile_at(
 /// Save an image entry and confirm that the saved artifacts can be reached
 /// through durable directory entries. Every acknowledgement rechecks names a
 /// previous attempt might have published before a directory sync failed.
+#[cfg(all(test, unix))]
 pub(crate) fn decompile_entry_at_keeping(
     root: &Path,
     binary_id: &str,
@@ -884,8 +893,28 @@ pub(crate) fn decompile_entry_at_keeping(
     limit: usize,
     open_image: impl FnOnce() -> Result<std::result::Result<std::sync::Arc<Image>, String>>,
 ) -> Result<(QuickOutcome, Option<decompile::pipeline::Output>)> {
-    let (outcome, output) =
-        decompile_at_keeping_with_entry_sync(root, binary_id, address, limit, open_image, true)?;
+    decompile_entry_at_keeping_in_mode(root, binary_id, address, limit, None, open_image)
+}
+
+/// [`decompile_entry_at_keeping`] with the ARM32 mode the function index
+/// inferred for this start (see [`decompile_at_keeping_in_mode`]).
+pub(crate) fn decompile_entry_at_keeping_in_mode(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    limit: usize,
+    inferred_arm_mode: Option<crate::arm32::ArmMode>,
+    open_image: impl FnOnce() -> Result<std::result::Result<std::sync::Arc<Image>, String>>,
+) -> Result<(QuickOutcome, Option<decompile::pipeline::Output>)> {
+    let (outcome, output) = decompile_at_keeping_with_entry_sync(
+        root,
+        binary_id,
+        address,
+        limit,
+        open_image,
+        true,
+        inferred_arm_mode,
+    )?;
     if cfg!(unix)
         && let QuickOutcome::Decompiled(saved) = &outcome
         && (saved.graph.cached || saved.decompilation_cached)
@@ -978,7 +1007,31 @@ pub fn decompile_at_keeping(
     limit: usize,
     open_image: impl FnOnce() -> Result<std::result::Result<std::sync::Arc<Image>, String>>,
 ) -> Result<(QuickOutcome, Option<decompile::pipeline::Output>)> {
-    decompile_at_keeping_with_entry_sync(root, binary_id, address, limit, open_image, false)
+    decompile_at_keeping_with_entry_sync(root, binary_id, address, limit, open_image, false, None)
+}
+
+/// [`decompile_at_keeping`] for an ARM32 function start whose mode the
+/// function index inferred (a direct call's encoding from code of a known
+/// mode, as a sweep passes its candidate's mode). The analysis still
+/// refuses the start if observed evidence names the other mode, and the
+/// graph records the mode as inferred, not observed.
+pub(crate) fn decompile_at_keeping_in_mode(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    limit: usize,
+    inferred_arm_mode: Option<crate::arm32::ArmMode>,
+    open_image: impl FnOnce() -> Result<std::result::Result<std::sync::Arc<Image>, String>>,
+) -> Result<(QuickOutcome, Option<decompile::pipeline::Output>)> {
+    decompile_at_keeping_with_entry_sync(
+        root,
+        binary_id,
+        address,
+        limit,
+        open_image,
+        false,
+        inferred_arm_mode,
+    )
 }
 
 fn decompile_at_keeping_with_entry_sync(
@@ -988,6 +1041,7 @@ fn decompile_at_keeping_with_entry_sync(
     limit: usize,
     open_image: impl FnOnce() -> Result<std::result::Result<std::sync::Arc<Image>, String>>,
     sync_entry: bool,
+    inferred_arm_mode: Option<crate::arm32::ArmMode>,
 ) -> Result<(QuickOutcome, Option<decompile::pipeline::Output>)> {
     ensure!(
         (1..=decomp_store::MAX_DECOMPILATION_PAGE_LINES).contains(&limit),
@@ -1072,7 +1126,18 @@ fn decompile_at_keeping_with_entry_sync(
                 return Ok((QuickOutcome::TimedOut { address }, None));
             }
             let image = selected_image.context("missing native image for a fresh analysis")?;
-            let graph = analysis::analyze_function(&image, address, limits)?;
+            // Without an index row, an interworking pointer to this start in
+            // a relocated word is the inferred mode: T32 for bit 0 set, A32
+            // for a word in data of a core that runs A32.
+            let inferred_arm_mode =
+                inferred_arm_mode.or_else(|| image.arm32_relocated_pointer_mode(address));
+            let graph = analysis::analyze_function_with_profile(
+                &image,
+                address,
+                limits,
+                analysis::AnalysisProfile::Current,
+                inferred_arm_mode,
+            )?;
             drop(image);
             if decompile::cancel::ambient_cancelled() {
                 return Ok((QuickOutcome::TimedOut { address }, None));
@@ -1713,6 +1778,21 @@ mod tests {
         prepared.sweep_id
     }
 
+    /// Every candidate of a v132 plan, as a store made before v137 holds it.
+    fn sweep_all_v132(root: &Path, binary_id: &str) -> String {
+        let limits = DiscoveryLimits {
+            max_scan_bytes: 0,
+            ..DiscoveryLimits::default()
+        };
+        let prepared = sweep::prepare_v132_sweep(root, binary_id, limits).unwrap();
+        while sweep::run_sweep_slice(root, binary_id, &prepared.sweep_id, 8)
+            .unwrap()
+            .pending
+            > 0
+        {}
+        prepared.sweep_id
+    }
+
     fn swept_entry(root: &Path, binary_id: &str, sweep_id: &str) -> FunctionMatch {
         let query = FunctionQuery {
             address: Some(0x1000),
@@ -1772,9 +1852,9 @@ mod tests {
     fn a_partial_sweep_graph_that_no_limit_cut_is_reused() {
         let scratch = fixtures::Scratch::new("lookup-partial-reuse");
         let root = &scratch.0;
-        // `jmp rax` is an unresolved indirect branch: the graph is partial
-        // under any budget, so the sweep's copy is the one to reuse.
-        let binary_id = import_fixture(root, &fixtures::elf64_code(&[0xff, 0xe0]));
+        // `call rax; ret`: an unresolved indirect call leaves the graph
+        // partial under any budget, so the sweep's copy is the one to reuse.
+        let binary_id = import_fixture(root, &fixtures::elf64_code(&[0xff, 0xd0, 0xc3]));
         let sweep_id = sweep_all(root, &binary_id);
         let swept = swept_entry(root, &binary_id, &sweep_id);
         assert_eq!(swept.graph_status, Some(AnalysisStatus::Partial));
@@ -1794,6 +1874,119 @@ mod tests {
             Some(&reused.decompilation.artifact.artifact_id),
             swept.decompilation_artifact_id.as_ref()
         );
+    }
+
+    /// A graph of an ELF x86-64 sweep v132 with an unresolved indirect jump
+    /// is not the graph one-function commands make: they also recover the
+    /// jump tables of unoptimized code, so the function is analyzed again
+    /// (under its own analyzer id), and that graph is what later calls
+    /// reuse.
+    #[test]
+    fn a_v132_swept_graph_with_an_unresolved_jump_is_analyzed_again() {
+        let scratch = fixtures::Scratch::new("lookup-unresolved-jump");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &fixtures::elf64_code(&[0xff, 0xe0]));
+        let sweep_id = sweep_all_v132(root, &binary_id);
+        let swept = swept_entry(root, &binary_id, &sweep_id);
+        assert_eq!(swept.graph_status, Some(AnalysisStatus::Partial));
+        let QuickOutcome::Decompiled(fresh) = decompile_at(root, &binary_id, 0x1000, 4, || {
+            open_image_in_store(root, &binary_id)
+        })
+        .unwrap() else {
+            panic!("x86-64 ELF should be supported");
+        };
+        assert!(!fresh.graph.cached);
+        assert_eq!(fresh.graph.status, "partial");
+        assert_ne!(
+            Some(&fresh.graph.artifact_id),
+            swept.graph_artifact_id.as_ref()
+        );
+        assert!(
+            fresh
+                .graph
+                .analyzer_version
+                .ends_with("+reachable-disassembly-unoptimized-dispatch-v1")
+        );
+        let QuickOutcome::Decompiled(again) = decompile_at(root, &binary_id, 0x1000, 4, || {
+            anyhow::bail!("the fresh graph must be reused")
+        })
+        .unwrap() else {
+            panic!("cached result should decompile");
+        };
+        assert!(again.graph.cached);
+        assert_eq!(again.graph.artifact_id, fresh.graph.artifact_id);
+    }
+
+    /// New ELF x86-64 sweeps (v137) analyze as one-function commands do:
+    /// the sweep recovers the jump table of an unoptimized switch, its
+    /// graph and pseudocode are those the one-function command makes in a
+    /// store that holds no sweep, and that command reuses them.
+    #[test]
+    fn a_swept_unoptimized_switch_prints_as_the_one_function_command_prints_it() {
+        let code = fixtures::elf64_code(&crate::analysis::unoptimized_dispatch_tests::code());
+        let direct_scratch = fixtures::Scratch::new("lookup-o0-switch-direct");
+        let direct_root = &direct_scratch.0;
+        let direct_id = import_fixture(direct_root, &code);
+        let QuickOutcome::Decompiled(direct) =
+            decompile_at(direct_root, &direct_id, 0x1000, 128, || {
+                open_image_in_store(direct_root, &direct_id)
+            })
+            .unwrap()
+        else {
+            panic!("x86-64 ELF should be supported");
+        };
+        assert_eq!(direct.graph.status, "complete");
+        let text: Vec<&str> = direct
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            text.iter().any(|line| line.contains("switch (")),
+            "{text:#?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains("__jump_indirect")),
+            "{text:#?}"
+        );
+
+        let scratch = fixtures::Scratch::new("lookup-o0-switch-swept");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &code);
+        assert_eq!(binary_id, direct_id);
+        let sweep_id = sweep_all(root, &binary_id);
+        let swept = swept_entry(root, &binary_id, &sweep_id);
+        // The graph of the one-function command's analyzer, under the
+        // sweep's limits (which are part of a graph's id).
+        assert_eq!(swept.graph_status, Some(AnalysisStatus::Complete));
+        let artifact = swept
+            .decompilation_artifact_id
+            .clone()
+            .expect("the swept function has pseudocode");
+        let page =
+            decomp_store::read_decompilation_page(root, &binary_id, 0x1000, &artifact, 0, 128)
+                .unwrap();
+        assert_eq!(
+            page.lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            text
+        );
+        let QuickOutcome::Decompiled(reused) = decompile_at(root, &binary_id, 0x1000, 128, || {
+            anyhow::bail!("a swept function must not be analyzed again")
+        })
+        .unwrap() else {
+            panic!("swept function should decompile");
+        };
+        assert!(reused.graph.cached);
+        assert_eq!(
+            Some(&reused.graph.artifact_id),
+            swept.graph_artifact_id.as_ref()
+        );
+        assert_eq!(reused.graph.analyzer_version, direct.graph.analyzer_version);
+        assert_eq!(reused.decompilation.artifact.artifact_id, artifact);
     }
 
     #[test]

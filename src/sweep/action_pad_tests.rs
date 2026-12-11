@@ -478,12 +478,13 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
         let store = Store::import(&bytes);
         let old = store.prepare_as(system)?;
         let default = prepare_sweep(&store.root, &store.binary_id, limits)?;
-        // Both plan v117 now (v111 and v110 before); those keep their ids.
+        // Both plan v117 now (v111 and v110 before), with the discovery
+        // of v136; those keep their ids.
         assert_eq!(
             default.sweep_id,
             profile_id_for(
                 limits,
-                &latest_semantic_key(profile(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE))
+                &newest_key(profile(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE))
             )?
         );
         assert_ne!(

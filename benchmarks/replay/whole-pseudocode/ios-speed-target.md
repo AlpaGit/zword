@@ -10,6 +10,8 @@ The 4× gate measures startup through durable pseudocode export on the same orig
 
 These are historical medians from the one-core release cohort. The replay harness recomputed 117 timing records and checked 75,954 rows across the exact Zword and Borer output files. It also verified full detached CLI and MCP replay across the three releases. The portable harness SHA-256 is `31cc2f8905195d08c53b85b6190b8b5a3039299f8a264ebafadddee3cfd5e874`. [Original inputs and correctness gate](ios-arc-abi.md)
 
+The sections below name `ZWORD_BENCH_*` environment switches. The builds measured here read them in every binary. Current sources compile them only with the `bench-switches` Cargo feature, so a replay that sets one needs a build made with `cargo build --release --features bench-switches` (or `PGO_FEATURES=bench-switches` for `scripts/pgo-build.sh`); a release binary ignores them.
+
 ## Eight physical cores
 
 Eight position-balanced rounds on the same MobileSafariSettings arm64e file gave both tools the same eight physical cores under WSL2 on a Ryzen 9 9950X3D. Stock Borer used automatic threading. Every run reproduced its own exact export and reached all 1,989 witnessed starts. Fresh CLI and MCP processes verified all 4,138 Zword rows with the originals and snapshots detached.

@@ -24,14 +24,18 @@
 //!   own, and answers for an address inside an owner, or in a chained
 //!   fragment of one, from the owner's data.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+};
 
 use object::{Object, ReadRef, pe, read::ReadCache};
 
 use super::{
-    CHAIN_INFO, EXCEPTION_HANDLER, MAX_OWNER_TARGETS, MAX_RUNTIME_ROWS, MAX_SCOPE_ROWS,
-    ScopeEvidence, ScopeKind, ScopeTable, ScopeTarget, UNWIND_HANDLER, c_scope_dispatcher, dword,
-    fh3,
+    CHAIN_INFO, EXCEPTION_HANDLER, MAX_DIRECTORY_ROWS, MAX_OWNER_TARGETS, MAX_RUNTIME_ROWS,
+    MAX_SCOPE_ROWS, ScopeEvidence, ScopeKind, ScopeTable, ScopeTarget, UNWIND_HANDLER, UnwindRule,
+    c_scope_dispatcher, dword, fh3,
     fh4::{self, RethrowOrigin},
     fh4_catch, fh4_handler, gs_check,
     handler_flow::{Target, cpp_rethrow_slot},
@@ -40,8 +44,8 @@ use super::{
 };
 use crate::{
     image::{
-        BoundedObjectRead, Image, ImageInput, Segment, mapped_file_offset, pe_loader_write_ranges,
-        ranges_overlap, verify_pe_x64_owner_layout,
+        BoundedObjectRead, Image, ImageInput, MAX_PE_LOADER_WRITES, Segment, mapped_file_offset,
+        pe_loader_write_ranges, ranges_overlap, verify_pe_x64_owner_layout,
     },
     pe_metadata::{PeExport, PeImportIndex, PeImportTable, PeString},
 };
@@ -49,6 +53,95 @@ use crate::{
 const MAX_EXPORT_ROWS: usize = 16 * 1024;
 const MAX_MODULE_NAME: u64 = 64;
 const MAX_CHAIN: usize = 32;
+/// Distinct language handler routines one index identifies. Identifying one
+/// reads and decodes its code, which costs far more than a row. Every index
+/// built before directories of any size were read held at most 65,536 rows
+/// and so at most this many handlers; real images have tens. The owners of
+/// a handler past the limit say so and stay partial.
+const MAX_HANDLERS: usize = 64 * 1024;
+/// Loader writes (base relocations, import slots) the index of a directory
+/// of any size merges. A relocation entry is two bytes of a directory that
+/// is read in one piece of at most 8 MiB, so no readable directory has more
+/// than about 4.2 million; a write is 16 bytes until merged.
+const MAX_ANY_SIZE_LOADER_WRITES: usize = 8 << 20;
+/// The index of a directory of any size reads unwind records through file
+/// windows of this size, so its reads grow with the bytes of the image that
+/// hold unwind records and not with the number of rows.
+const WINDOW_BYTES: u64 = 64 * 1024;
+/// Bytes of windows one index build may hold. The index of the largest
+/// image measured (a browser DLL of 1.6 million rows) is built within it;
+/// that sweep's process peaks at 329 MiB in all. A build that would pass
+/// the limit leaves the directory unindexed and says why.
+const MAX_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const WINDOW_BUDGET_REFUSAL: &str =
+    "PE exception metadata exceeds the 256 MiB unwind record read budget";
+
+/// File reads of the index of a directory of any size.
+///
+/// `ReadCache` keeps every range it is asked for until it is dropped, and
+/// the index asks for two or three four-byte ranges per row. Reading the
+/// enclosing window once holds each byte of the file at most once however
+/// many rows name it, and the byte budget bounds what a hostile directory
+/// can make the build hold.
+pub(crate) struct Windows {
+    file_len: u64,
+    fetched: RefCell<HashSet<u64>>,
+    bytes: Cell<u64>,
+    refused: Cell<bool>,
+}
+
+impl Windows {
+    pub(crate) fn new(file_len: u64) -> Self {
+        Self {
+            file_len,
+            fetched: RefCell::new(HashSet::new()),
+            bytes: Cell::new(0),
+            refused: Cell::new(false),
+        }
+    }
+
+    fn charge(&self, bytes: u64) -> Option<()> {
+        let total = self.bytes.get().saturating_add(bytes);
+        if total > MAX_WINDOW_BYTES {
+            self.refused.set(true);
+            return None;
+        }
+        self.bytes.set(total);
+        Some(())
+    }
+
+    /// The bytes `file.read_bytes_at(offset, size)` returns, or `None` where
+    /// that read fails or the budget is spent.
+    pub(crate) fn refused(&self) -> bool {
+        self.refused.get()
+    }
+
+    pub(crate) fn read<'a>(
+        &self,
+        file: &'a ReadCache<ImageInput>,
+        offset: u64,
+        size: u64,
+    ) -> Option<&'a [u8]> {
+        let end = offset.checked_add(size)?;
+        if end > self.file_len {
+            return None;
+        }
+        let start = offset & !(WINDOW_BYTES - 1);
+        if end - start > WINDOW_BYTES {
+            // The range crosses a window boundary: read exactly it.
+            self.charge(size)?;
+            return file.read_bytes_at(offset, size).ok();
+        }
+        let length = WINDOW_BYTES.min(self.file_len - start);
+        if !self.fetched.borrow().contains(&start) {
+            self.charge(length)?;
+            self.fetched.borrow_mut().insert(start);
+        }
+        file.read_bytes_at(start, length)
+            .ok()?
+            .get((offset - start) as usize..(end - start) as usize)
+    }
+}
 
 struct Proof {
     kind: ScopeKind,
@@ -130,6 +223,8 @@ struct Reader<'a> {
     directory: Range<u64>,
     writes: Option<&'a [(u32, u32)]>,
     unwind_in_code: bool,
+    /// Set while the index of a directory of any size is built.
+    windows: Option<&'a Windows>,
 }
 
 impl<'a> Reader<'a> {
@@ -151,9 +246,16 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn read(&self, offset: u64, length: u64) -> Option<&'a [u8]> {
+        match self.windows {
+            Some(windows) => windows.read(self.file, offset, length),
+            None => self.file.read_bytes_at(offset, length).ok(),
+        }
+    }
+
     fn code(&self, rva: u64, length: u64) -> Option<(u64, &'a [u8])> {
         let offset = self.offset(rva, length, true)?;
-        Some((offset, self.file.read_bytes_at(offset, length).ok()?))
+        Some((offset, self.read(offset, length)?))
     }
 
     /// Readable, non-executable, file-backed bytes.
@@ -162,7 +264,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let offset = self.offset(rva, size, false)?;
-        Some((offset, self.file.read_bytes_at(offset, size).ok()?))
+        Some((offset, self.read(offset, size)?))
     }
 
     /// Read-only data outside the exception directory.
@@ -270,12 +372,12 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn merged_writes(file: &ReadCache<ImageInput>) -> Option<Vec<(u32, u32)>> {
+fn merged_writes(file: &ReadCache<ImageInput>, max_writes: usize) -> Option<Vec<(u32, u32)>> {
     let bounded = BoundedObjectRead::new(file, None);
     let parsed = object::read::pe::PeFile64::parse(&bounded).ok()?;
     // The exception directory's RVA rows are read-only. Relocations and
     // other loader writes that target it still count.
-    let mut writes = pe_loader_write_ranges(&parsed, &bounded, false).ok()?;
+    let mut writes = pe_loader_write_ranges(&parsed, &bounded, false, max_writes).ok()?;
     if bounded.budget_refused.get() {
         return None;
     }
@@ -353,11 +455,12 @@ fn handler_exports(
     (Some(PeString { text, file_offset }), named)
 }
 
-pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'static str> {
+pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'static str> {
+    let unwind_in_code = rule.in_code;
     // Populate these caches before locking the backing file. File clones can
     // share a seek position with other readers of the same Image.
     let imports = image.pe_import_index();
-    let _ = image.pe_x64_unwind_owner_extent(0);
+    let _ = image.pe_x64_unwind_owner_extent_under(0, rule);
     let exports = image
         .pe_discovery_exports(MAX_EXPORT_ROWS)
         .ok()
@@ -396,22 +499,48 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
     if directory_rva == 0 && length == 0 {
         return Ok(empty(0..0));
     }
+    let max_rows = if rule.any_size {
+        MAX_DIRECTORY_ROWS
+    } else {
+        MAX_RUNTIME_ROWS
+    };
     if directory_rva == 0
         || !directory_rva.is_multiple_of(4)
         || length == 0
         || !length.is_multiple_of(12)
-        || length / 12 > MAX_RUNTIME_ROWS as u64
+        || length / 12 > max_rows as u64
     {
         return Err("invalid or oversized PE exception directory");
     }
     verify_pe_x64_owner_layout(&pe, file_len)
         .map_err(|_| "PE exception scope mappings are not unique original bytes")?;
     let segments = &image.info.segments;
+    // A row describes at least one byte of code and rows do not overlap, so
+    // a directory with more rows than the image has file-backed executable
+    // bytes is not a table of functions. Refusing it here bounds the work
+    // below by the code of the image as well as by the directory's bytes.
+    if rule.any_size {
+        let executable = segments
+            .iter()
+            .filter(|segment| segment.executable)
+            .fold(0_u64, |total, segment| {
+                total.saturating_add(segment.file_size.min(segment.memory_size))
+            });
+        if length / 12 > executable {
+            return Err("PE exception directory has more rows than the image has executable bytes");
+        }
+    }
     // Without the loader's write ranges no byte of the image can be shown to
     // stay as the file has it, and every read below asks for that.
-    let writes = Some(merged_writes(&file).ok_or(
+    let max_writes = if rule.any_size {
+        MAX_ANY_SIZE_LOADER_WRITES
+    } else {
+        MAX_PE_LOADER_WRITES
+    };
+    let writes = Some(merged_writes(&file, max_writes).ok_or(
         "the loader's writes to the image cannot be read, so no exception metadata counts as immutable",
     )?);
+    let windows = rule.any_size.then(|| Windows::new(file_len));
     let reader = Reader {
         file: &file,
         segments,
@@ -419,6 +548,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
         directory: directory_rva..directory_rva + length,
         writes: writes.as_deref(),
         unwind_in_code,
+        windows: windows.as_ref(),
     };
     let runtime_offset = reader
         .offset(directory_rva, length, false)
@@ -427,36 +557,48 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
         .read_bytes_at(runtime_offset, length)
         .map_err(|_| "PE exception directory bytes unavailable")?;
 
-    let mut valid_rows: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(runtime.len() / 12);
-    let mut unsorted = false;
-    let mut previous_start = 0;
-    for (ordinal, row) in runtime.chunks_exact(12).enumerate() {
-        let (start, end, unwind) = (dword(row, 0), dword(row, 4), dword(row, 8));
-        // Skip zero padding and empty or reversed rows: an empty range can
-        // never match a program counter at runtime.
-        if start == 0 || start >= end {
-            continue;
-        }
-        if start <= previous_start {
-            unsorted = true;
-        }
-        previous_start = start;
-        valid_rows.push((ordinal, start, end, unwind));
-    }
-    if valid_rows.is_empty() {
-        return Err("overlapping or empty PE exception owners");
-    }
-    if unsorted {
-        valid_rows.sort_unstable_by_key(|&(_, start, _, _)| start);
-    }
     let mut previous_start = 0;
     let mut previous_end = 0;
-    let mut unwind_rvas = Vec::with_capacity(valid_rows.len());
+    let mut unwind_rvas = Vec::with_capacity(runtime.len() / 12);
     // Every row, for the extent of a handler routine.
     let mut rows = BTreeMap::new();
     let mut declared = BTreeMap::new();
-    for &(_, start, end, unwind) in &valid_rows {
-        if start <= previous_start || start < previous_end {
+    // The Windows loader sorts the directory by BeginAddress when it maps an
+    // image; the file's row order carries no meaning (see `pe_eh::read_index`).
+    // Borrow sorted tables directly. Only disordered tables need an index.
+    let records = runtime.as_chunks::<12>().0;
+    let mut order = Vec::new();
+    if !records.is_sorted_by_key(|row| dword(row, 0)) {
+        order.extend(0..records.len());
+        order.sort_unstable_by_key(|&i| dword(&records[i], 0));
+    }
+    // Starts of rows whose end is not after their start, which only the
+    // index of a directory of any size sets apart (see below).
+    let mut empty_starts = HashSet::new();
+    for (i, original) in records.iter().enumerate() {
+        let row = if order.is_empty() {
+            original
+        } else {
+            &records[order[i]]
+        };
+        let (start, end, unwind) = (dword(row, 0), dword(row, 4), dword(row, 8));
+        // A row whose end is not after its start describes no address. The
+        // system's lookup is a binary search that takes a row when
+        // `begin <= address < end`, and otherwise goes left when the address
+        // is below `begin` and right when it is not: it never takes such a
+        // row, and passes it in the direction the sorted starts give. So the
+        // row changes no other row's answer, with one exception handled
+        // where the owners are built: a row that starts where it does.
+        // Clang-built browsers have hundreds of these rows. The earlier
+        // readers refuse the whole directory for one, as their plans expect.
+        if rule.any_size && start >= end {
+            empty_starts.insert(start);
+            if unwind != 0 && unwind.is_multiple_of(4) {
+                unwind_rvas.push(unwind);
+            }
+            continue;
+        }
+        if start <= previous_start || start < previous_end || start >= end {
             return Err("overlapping or empty PE exception owners");
         }
         previous_start = start;
@@ -472,16 +614,26 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
             unwind_rvas.push(unwind);
         }
     }
+    if rows.is_empty() {
+        return Err("overlapping or empty PE exception owners");
+    }
     unwind_rvas.sort_unstable();
     unwind_rvas.dedup();
     let runtime_is_read_only = reader.within(directory_rva, length, |segment| {
         segment.readable && !segment.executable && !segment.writable
     });
     if runtime_is_read_only && reader.immutable(directory_rva, length) {
-        let _ = image
-            .function_evidence
-            .pe_x64_declared_unwind_ranges
-            .set(declared);
+        // The index of a directory of any size keeps its own ranges: an
+        // earlier-profile index of the same image, which does not read a
+        // large directory, must not see them.
+        let ranges = if rule.any_size {
+            &image
+                .function_evidence
+                .pe_x64_declared_unwind_ranges_any_size
+        } else {
+            &image.function_evidence.pe_x64_declared_unwind_ranges
+        };
+        let _ = ranges.set(declared);
     }
 
     let export_directory = pe
@@ -525,7 +677,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
     let verified_size = |rva: u64| {
         let address = base.checked_add(rva)?;
         image
-            .pe_x64_unwind_owner_extent(address)
+            .pe_x64_unwind_owner_extent_under(address, rule)
             .map(|range| range.end - range.start)
     };
     let identify = |rva: u64| -> Result<Proof, String> {
@@ -716,8 +868,13 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
 
     let mut handler_slots: BTreeMap<u64, u32> = BTreeMap::new();
     let mut handlers = Vec::new();
+    let mut unexamined = None;
     let mut owners = Vec::new();
-    for (ordinal, start, end, own_unwind) in valid_rows {
+    for (ordinal, row) in runtime.chunks_exact(12).enumerate() {
+        let (start, end, own_unwind) = (dword(row, 0), dword(row, 4), dword(row, 8));
+        if rule.any_size && start >= end {
+            continue;
+        }
         let error = |reason: &'static str| Owner {
             start: start as u32,
             end: end as u32,
@@ -729,6 +886,15 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
             flags: 0,
             state: OwnerState::Error(reason),
         };
+        // Two rows with one start: the search finds this row or, if the
+        // empty one sorts first, nothing. Which is not known, so neither is
+        // whether a handler covers this code.
+        if empty_starts.contains(&start) {
+            owners.push(error(
+                "PE exception row shares its start with an empty row, so whether the system finds it is not known",
+            ));
+            continue;
+        }
         let (unwind, flags, codes, of) = match declaring(start, own_unwind) {
             Ok(found) => found,
             Err(reason) => {
@@ -763,10 +929,25 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
                 ),
                 Some((_, word)) => {
                     let rva = dword(word, 0);
-                    let slot = *handler_slots.entry(rva).or_insert_with(|| {
-                        handlers.push((rva, identify(rva)));
-                        handlers.len() as u32 - 1
-                    });
+                    let slot = match handler_slots.get(&rva) {
+                        Some(slot) => *slot,
+                        None if handlers.len() < MAX_HANDLERS => {
+                            handlers.push((rva, identify(rva)));
+                            let slot = handlers.len() as u32 - 1;
+                            handler_slots.insert(rva, slot);
+                            slot
+                        }
+                        // One shared entry for every handler past the limit.
+                        None => *unexamined.get_or_insert_with(|| {
+                            handlers.push((
+                                0,
+                                Err(format!(
+                                    "this image declares more than {MAX_HANDLERS} distinct language handlers and this function's is one of those not examined"
+                                )),
+                            ));
+                            handlers.len() as u32 - 1
+                        }),
+                    };
                     OwnerState::Handler(slot)
                 }
             }
@@ -788,6 +969,11 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
     owners.sort_unstable_by_key(|owner| owner.start);
     owners.shrink_to_fit();
     handlers.shrink_to_fit();
+    // A refused read left its row or handler looking unreadable. That is
+    // this reader's limit and not what the image says, so no row is kept.
+    if windows.as_ref().is_some_and(Windows::refused) {
+        return Err(WINDOW_BUDGET_REFUSAL);
+    }
     Ok(KindIndex {
         base,
         directory: directory_rva..directory_rva + length,
@@ -1114,6 +1300,7 @@ fn decode_owner(
         directory: index.directory.clone(),
         writes: index.writes.as_deref(),
         unwind_in_code: index.unwind_in_code,
+        windows: None,
     };
     let (start, end, unwind) = (
         u64::from(owner.start),
@@ -1463,7 +1650,7 @@ mod measure {
             .collect();
         // `AnalysisProfile::Current`, which the graphs below use with
         // proven rethrows, also reads unwind records in read-only code.
-        let index = build(&image, prove_rethrows).unwrap();
+        let index = build(&image, prove_rethrows.into()).unwrap();
         let mut census = handler_census(&index);
         census.sort_by_key(|row| std::cmp::Reverse(row.2));
         for (address, what, owners) in census {

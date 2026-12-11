@@ -29,11 +29,10 @@ fn the_cli_decompiles_the_image_entry() {
     let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON output");
     assert_eq!(answer["address"], "0x1000", "{answer}");
     assert_eq!(answer["address_match"], "image_entry", "{answer}");
-    // The entry's body is one `ret`. Upstream's System V float-values row
-    // calls it partial, since it might return a floating-point argument it
-    // received; this fork keeps its System V rendering, which shows no
-    // floating-point value here and reports the function complete.
-    assert_eq!(answer["status"], "complete", "{answer}");
+    // The entry's body is one `ret`: semantic row 83 cannot tell whether it
+    // returns a floating-point argument it received, so the answer is
+    // partial rather than claiming a complete `void` function.
+    assert_eq!(answer["status"], "partial", "{answer}");
 }
 
 #[test]

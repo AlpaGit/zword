@@ -821,3 +821,148 @@ fn a_dispatch_with_a_constant_selector_jumps_where_its_row_says() {
     let unread = text(&run_profile(&ir, Some(pe_side(1, table)), current()));
     assert!(unread.contains("__jump_indirect"), "{unread}");
 }
+
+/// The variable an unoptimized function keeps in its frame: the 64 bits at
+/// `rsp - 0x18`.
+fn frame_variable() -> Value {
+    Value::Read {
+        location: Box::new(Location::Memory {
+            address: based("rsp", -0x18),
+            bits: 64,
+        }),
+    }
+}
+
+/// `table_dispatch` as unoptimized code writes it: the guard compares the
+/// variable read from memory and the dispatch reads it again.
+///
+/// ```text
+/// 0x00: rdx = [rsp - 0x18]; if (rdx > 3) goto 0x100
+/// 0x04: rax = [rsp - 0x18]; jmp [0x5000 + rax * 8]
+/// ```
+fn reloaded_dispatch() -> FunctionIr {
+    let mut ir = table_dispatch();
+    ir.blocks[0] = block(
+        0,
+        &[0x100, 3],
+        vec![
+            write("rdx", frame_variable()),
+            compare(read("rdx"), constant(3)),
+            branch(0x100, Some("a")),
+        ],
+    );
+    ir.blocks[1] = block(
+        3,
+        &[0x10, 0x20, 0x30],
+        vec![write("rax", frame_variable()), dispatch("rax")],
+    );
+    ir
+}
+
+/// The table of `table_side` behind the jump at 4, the second instruction
+/// of the dispatch block.
+fn reloaded_side() -> GraphSideInfo {
+    pe_side(4, evidence(&[0x10, 0x20, 0x10, 0x30]))
+}
+
+#[test]
+fn a_selector_read_again_from_the_compared_memory_is_a_switch_under_its_layer() {
+    use crate::decompile::emit::tests::run_profile;
+    use crate::decompile::profile;
+    let ir = reloaded_dispatch();
+    let layer = profile::with_unoptimized_switches(profile::native());
+    assert!(layer.has_unoptimized_switches() && !profile::native().has_unoptimized_switches());
+    // Without the layer the text stays as it was.
+    let before = text(&run_profile(&ir, Some(reloaded_side()), profile::native()));
+    assert!(before.contains("__jump_indirect"), "{before}");
+    assert!(!before.contains("switch ("), "{before}");
+    let output = run_profile(&ir, Some(reloaded_side()), layer);
+    let source = text(&output);
+    check_citations("reloaded_dispatch", &output);
+    assert!(source.contains("switch ("), "{source}");
+    assert!(source.contains("case 0: case 2:"), "{source}");
+    assert!(!source.contains("__jump_indirect"), "{source}");
+    // The tree runs each case as the IR does.
+    traces(&ir, &output);
+
+    // A store to the variable between the guard and the dispatch: the
+    // second read may see another value, so there is no switch.
+    let mut stored = reloaded_dispatch();
+    stored.blocks[1] = block(
+        3,
+        &[0x10, 0x20, 0x30],
+        vec![
+            store(based("rsp", -0x18), read("rsi")),
+            write("rax", frame_variable()),
+            dispatch("rax"),
+        ],
+    );
+    let source = text(&run_profile(
+        &stored,
+        Some(pe_side(5, evidence(&[0x10, 0x20, 0x10, 0x30]))),
+        layer,
+    ));
+    assert!(!source.contains("switch ("), "{source}");
+    assert!(source.contains("__jump_indirect"), "{source}");
+    // A read of another variable is no selector either.
+    let mut other = reloaded_dispatch();
+    other.blocks[1] = block(
+        3,
+        &[0x10, 0x20, 0x30],
+        vec![
+            write(
+                "rax",
+                Value::Read {
+                    location: Box::new(Location::Memory {
+                        address: based("rsp", -0x20),
+                        bits: 64,
+                    }),
+                },
+            ),
+            dispatch("rax"),
+        ],
+    );
+    let source = text(&run_profile(&other, Some(reloaded_side()), layer));
+    assert!(!source.contains("switch ("), "{source}");
+}
+
+/// Clang's unoptimized form: the guard's block stores the selector to a
+/// frame slot, tests the register, and the dispatch reads the slot.
+///
+/// ```text
+/// 0x00: [rsp - 0x18] = rcx; if (rcx > 3) goto 0x100
+/// 0x03: rax = [rsp - 0x18]; jmp [0x5000 + rax * 8]
+/// ```
+#[test]
+fn a_selector_read_from_the_slot_the_guard_stored_it_to_is_a_switch_under_its_layer() {
+    use crate::decompile::emit::tests::run_profile;
+    use crate::decompile::profile;
+    let mut ir = table_dispatch();
+    ir.blocks[0] = block(
+        0,
+        &[0x100, 3],
+        vec![
+            store(based("rsp", -0x18), read("rcx")),
+            compare(read("rcx"), constant(3)),
+            branch(0x100, Some("a")),
+        ],
+    );
+    ir.blocks[1] = block(
+        3,
+        &[0x10, 0x20, 0x30],
+        vec![write("rax", frame_variable()), dispatch("rax")],
+    );
+    let layer = profile::with_unoptimized_switches(profile::native());
+    let before = text(&run_profile(&ir, Some(reloaded_side()), profile::native()));
+    assert!(before.contains("__jump_indirect"), "{before}");
+    let output = run_profile(&ir, Some(reloaded_side()), layer);
+    let source = text(&output);
+    assert!(source.contains("switch ("), "{source}");
+    assert!(source.contains("case 0: case 2:"), "{source}");
+    assert!(!source.contains("__jump_indirect"), "{source}");
+    traces(&ir, &output);
+    // Another register stored: the slot does not hold the selector.
+    ir.blocks[0].instructions[0].effects[0] = store(based("rsp", -0x18), read("rdx"));
+    let source = text(&run_profile(&ir, Some(reloaded_side()), layer));
+    assert!(!source.contains("switch ("), "{source}");
+}

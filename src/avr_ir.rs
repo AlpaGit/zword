@@ -346,7 +346,7 @@ pub(crate) fn lift_block(block: &Block) -> Vec<InstructionIr> {
                 lifter.compared = None;
             }
             previous_end = record.address.checked_add(u64::from(record.size));
-            match crate::avr::record_instruction(record.address, &record.bytes)
+            match crate::avr::record_instruction(record.address, &record.bytes.as_str())
                 .filter(|_| record.flow != "invalid")
             {
                 Some(instruction) => lifter.lift(record, &instruction),
@@ -1176,10 +1176,10 @@ mod tests {
         InstructionRecord {
             address,
             size: bytes.len() as u32,
-            bytes: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(bytes),
             text: String::new(),
-            flow: "next".to_owned(),
-            successors: Vec::new(),
+            flow: "next".into(),
+            successors: smallvec::SmallVec::new(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -1201,7 +1201,7 @@ mod tests {
         lift_block(&Block {
             start: 0x100,
             instructions,
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         })
     }
 

@@ -341,7 +341,10 @@ fn guards_outside_the_entry_block_and_two_tables_are_recovered() -> Result<()> {
     assert_eq!(tables.len(), 2);
     let (first, first_evidence) = tables[0];
     assert_eq!(first.address, TEXT + 0x19);
-    assert_eq!(first.successors, [TEXT + 0x20, TEXT + 0x28, TEXT + 0x30]);
+    assert_eq!(
+        first.successors[..],
+        [TEXT + 0x20, TEXT + 0x28, TEXT + 0x30]
+    );
     assert_eq!(first_evidence.guard_address, TEXT + 0x07);
     assert_eq!(first_evidence.default_address, Some(TEXT + 0x40));
     assert_eq!(first_evidence.table_address, table_one);
@@ -354,7 +357,7 @@ fn guards_outside_the_entry_block_and_two_tables_are_recovered() -> Result<()> {
     );
     let (second, second_evidence) = tables[1];
     assert_eq!(second.address, TEXT + 0x59);
-    assert_eq!(second.successors, [TEXT + 0x60, TEXT + 0x68]);
+    assert_eq!(second.successors[..], [TEXT + 0x60, TEXT + 0x68]);
     assert_eq!(second_evidence.guard_address, TEXT + 0x47);
     assert_eq!(second_evidence.table_address, table_two);
     assert_eq!(second_evidence.entries.len(), 2, "cmp edi,1 admits 0 and 1");
@@ -623,7 +626,7 @@ fn gcc_dispatch_forms_are_recovered_only_when_the_index_is_bounded() -> Result<(
             .find(|record| record.address == TEXT + 0x17)
             .unwrap();
         assert_eq!(jump.bytes, "3effe0");
-        assert_eq!(jump.successors, [TEXT + 0x20, TEXT + 0x28, TEXT + 0x38]);
+        assert_eq!(jump.successors[..], [TEXT + 0x20, TEXT + 0x28, TEXT + 0x38]);
         let evidence = jump.jump_table.as_ref().expect("the table is recovered");
         assert_eq!(evidence.guard_address, TEXT + guard);
         assert_eq!(evidence.default_address, Some(TEXT + 0x30));
@@ -665,7 +668,10 @@ fn gcc_dispatch_forms_are_recovered_only_when_the_index_is_bounded() -> Result<(
             .flat_map(|block| &block.instructions)
             .find(|record| record.address == TEXT + 0x17)
             .unwrap();
-        assert_eq!(jump.successors, [TEXT + 0x20, TEXT + 0x28, TEXT + 0x38]);
+        assert_eq!(
+            jump.successors.as_slice(),
+            [TEXT + 0x20, TEXT + 0x28, TEXT + 0x38]
+        );
         let evidence = jump.jump_table.as_ref().expect("the table is read");
         assert_eq!(evidence.default_address, None, "{form:?}");
         assert_eq!(evidence.entries.len(), 3);
@@ -747,13 +753,12 @@ fn sweep_rows_in_an_encrypted_range_are_unsupported_with_the_reason() -> Result<
 /// 0x20 g:  call b      0x25 r4: ret
 /// ```
 ///
-/// The proof that a callee has no return path looks a bounded number of
-/// calls deep, and its answers are remembered for the image. A remembered
-/// answer must be the one a fresh image gives, or a function's graph (and
-/// with it the identity of every artifact derived from it) would depend on
-/// which other functions were analyzed first: looking from `f`, `b` is
-/// examined too shallowly to see that `c` is a UD2, and that answer must not
-/// be the one `g` gets.
+/// The proof that a callee has no return path is settled over the image's
+/// direct-call graph (ELF x86-64 and AArch64, issue #24; two calls deep
+/// before, when `f` ran on into `r1`), and its answers are remembered for
+/// the image. A remembered answer must be the one a fresh image gives, or a
+/// function's graph (and with it the identity of every artifact derived
+/// from it) would depend on which other functions were analyzed first.
 #[test]
 fn noreturn_evidence_does_not_depend_on_analysis_order() -> Result<()> {
     let mut code = vec![0xcc_u8; 0x30];
@@ -800,9 +805,19 @@ fn noreturn_evidence_does_not_depend_on_analysis_order() -> Result<()> {
     assert_eq!(graph(0x20), &[0x20], "{forward:?}");
     assert_eq!(graph(0x10), &[0x10]);
     assert_eq!(graph(0x08), &[0x08]);
-    // From `f` the proof would have to look three calls deep. It does not,
-    // so `f` runs on into `r1`, whichever function was analyzed first.
-    assert_eq!(graph(0x00), &[0x00, 0x05]);
+    // From `f` the proof looks three calls deep, to the UD2: `a` never
+    // returns either, and `f` does not run on into `r1`, whichever function
+    // was analyzed first.
+    assert_eq!(graph(0x00), &[0x00]);
+    let warnings = &forward.iter().find(|graph| graph.0 == 0x00).unwrap().2;
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.starts_with("noreturn: call at ")
+                && warning.contains("none of the 1 instructions reachable from it returns")
+                && warning.ends_with(", after the call")),
+        "{warnings:?}"
+    );
     for order in [
         [0x20, 0x18, 0x10, 0x08, 0x00],
         [0x08, 0x20, 0x00, 0x10, 0x18],
@@ -1049,7 +1064,10 @@ fn general_dispatch_forms_are_recovered_with_their_evidence() -> Result<()> {
             .flat_map(|block| &block.instructions)
             .find(|record| record.address == TEXT + jump)
             .unwrap();
-        assert_eq!(record.successors, [TEXT + 0x20, TEXT + 0x28, TEXT + 0x38]);
+        assert_eq!(
+            record.successors[..],
+            [TEXT + 0x20, TEXT + 0x28, TEXT + 0x38]
+        );
         let evidence = record.jump_table.as_ref().expect("the table is recovered");
         assert_eq!(evidence.encoding, encoding, "{form:?}");
         assert_eq!(evidence.selector, selector);
@@ -1150,7 +1168,7 @@ fn jump_table_at(
         .iter()
         .flat_map(|block| &block.instructions)
         .find(|record| record.address == TEXT + offset)
-        .and_then(|record| record.jump_table.as_ref())
+        .and_then(|record| record.jump_table.as_deref())
 }
 
 /// The table base of `BaseOutside` comes from the LEA at 0x00. Here case 0

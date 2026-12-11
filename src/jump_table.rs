@@ -212,12 +212,19 @@ pub(crate) fn infer(image: &Image, graph: &FunctionGraph) -> Option<Dispatch> {
 ///   register before the comparison has the 32-bit register as its
 ///   destination, which in 64-bit mode clears bits 63:32 (Intel SDM volume
 ///   1, section 3.4.1.1).
+///
+/// `unoptimized` admits the dispatch sequences GCC emits without
+/// optimization as well (see `jump_table_general`); only one-function
+/// commands on ELF x86-64 ask for them, so the graphs of saved sweeps keep
+/// the tables they were made with.
 pub(crate) fn infer_all(
     image: &Image,
     graph: &FunctionGraph,
     allow_prospero: bool,
     pe_profile: PeSwitchProfile,
     unguarded_rows: UnguardedRows,
+    pe_unwind: crate::image::PeUnwindRule,
+    unoptimized: bool,
 ) -> Vec<Dispatch> {
     if !matches!(image.info.format.as_str(), "elf" | "pe") || image.info.architecture != "x86_64" {
         return Vec::new();
@@ -256,9 +263,18 @@ pub(crate) fn infer_all(
             }
             let facts = facts
                 .get_or_insert_with(|| general::Facts::compute(image, graph, prospero, pe_profile));
-            general::infer(image, graph, facts, block, prospero, pe_profile).or_else(|| {
+            general::infer(
+                image,
+                graph,
+                facts,
+                block,
+                prospero,
+                pe_profile,
+                unoptimized,
+            )
+            .or_else(|| {
                 if pe_profile == PeSwitchProfile::Bounds {
-                    bounds::infer(image, graph, block, &mut bounds_maps)
+                    bounds::infer(image, graph, block, &mut bounds_maps, pe_unwind)
                 } else {
                     None
                 }
@@ -563,12 +579,12 @@ fn register_operands(instruction: &Instruction) -> bool {
 fn record_bytes(record: &InstructionRecord) -> Option<([u8; 15], usize)> {
     let size = record.size as usize;
     let mut bytes = [0; 15];
-    if record.bytes.len() != size * 2 {
+    if record.bytes.byte_len() != size {
         return None;
     }
-    for (index, byte) in bytes.get_mut(..size)?.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(record.bytes.get(index * 2..index * 2 + 2)?, 16).ok()?;
-    }
+    bytes
+        .get_mut(..size)?
+        .copy_from_slice(record.bytes.as_slice());
     Some((bytes, size))
 }
 

@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 
 use super::{
     CodeSource, CodeWindow, FunctionGraph, HARD_MAX_BLOCKS, HARD_MAX_INSTRUCTIONS,
-    InstructionRecord, Limits, MAX_CACHED_WINDOWS, code_window, finalize, hex, push_warning,
+    InstructionRecord, Limits, MAX_CACHED_WINDOWS, code_window, finalize, push_warning,
 };
 use crate::sparc::{Delay, Flow, Insn, Variant};
 
@@ -147,13 +147,13 @@ impl<S: CodeSource> Traversal<'_, S> {
             InstructionRecord {
                 address,
                 size: 4,
-                bytes: hex(&raw),
+                bytes: crate::analysis::RecordBytes::new(&raw),
                 text: decoded.map_or_else(
                     || format!(".word 0x{:08x}", u32::from_be_bytes(raw)),
                     |i| i.to_string(),
                 ),
-                flow: flow.to_owned(),
-                successors,
+                flow: crate::analysis::Flow::from(flow.to_owned()),
+                successors: successors.into(),
                 thumb_it: None,
                 jump_table: None,
                 go_call: None,
@@ -418,7 +418,7 @@ mod tests {
         assert_eq!(first.instructions.len(), 3);
         assert_eq!(first.instructions[1].flow, BEFORE_SLOT);
         assert_eq!(first.instructions[2].flow, SLOT_END);
-        assert_eq!(first.successors, [0x1014, 0x100c]);
+        assert_eq!(first.successors[..], [0x1014, 0x100c]);
         assert!(graph.blocks.iter().any(|block| block.start == 0x1014));
     }
 
@@ -427,13 +427,13 @@ mod tests {
         // bne,a 0x1010; mov 1, %o1; retl; nop; retl; nop
         let graph = graph(&[0x3280_0004, 0x9210_2001, RETL, NOP, RETL, NOP]);
         assert_eq!(graph.status, AnalysisStatus::Complete);
-        assert_eq!(graph.blocks[0].successors, [0x1004, 0x1008]);
+        assert_eq!(graph.blocks[0].successors[..], [0x1004, 0x1008]);
         assert_eq!(graph.blocks[1].start, 0x1004);
-        assert_eq!(graph.blocks[1].successors, [0x1010]);
+        assert_eq!(graph.blocks[1].successors[..], [0x1010]);
         // ba,a skips its slot entirely.
         let graph = self::graph(&[0x3080_0003, 0xffff_ffff, RETL, RETL, NOP]);
         assert_eq!(graph.status, AnalysisStatus::Complete);
-        assert_eq!(graph.blocks[0].successors, [0x100c]);
+        assert_eq!(graph.blocks[0].successors[..], [0x100c]);
     }
 
     #[test]
@@ -441,7 +441,7 @@ mod tests {
         // call 0x1010; nop; retl; nop; retl; nop
         let graph = graph(&[0x4000_0004, NOP, RETL, NOP, RETL, NOP]);
         assert_eq!(graph.call_targets, [0x1010]);
-        assert_eq!(graph.blocks[0].successors, [0x1008]);
+        assert_eq!(graph.blocks[0].successors[..], [0x1008]);
         // call 0x1010; restore: a tail call.
         let graph = self::graph(&[0x4000_0004, 0x81e8_0000, RETL, NOP, RETL, NOP]);
         assert_eq!(graph.call_targets, [0x1010]);

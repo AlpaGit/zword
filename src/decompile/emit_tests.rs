@@ -1658,10 +1658,10 @@ fn aarch64_scalar_fp_after_call_slices_callee_saved_v8_and_filters_fpsr() {
             .map(|(i, &word)| InstructionRecord {
                 address: base + (i as u64) * 4,
                 size: 4,
-                bytes: format!("{:08x}", word.swap_bytes()),
+                bytes: crate::analysis::RecordBytes::new(&word.to_le_bytes()),
                 text: String::new(),
-                flow: String::new(),
-                successors: Vec::new(),
+                flow: "".into(),
+                successors: smallvec::SmallVec::new(),
                 jump_table: None,
                 go_call: None,
                 thumb_it: None,
@@ -1688,7 +1688,7 @@ fn aarch64_scalar_fp_after_call_slices_callee_saved_v8_and_filters_fpsr() {
             blocks: vec![Block {
                 start: base,
                 instructions,
-                successors: Vec::new(),
+                successors: smallvec::SmallVec::new(),
             }],
             call_targets: Vec::new(),
             warnings: Vec::new(),

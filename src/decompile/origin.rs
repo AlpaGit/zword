@@ -42,7 +42,7 @@ pub struct OriginTable {
     pool: Vec<InsnIx>,
     // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
     #[serde(skip)]
-    memo: FastHashMap<(OriginId, OriginId), OriginId>,
+    memo: HashMap<(OriginId, OriginId), OriginId>,
     #[serde(skip)]
     singles: FastHashMap<InsnIx, OriginId>,
     /// The interned sets of several instructions, by a hash of their
@@ -97,7 +97,7 @@ impl OriginTable {
                 truncated: false,
             }],
             pool: Vec::new(),
-            memo: FastHashMap::default(),
+            memo: HashMap::default(),
             singles: FastHashMap::default(),
             interned: HashMap::default(),
             collided: Vec::new(),

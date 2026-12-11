@@ -1,0 +1,261 @@
+
+m7-hard-O2.elf:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+08000000 <vectors>:
+ 8000000:	00 50 00 20 31 01 00 08                             .P. 1...
+
+08000008 <read_byte>:
+ 8000008:	4603      	mov	r3, r0
+ 800000a:	ebc1 02c1 	rsb	r2, r1, r1, lsl #3
+ 800000e:	1ec8      	subs	r0, r1, #3
+ 8000010:	601a      	str	r2, [r3, #0]
+ 8000012:	bf18      	it	ne
+ 8000014:	2001      	movne	r0, #1
+ 8000016:	4770      	bx	lr
+
+08000018 <read_register>:
+ 8000018:	b500      	push	{lr}
+ 800001a:	b083      	sub	sp, #12
+ 800001c:	4601      	mov	r1, r0
+ 800001e:	a801      	add	r0, sp, #4
+ 8000020:	f7ff fff2 	bl	8000008 <read_byte>
+ 8000024:	b108      	cbz	r0, 800002a <read_register+0x12>
+ 8000026:	f89d 0004 	ldrb.w	r0, [sp, #4]
+ 800002a:	b003      	add	sp, #12
+ 800002c:	f85d fb04 	ldr.w	pc, [sp], #4
+
+08000030 <mul_add>:
+ 8000030:	fb01 2000 	mla	r0, r1, r0, r2
+ 8000034:	4770      	bx	lr
+ 8000036:	bf00      	nop
+
+08000038 <mul_sub>:
+ 8000038:	fb01 2010 	mls	r0, r1, r0, r2
+ 800003c:	4770      	bx	lr
+ 800003e:	bf00      	nop
+
+08000040 <mul3>:
+ 8000040:	fb02 f101 	mul.w	r1, r2, r1
+ 8000044:	fb01 f000 	mul.w	r0, r1, r0
+ 8000048:	4770      	bx	lr
+ 800004a:	bf00      	nop
+
+0800004c <umul_wide>:
+ 800004c:	fba0 0101 	umull	r0, r1, r0, r1
+ 8000050:	4770      	bx	lr
+ 8000052:	bf00      	nop
+
+08000054 <smul_wide>:
+ 8000054:	fb80 0101 	smull	r0, r1, r0, r1
+ 8000058:	4770      	bx	lr
+ 800005a:	bf00      	nop
+
+0800005c <umul_acc>:
+ 800005c:	fbe2 0103 	umlal	r0, r1, r2, r3
+ 8000060:	4770      	bx	lr
+ 8000062:	bf00      	nop
+
+08000064 <smul_acc>:
+ 8000064:	fbc2 0103 	smlal	r0, r1, r2, r3
+ 8000068:	4770      	bx	lr
+ 800006a:	bf00      	nop
+
+0800006c <udivide>:
+ 800006c:	fbb0 f0f1 	udiv	r0, r0, r1
+ 8000070:	4770      	bx	lr
+ 8000072:	bf00      	nop
+
+08000074 <sdivide>:
+ 8000074:	fb90 f0f1 	sdiv	r0, r0, r1
+ 8000078:	4770      	bx	lr
+ 800007a:	bf00      	nop
+
+0800007c <uremainder>:
+ 800007c:	fbb0 f3f1 	udiv	r3, r0, r1
+ 8000080:	fb03 0011 	mls	r0, r3, r1, r0
+ 8000084:	4770      	bx	lr
+ 8000086:	bf00      	nop
+
+08000088 <fmix>:
+ 8000088:	eef0 7a40 	vmov.f32	s15, s0
+ 800008c:	ee87 0aa0 	vdiv.f32	s0, s15, s1
+ 8000090:	ee77 7aa0 	vadd.f32	s15, s15, s1
+ 8000094:	ee97 0a81 	vfnms.f32	s0, s15, s2
+ 8000098:	4770      	bx	lr
+ 800009a:	bf00      	nop
+
+0800009c <dmix>:
+ 800009c:	ee80 7b01 	vdiv.f64	d7, d0, d1
+ 80000a0:	eea0 7b01 	vfma.f64	d7, d0, d1
+ 80000a4:	ee37 0b41 	vsub.f64	d0, d7, d1
+ 80000a8:	4770      	bx	lr
+ 80000aa:	bf00      	nop
+
+080000ac <fless>:
+ 80000ac:	eeb4 0ae0 	vcmpe.f32	s0, s1
+ 80000b0:	eef1 fa10 	vmrs	APSR_nzcv, fpscr
+ 80000b4:	bf4c      	ite	mi
+ 80000b6:	2001      	movmi	r0, #1
+ 80000b8:	2002      	movpl	r0, #2
+ 80000ba:	4770      	bx	lr
+
+080000bc <dless>:
+ 80000bc:	eeb4 0bc1 	vcmpe.f64	d0, d1
+ 80000c0:	eef1 fa10 	vmrs	APSR_nzcv, fpscr
+ 80000c4:	bf4c      	ite	mi
+ 80000c6:	2001      	movmi	r0, #1
+ 80000c8:	2002      	movpl	r0, #2
+ 80000ca:	4770      	bx	lr
+
+080000cc <from_int>:
+ 80000cc:	ee00 0a10 	vmov	s0, r0
+ 80000d0:	eeba 0aef 	vcvt.f32.s32	s0, s0, #1
+ 80000d4:	4770      	bx	lr
+ 80000d6:	bf00      	nop
+
+080000d8 <to_int>:
+ 80000d8:	eefd 7ac0 	vcvt.s32.f32	s15, s0
+ 80000dc:	ee17 0a90 	vmov	r0, s15
+ 80000e0:	3001      	adds	r0, #1
+ 80000e2:	4770      	bx	lr
+
+080000e4 <to_uint>:
+ 80000e4:	eefc 7ac0 	vcvt.u32.f32	s15, s0
+ 80000e8:	ee17 0a90 	vmov	r0, s15
+ 80000ec:	4770      	bx	lr
+ 80000ee:	bf00      	nop
+
+080000f0 <widen>:
+ 80000f0:	eeb7 0ac0 	vcvt.f64.f32	d0, s0
+ 80000f4:	ee30 0b00 	vadd.f64	d0, d0, d0
+ 80000f8:	4770      	bx	lr
+ 80000fa:	bf00      	nop
+
+080000fc <narrow>:
+ 80000fc:	eeb7 0bc0 	vcvt.f32.f64	s0, d0
+ 8000100:	4770      	bx	lr
+ 8000102:	bf00      	nop
+
+08000104 <store_float>:
+ 8000104:	eef7 7a00 	vmov.f32	s15, #112	@ 0x3f800000  1.0
+ 8000108:	ee30 0a27 	vadd.f32	s0, s0, s15
+ 800010c:	ed80 0a02 	vstr	s0, [r0, #8]
+ 8000110:	4770      	bx	lr
+ 8000112:	bf00      	nop
+
+08000114 <load_float>:
+ 8000114:	ed90 0a03 	vldr	s0, [r0, #12]
+ 8000118:	edd0 7a01 	vldr	s15, [r0, #4]
+ 800011c:	ee30 0a67 	vsub.f32	s0, s0, s15
+ 8000120:	4770      	bx	lr
+ 8000122:	bf00      	nop
+
+08000124 <float_bits>:
+ 8000124:	b082      	sub	sp, #8
+ 8000126:	ed8d 0a01 	vstr	s0, [sp, #4]
+ 800012a:	9801      	ldr	r0, [sp, #4]
+ 800012c:	b002      	add	sp, #8
+ 800012e:	4770      	bx	lr
+
+08000130 <reset_handler>:
+ 8000130:	e92d 47f0 	stmdb	sp!, {r4, r5, r6, r7, r8, r9, sl, lr}
+ 8000134:	2005      	movs	r0, #5
+ 8000136:	eeb0 1a0c 	vmov.f32	s2, #12	@ 0x40600000  3.5
+ 800013a:	f7ff ff6d 	bl	8000018 <read_register>
+ 800013e:	2203      	movs	r2, #3
+ 8000140:	4605      	mov	r5, r0
+ 8000142:	2102      	movs	r1, #2
+ 8000144:	2001      	movs	r0, #1
+ 8000146:	eef0 0a04 	vmov.f32	s1, #4	@ 0x40200000  2.5
+ 800014a:	f7ff ff71 	bl	8000030 <mul_add>
+ 800014e:	4604      	mov	r4, r0
+ 8000150:	2206      	movs	r2, #6
+ 8000152:	2105      	movs	r1, #5
+ 8000154:	2004      	movs	r0, #4
+ 8000156:	442c      	add	r4, r5
+ 8000158:	f7ff ff6e 	bl	8000038 <mul_sub>
+ 800015c:	4603      	mov	r3, r0
+ 800015e:	2209      	movs	r2, #9
+ 8000160:	2108      	movs	r1, #8
+ 8000162:	2007      	movs	r0, #7
+ 8000164:	4423      	add	r3, r4
+ 8000166:	f7ff ff6b 	bl	8000040 <mul3>
+ 800016a:	210b      	movs	r1, #11
+ 800016c:	4602      	mov	r2, r0
+ 800016e:	200a      	movs	r0, #10
+ 8000170:	f7ff ff6c 	bl	800004c <umul_wide>
+ 8000174:	210d      	movs	r1, #13
+ 8000176:	4681      	mov	r9, r0
+ 8000178:	f06f 000b 	mvn.w	r0, #11
+ 800017c:	f7ff ff6a 	bl	8000054 <smul_wide>
+ 8000180:	189c      	adds	r4, r3, r2
+ 8000182:	4607      	mov	r7, r0
+ 8000184:	2310      	movs	r3, #16
+ 8000186:	220f      	movs	r2, #15
+ 8000188:	200e      	movs	r0, #14
+ 800018a:	2100      	movs	r1, #0
+ 800018c:	eeb7 0a08 	vmov.f32	s0, #120	@ 0x3fc00000  1.5
+ 8000190:	f7ff ff64 	bl	800005c <umul_acc>
+ 8000194:	2313      	movs	r3, #19
+ 8000196:	4606      	mov	r6, r0
+ 8000198:	f06f 0211 	mvn.w	r2, #17
+ 800019c:	2011      	movs	r0, #17
+ 800019e:	2100      	movs	r1, #0
+ 80001a0:	f7ff ff60 	bl	8000064 <smul_acc>
+ 80001a4:	2107      	movs	r1, #7
+ 80001a6:	4682      	mov	sl, r0
+ 80001a8:	2064      	movs	r0, #100	@ 0x64
+ 80001aa:	f7ff ff5f 	bl	800006c <udivide>
+ 80001ae:	4404      	add	r4, r0
+ 80001b0:	f06f 0063 	mvn.w	r0, #99	@ 0x63
+ 80001b4:	f8df 8090 	ldr.w	r8, [pc, #144]	@ 8000248 <reset_handler+0x118>
+ 80001b8:	f7ff ff5c 	bl	8000074 <sdivide>
+ 80001bc:	4605      	mov	r5, r0
+ 80001be:	2064      	movs	r0, #100	@ 0x64
+ 80001c0:	f7ff ff5c 	bl	800007c <uremainder>
+ 80001c4:	1903      	adds	r3, r0, r4
+ 80001c6:	4608      	mov	r0, r1
+ 80001c8:	f7ff ff5e 	bl	8000088 <fmix>
+ 80001cc:	eef0 6a40 	vmov.f32	s13, s0
+ 80001d0:	f7ff ff7c 	bl	80000cc <from_int>
+ 80001d4:	eef0 7a40 	vmov.f32	s15, s0
+ 80001d8:	4640      	mov	r0, r8
+ 80001da:	eeb0 1b06 	vmov.f64	d1, #6	@ 0x40300000  2.750
+ 80001de:	eeb7 0b04 	vmov.f64	d0, #116	@ 0x3fa00000  1.250
+ 80001e2:	ee76 6aa7 	vadd.f32	s13, s13, s15
+ 80001e6:	f7ff ff59 	bl	800009c <dmix>
+ 80001ea:	f7ff ff87 	bl	80000fc <narrow>
+ 80001ee:	eef0 0a00 	vmov.f32	s1, #0	@ 0x40000000  2.0
+ 80001f2:	eeb0 1b08 	vmov.f64	d1, #8	@ 0x40400000  3.0
+ 80001f6:	ee76 6a80 	vadd.f32	s13, s13, s0
+ 80001fa:	f7ff ff8b 	bl	8000114 <load_float>
+ 80001fe:	ee76 6a80 	vadd.f32	s13, s13, s0
+ 8000202:	eeb0 0a66 	vmov.f32	s0, s13
+ 8000206:	f7ff ff51 	bl	80000ac <fless>
+ 800020a:	4604      	mov	r4, r0
+ 800020c:	f7ff ff70 	bl	80000f0 <widen>
+ 8000210:	f7ff ff54 	bl	80000bc <dless>
+ 8000214:	eeb0 0a66 	vmov.f32	s0, s13
+ 8000218:	4601      	mov	r1, r0
+ 800021a:	f7ff ff5d 	bl	80000d8 <to_int>
+ 800021e:	4602      	mov	r2, r0
+ 8000220:	f7ff ff60 	bl	80000e4 <to_uint>
+ 8000224:	4403      	add	r3, r0
+ 8000226:	f7ff ff7d 	bl	8000124 <float_bits>
+ 800022a:	4403      	add	r3, r0
+ 800022c:	4640      	mov	r0, r8
+ 800022e:	f7ff ff69 	bl	8000104 <store_float>
+ 8000232:	444b      	add	r3, r9
+ 8000234:	443b      	add	r3, r7
+ 8000236:	4433      	add	r3, r6
+ 8000238:	4453      	add	r3, sl
+ 800023a:	442b      	add	r3, r5
+ 800023c:	4423      	add	r3, r4
+ 800023e:	440b      	add	r3, r1
+ 8000240:	4413      	add	r3, r2
+ 8000242:	f8c8 3004 	str.w	r3, [r8, #4]
+ 8000246:	e7fe      	b.n	8000246 <reset_handler+0x116>
+ 8000248:	20000000 	.word	0x20000000

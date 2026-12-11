@@ -22,16 +22,11 @@ const ST_ROOTS: [&str; 8] = ["st0", "st1", "st2", "st3", "st4", "st5", "st6", "s
 
 /// Fast byte pre-filter: x87 encodings begin with `0xd8..=0xdf` (optionally
 /// preceded by segment/address/wait prefixes) or `0x9b` (`fwait`).
-pub(super) fn candidate_hex(hex: &[u8]) -> bool {
-    if hex.len() < 2 || !hex.len().is_multiple_of(2) {
-        return false;
-    }
-    hex.as_chunks::<2>().0.iter().take(4).any(|byte| {
-        let hi = byte[0].to_ascii_lowercase();
-        let lo = byte[1].to_ascii_lowercase();
-        (hi == b'd' && matches!(lo, b'8' | b'9' | b'a' | b'b' | b'c' | b'd' | b'e' | b'f'))
-            || (hi == b'9' && lo == b'b')
-    })
+pub(super) fn candidate(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .take(4)
+        .any(|&b| matches!(b, 0xd8..=0xdf | 0x9b))
 }
 
 fn st_slice(index: usize) -> RegisterSlice {

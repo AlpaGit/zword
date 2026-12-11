@@ -24,7 +24,10 @@ zword (docs/pseudocode-semantics.md)
     is (call_with_results);
   * effect intrinsics `__name(reg=value, ..., &reg=var)` and `.reg` become
     zw_effect calls on a register state, value intrinsics with a width in
-    their name become calls of the width-generic helpers in zword.h;
+    their name become calls of the width-generic helpers in zword.h; the
+    valid-C spelling names the results after the name instead
+    (`__name__rax(reg=value, ...)` for `.rax`, and
+    `__name__rsi__rdi(reg=value, ..., &v1, &v2)` for `&rsi=v1, &rdi=v2`);
   * `unknown_*` and `undefined_*` values stop the run when read, and so
     does a variable `v = __result_<reg>();` assigns (a call's result in a
     register after its first: the callee table records each call's first
@@ -536,6 +539,7 @@ ZW_FAMILIES = [
 ]
 ZW_EFFECT = re.compile(r"__((?:x86|aarch64|arm32)_\w+)$")
 ZW_STOPS = {"__opaque", "__unknown_continuation", "__jump_indirect", "__jump_unrecovered", "__continue_in_parent", "__trap", "__no_fallthrough",
+            "__function_end",
             "__switch", "__unrecovered_call", "__int2c", "__invalid_exit", "__invalid_statement", "__invalid_intrinsic",
             "__invalid_operand", "__invalid_leaf", "__slot_address"}
 UNCERTAIN = "ZR_UNCERTAIN_ARGUMENT"
@@ -960,7 +964,19 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
 
     def effect(name, args):
         reads, outs = [], []
+        # The valid-C spelling: the results the name lists after `__`, each
+        # written through a `&var` argument after the inputs, or the one
+        # result selected without a member access.
+        base, *named = name[2:].split("__")
+        name = "__" + base
+        pointers = [a for a in args if re.match(r"\s*&\s*[A-Za-z_]\w*\s*$", a)]
+        if named and len(named) == len(pointers) and pointers == args[len(args) - len(pointers):]:
+            args = args[:len(args) - len(pointers)] + [
+                f"&{r}={a.strip()[1:].strip()}" for r, a in zip(named, pointers)]
+            named = []
         keyed = [re.match(r"\s*(&?)(\w+)\s*=(?!=)\s*(.*)$", a, re.S) for a in args]
+        if named and len(named) > 1:
+            raise TranslationError(f"effect results without their variables: {name}")
         if args and not any(keyed):
             # A value operation spelled with positional operands under an architecture
             # prefix (`__aarch64_aesmc(__aarch64_aese(a, b))`, the AES rounds zword lifts
@@ -980,6 +996,8 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
         if outs:
             assigns = "".join(f" {v} = zw_o_.{r};" for r, v in outs)
             return f"({{ zw_state zw_o_ = {state};{assigns} zw_o_; }})"
+        if named:
+            return f"({state}).{named[0]}"
         return state
 
     body = rewrite_calls(body, call)

@@ -768,6 +768,44 @@ class BoundarySmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "matching explicit qualifier opt-in"):
                     qualify.qualify(args)
 
+    def test_upgrade_receipt_records_the_versioned_store_contract(self):
+        # A release never resumes another release's sweep: the receipt
+        # records the earlier sweep answered unsupported and a sweep of the
+        # new release finished beside it, not resumed rows.
+        target = "x86_64-unknown-linux-gnu"
+        build_record = {"offline_replay": {"fixture_sha256": "f" * 64}}
+        receipt = {
+            "target": target, "new_revision": "b" * 40, "new_archive_sha256": "c" * 64,
+            "old_revision": "d" * 40, "old_archive_sha256": "e" * 64,
+            "old_version": "0.2.0", "new_version": "0.2.1",
+            "fixture_sha256": "f" * 64, "sweep_id": "1" * 64, "new_sweep_id": "2" * 64,
+            "previous_graph_and_pseudocode_sha256": "3" * 64,
+            "preserved_rows": 1, "unchanged_store_files": 9, "new_sweep_rows": 3,
+            "snapshot_count_removed": 1,
+            "unsupported_sweep_tools": ["sweep_progress", "run_sweep_slice"],
+            "earlier_graph_pin": "unsupported", "earlier_decompilation_pin": "served_as_stored",
+        }
+
+        def load(result):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / f"upgrade-{target}.json"
+                path.write_text(json.dumps(result), encoding="utf-8")
+                return stage.load_upgrade(path, target, "b" * 40, "c" * 64, build_record, None)
+
+        self.assertEqual(load(receipt), "d" * 40)
+        resumed = {key: value for key, value in receipt.items()
+                   if key not in ("new_sweep_id", "new_sweep_rows")}
+        resumed["resumed_rows"] = 2
+        for broken in (
+            resumed,
+            dict(receipt, old_version="0.2.1"),
+            dict(receipt, new_sweep_id="1" * 64),
+            dict(receipt, earlier_graph_pin="served_as_stored"),
+            dict(receipt, unchanged_store_files=0),
+        ):
+            with self.assertRaises(ValueError):
+                load(broken)
+
 
 if __name__ == "__main__":
     unittest.main()

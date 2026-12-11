@@ -513,10 +513,11 @@ mod tests {
         InstructionRecord {
             address: 0x100000,
             size: 4,
-            bytes: format!("{:08x}", word.swap_bytes()),
+            bytes: crate::analysis::RecordBytes::from_hex(&format!("{:08x}", word.swap_bytes()))
+                .unwrap(),
             text: String::new(),
-            flow: "next".to_owned(),
-            successors: vec![0x100004],
+            flow: "next".into(),
+            successors: smallvec::smallvec![0x100004],
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -675,13 +676,13 @@ mod tests {
     #[test]
     fn conditional_move_in_delay_slot_uses_latched_branch_and_retains_high_half() {
         let mut branch = record(0x1100_0003); // beq t0,zero,+3
-        branch.flow = MIPS_BEFORE_SLOT.to_owned();
+        branch.flow = MIPS_BEFORE_SLOT.to_owned().into();
         let mut slot = record(0x0043_400b); // movn t0,v0,v1
         slot.address = branch.address + 4;
-        slot.flow = MIPS_SLOT_END.to_owned();
+        slot.flow = MIPS_SLOT_END.to_owned().into();
         let taken = branch.address + 16;
         let fallthrough = branch.address + 8;
-        slot.successors = vec![taken, fallthrough];
+        slot.successors = smallvec::smallvec![taken, fallthrough];
         let code = Block {
             start: branch.address,
             instructions: vec![branch, slot.clone()],
@@ -704,7 +705,7 @@ mod tests {
         );
         let mut ir = function(vec![IrBlock {
             start: setup.address,
-            successors: code.successors,
+            successors: code.successors.to_vec(),
             instructions: current,
         }]);
         ir.entry = setup.address;
@@ -723,7 +724,7 @@ mod tests {
         );
 
         // A branch-likely taken slot is a separate block.
-        slot.successors = vec![taken];
+        slot.successors = smallvec::smallvec![taken];
         let standalone = Block {
             start: slot.address,
             successors: slot.successors.clone(),
@@ -767,7 +768,7 @@ mod tests {
             assert_eq!(lifted.status, LiftStatus::Partial);
             assert_eq!(
                 (lifted.address, lifted.bytes.as_str()),
-                (pc, original.bytes.as_str())
+                (pc, &*original.bytes.as_str())
             );
             let [
                 Effect::Write {
@@ -820,11 +821,11 @@ mod tests {
         // Original HOEPS2 JAL at 0x100694 and SWC1 f0,0(sp) at 0x100698.
         let mut caller = record(0x0c05_a8bc);
         caller.address = 0x100694;
-        caller.flow = MIPS_BEFORE_SLOT.to_owned();
+        caller.flow = MIPS_BEFORE_SLOT.to_owned().into();
         let mut slot = record(0xe7a0_0000);
         slot.address = 0x100698;
-        slot.flow = MIPS_SLOT_END.to_owned();
-        slot.successors = vec![0x10069c];
+        slot.flow = MIPS_SLOT_END.to_owned().into();
+        slot.successors = smallvec::smallvec![0x10069c];
         let code = Block {
             start: caller.address,
             successors: slot.successors.clone(),
@@ -871,7 +872,7 @@ mod tests {
             assert_eq!(current.status, LiftStatus::Exact);
             assert_eq!(
                 (current.address, current.bytes.as_str()),
-                (pc, original.bytes.as_str())
+                (pc, &*original.bytes.as_str())
             );
             let [
                 Effect::R5900Quadword {
@@ -928,8 +929,8 @@ mod tests {
         // Original HOEPS2 BEQL v0,zero and LQ v1,0(a1) in its taken slot.
         let mut branch = record(0x5040_001a);
         branch.address = 0x1eaec4;
-        branch.flow = "conditional_branch".to_owned();
-        branch.successors = vec![0x1eaec8, 0x1eaecc];
+        branch.flow = "conditional_branch".into();
+        branch.successors = smallvec::smallvec![0x1eaec8, 0x1eaecc];
         let conditional = Block {
             start: branch.address,
             successors: branch.successors.clone(),
@@ -946,8 +947,8 @@ mod tests {
 
         let mut slot = record(0x78a3_0000);
         slot.address = 0x1eaec8;
-        slot.flow = MIPS_SLOT_END.to_owned();
-        slot.successors = vec![0x1eaf30];
+        slot.flow = MIPS_SLOT_END.to_owned().into();
+        slot.successors = smallvec::smallvec![0x1eaf30];
         let taken_slot = Block {
             start: slot.address,
             successors: slot.successors.clone(),
@@ -974,13 +975,13 @@ mod tests {
     #[test]
     fn quadword_load_in_an_indirect_jump_slot_keeps_the_latched_target() {
         let mut jump = record(0x0040_0008); // jr v0
-        jump.flow = MIPS_BEFORE_SLOT.to_owned();
+        jump.flow = MIPS_BEFORE_SLOT.to_owned().into();
         let mut slot = record(0x78a2_0000); // lq v0,0(a1)
         slot.address = jump.address + 4;
-        slot.flow = MIPS_SLOT_END.to_owned();
+        slot.flow = MIPS_SLOT_END.to_owned().into();
         let block = Block {
             start: jump.address,
-            successors: vec![],
+            successors: smallvec::smallvec![],
             instructions: vec![jump, slot],
         };
         let lifted = lift_block(&block, R5900_QUADWORD_MEMORY_IR_SCHEMA_VERSION);

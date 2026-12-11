@@ -2277,7 +2277,7 @@ dependencies = [
 
 [[package]]
 name = "zword"
-version = "0.2.0-alpagit"
+version = "0.2.1-alpagit"
 dependencies = [
  "aes",
  "aes-gcm",

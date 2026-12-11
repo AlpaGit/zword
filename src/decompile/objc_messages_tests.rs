@@ -495,7 +495,17 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
             profile::without_strict_shown_arity(profile::without_unread_unknown_bits(
                 profile::without_callee_preserved_regs(profile::without_callee_saved_table_bases(
                     profile::without_strict_callee_proofs(profile::without_indirect_tail_targets(
-                        profile::without_static_jump_targets(elf),
+                        profile::without_static_jump_targets(profile::without_pair_results(
+                            profile::without_valid_c(profile::without_source_structure(
+                                profile::without_source_returns(
+                                    profile::without_unoptimized_switches(
+                                        profile::without_mba_carry_add(
+                                            profile::without_loads_read_once(elf),
+                                        ),
+                                    ),
+                                ),
+                            )),
+                        )),
                     )),
                 )),
             )),
@@ -523,11 +533,16 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
             )))
         )))
     );
-    // Every published profile keeps its id and passes.
-    assert_eq!(profile::before_objc_messages().id, 0x1f_b054);
+    // Every published profile keeps its id and passes: the dispatcher ids
+    // published before semantic rows 83, 84 and 85 still resolve, and the
+    // dispatcher now names the next row.
+    assert_eq!(profile::profile(0x1fb052).map(|row| row.id), Some(0x1fb052));
+    assert_eq!(profile::profile(0x1fb053).map(|row| row.id), Some(0x1fb053));
+    assert_eq!(profile::profile(0x1fb054).map(|row| row.id), Some(0x1fb054));
+    assert_eq!(profile::before_objc_messages().id, 0x1fb055);
     assert_eq!(
         profile::with_objc_messages(profile::before_objc_messages()).id,
-        0x3f_b054
+        0x3fb055
     );
     for id in [
         0x3046, 0xb046, 0x1b046, 0x1fb048, 0x1fb049, 0x1fb04b, 0x1fb050, 0x1fb052, 0x1f_b056,

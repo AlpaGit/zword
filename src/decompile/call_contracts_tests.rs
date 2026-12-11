@@ -77,8 +77,8 @@ fn graph_of(format: &str, before: &[&[u8]], calls: bool, after: &[&[u8]]) -> Fun
         let mut record = template.clone();
         record.address = *address;
         record.size = bytes.len() as u32;
-        record.bytes = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        record.flow = if calls { "call" } else { "next" }.to_owned();
+        record.bytes = crate::analysis::RecordBytes::new(&bytes);
+        record.flow = if calls { "call" } else { "next" }.into();
         record.text = String::new();
         record.successors.clear();
         *address += bytes.len() as u64;
@@ -98,7 +98,7 @@ fn graph_of(format: &str, before: &[&[u8]], calls: bool, after: &[&[u8]]) -> Fun
     graph.blocks = vec![Block {
         start: ENTRY,
         instructions: records,
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     }];
     graph.limits.max_instructions = 4096;
     graph.limits.max_blocks = 256;
@@ -411,7 +411,7 @@ fn a_returned_result_beside_a_wide_constant_keeps_the_register_type() {
     let template = graph.blocks[0].instructions[0].clone();
     let split = 2;
     let mut tail = graph.blocks[0].instructions.split_off(split);
-    graph.blocks[0].instructions[1].flow = "conditional_branch".to_owned();
+    graph.blocks[0].instructions[1].flow = "conditional_branch".into();
     let call_start = tail[0].address;
     let wide_at = tail.last().map(|record| record.address + 1).unwrap_or(0);
     let mut records = Vec::new();
@@ -422,23 +422,23 @@ fn a_returned_result_beside_a_wide_constant_keeps_the_register_type() {
         let mut record = template.clone();
         record.address = address;
         record.size = bytes.len() as u32;
-        record.bytes = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        record.flow = "next".to_owned();
+        record.bytes = crate::analysis::RecordBytes::new(&bytes);
+        record.flow = "next".into();
         record.text = String::new();
         record.successors.clear();
         records.push(record);
     }
     tail.iter_mut().for_each(|record| record.successors.clear());
-    graph.blocks[0].successors = vec![call_start, wide_at];
+    graph.blocks[0].successors = smallvec::smallvec![call_start, wide_at];
     graph.blocks.push(Block {
         start: call_start,
         instructions: tail,
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     });
     graph.blocks.push(Block {
         start: wide_at,
         instructions: records,
-        successors: Vec::new(),
+        successors: smallvec::SmallVec::new(),
     });
     graph.instruction_count = graph.blocks.iter().map(|b| b.instructions.len()).sum();
     let callees = One {

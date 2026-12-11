@@ -1,6 +1,6 @@
 //! Exclusive process-local staging for the direct capsule producer.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
@@ -71,18 +71,18 @@ fn multi_group_writer(
 
 impl Policy {
     pub(super) fn benchmark() -> Self {
-        let enabled = |name| std::env::var_os(name).as_deref() == Some(OsStr::new("1"));
+        let enabled = |value: Option<OsString>| value.as_deref() == Some(OsStr::new("1"));
         Self {
-            placement: if enabled("ZWORD_BENCH_MEMORY_DRAFT") {
+            placement: if enabled(bench_switch!("ZWORD_BENCH_MEMORY_DRAFT")) {
                 Placement::BenchmarkTmp
             } else {
                 Placement::Destination
             },
-            direct_input: enabled("ZWORD_BENCH_DRAFT_DIRECT_INPUT"),
-            reuse_plan: enabled("ZWORD_BENCH_DRAFT_REUSE_PLAN"),
-            skip_candidate_cache: enabled("ZWORD_BENCH_PRIVATE_NO_CACHE"),
-            inline_barriers: enabled("ZWORD_BENCH_DRAFT_INLINE_BARRIERS"),
-            fast_deflate: enabled("ZWORD_BENCH_DRAFT_FAST_DEFLATE"),
+            direct_input: enabled(bench_switch!("ZWORD_BENCH_DRAFT_DIRECT_INPUT")),
+            reuse_plan: enabled(bench_switch!("ZWORD_BENCH_DRAFT_REUSE_PLAN")),
+            skip_candidate_cache: enabled(bench_switch!("ZWORD_BENCH_PRIVATE_NO_CACHE")),
+            inline_barriers: enabled(bench_switch!("ZWORD_BENCH_DRAFT_INLINE_BARRIERS")),
+            fast_deflate: enabled(bench_switch!("ZWORD_BENCH_DRAFT_FAST_DEFLATE")),
             raw_pack_segments: false,
             retain_archive: false,
             single_group_bulk: false,
@@ -101,7 +101,8 @@ impl Policy {
     }
 
     pub(super) fn bootstrap(workers: BootstrapWorkers) -> Self {
-        let enabled = |name, default| bootstrap_switch(std::env::var_os(name).as_deref(), default);
+        let enabled =
+            |value: Option<OsString>, default| bootstrap_switch(value.as_deref(), default);
         Self {
             placement: Placement::VerifiedMemory,
             direct_input: true,
@@ -109,17 +110,23 @@ impl Policy {
             skip_candidate_cache: true,
             inline_barriers: true,
             fast_deflate: false,
-            raw_pack_segments: enabled("ZWORD_BENCH_BOOTSTRAP_RAW_PACKS", false),
-            retain_archive: enabled("ZWORD_BENCH_RETAINED_COMPACT_EXPORT", true),
-            single_group_bulk: enabled("ZWORD_BENCH_PRIVATE_BULK_WRITER", true),
+            raw_pack_segments: enabled(bench_switch!("ZWORD_BENCH_BOOTSTRAP_RAW_PACKS"), false),
+            retain_archive: enabled(bench_switch!("ZWORD_BENCH_RETAINED_COMPACT_EXPORT"), true),
+            single_group_bulk: enabled(bench_switch!("ZWORD_BENCH_PRIVATE_BULK_WRITER"), true),
             multi_group_bulk: multi_group_writer(
                 workers,
-                std::env::var_os("ZWORD_BENCH_MULTI_GROUP_COMPACT_WRITER").as_deref(),
-                std::env::var_os("ZWORD_BENCH_EARLY_COMPACT_PREFIX").as_deref(),
+                bench_switch!("ZWORD_BENCH_MULTI_GROUP_COMPACT_WRITER").as_deref(),
+                bench_switch!("ZWORD_BENCH_EARLY_COMPACT_PREFIX").as_deref(),
             ),
-            owned_callee_input: enabled("ZWORD_BENCH_OWNED_COMPACT_CALLEE_INPUT", true),
-            light_batches: enabled("ZWORD_BENCH_COMPACT_LIGHT_BATCHES", true),
-            reuse_compact_capture: enabled("ZWORD_BENCH_REUSE_COMPACT_CAPTURE", false),
+            owned_callee_input: enabled(
+                bench_switch!("ZWORD_BENCH_OWNED_COMPACT_CALLEE_INPUT"),
+                true,
+            ),
+            light_batches: enabled(bench_switch!("ZWORD_BENCH_COMPACT_LIGHT_BATCHES"), true),
+            reuse_compact_capture: enabled(
+                bench_switch!("ZWORD_BENCH_REUSE_COMPACT_CAPTURE"),
+                false,
+            ),
         }
     }
 }

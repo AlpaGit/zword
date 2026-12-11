@@ -547,7 +547,7 @@ fn pe_x64_float_result_is_rendered_or_partial_with_its_reason() {
         text,
         [
             "/*double*/ uint64_t sub_140001000(uint64_t rcx) {",
-            "    return /*double*/ (uint64_t)__x86_float_bits64_integer_bits32_from_signed(mxcsr=mxcsr, xmm0=xmm0, src=(uint32_t)rcx).xmm0;",
+            "    return /*double*/ (uint64_t)__x86_float_bits64_integer_bits32_from_signed__xmm0(mxcsr=mxcsr, xmm0=xmm0, src=(uint32_t)rcx);",
             "}",
         ]
     );

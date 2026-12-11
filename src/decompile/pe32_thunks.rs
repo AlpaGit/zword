@@ -64,6 +64,10 @@ pub(crate) fn display_name(thunk: &Pe32ImportThunk) -> Option<String> {
 }
 
 impl CalleeSource for Pe32ImportThunks<'_> {
+    fn arm32_vfp_arguments(&self) -> bool {
+        self.inner.arm32_vfp_arguments()
+    }
+
     fn name(&self, address: u64) -> Option<String> {
         self.inner
             .name(address)
@@ -164,6 +168,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.argument_reads(address, convention)
     }
 
+    fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        self.inner.closed_argument_reads(address, convention)
+    }
+
     fn body_signature(
         &self,
         address: u64,
@@ -177,6 +185,20 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         address: u64,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         self.inner.unread_result(address)
+    }
+
+    fn second_result(
+        &self,
+        address: u64,
+    ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
+        self.inner.second_result(address)
+    }
+
+    fn unread_result_handed_on(
+        &self,
+        address: u64,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        self.inner.unread_result_handed_on(address)
     }
 
     fn string_at(&self, address: u64) -> Option<(String, bool)> {

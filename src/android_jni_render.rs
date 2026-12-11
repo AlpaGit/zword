@@ -301,13 +301,13 @@ fn linear_export(graph: &FunctionPage, candidate: &NativeCandidate, address: u64
     for insn in &block.instructions {
         if insn.address != pc
             || insn.size == 0
-            || insn.bytes.len() as u64 != u64::from(insn.size) * 2
-            || !insn.bytes.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || insn.bytes.byte_len() as u64 != u64::from(insn.size)
         {
             return false;
         }
         let take = expected_prefix.len().saturating_sub(recorded_prefix.len());
-        recorded_prefix.push_str(&insn.bytes[..take.min(insn.bytes.len())]);
+        let hex = insn.bytes.as_str();
+        recorded_prefix.push_str(&hex[..take.min(hex.len())]);
         let Some(next) = pc.checked_add(u64::from(insn.size)) else {
             return false;
         };

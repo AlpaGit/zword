@@ -27,12 +27,13 @@ pub(super) fn infer<'a>(
     graph: &'a FunctionGraph,
     guard_block: &Block,
     maps: &mut Option<Option<Maps<'a>>>,
+    pe_unwind: crate::image::PeUnwindRule,
 ) -> Option<Dispatch> {
     if image.info.format != "pe" || image.info.architecture != "x86_64" {
         return None;
     }
     let setup = guarded_setup(graph, guard_block)?;
-    let owner = image.pe_x64_unwind_owner_extent(graph.entry)?;
+    let owner = image.pe_x64_unwind_owner_extent_under(graph.entry, pe_unwind)?;
     let maps = maps.get_or_insert_with(|| Maps::new(graph)).as_ref()?;
     finish(
         graph,
@@ -64,7 +65,8 @@ fn guarded_setup<'a>(graph: &'a FunctionGraph, block: &Block) -> Option<Setup<'a
         return None;
     };
     if guard_record.flow != "conditional_branch"
-        || !(guard_record.bytes.starts_with("73") || guard_record.bytes.starts_with("0f83"))
+        || !(guard_record.bytes.as_slice().starts_with(&[0x73])
+            || guard_record.bytes.as_slice().starts_with(&[0x0f, 0x83]))
     {
         return None;
     }
@@ -73,7 +75,7 @@ fn guarded_setup<'a>(graph: &'a FunctionGraph, block: &Block) -> Option<Setup<'a
     if !matches!(compare.code(), Code::Cmp_rm64_imm8 | Code::Cmp_rm64_imm32)
         || compare.op0_kind() != OpKind::Register
         || compare.next_ip() != guard.ip()
-        || compare_record.successors != [guard.ip()]
+        || compare_record.successors[..] != [guard.ip()]
         || !matches!(guard.code(), Code::Jae_rel8_64 | Code::Jae_rel32_64)
         || guard.near_branch_target() >= compare.ip()
         || !exact_guard_edges(&guard_record.successors, &guard)
@@ -108,7 +110,7 @@ fn guarded_setup<'a>(graph: &'a FunctionGraph, block: &Block) -> Option<Setup<'a
             return None;
         }
         expected = instruction.next_ip();
-        if instruction.flow_control() == FlowControl::Next && record.successors != [expected] {
+        if instruction.flow_control() == FlowControl::Next && record.successors[..] != [expected] {
             return None;
         }
     }
@@ -529,10 +531,10 @@ mod tests {
         InstructionRecord {
             address,
             size: bytes.len() as u32,
-            bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::RecordBytes::new(&bytes),
             text: String::new(),
-            flow: String::new(),
-            successors: successors.to_vec(),
+            flow: Default::default(),
+            successors: successors.into(),
             thumb_it: None,
             jump_table: None,
             go_call: None,
@@ -559,7 +561,7 @@ mod tests {
             &[0x4c, 0x8d, 0x15, 0xf9, 0xef, 0xff, 0xff],
         )]);
         let mut guard = record(GUARD, &[0x73, 0xf4], &[LOOP, SETUP]);
-        guard.flow = "conditional_branch".to_owned();
+        guard.flow = "conditional_branch".into();
         let loop_block = block(vec![
             next(LOOP, &[0x0f, 0x1f, 0x00]),
             next(COMPARE, &[0x49, 0x81, 0xf8, 0, 1, 0, 0]),
@@ -658,12 +660,13 @@ mod tests {
             })
         ));
         let setup = &mut graph.blocks[2];
-        setup.instructions.last_mut().unwrap().successors = vec![CASE];
-        setup.successors = vec![CASE];
+        setup.instructions.last_mut().unwrap().successors = smallvec::smallvec![CASE];
+        setup.successors = smallvec::smallvec![CASE];
         assert!(prove(&graph).is_some());
 
         let mut modified = fixture();
-        modified.blocks[1].instructions[1].bytes = "4981f821000000".to_owned();
+        modified.blocks[1].instructions[1].bytes =
+            crate::analysis::RecordBytes::from_hex("4981f821000000").unwrap();
         assert_eq!(prove(&modified).unwrap().evidence.entries.len(), 2);
     }
 
@@ -680,7 +683,8 @@ mod tests {
             (1, 0, "4d31d2"),           // XOR clears the base on loop ingress
         ] {
             let mut graph = fixture();
-            graph.blocks[block].instructions[instruction].bytes = bytes.to_owned();
+            graph.blocks[block].instructions[instruction].bytes =
+                crate::analysis::RecordBytes::from_hex(bytes).unwrap();
             assert!(prove(&graph).is_none(), "{block}/{instruction}: {bytes}");
         }
         for target in [COMPARE, GUARD, GUARD + 1, SETUP, SETUP + 1] {
@@ -694,8 +698,8 @@ mod tests {
         assert!(prove(&graph).is_none());
 
         let mut graph = fixture();
-        graph.blocks[2].instructions.last_mut().unwrap().successors = vec![CASE + 1];
-        graph.blocks[2].successors = vec![CASE + 1];
+        graph.blocks[2].instructions.last_mut().unwrap().successors = smallvec::smallvec![CASE + 1];
+        graph.blocks[2].successors = smallvec::smallvec![CASE + 1];
         assert!(prove(&graph).is_none());
     }
 

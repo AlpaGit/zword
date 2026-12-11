@@ -38,7 +38,9 @@
 #   PGO_CANDIDATES  candidates of the zword self-sweep (default 4000)
 #   PGO_JOBS        cargo -j (default: cargo's)
 #   PGO_CHECK       1 (default) compares plain and PGO rows on the fixtures; 0 skips it
-#   PGO_FEATURES    cargo features of every build, for example mimalloc (default none)
+#   PGO_FEATURES    cargo features of every build, for example mimalloc, or bench-switches
+#                   for a benchmark build that reads the ZWORD_BENCH_* switches (default
+#                   none; release builds set none)
 #   PGO_REMAP_PATHS 1 remaps build-directory sources in every build (default 0)
 #   PGO_PYTHON      Python 3 executable for PGO_REMAP_PATHS=1 (default python3)
 #   PGO_PACK_RELOCS 1 (default) links Linux GNU targets with -z pack-relative-relocs (RELR): the
@@ -137,9 +139,20 @@ echo "stores: $stores"
 
 # Runs a zword command and prints its standard output. A failing command is shown with both of
 # its output streams on standard error; zword reports most errors as JSON on standard output.
+# With --sweep first, exit status 1 with a reply whose status is unsupported or failed is not a
+# failure: sweep-prepare and sweep-run exit 1 when the sweep is failed or unsupported (a Mach-O
+# relocatable object has nothing to analyze), and that reply is printed and read like any other.
 zword_reply() {
-  local status=0
+  local status=0 sweep=0
+  if [ "$1" = --sweep ]; then
+    sweep=1
+    shift
+  fi
   "$@" > "$work/command.out" 2> "$work/command.err" || status=$?
+  if [ "$status" = 1 ] && [ "$sweep" = 1 ] &&
+    grep -Eq '"status": *"(unsupported|failed)"' "$work/command.out"; then
+    status=0
+  fi
   if [ "$status" != 0 ]; then
     {
       echo "command failed with exit code $status: $*"
@@ -169,14 +182,17 @@ sweep() { # zword, input, store, extra prepare args...
   reply=$(zword_reply "$z" import "$input" --store "$store")
   id=$(printf '%s\n' "$reply" | sed -n 's/.*"binary_id": *"\([0-9a-f]*\)".*/\1/p' | head -n1)
   [ -n "$id" ] || { printf 'import of %s printed no binary_id:\n%s\n' "$input" "$reply" >&2; return 1; }
-  reply=$(zword_reply "$z" sweep-prepare "$id" --store "$store" "$@")
+  # sweep-prepare and sweep-run exit 1 when the sweep is failed or unsupported (a Mach-O
+  # relocatable object has nothing to analyze). The reply is still read, and such an input trains
+  # import and discovery only.
+  reply=$(zword_reply --sweep "$z" sweep-prepare "$id" --store "$store" "$@")
   sweep_id=$(printf '%s\n' "$reply" | sed -n 's/.*"sweep_id": *"\([^"]*\)".*/\1/p' | head -n1)
-  if [ -z "$sweep_id" ]; then
+  if [ -z "$sweep_id" ] || printf '%s\n' "$reply" | grep -Eq '"status": *"(unsupported|failed)"'; then
     # Inputs without native code to sweep train import and discovery only.
     echo "  $(basename "$input"): no sweep"
     return 0
   fi
-  zword_reply "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > "$run"
+  zword_reply --sweep "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > "$run"
   zword_reply "$z" sweep-page "$id" "$sweep_id" --store "$store" --limit 128 > /dev/null
   echo "  $(basename "$input"): $(sed -n 's/.*"complete": *\([0-9]*\).*/complete \1/p' "$run" | head -n1)"
 }
@@ -222,10 +238,11 @@ if [ "$check" = 1 ]; then
       reply=$(zword_reply "$z" import "$input" --store "$store")
       id=$(printf '%s\n' "$reply" | sed -n 's/.*"binary_id": *"\([0-9a-f]*\)".*/\1/p' | head -n1)
       [ -n "$id" ] || { printf 'import of %s printed no binary_id:\n%s\n' "$input" "$reply" >&2; exit 1; }
-      reply=$(zword_reply "$z" sweep-prepare "$id" --store "$store")
+      # A failed or unsupported sweep exits 1; its rows are compared all the same.
+      reply=$(zword_reply --sweep "$z" sweep-prepare "$id" --store "$store")
       sweep_id=$(printf '%s\n' "$reply" | sed -n 's/.*"sweep_id": *"\([^"]*\)".*/\1/p' | head -n1)
       if [ -n "$sweep_id" ]; then
-        zword_reply "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > /dev/null
+        zword_reply --sweep "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > /dev/null
         zword_reply "$z" sweep-page "$id" "$sweep_id" --store "$store" --limit 128 > "$rows"
       else
         : > "$rows"

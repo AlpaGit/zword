@@ -75,7 +75,7 @@ fn x86_slot(block: &Block, index: usize) -> Option<PeImportUse> {
 }
 
 fn x86_record(record: &InstructionRecord, opcode: u8) -> Option<(Instruction, Vec<u8>)> {
-    if !(2..=15).contains(&record.size) || record.bytes.len() != record.size as usize * 2 {
+    if !(2..=15).contains(&record.size) || record.bytes.byte_len() != record.size as usize {
         return None;
     }
     let bytes = decode_hex(&record.bytes)?;
@@ -142,7 +142,7 @@ fn arm64_slot(block: &Block, index: usize) -> Option<PeImportUse> {
 }
 
 fn arm64_word(record: &InstructionRecord) -> Option<u32> {
-    if record.size != 4 || record.bytes.len() != 8 || !record.address.is_multiple_of(4) {
+    if record.size != 4 || record.bytes.byte_len() != 4 || !record.address.is_multiple_of(4) {
         return None;
     }
     Some(u32::from_le_bytes(
@@ -163,10 +163,10 @@ mod tests {
                 let record = InstructionRecord {
                     address,
                     size,
-                    bytes: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+                    bytes: crate::analysis::RecordBytes::new(&bytes),
                     text: "untrusted disassembly text".to_owned(),
-                    flow: String::new(),
-                    successors: Vec::new(),
+                    flow: Default::default(),
+                    successors: smallvec::SmallVec::new(),
                     jump_table: None,
                     go_call: None,
                     thumb_it: None,
@@ -180,7 +180,7 @@ mod tests {
         Block {
             start,
             instructions,
-            successors: Vec::new(),
+            successors: smallvec::SmallVec::new(),
         }
     }
 

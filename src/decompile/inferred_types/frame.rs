@@ -88,6 +88,10 @@ pub struct FrameInputs<'a> {
     /// offset points to (a layout's size, or a documented one), the
     /// largest when several calls are given the address.
     pub aggregate: &'a dyn Fn(i64) -> Option<u64>,
+    /// Semantic row 85: an ARM32 function's frame is addressed from its
+    /// entry stack pointer `arm_r13`, as an x86 or AArch64 frame is from
+    /// `rsp`, `esp` or `sp`. Earlier rows leave ARM32 frame slots unnamed.
+    pub arm32_stack: bool,
 }
 
 /// The end of the Microsoft x64 home space, from the entry stack pointer.

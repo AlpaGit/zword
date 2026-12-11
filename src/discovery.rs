@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use yaxpeax_arm::armv8::a64::Opcode;
 
 use crate::aarch64;
-use crate::analysis::{DecodedInstruction, InstructionDecoder, InstructionSet, observed_arm_mode};
+use crate::analysis::{
+    DecodedInstruction, InstructionDecoder, InstructionSet, observed_arm_mode_with,
+};
 use crate::arm32::{ArmLocation, ArmMode};
 use crate::go_pclntab::GoPclnLayout;
 use crate::image::{
@@ -121,6 +123,11 @@ pub enum CandidateConfidence {
     RuntimeTable,
     SymbolTable,
     ImageEntry,
+    /// A start a user defined (`zword define-function`, MCP
+    /// define_function). Neither observed in the image nor inferred by
+    /// zword: stated by the user, and kept above every other confidence so
+    /// the user's definition wins for its address.
+    User,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +163,13 @@ pub enum CandidateEvidence {
     MachoSymbol {
         external: bool,
     },
+    /// An Objective-C method implementation or `objc_msgSend$selector` stub
+    /// that the image's Objective-C metadata lists (`crate::objc`). The row
+    /// is observed; that it starts a function is the runtime's contract.
+    MachoObjcMetadata,
+    /// A Swift type metadata access function or the Swift entry point that
+    /// the image's Swift metadata lists (`crate::swift`).
+    MachoSwiftMetadata,
     GoRuntimeFunction {
         layout: GoPclnLayout,
         table_entry_file_offset: u64,
@@ -205,8 +219,18 @@ pub enum CandidateEvidence {
     /// A pointer-sized value stored at `slot` in a data segment of a PE
     /// image names this address, and no exception-directory range has the
     /// address in its interior. Typical of leaf functions and thunks that
-    /// are reached only through tables.
+    /// are reached only through tables. In v134 discovery of an ARM32 ELF,
+    /// an interworking pointer in an `R_ARM_RELATIVE` word at `slot`
+    /// (`Image::arm32_relocated_pointer_mode`), which also gives the mode.
     DataPointer {
+        slot: u64,
+    },
+    /// An ARM32 `LDR PC, [PC, #imm]` at `source`, in code decoded from
+    /// another entry, loads this address from the literal word at `slot`
+    /// (v134 discovery of an ARM32 ELF). The load is an interworking branch:
+    /// bit 0 of the word selects the mode. Inferred.
+    LiteralBranch {
+        source: u64,
         slot: u64,
     },
     /// A RIP-relative `lea` at `source`, in code decoded from another
@@ -223,6 +247,14 @@ pub enum CandidateEvidence {
     /// row declares for its function, reaches this address of a PE x86-64
     /// image outside that range and outside every other declared range: a
     /// tail call to a function without unwind data (a leaf or a thunk).
+    /// In v134 discovery of an ARM32 ELF, an unconditional direct branch
+    /// right after an instruction that pops LR (not the PC) from the stack:
+    /// the frame is gone and the callee returns to the caller's caller. Or
+    /// any direct branch (`B`, `B<cond>`, `CBZ`, `CBNZ`) whose target lies
+    /// outside the function the branch lies in (from the candidate start at
+    /// or before it to the next, within its section), decoded before any
+    /// call of its run or after a pop of LR that follows it: a branch never
+    /// changes the instruction set, so the target takes the branch's mode.
     /// Inferred.
     TailJump {
         source: u64,
@@ -245,6 +277,18 @@ pub enum CandidateEvidence {
         #[serde(flatten)]
         witness: Box<MachoObjcTailStubEvidence>,
     },
+    /// A function start the user defined for this binary
+    /// (crate::function_definitions). Not observed and not inferred.
+    UserDefinition,
+}
+
+/// A user-defined function start that discovery seeds and traverses from
+/// (crate::function_definitions). The address is the instruction address:
+/// an ARM32 Thumb start has bit 0 clear and `arm_mode` Thumb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserStart {
+    pub address: u64,
+    pub arm_mode: Option<ArmMode>,
 }
 
 // A discovery of a large image holds one `CandidateEvidence` or more for each
@@ -437,8 +481,10 @@ pub(crate) fn native_entry_candidate(image: &Image) -> Result<Option<FunctionCan
     }) else {
         return Ok(None);
     };
+    // One-function commands: the current mode evidence, an ELF's declared
+    // Thumb-only core included.
     let isa = if isa.arm_mode().is_some() {
-        let Some(mode) = observed_arm_mode(image, address) else {
+        let Some(mode) = observed_arm_mode_with(image, address, true) else {
             return Ok(None);
         };
         InstructionSet::Arm32(mode)
@@ -538,6 +584,31 @@ pub(crate) struct DiscoveryPolicy {
     /// jumps through a relocated GOT slot as a named import stub, and keep
     /// alignment padding from starting a PE x86-64 function (sweep v125 on).
     pub stub_sections_and_padding: bool,
+    /// Function starts the user defined. Each is a candidate of confidence
+    /// [`CandidateConfidence::User`] whose body is traversed like any other.
+    pub user_starts: Vec<UserStart>,
+    /// Read the exception directory of a PE32+ x64 image larger than the
+    /// readers of sweep v124 read in full
+    /// (`Image::pe_x64_large_exception_directory`) whatever its size, and
+    /// leave out, with a warning that counts them, the rows whose end is not
+    /// after their start instead of skipping the whole table (sweep v129
+    /// on). Every other image reads its rows as before.
+    pub pe_any_size_runtime_table: bool,
+    /// Read the Thumb-only core a linked ARM ELF declares in its own
+    /// metadata (`Image::arm32_elf_core_mode`) as the mode of its function
+    /// seeds and call targets (sweep v134 on).
+    pub arm32_elf_core: bool,
+    /// Seed the functions a Mach-O image's Objective-C and Swift metadata
+    /// list: method implementations, selector stubs, type metadata access
+    /// functions and the Swift entry point (sweep plans with the discovery
+    /// marker of v136). Without them a sweep of an image that lacks
+    /// `LC_FUNCTION_STARTS` reaches only the methods its decoded control
+    /// flow happens to call directly. Off in [`DiscoveryPolicy::CURRENT`]:
+    /// the function index adds these starts from its own read of the
+    /// metadata (`function_index::build_index`), and the function and code
+    /// indexes keep the candidates they have until a function-index profile
+    /// takes this seed.
+    pub macho_metadata_starts: bool,
 }
 
 impl DiscoveryPolicy {
@@ -548,7 +619,28 @@ impl DiscoveryPolicy {
         objc_tail_stubs: true,
         pe_hybrid_code_map: true,
         stub_sections_and_padding: true,
+        user_starts: Vec::new(),
+        pe_any_size_runtime_table: true,
+        arm32_elf_core: true,
+        macho_metadata_starts: false,
     };
+}
+
+/// Discover with the current policy and the user's function starts.
+pub(crate) fn discover_with_user_starts(
+    image: &Image,
+    limits: DiscoveryLimits,
+    user_starts: Vec<UserStart>,
+) -> Discovery {
+    discover_with_decoded_policy(
+        image,
+        limits,
+        DiscoveryPolicy {
+            user_starts,
+            ..DiscoveryPolicy::CURRENT
+        },
+    )
+    .0
 }
 
 /// The v71 XBE plan and earlier profiles predate export-table seeds.
@@ -817,6 +909,9 @@ fn discover_core(
         jump_references: BTreeMap::new(),
         objc_tail_stubs,
         strict_padding: policy.stub_sections_and_padding,
+        arm32_elf_core: policy.arm32_elf_core,
+        arm32_branches: Vec::new(),
+        arm32_after_call: BTreeSet::new(),
     };
     let entry = image
         .native_entry()
@@ -939,7 +1034,12 @@ fn discover_core(
                 .push(format!("R5900 .eh_frame discovery skipped: {error:#}")),
         }
     }
-    match image.runtime_function_starts(limits.max_candidates) {
+    let runtime_starts = if policy.pe_any_size_runtime_table {
+        image.runtime_function_starts_any_size(limits.max_candidates)
+    } else {
+        image.runtime_function_starts(limits.max_candidates)
+    };
+    match runtime_starts {
         Ok(Some(starts)) => {
             if starts.truncated {
                 state
@@ -950,6 +1050,15 @@ fn discover_core(
                 discovery.warnings.push(format!(
                     "PE exception directory skipped {} invalid or out-of-section entries",
                     starts.skipped_entries
+                ));
+            }
+            if starts.skipped_empty + starts.skipped_shared_start != 0 {
+                discovery.warnings.push(format!(
+                    concat!(
+                        "runtime function table rows not seeded: {} empty or reversed, ",
+                        "{} sharing a start with one"
+                    ),
+                    starts.skipped_empty, starts.skipped_shared_start
                 ));
             }
             for start in starts.entries {
@@ -1019,6 +1128,39 @@ fn discover_core(
             {
                 candidate.name = symbol.name;
             }
+        }
+    }
+    if policy.macho_metadata_starts && image.info.format == "macho" {
+        match crate::macho_meta_query::read_image(image) {
+            Ok(Some(metadata)) => {
+                for (address, name, named_by) in metadata.named_functions() {
+                    if !state.is_code_address(address) {
+                        continue;
+                    }
+                    state.candidate(
+                        address,
+                        CandidateConfidence::RuntimeTable,
+                        match named_by {
+                            crate::macho_meta_query::NamedBy::Objc => {
+                                CandidateEvidence::MachoObjcMetadata
+                            }
+                            crate::macho_meta_query::NamedBy::Swift => {
+                                CandidateEvidence::MachoSwiftMetadata
+                            }
+                        },
+                    );
+                    // A symbol table name of the same start keeps precedence.
+                    if let Some(candidate) = state.candidates.get_mut(&address)
+                        && candidate.name.is_none()
+                    {
+                        candidate.name = Some(name);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => discovery
+                .warnings
+                .push(format!("Mach-O runtime metadata starts skipped: {error}")),
         }
     }
     if image.info.format == "pe" {
@@ -1142,6 +1284,47 @@ fn discover_core(
                 .push(format!("ELF PLT import stub discovery skipped: {error:#}")),
         }
     }
+    // v134 discovery of an ARM32 ELF: interworking code pointers in
+    // relocated words seed the functions reached only through tables, and
+    // an A32 exception vector table at the entry point the handlers its
+    // `LDR PC` vectors load.
+    if policy.arm32_elf_core && isa.arm_mode().is_some() && image.info.format == "elf" {
+        for (address, mode, slot) in image.arm32_relocated_pointer_starts() {
+            if state.is_code_address(address) {
+                state.inferred_arm_candidate(
+                    address,
+                    mode,
+                    CandidateEvidence::DataPointer { slot },
+                );
+            }
+        }
+        if let Some(entry) = entry {
+            state.seed_arm32_vector_table(entry);
+        }
+    }
+    // The user's starts, after every seed the image gives: callers
+    // validated each one against the image (crate::function_definitions);
+    // one this image does not decode is dropped here with a warning, as
+    // other seeds are.
+    for start in &policy.user_starts {
+        if !image.is_executable_address(start.address) {
+            state
+                .warnings
+                .insert("a user-defined function start is not executable");
+            continue;
+        }
+        let isa = match (state.isa.arm_mode(), start.arm_mode) {
+            (Some(_), Some(mode)) => InstructionSet::Arm32(mode),
+            (Some(_), None) => continue,
+            _ => state.isa,
+        };
+        state.candidate_in_mode(
+            start.address,
+            CandidateConfidence::User,
+            CandidateEvidence::UserDefinition,
+            isa,
+        );
+    }
     if state.candidates.is_empty() {
         state
             .warnings
@@ -1239,6 +1422,12 @@ fn discover_core(
         && !overlaps
     {
         state.seed_tail_jumps();
+        state.traverse();
+    }
+    // v134 discovery of an ARM32 ELF: a direct branch that leaves the
+    // function it lies in starts a function at its target, in its own mode.
+    if policy.arm32_elf_core && isa.arm_mode().is_some() && image.info.format == "elf" {
+        state.seed_arm32_crossing_branches();
         state.traverse();
     }
 
@@ -1560,6 +1749,17 @@ struct Traversal<'a> {
     /// Refuse a PE x86-64 padding-aligned start whose bytes are themselves
     /// padding (sweep v125 on, [`DiscoveryPolicy::stub_sections_and_padding`]).
     strict_padding: bool,
+    /// [`DiscoveryPolicy::arm32_elf_core`].
+    arm32_elf_core: bool,
+    /// v134 discovery of an ARM32 ELF: the direct branches of decoded code,
+    /// as (branch, target, mode of the code), in traversal order, for
+    /// [`Traversal::seed_arm32_crossing_branches`]. Bounded by the
+    /// candidate limit.
+    arm32_branches: Vec<(u64, u64, crate::arm32::ArmMode)>,
+    /// v134 discovery of an ARM32 ELF: branch targets first queued by a run
+    /// after it fell through a call (without a pop of LR since), whose own
+    /// runs start the same way. A function seed is taken out.
+    arm32_after_call: BTreeSet<u64>,
 }
 
 impl Traversal<'_> {
@@ -1666,7 +1866,8 @@ impl Traversal<'_> {
         evidence: CandidateEvidence,
     ) {
         let isa = if self.isa.arm_mode().is_some() {
-            let Some(mode) = observed_arm_mode(self.image, address) else {
+            let Some(mode) = observed_arm_mode_with(self.image, address, self.arm32_elf_core)
+            else {
                 self.warnings
                     .insert("ARM32 function seed lacks a verified code mode");
                 return;
@@ -1731,6 +1932,8 @@ impl Traversal<'_> {
                 extent: None,
             },
         );
+        // A function seed's own run, if it has not run yet, starts clean.
+        self.arm32_after_call.remove(&address);
         self.enqueue(address, confidence, isa);
     }
 
@@ -1763,6 +1966,8 @@ impl Traversal<'_> {
             // Keep the original read and instruction budgets across replays.
             self.decoded.clear();
             self.decoded_end = 0;
+            self.arm32_branches.clear();
+            self.arm32_after_call.clear();
             self.pending.clear();
             self.queued.clear();
             self.candidates.clone_from(&self.arm_seeds);
@@ -1799,6 +2004,19 @@ impl Traversal<'_> {
             } else {
                 0
             };
+            // The previous instruction of this run popped LR (and not the
+            // PC) from the stack outside an IT block: v134 ARM32 ELF
+            // discovery reads a direct branch after it as a tail call.
+            let mut restored_link = false;
+            let arm32_tail_calls =
+                self.arm32_elf_core && isa.arm_mode().is_some() && self.image.info.format == "elf";
+            // v134 ARM32 ELF discovery: this run fell through a call (or
+            // starts where a run that had did branch to) and has not
+            // popped LR since. A call may not return, and the bytes after
+            // it may be a literal pool or another function, so its direct
+            // branches are not recorded as branch-start evidence
+            // (`Traversal::seed_arm32_crossing_branches`).
+            let mut after_call = arm32_tail_calls && self.arm32_after_call.contains(&cursor);
             loop {
                 let in_slot = thumb_it.slot_at(cursor).is_some();
                 if isa == InstructionSet::Arm32(crate::arm32::ArmMode::Thumb)
@@ -2029,8 +2247,12 @@ impl Traversal<'_> {
                                 .map_or(isa, InstructionSet::Arm32);
                             if let Some(mode) = target_isa.arm_mode()
                                 && (self.image.arm32_location(target) == Some(ArmLocation::Data)
-                                    || observed_arm_mode(self.image, target)
-                                        .is_some_and(|observed| observed != mode))
+                                    || observed_arm_mode_with(
+                                        self.image,
+                                        target,
+                                        self.arm32_elf_core,
+                                    )
+                                    .is_some_and(|observed| observed != mode))
                             {
                                 self.warnings.insert(
                                     "ARM32 direct call target conflicts with verified code mode",
@@ -2087,6 +2309,31 @@ impl Traversal<'_> {
                                     },
                                 );
                             }
+                            if arm32_tail_calls
+                                && restored_link
+                                && flow == FlowControl::UnconditionalBranch
+                                && let Some(mode) = isa.arm_mode()
+                            {
+                                self.inferred_arm_candidate(
+                                    target,
+                                    mode,
+                                    CandidateEvidence::TailJump { source: cursor },
+                                );
+                            }
+                            if arm32_tail_calls
+                                && !after_call
+                                && let Some(mode) = isa.arm_mode()
+                            {
+                                if self.arm32_branches.len() < self.limits.max_candidates {
+                                    self.arm32_branches.push((cursor, target, mode));
+                                } else {
+                                    self.warnings
+                                        .insert("ARM32 branch target evidence limit reached");
+                                }
+                            }
+                            if after_call && !self.queued.contains(target) {
+                                self.arm32_after_call.insert(target);
+                            }
                             if self.objc_tail_stubs.is_some()
                                 && confidence >= CandidateConfidence::Inferred
                                 && matches!(
@@ -2128,6 +2375,17 @@ impl Traversal<'_> {
                             for target in targets {
                                 self.enqueue_with_zext(target, confidence, isa, zext_mask);
                             }
+                        } else if let Some((target, mode, slot)) =
+                            self.arm32_literal_branch(cursor, isa)
+                        {
+                            self.inferred_arm_candidate(
+                                target,
+                                mode,
+                                CandidateEvidence::LiteralBranch {
+                                    source: cursor,
+                                    slot,
+                                },
+                            );
                         } else {
                             self.warnings
                                 .insert("control flow has unresolved successors");
@@ -2166,6 +2424,19 @@ impl Traversal<'_> {
                 }
                 previous =
                     (isa == InstructionSet::R5900 && flow == FlowControl::Next).then_some(cursor);
+                restored_link = arm32_tail_calls
+                    && !in_slot
+                    && matches!(&instruction, DecodedInstruction::Arm32(decoded)
+                        if decoded.restores_link_register());
+                if arm32_tail_calls {
+                    if matches!(flow, FlowControl::Call | FlowControl::IndirectCall) {
+                        after_call = true;
+                    } else if restored_link {
+                        // The caller's return address is back in LR: the
+                        // code from here on leaves this function.
+                        after_call = false;
+                    }
+                }
                 cursor = next;
             }
             if thumb_it.active() {
@@ -2174,6 +2445,179 @@ impl Traversal<'_> {
             }
         }
         None
+    }
+
+    /// The target, mode and literal slot of an `LDR PC, [PC, #imm]` at
+    /// `address` (A32 `LDR` literal, T32 `LDR.W` literal), read in v134
+    /// discovery of an ARM32 ELF only. The literal word's bit 0 selects the
+    /// mode, as for `BX`.
+    fn arm32_literal_branch(
+        &mut self,
+        address: u64,
+        isa: InstructionSet,
+    ) -> Option<(u64, ArmMode, u64)> {
+        if !self.arm32_elf_core || self.image.info.format != "elf" {
+            return None;
+        }
+        let mode = isa.arm_mode()?;
+        let bytes = self.image.read_code(address, 4).ok()?;
+        let [b0, b1, b2, b3] = bytes[..] else {
+            return None;
+        };
+        let pc = u32::try_from(address).ok()?;
+        let slot = match mode {
+            ArmMode::Arm => {
+                let word = u32::from_le_bytes([b0, b1, b2, b3]);
+                if word & 0xff7f_f000 != 0xe51f_f000 {
+                    return None;
+                }
+                let base = pc.wrapping_add(8);
+                if word & 0x0080_0000 != 0 {
+                    base.wrapping_add(word & 0xfff)
+                } else {
+                    base.wrapping_sub(word & 0xfff)
+                }
+            }
+            ArmMode::Thumb => {
+                let first = u16::from_le_bytes([b0, b1]);
+                let second = u32::from(u16::from_le_bytes([b2, b3]));
+                if first & 0xff7f != 0xf85f || second & 0xf000 != 0xf000 {
+                    return None;
+                }
+                let base = pc.wrapping_add(4) & !3;
+                if first & 0x80 != 0 {
+                    base.wrapping_add(second & 0xfff)
+                } else {
+                    base.wrapping_sub(second & 0xfff)
+                }
+            }
+        };
+        let slot = u64::from(slot);
+        let word = self.image.read_code(slot, 4).ok()?;
+        let value = u32::from_le_bytes(word.get(..4)?.try_into().ok()?);
+        let target = u64::from(value & !1);
+        let mode = if value & 1 == 1 {
+            ArmMode::Thumb
+        } else {
+            ArmMode::Arm
+        };
+        self.is_code_address(target).then_some((target, mode, slot))
+    }
+
+    /// An A32 exception vector table at the image entry (Arm ARM B1.8.1):
+    /// eight words, the reset vector first, each an unconditional `B` or an
+    /// `LDR PC, [PC, #imm]` (a `NOP` for a reserved vector). The words after
+    /// the reset vector are then instructions too, entered by exceptions,
+    /// and each `LDR PC` vector's literal names its handler. Nothing is
+    /// seeded unless all eight words fit and one is an `LDR PC`.
+    fn seed_arm32_vector_table(&mut self, entry: u64) {
+        let isa = InstructionSet::Arm32(ArmMode::Arm);
+        if observed_arm_mode_with(self.image, entry, self.arm32_elf_core) != Some(ArmMode::Arm) {
+            return;
+        }
+        let Ok(bytes) = self.image.read_code(entry, 32) else {
+            return;
+        };
+        if bytes.len() != 32 {
+            return;
+        }
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
+            .collect();
+        let literal = |word: u32| word & 0xff7f_f000 == 0xe51f_f000;
+        let vector =
+            |word: u32| literal(word) || word & 0xff00_0000 == 0xea00_0000 || word == 0xe320_f000;
+        if !words.iter().all(|&word| vector(word))
+            || words[0] == 0xe320_f000
+            || !words[1..].iter().any(|&word| literal(word))
+        {
+            return;
+        }
+        for (index, &word) in words.iter().enumerate().skip(1) {
+            let source = entry + 4 * index as u64;
+            if literal(word)
+                && let Some((target, mode, slot)) = self.arm32_literal_branch(source, isa)
+            {
+                self.inferred_arm_candidate(
+                    target,
+                    mode,
+                    CandidateEvidence::LiteralBranch { source, slot },
+                );
+            }
+        }
+    }
+
+    /// A function seed whose mode is inferred (an interworking pointer or
+    /// literal), refused where observed evidence names the other mode or
+    /// data.
+    fn inferred_arm_candidate(&mut self, address: u64, mode: ArmMode, evidence: CandidateEvidence) {
+        if self.image.arm32_location(address) == Some(ArmLocation::Data)
+            || observed_arm_mode_with(self.image, address, self.arm32_elf_core)
+                .is_some_and(|observed| observed != mode)
+        {
+            self.warnings
+                .insert("ARM32 inferred function mode conflicts with verified code mode");
+            return;
+        }
+        self.candidate_in_mode(
+            address,
+            CandidateConfidence::Inferred,
+            evidence,
+            InstructionSet::Arm32(mode),
+        );
+    }
+
+    /// v134 discovery of an ARM32 ELF, after the traversal: a direct branch
+    /// (`B`, `B<cond>`, `CBZ`, `CBNZ`) of decoded code whose target lies
+    /// outside the function the branch lies in seeds a function at the
+    /// target, in the mode of the code the branch was decoded in. A branch
+    /// never changes the instruction set (Arm ARM, ARMv7-A/R A2.3.2: `B`
+    /// and `CBZ` write the PC with `BranchWritePC`, which keeps it; only
+    /// `BXWritePC` changes it), so the mode is the branch's own; that the
+    /// target starts a function is inferred, as for a tail call.
+    ///
+    /// The function the branch lies in runs from the nearest candidate start
+    /// at or before it to the next candidate start, within the branch's
+    /// executable section, as the function index draws its extents. A branch
+    /// with no candidate before it in its section, or to an address no walk
+    /// decoded as an instruction, seeds nothing. Candidates found here are
+    /// judged against the candidates of the traversal alone, so the result
+    /// does not depend on branch order.
+    ///
+    /// The mode is no more than the branch's: a branch in code decoded in
+    /// the wrong mode would carry it. So only branches decoded before any
+    /// call of their run, or after a pop of LR that follows the last one,
+    /// are recorded: discovery does not know which calls return, and the
+    /// bytes after one that does not may be a literal pool or a function of
+    /// the other mode (a mixed A32/T32 zlib link has a misdecoded `b` after
+    /// its T32 entry's `blx abort`).
+    fn seed_arm32_crossing_branches(&mut self) {
+        let branches = std::mem::take(&mut self.arm32_branches);
+        let starts: Vec<u64> = self.candidates.keys().copied().collect();
+        for (source, target, mode) in branches {
+            if self.candidates.contains_key(&target) || !self.decoded.is_start(target) {
+                continue;
+            }
+            let Some(section) = self.image.arm32_code_section(source) else {
+                continue;
+            };
+            let after = starts.partition_point(|&start| start <= source);
+            let Some(owner) = after
+                .checked_sub(1)
+                .map(|index| starts[index])
+                .filter(|owner| section.contains(owner))
+            else {
+                continue;
+            };
+            let end = starts
+                .get(after)
+                .map_or(section.end, |&next| next.min(section.end));
+            if (owner..end).contains(&target) {
+                continue;
+            }
+            self.inferred_arm_candidate(target, mode, CandidateEvidence::TailJump { source });
+        }
     }
 
     fn observe_objc_tail_stub(&mut self, source: u64, target: u64) {
@@ -2379,7 +2823,16 @@ impl Traversal<'_> {
             None => &self.window.as_ref().expect("code window is populated").1,
         };
         let end = offset + bytes_to_boundary.min(bytes[offset..].len() as u64) as usize;
-        let instruction = InstructionDecoder::new(isa, &bytes[offset..end], address).decode();
+        // v134 discovery of an ARM32 ELF decodes A32 as the current analysis
+        // does (`DecodeProfile::System`).
+        let profile = if self.arm32_elf_core && self.image.info.format == "elf" {
+            crate::arm32::DecodeProfile::System
+        } else {
+            crate::arm32::DecodeProfile::Parallel
+        };
+        let instruction =
+            InstructionDecoder::with_arm32_profile(isa, &bytes[offset..end], address, profile)
+                .decode();
         let mut flow = instruction.flow();
         if isa == InstructionSet::Arm32(crate::arm32::ArmMode::Thumb) && instruction.len() != 0 {
             if thumb_it.slot_at(address).is_some() && instruction.len() == 4 {
@@ -3319,6 +3772,43 @@ fn executable_ranges(image: &Image) -> Vec<ExecutableRange> {
     ranges
 }
 
+/// The ranges discovery reads code in, for checking a user-defined start:
+/// a Mach-O's instruction sections (or its executable segments without the
+/// header), the code sections of a Cell or R5900 ELF, and otherwise every
+/// file-backed executable range. Merged and sorted.
+pub(crate) fn user_start_code_ranges(image: &Image) -> Vec<ExecutableRange> {
+    let mut ranges = executable_ranges(image);
+    merge_ranges(&mut ranges);
+    let to_ranges = |sections: &[Range<u64>]| {
+        let mut ranges: Vec<ExecutableRange> = sections
+            .iter()
+            .map(|range| ExecutableRange {
+                start: range.start,
+                end: range.end,
+            })
+            .collect();
+        ranges.sort_unstable_by_key(|range| range.start);
+        merge_ranges(&mut ranges);
+        ranges
+    };
+    if let Ok(Some(metadata)) =
+        image.macho_discovery_metadata(DiscoveryLimits::default().max_candidates)
+    {
+        if let Some(code) = &metadata.code_ranges {
+            ranges = to_ranges(code);
+        } else if let Some(header) = &metadata.header_range {
+            ranges = exclude_range(ranges, header);
+        }
+    }
+    if let Some(sections) = image
+        .cell_code_ranges()
+        .or_else(|| image.r5900_code_ranges())
+    {
+        ranges = to_ranges(sections);
+    }
+    ranges
+}
+
 /// The file-backed executable address ranges of an image, merged and sorted.
 pub(crate) fn executable_code_ranges(image: &Image) -> Vec<ExecutableRange> {
     let mut ranges = executable_ranges(image);
@@ -3553,7 +4043,7 @@ impl DecodedSet {
     }
 
     /// Whether an instruction that starts below `address` covers it.
-    fn is_interior(&self, address: u64) -> bool {
+    pub(crate) fn is_interior(&self, address: u64) -> bool {
         self.covered.contains(address) && !self.starts.contains(address)
     }
 
@@ -4348,6 +4838,10 @@ fn pe_switch_targets_for_with_zext(
 }
 
 #[cfg(test)]
+#[path = "discovery/pe_any_size_tests.rs"]
+mod pe_any_size_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{
         fs,
@@ -4359,6 +4853,141 @@ mod tests {
 
     fn sectionless_image(entry: u64, machine: u16, code: &[u8]) -> Image {
         sectionless_image_with_unwind(entry, machine, code, None)
+    }
+
+    /// v134 discovery (`arm32_elf_core`) reads the Thumb-only core a
+    /// stripped Cortex-M ELF declares: with its entry point's bit 0 clear
+    /// (as in images whose entry symbol is not typed as a Thumb function),
+    /// the entry and the functions it calls are Thumb. Earlier policies
+    /// decode that entry as A32 and never reach the calls.
+    #[test]
+    fn arm32_elf_core_policy_seeds_an_even_entry_cortex_m_image_in_thumb() {
+        let mut bytes = include_bytes!("../tests/fixtures/arm32_modes/cortex-m.elf").to_vec();
+        bytes[24..28].copy_from_slice(&0x0800_0010_u32.to_le_bytes());
+        let image = Image::open_snapshot_bytes(
+            Path::new("even-entry.elf"),
+            std::sync::Arc::from(&bytes[..]),
+        )
+        .unwrap();
+        let modes = |arm32_elf_core| {
+            discover_with_policy(
+                &image,
+                DiscoveryLimits::default(),
+                DiscoveryPolicy {
+                    arm32_elf_core,
+                    ..DiscoveryPolicy::CURRENT
+                },
+            )
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.address, candidate.arm_mode))
+            .collect::<Vec<_>>()
+        };
+        let current = modes(true);
+        for address in [0x0800_0010, 0x0800_0038, 0x0800_0040] {
+            assert!(
+                current.contains(&(address, Some(ArmMode::Thumb))),
+                "{address:#x}: {current:x?}"
+            );
+        }
+        assert!(
+            current
+                .iter()
+                .all(|(_, mode)| *mode == Some(ArmMode::Thumb))
+        );
+        let legacy = modes(false);
+        assert!(
+            legacy.contains(&(0x0800_0010, Some(ArmMode::Arm))),
+            "{legacy:x?}"
+        );
+        assert!(
+            !legacy.iter().any(|&(address, _)| address == 0x0800_0038),
+            "{legacy:x?}"
+        );
+        // The one-function entry lookup reads the declared core as well.
+        let entry = native_entry_candidate(&image).unwrap().unwrap();
+        assert_eq!(
+            (entry.address, entry.arm_mode),
+            (0x0800_0010, Some(ArmMode::Thumb))
+        );
+    }
+
+    /// v134 discovery of an ARM32 ELF seeds a function at the target of a
+    /// direct branch that leaves the function it lies in, in the branch's
+    /// mode (tests/fixtures/arm32_modes/cortex-a-branches.elf, see its
+    /// README and listing): A32 from the `b` and `bne` of the leaf at
+    /// 0x10098 and from the `b` at 0x100dc after `pop {r4, lr}`, T32 from
+    /// the `b.w` at 0x100b6. The loop branch back to 0x1009c and the branch
+    /// to 0x100c4, right after its own function, stay inside their function;
+    /// the branch at 0x100e8 follows a call with LR not restored. None of
+    /// them seeds a function, and earlier policies (v70) seed none of these.
+    #[test]
+    fn arm32_elf_core_policy_seeds_branch_targets_outside_their_function_in_the_branch_mode() {
+        let bytes = include_bytes!("../tests/fixtures/arm32_modes/cortex-a-branches.elf");
+        let image = Image::open_snapshot_bytes(
+            Path::new("cortex-a-branches.elf"),
+            std::sync::Arc::from(&bytes[..]),
+        )
+        .unwrap();
+        let candidates = |arm32_elf_core| {
+            discover_with_policy(
+                &image,
+                DiscoveryLimits::default(),
+                DiscoveryPolicy {
+                    arm32_elf_core,
+                    ..DiscoveryPolicy::CURRENT
+                },
+            )
+            .candidates
+        };
+        let current = candidates(true);
+        let found = |address: u64| {
+            current
+                .iter()
+                .find(|candidate| candidate.address == address)
+        };
+        // The entry and the functions it calls: bl, blx (T32), bl, bl, bl.
+        for (address, mode) in [
+            (0x10054, ArmMode::Arm),
+            (0x10098, ArmMode::Arm),
+            (0x100b4, ArmMode::Thumb),
+            (0x100bc, ArmMode::Arm),
+            (0x100cc, ArmMode::Arm),
+            (0x100e0, ArmMode::Arm),
+        ] {
+            let candidate = found(address).unwrap_or_else(|| panic!("{address:#x}: {current:x?}"));
+            assert_eq!(candidate.arm_mode, Some(mode), "{address:#x}");
+        }
+        for (address, mode, source) in [
+            (0x10074, ArmMode::Arm, 0x100b0),
+            (0x1007c, ArmMode::Arm, 0x100ac),
+            (0x10084, ArmMode::Arm, 0x100dc),
+            (0x10094, ArmMode::Thumb, 0x100b6),
+        ] {
+            let candidate = found(address).unwrap_or_else(|| panic!("{address:#x}: {current:x?}"));
+            assert_eq!(candidate.arm_mode, Some(mode), "{address:#x}");
+            assert_eq!(
+                candidate.confidence,
+                CandidateConfidence::Inferred,
+                "{address:#x}"
+            );
+            assert_eq!(
+                candidate.evidence,
+                [CandidateEvidence::TailJump { source }],
+                "{address:#x}"
+            );
+        }
+        for address in [0x1008c, 0x1009c, 0x100c4] {
+            assert!(found(address).is_none(), "{address:#x}: {current:x?}");
+        }
+        assert_eq!(current.len(), 10, "{current:x?}");
+        let legacy = candidates(false);
+        for address in [0x10074, 0x1007c, 0x10084, 0x10094] {
+            assert!(
+                !legacy.iter().any(|candidate| candidate.address == address),
+                "{address:#x}: {legacy:x?}"
+            );
+        }
     }
 
     #[test]

@@ -135,7 +135,11 @@ mod tests {
                 InstructionRecord {
                     address,
                     size: INSTRUCTION_BYTES as u32,
-                    bytes: format!("{:08x}", word.swap_bytes()),
+                    bytes: crate::analysis::RecordBytes::from_hex(&format!(
+                        "{:08x}",
+                        word.swap_bytes()
+                    ))
+                    .unwrap(),
                     text: decoded.to_string(),
                     flow: "next".into(),
                     successors: address
@@ -153,7 +157,7 @@ mod tests {
         Block {
             start,
             instructions,
-            successors: vec![],
+            successors: smallvec::smallvec![],
         }
     }
 

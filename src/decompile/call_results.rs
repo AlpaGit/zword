@@ -73,6 +73,8 @@ pub fn extra_result_registers(convention: CallConvention) -> &'static [&'static 
         CallConvention::Sparc64 => &["sparc_o1"],
         // avr-gcc: a 32-bit result in r22-r25.
         CallConvention::AvrGcc => &["avr_w22"],
+        // AAPCS32: a 64-bit integer result in r0 and r1.
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => &["arm_r1"],
         // Xtensa: a two-word result in the next register.
         CallConvention::XtensaCall0 | CallConvention::XtensaWindowed => &["xt_a3"],
         CallConvention::XtensaCall4 => &["xt_a7"],
@@ -339,6 +341,25 @@ fn really_read(function: &Function, callees: &dyn CalleeSource) -> Vec<bool> {
                 for &(_, value) in values {
                     mark(value, &mut read);
                 }
+            }
+            // The pair-results layer observes the second integer return
+            // register at a return without reading it for the text: what
+            // a call left there is not made that call's further result
+            // for it (`pair_results::settle` shows no such value).
+            term @ Terminator::Return { values, .. } => {
+                let mut second: Vec<ValueId> = values
+                    .iter()
+                    .filter(|(loc, _)| matches!(loc, RetLoc::Second(_)))
+                    .map(|&(_, value)| value)
+                    .collect();
+                term.for_each_operand(|operand| {
+                    match second.iter().position(|&value| value == operand) {
+                        Some(at) => {
+                            second.swap_remove(at);
+                        }
+                        None => mark(operand, &mut read),
+                    }
+                });
             }
             term => term.for_each_operand(|operand| mark(operand, &mut read)),
         }

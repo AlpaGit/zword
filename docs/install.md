@@ -56,7 +56,7 @@ the workflow branch and select `build_only`.
 - For an existing version tag, enter it as `tag` and leave `source_commit` blank.
 - For an exact commit, enter its full lowercase 40-character SHA as
   `source_commit`. Enter a package label matching its version as `tag`, for
-  example `v0.2.0-private.3b5857d`. This mode needs no Git tag.
+  example `v0.2.1-private.3b5857d`. This mode needs no Git tag.
 
 Both modes use all six native runners. Each `zword-<target>` run artifact
 includes the archive, its `.sha256` file, and the `verification-<target>.json`
@@ -151,7 +151,7 @@ Record `build-info.json` and the hashes of both executables before a comparison.
 Check the build:
 
 ```sh
-zword --version       # zword 0.2.0 (commit <12 hex digits>, <target triple>)
+zword --version       # zword 0.2.1 (commit <12 hex digits>, <target triple>)
 zword-mcp --version
 ```
 
@@ -252,9 +252,9 @@ No logon on such a computer can hold that SID, so the entry grants nothing to an
 
 `zword-mcp` checks its store location at start-up and prints the note or the full refusal on standard error; `zword-mcp setup` checks it before it configures any client. An MCP client is told only that the check failed and that the operator must fix it.
 
-## Upgrading from 0.1.0
+## Upgrading from an earlier release
 
-A 0.2.0 build reads a store written by 0.1.0 but rebuilds its cached analyses, because the package version is part of every cached artifact's name.
+A newer build reads a store an earlier release wrote: its imports carry over, but the build rebuilds its cached analyses, because the package version is part of every cached artifact's name. For the same reason it does not resume or read a sweep an earlier release made. `sweep_progress`, `run_sweep_slice`, `read_sweep_page` and the `sweep-*` commands on such a sweep answer `unsupported`, name the version that made it, and say to prepare a new sweep of the binary (`prepare_sweep`, `zword sweep-prepare`). The new sweep gets its own sweep ID; the old one is left as it is. A graph an earlier release pinned is answered the same way (`unsupported`, with `made_by`; analyze the function again for a graph of this version), and pseudocode an earlier release pinned is served as stored, with that release as its `analyzer_version`. A 0.2.0 build answered `failed` with `invalid sweep manifest` for a sweep of 0.1.0, and called a 0.1.0 graph's batch container damaged.
 
 ## Uninstall
 
