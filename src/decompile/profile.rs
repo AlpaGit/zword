@@ -320,6 +320,13 @@ impl PassSet {
     /// the dispatch are read. Applied last, over `CALLEE_SAVED_TABLE_BASES`
     /// (profile bit 52).
     pub const STRICT_CALLEE_PROOFS: Self = Self(1 << 45);
+    /// Indirect jumps that leave the function, read further: a jump at
+    /// entry stack through a pointer read from what a call returned is a
+    /// tail call whatever the call was given (a call's result is no table
+    /// index), and so is a jump whose target can only be constants at
+    /// which the tables declare another function. Applied last, over
+    /// `STRICT_CALLEE_PROOFS` (profile bit 53).
+    pub const INDIRECT_TAIL_TARGETS: Self = Self(1 << 46);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -703,6 +710,12 @@ impl SemanticProfile {
         self.passes.contains(PassSet::STRICT_CALLEE_PROOFS)
     }
 
+    /// Whether this profile reads indirect jumps further as tail calls
+    /// (`PassSet::INDIRECT_TAIL_TARGETS`): the twins at offset `1 << 53`.
+    pub(crate) const fn has_indirect_tail_targets(&self) -> bool {
+        self.passes.contains(PassSet::INDIRECT_TAIL_TARGETS)
+    }
+
     /// The callee log tags of preserved-register answers this profile
     /// records: 1 to 4 under bit 50, 5 to 10 under bit 51, 11 to 16 under
     /// bit 52, none below.
@@ -1006,6 +1019,11 @@ const CALLEE_SAVED_TABLE_BASES_PROFILE_OFFSET: ProfileId = 1 << 51;
 /// every row, for every format, applied last, over the callee-saved
 /// table-bases layer (bit 52).
 const STRICT_CALLEE_PROOFS_PROFILE_OFFSET: ProfileId = 1 << 52;
+/// The indirect-tail-targets layer (`PassSet::INDIRECT_TAIL_TARGETS`), from
+/// the sweep semantic key after the strict callee proofs key: a twin of
+/// every row, for every format, applied last, over the strict callee proofs
+/// layer (bit 53).
+const INDIRECT_TAIL_TARGETS_PROFILE_OFFSET: ProfileId = 1 << 53;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// (`1 << 46`, then `1 << 47`, ...) here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
@@ -1028,7 +1046,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | UNREAD_UNKNOWN_BITS_PROFILE_OFFSET
     | CALLEE_PRESERVED_REGS_PROFILE_OFFSET
     | CALLEE_SAVED_TABLE_BASES_PROFILE_OFFSET
-    | STRICT_CALLEE_PROOFS_PROFILE_OFFSET;
+    | STRICT_CALLEE_PROOFS_PROFILE_OFFSET
+    | INDIRECT_TAIL_TARGETS_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1515,6 +1534,9 @@ fn lazy_twin_shared(
         if lazy & STRICT_CALLEE_PROOFS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::STRICT_CALLEE_PROOFS);
         }
+        if lazy & INDIRECT_TAIL_TARGETS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::INDIRECT_TAIL_TARGETS);
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -1984,6 +2006,21 @@ pub(crate) fn without_strict_callee_proofs(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
     with_offsets(base, 0, STRICT_CALLEE_PROOFS_PROFILE_OFFSET)
+}
+
+/// The indirect-tail-targets twin of a native profile; any other profile as
+/// it is.
+pub(crate) fn with_indirect_tail_targets(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, INDIRECT_TAIL_TARGETS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn without_indirect_tail_targets(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, INDIRECT_TAIL_TARGETS_PROFILE_OFFSET)
 }
 
 /// The Objective-C message twin of a selection for a Mach-O graph, the
@@ -2468,6 +2505,12 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_indirect_tail_targets(before_indirect_tail_targets())
+}
+
+/// The dispatcher of `current()` before the indirect-tail-targets layer:
+/// the strict callee proofs twin of the one before (Iteration 31).
+pub(crate) fn before_indirect_tail_targets() -> &'static SemanticProfile {
     with_strict_callee_proofs(before_strict_callee_proofs())
 }
 
@@ -3592,7 +3635,7 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 53)), None);
+        assert_eq!(profile(current.id | (1 << 54)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -3614,6 +3657,7 @@ mod tests {
         assert_eq!(profile(1 << 50), None);
         assert_eq!(profile(1 << 51), None);
         assert_eq!(profile(1 << 52), None);
+        assert_eq!(profile(1 << 53), None);
     }
 
     #[test]
@@ -3901,9 +3945,26 @@ mod tests {
     }
 
     #[test]
+    fn the_indirect_tail_targets_layer_is_bit_53_over_strict_callee_proofs() {
+        let before = before_indirect_tail_targets();
+        let now = current();
+        assert_eq!(now, with_indirect_tail_targets(before));
+        assert_eq!(now.id, before.id | INDIRECT_TAIL_TARGETS_PROFILE_OFFSET);
+        assert_eq!(
+            now.passes,
+            before.passes.union(PassSet::INDIRECT_TAIL_TARGETS)
+        );
+        assert!(now.has_strict_callee_proofs() && now.has_indirect_tail_targets());
+        assert!(before.has_strict_callee_proofs() && !before.has_indirect_tail_targets());
+        assert_eq!(without_indirect_tail_targets(now), before);
+        assert_eq!(profile(now.id), Some(now));
+        assert_eq!(base_profile_id(now.id), base_profile_id(before.id));
+    }
+
+    #[test]
     fn the_strict_callee_proofs_layer_is_bit_52_over_callee_saved_table_bases() {
         let before = before_strict_callee_proofs();
-        let now = current();
+        let now = before_indirect_tail_targets();
         assert_eq!(now, with_strict_callee_proofs(before));
         assert_eq!(now.id, before.id | STRICT_CALLEE_PROOFS_PROFILE_OFFSET);
         assert_eq!(
@@ -4243,7 +4304,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b056);
         assert_eq!(
             current().id,
-            STRICT_CALLEE_PROOFS_PROFILE_OFFSET
+            INDIRECT_TAIL_TARGETS_PROFILE_OFFSET
+                + STRICT_CALLEE_PROOFS_PROFILE_OFFSET
                 + CALLEE_SAVED_TABLE_BASES_PROFILE_OFFSET
                 + CALLEE_PRESERVED_REGS_PROFILE_OFFSET
                 + UNREAD_UNKNOWN_BITS_PROFILE_OFFSET
@@ -4756,6 +4818,7 @@ mod tests {
             CALLEE_PRESERVED_REGS_PROFILE_OFFSET,
             CALLEE_SAVED_TABLE_BASES_PROFILE_OFFSET,
             STRICT_CALLEE_PROOFS_PROFILE_OFFSET,
+            INDIRECT_TAIL_TARGETS_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -4909,6 +4972,10 @@ mod tests {
                     twin.has_strict_callee_proofs(),
                     lazy & STRICT_CALLEE_PROOFS_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_indirect_tail_targets(),
+                    lazy & INDIRECT_TAIL_TARGETS_PROFILE_OFFSET != 0
+                );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
@@ -4985,7 +5052,8 @@ mod tests {
         assert_eq!(before_callee_preserved_regs().id, 0x3_ffff_ffff_b056);
         assert_eq!(before_callee_saved_table_bases().id, 0x7_ffff_ffff_b056);
         assert_eq!(before_strict_callee_proofs().id, 0xf_ffff_ffff_b056);
-        assert_eq!(current().id, 0x1f_ffff_ffff_b056);
+        assert_eq!(before_indirect_tail_targets().id, 0x1f_ffff_ffff_b056);
+        assert_eq!(current().id, 0x3f_ffff_ffff_b056);
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -5090,8 +5158,12 @@ mod tests {
             before_callee_saved_table_bases()
         );
         assert_eq!(
-            without_strict_callee_proofs(current()),
+            without_strict_callee_proofs(before_indirect_tail_targets()),
             before_strict_callee_proofs()
+        );
+        assert_eq!(
+            without_indirect_tail_targets(current()),
+            before_indirect_tail_targets()
         );
     }
 

@@ -171,7 +171,21 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if !semantic.has_strict_callee_proofs() {
         return digest;
     }
-    strict_callee_proofs_digest(digest)
+    let digest = strict_callee_proofs_digest(digest);
+    if !semantic.has_indirect_tail_targets() {
+        return digest;
+    }
+    indirect_tail_targets_digest(digest)
+}
+
+/// The digest of a profile whose callee bodies read indirect jumps further
+/// as tail calls (`PassSet::INDIRECT_TAIL_TARGETS`): the arity a callee's
+/// body proves may change, so an earlier recorded run is not read for it.
+fn indirect_tail_targets_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0indirect-tail-targets/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
 /// The digest of a profile whose recorded runs keep the answers of the

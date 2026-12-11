@@ -881,6 +881,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_callee_preserved_regs)
         .map(profile::with_callee_saved_table_bases)
         .map(profile::with_strict_callee_proofs)
+        .map(profile::with_indirect_tail_targets)
     })
 }
 
@@ -1108,9 +1109,15 @@ fn call_shapes(
     objc_arc_calls: &std::collections::BTreeMap<u64, calls::ObjcArcRegister>,
     arc_contracts: bool,
     use_types: bool,
+    tail_targets: bool,
 ) {
     calls::prepare(function, side);
-    super::structure_tail::indirect_tail_calls(function, side, use_types);
+    super::structure_tail::indirect_tail_calls(
+        function,
+        side,
+        use_types,
+        tail_targets.then_some(callees),
+    );
     super::structure_tail::fragment_exits(function, side);
     calls::complete_tail_inputs(function);
     calls::keep_go_runtime_registers(function, callees);
@@ -1242,6 +1249,7 @@ fn native_with_scratch(
             &objc_arc_calls,
             profile.has_objc_arc_contracts(),
             profile.has_use_types(),
+            profile.has_indirect_tail_targets(),
         );
         // A start left out whose jump is not in tail position is no tail
         // call: decompile its blocks as part of the function again. Putting
@@ -1329,6 +1337,7 @@ fn native_with_scratch(
                     &objc_arc_calls,
                     profile.has_objc_arc_contracts(),
                     profile.has_use_types(),
+                    profile.has_indirect_tail_targets(),
                 );
                 discarded_work = earlier;
                 *side = trimmed_side;
@@ -1602,6 +1611,7 @@ fn native_with_scratch(
                             &objc_arc_calls,
                             profile.has_objc_arc_contracts(),
                             profile.has_use_types(),
+                            profile.has_indirect_tail_targets(),
                         );
                         if only_assumed_calls_are_inexact(&ir, side.as_ref()) {
                             function

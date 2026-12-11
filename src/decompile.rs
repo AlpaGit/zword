@@ -3559,6 +3559,7 @@ mod tests {
                 &mut built,
                 output.side.as_ref(),
                 false,
+                None,
             );
             built.validate().unwrap();
             let simplify = output.simplify.as_ref().expect("profile 36 simplifies");

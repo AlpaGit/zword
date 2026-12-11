@@ -457,6 +457,7 @@ fn measure(path: &Path, trace_check: bool) -> serde_json::Value {
                 &mut built,
                 output.side.as_ref(),
                 false,
+                None,
             );
             trace_functions += 1;
             let mut any = false;

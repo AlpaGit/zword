@@ -3,7 +3,7 @@
 
 use crate::decompile::emit::tests::{check_citations, check_traces, run, side, text};
 use crate::decompile::ssa_build::tests::{
-    absolute, add, block, call, constant, function, read, write,
+    absolute, add, block, branch, call, compare, constant, function, read, write,
 };
 use crate::ir::{CallConvention, ControlTarget, Effect, FunctionIr, Location, Value};
 
@@ -420,4 +420,117 @@ fn a_resolver_thunk_whose_slots_may_change_tail_calls_what_they_hold() {
         assert!(!text.contains("__jump_indirect"), "{name}: {text}");
         assert!(text.contains(arguments), "{name}: {text}");
     }
+}
+
+/// Run `ir` as an ELF x86-64 function under `profile` with `callees`.
+fn run_under(
+    ir: &FunctionIr,
+    profile: &'static crate::decompile::profile::SemanticProfile,
+    callees: &dyn crate::decompile::calls::CalleeSource,
+) -> String {
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..crate::decompile::ssa_build::BuildOptions::default()
+    };
+    let output = crate::decompile::pipeline::native(
+        ir.clone(),
+        Some(side("elf", "x86_64")),
+        profile,
+        &options,
+        callees,
+    );
+    text(&output)
+}
+
+/// `jmp [rax + 8]` right after `rax = f(rcx << 3)`: the pointer read from
+/// what a call returned is no entry of a table this function indexes, even
+/// though the call was given a scaled index (profile bit 53).
+#[test]
+fn a_jump_through_what_a_call_returned_is_a_tail_call_whatever_the_call_was_given() {
+    use crate::decompile::profile::{before_indirect_tail_targets, current};
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            write(
+                "rdi",
+                Value::Binary {
+                    op: crate::ir::BinaryOp::ShiftLeft,
+                    left: Box::new(read("rcx")),
+                    right: Box::new(constant(3)),
+                    bits: 64,
+                },
+            ),
+            call(CallConvention::SysvAmd64, Some(1)),
+            Effect::Branch {
+                target: ControlTarget::Indirect {
+                    value: crate::decompile::ssa_build::tests::load(
+                        crate::decompile::ssa_build::tests::based("rax", 8),
+                    ),
+                },
+                condition: None,
+            },
+        ],
+    )]);
+    let callees = crate::decompile::calls::NoCallees;
+    let now = run_under(&ir, current(), &callees);
+    assert!(now.contains("/* tail call */"), "{now}");
+    assert!(!now.contains("__jump_indirect"), "{now}");
+    let before = run_under(&ir, before_indirect_tail_targets(), &callees);
+    assert!(before.contains("__jump_indirect"), "{before}");
+}
+
+/// A dispatcher that picks one of two declared functions and jumps there
+/// (`memchr`'s CPU feature detection) leaves the function: its target can
+/// only be a start the tables declare (profile bit 53). A target that may
+/// be an undeclared address stays the indirect jump it is.
+#[test]
+fn a_jump_to_one_of_several_declared_functions_is_a_tail_call() {
+    use crate::decompile::calls::{CalleeSource, Start};
+    use crate::decompile::profile::{before_indirect_tail_targets, current};
+    struct Declared;
+    impl CalleeSource for Declared {
+        fn start(&self, address: u64) -> Option<Start> {
+            matches!(address, 0x5000 | 0x6000).then_some(Start::Function)
+        }
+    }
+    let dispatcher = |other: u64| {
+        function(vec![
+            block(
+                0,
+                &[2, 0x20],
+                vec![compare(read("rdi"), constant(0)), branch(0x20, Some("e"))],
+            ),
+            block(
+                2,
+                &[0x30],
+                vec![write("rax", constant(0x5000)), branch(0x30, None)],
+            ),
+            block(
+                0x20,
+                &[0x30],
+                vec![write("rax", constant(other)), branch(0x30, None)],
+            ),
+            // The choice is kept in a static for the next call.
+            block(
+                0x30,
+                &[],
+                vec![
+                    crate::decompile::ssa_build::tests::store(absolute(0x8000), read("rax")),
+                    jump_to("rax"),
+                ],
+            ),
+        ])
+    };
+    let now = run_under(&dispatcher(0x6000), current(), &Declared);
+    assert!(now.contains("/* tail call */"), "{now}");
+    assert!(!now.contains("__jump_indirect"), "{now}");
+    let before = run_under(
+        &dispatcher(0x6000),
+        before_indirect_tail_targets(),
+        &Declared,
+    );
+    assert!(before.contains("__jump_indirect"), "{before}");
+    let undeclared = run_under(&dispatcher(0x7000), current(), &Declared);
+    assert!(undeclared.contains("__jump_indirect"), "{undeclared}");
 }

@@ -21,7 +21,7 @@
 use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
 
-use super::calls::{convention_for_image, stack_pointer};
+use super::calls::{CalleeSource, Start, convention_for_image, stack_pointer};
 use super::hir::{
     Arg, ArgLoc, Assumption, AssumptionKind, CallSite, Function, Issue, IssueKind, Op, RetLoc,
     Target, Terminator, ValueId, VarId,
@@ -125,7 +125,13 @@ fn entry_offset(function: &Function, id: ValueId, sp: VarId, depth: u32) -> Opti
 /// Whether the computation of a value scales a variable index, as the
 /// address of a table entry does: a product or left shift of a variable by
 /// a constant. A computation too large to walk counts as one.
-fn scales_an_index(function: &Function, id: ValueId, budget: &mut u32) -> bool {
+///
+/// Under the indirect-tail-targets layer (`call_results`, profile bit 53)
+/// the value a call returned is no index, whatever the call was given: a
+/// pointer read from what a call returned (`call f; jmp [rax + 8]`) is not
+/// an entry of a table this function indexes, even when an argument of the
+/// call is a scaled index (a switch's selector before it).
+fn scales_an_index(function: &Function, id: ValueId, budget: &mut u32, call_results: bool) -> bool {
     if *budget == 0 {
         return true;
     }
@@ -135,6 +141,9 @@ fn scales_an_index(function: &Function, id: ValueId, budget: &mut u32) -> bool {
     };
     // The memory state a load reads through is no index.
     if value.class == super::hir::Class::Mem {
+        return false;
+    }
+    if call_results && matches!(value.op, Op::CallResult { .. }) {
         return false;
     }
     let is_constant = |id: ValueId| matches!(function.value(id).op, Op::Const(_));
@@ -148,12 +157,12 @@ fn scales_an_index(function: &Function, id: ValueId, budget: &mut u32) -> bool {
         // its initialisation) is no index; any other join may be a loop's.
         Op::Phi { inputs, .. } => inputs.iter().any(|&(_, input)| {
             !matches!(function.value(input).op, Op::Load { .. })
-                || scales_an_index(function, input, budget)
+                || scales_an_index(function, input, budget, call_results)
         }),
         op => {
             let mut scaled = false;
             op.for_each_operand(|operand| {
-                if !scaled && scales_an_index(function, operand, budget) {
+                if !scaled && scales_an_index(function, operand, budget, call_results) {
                     scaled = true;
                 }
             });
@@ -240,7 +249,17 @@ fn is_dynamic_vtable_slot(function: &Function, mut addr: ValueId) -> bool {
 /// or a pointer read or computed without indexing a static jump table.
 /// A jump through a static table entry (`[0x5000 + idx * 8]`) may be a
 /// switch whose table was not recovered; it stays as it is.
-fn tail_target(function: &Function, mut target: ValueId) -> bool {
+///
+/// `known` is the indirect-tail-targets layer (profile bit 53): with it, a
+/// target that can only be constants at which the tables declare another
+/// function (`only_function_starts`) leaves the function, and a call's
+/// result is no table index (`scales_an_index`).
+fn tail_target(function: &Function, mut target: ValueId, known: Option<&dyn CalleeSource>) -> bool {
+    if let Some(callees) = known
+        && only_function_starts(function, target, callees)
+    {
+        return true;
+    }
     #[cfg(test)]
     let _probe = crate::recursion_probe::enter("structure_tail::tail_target");
     // A loop, not a call per authentication: a block of `autia x16, x17`
@@ -266,13 +285,68 @@ fn tail_target(function: &Function, mut target: ValueId) -> bool {
                 None => return false,
             },
             Some(Op::Const(_) | Op::Result { .. }) | None => return false,
-            Some(_) => return !scales_an_index(function, target, &mut 32),
+            Some(_) => return !scales_an_index(function, target, &mut 32, known.is_some()),
         }
     }
     // More authentications than the limit: not judged. The jump stays the
     // indirect jump it is, printed as one, with its unresolved-continuation
     // issue.
     false
+}
+
+/// Most values of a jump's target `only_function_starts` reads.
+const MAX_TARGET_VALUES: usize = 16;
+
+/// Whether every value `target` may hold is a constant at which the tables
+/// declare a function other than this one (`CalleeSource::start`): a
+/// dispatcher that picks an implementation (`memchr`'s CPU feature
+/// detection stores `find_avx2` or `find_sse2` in a static and jumps there)
+/// leaves the function whichever it picked. A join of such constants is
+/// followed; any other value, or a constant that starts no declared
+/// function, or this function's own entry, is not one.
+fn only_function_starts(function: &Function, target: ValueId, callees: &dyn CalleeSource) -> bool {
+    // A few values, each once: a loop's join may name itself.
+    let mut pending = [0 as ValueId; MAX_TARGET_VALUES];
+    let mut seen = [0 as ValueId; MAX_TARGET_VALUES];
+    let (mut queued, mut visited) = (1, 0);
+    pending[0] = target;
+    let mut any = false;
+    while queued > 0 {
+        queued -= 1;
+        let id = pending[queued];
+        if seen[..visited].contains(&id) {
+            continue;
+        }
+        if visited == MAX_TARGET_VALUES {
+            return false;
+        }
+        seen[visited] = id;
+        visited += 1;
+        match &function.value(id).op {
+            Op::Const(constant) => {
+                let Ok(address) = u64::try_from(constant.get()) else {
+                    return false;
+                };
+                if address == function.entry
+                    || !matches!(callees.start(address), Some(Start::Function | Start::Go))
+                {
+                    return false;
+                }
+                any = true;
+            }
+            Op::Phi { inputs, .. } => {
+                for &(_, input) in inputs {
+                    if queued == MAX_TARGET_VALUES {
+                        return false;
+                    }
+                    pending[queued] = input;
+                    queued += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    any
 }
 
 /// Most pointer authentications followed from a jump's target to the pointer
@@ -495,10 +569,13 @@ fn resolver_arguments(
 /// returned that forwards its entry arguments (`resolver_arguments`) passes
 /// them as the caller's own; one whose arguments are not proved stays the
 /// tail call `tail_target` makes of it, with the registers it jumps with.
+/// `known` is the indirect-tail-targets layer (profile bit 53, see
+/// `tail_target`).
 pub fn indirect_tail_calls(
     function: &mut Function,
     side: Option<&GraphSideInfo>,
     resolvers: bool,
+    known: Option<&dyn CalleeSource>,
 ) -> u32 {
     let Some(image_convention) =
         side.and_then(|side| convention_for_image(&side.format, &side.architecture))
@@ -544,7 +621,7 @@ pub fn indirect_tail_calls(
             && convention == CallConvention::MicrosoftX64
             && sp.is_some()
             && matches!(function.value(*target).op, Op::CallResult { .. });
-        if !resolver && !tail_target(function, *target) {
+        if !resolver && !tail_target(function, *target, known) {
             continue;
         }
         let last = block.first_insn + block.insn_count - 1;
@@ -600,7 +677,7 @@ pub fn indirect_tail_calls(
         // returned is one (`tail_target`): the callee returns to this
         // function's caller, and its arguments are the registers as they
         // hold at the jump, a reload shown as the load it is.
-        if resolver && proven.is_none() && !tail_target(function, *target) {
+        if resolver && proven.is_none() && !tail_target(function, *target, known) {
             continue;
         }
         let args: Vec<Arg> = if let Some(args) = proven {
