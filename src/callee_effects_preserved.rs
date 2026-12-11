@@ -1116,15 +1116,68 @@ fn full_register_read_bit(value: &Value, abi: PreservedAbi) -> Option<u32> {
 /// Forward dataflow state for proving that a caller-saved register is saved
 /// full-width to a private non-escaped stack slot before any clobber or call
 /// and restored full-width before every return or tail exit.
-#[derive(Clone, PartialEq, Eq)]
+/// Copied before every instruction (the snapshot multi-effect instructions
+/// read) and at every edge, so it holds its slots inline: a copy is a few
+/// hundred bytes and never an allocation.
+#[derive(Clone, Copy)]
 struct SaveState {
     sp_delta: i64,
     fp_delta: Option<i64>,
     /// Candidate registers currently holding their entry value.
     reg_holds_entry: u64,
-    /// Private frame slots `(offset < 0, byte_width, candidate_bit)` holding
-    /// the entry value of `candidate_bit`. Kept sorted by offset.
-    slots: Vec<(i64, u8, u32)>,
+    /// Private frame slots holding the entry value of a candidate.
+    slots: Slots,
+}
+
+/// A private frame slot `(offset < 0, byte_width, candidate_bit)`.
+type Slot = (i64, u8, u32);
+
+/// At most [`MAX_TRACKED_SLOTS`] slots, sorted, none overlapping another.
+#[derive(Clone, Copy)]
+struct Slots {
+    len: u8,
+    items: [Slot; MAX_TRACKED_SLOTS],
+}
+
+impl Slots {
+    const EMPTY: Self = Self {
+        len: 0,
+        items: [(0, 0, 0); MAX_TRACKED_SLOTS],
+    };
+
+    fn as_slice(&self) -> &[Slot] {
+        &self.items[..usize::from(self.len)]
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Keep the slots `keep` accepts, in order.
+    fn retain(&mut self, mut keep: impl FnMut(&Slot) -> bool) {
+        let mut kept = 0;
+        for index in 0..usize::from(self.len) {
+            let slot = self.items[index];
+            if keep(&slot) {
+                self.items[kept] = slot;
+                kept += 1;
+            }
+        }
+        // `kept` is at most `len`, a `u8`.
+        self.len = kept as u8;
+    }
+
+    /// Insert `slot` at its sorted place; a full set takes nothing more.
+    fn insert(&mut self, slot: Slot) {
+        let len = usize::from(self.len);
+        if len == MAX_TRACKED_SLOTS {
+            return;
+        }
+        let at = self.as_slice().partition_point(|&held| held < slot);
+        self.items.copy_within(at..len, at + 1);
+        self.items[at] = slot;
+        self.len += 1;
+    }
 }
 
 impl SaveState {
@@ -1143,14 +1196,14 @@ impl SaveState {
 
     fn record_slot(&mut self, offset: i64, width: u8, bit: u32) {
         self.invalidate_overlap(offset, width);
-        if offset < 0 && self.slots.len() < MAX_TRACKED_SLOTS {
-            self.slots.push((offset, width, bit));
-            self.slots.sort_unstable();
+        if offset < 0 {
+            self.slots.insert((offset, width, bit));
         }
     }
 
     fn lookup_slot(&self, offset: i64, width: u8) -> Option<u32> {
         self.slots
+            .as_slice()
             .iter()
             .find(|&&(slot_off, slot_w, _)| slot_off == offset && slot_w == width)
             .map(|&(_, _, bit)| bit)
@@ -1175,9 +1228,17 @@ impl SaveState {
             self.reg_holds_entry = next_regs;
             changed = true;
         }
-        let old_len = self.slots.len();
-        self.slots.retain(|entry| other.slots.contains(entry));
-        if self.slots.len() != old_len {
+        // Both sets are sorted: one pass keeps the slots `other` holds too.
+        let old_len = self.slots.len;
+        let theirs = other.slots.as_slice();
+        let mut next = 0;
+        self.slots.retain(|slot| {
+            while theirs.get(next).is_some_and(|held| held < slot) {
+                next += 1;
+            }
+            theirs.get(next) == Some(slot)
+        });
+        if self.slots.len != old_len {
             changed = true;
         }
         Some(changed)
@@ -1366,7 +1427,7 @@ fn prove_saved_and_restored(
         sp_delta: 0,
         fp_delta: None,
         reg_holds_entry: interesting_mask,
-        slots: Vec::new(),
+        slots: Slots::EMPTY,
     });
     let mut worklist = Vec::with_capacity(n.min(32));
     worklist.push(entry_block);
@@ -1380,13 +1441,13 @@ fn prove_saved_and_restored(
         if steps > max_steps {
             return 0;
         }
-        let Some(mut state) = entry_states[idx].clone() else {
+        let Some(mut state) = entry_states[idx] else {
             continue;
         };
         for insn in &ir.blocks[idx].instructions {
             // Snapshot pre-instruction state for simultaneous multi-effect
             // instructions (such as `push`, `pop`, `stp`, `ldp`).
-            let pre = state.clone();
+            let pre = state;
             for effect in &insn.effects {
                 match effect {
                     Effect::Write {
@@ -1738,7 +1799,7 @@ fn prove_saved_and_restored(
             }
             match &mut entry_states[s] {
                 None => {
-                    entry_states[s] = Some(state.clone());
+                    entry_states[s] = Some(state);
                     worklist.push(s);
                 }
                 Some(existing) => match existing.join(&state) {

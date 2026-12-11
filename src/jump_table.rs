@@ -321,9 +321,13 @@ pub(crate) fn kept_registers(format: &str, evidence: &JumpTableEvidence) -> Opti
 }
 
 /// The direct calls, as (call address, raw target), from whose blocks
-/// control can reach the x86-64 dispatch that ends at `jump`.
-pub(crate) fn calls_reaching(graph: &FunctionGraph, jump: u64) -> Vec<(u64, u64)> {
-    general::calls_reaching(graph, jump)
+/// control can reach one of the x86-64 dispatches that end at `jumps`,
+/// sorted, each once.
+pub(crate) fn calls_reaching(
+    graph: &FunctionGraph,
+    jumps: impl Iterator<Item = u64>,
+) -> Vec<(u64, u64)> {
+    general::calls_reaching(graph, jumps)
 }
 
 /// For each table, by the address of its jump with the registers it takes

@@ -1069,14 +1069,36 @@ fn table_encoding(
 /// takes for granted, as the image's calling convention has it.
 fn kept_register_note(format: &str, index: usize) -> String {
     format!(
-        "{} keeps its value across a call, as the {} calling convention requires",
+        "{} {KEPT_NOTE_MIDDLE}{}{KEPT_NOTE_END}",
         REGISTER_NAMES[index],
-        if format == "pe" {
-            "Microsoft x64"
-        } else {
-            "System V AMD64"
-        }
+        kept_note_convention(format)
     )
+}
+
+/// The parts of [`kept_register_note`] around the register and the
+/// convention, read back by [`kept_register_of`] without building the note.
+const KEPT_NOTE_MIDDLE: &str = "keeps its value across a call, as the ";
+const KEPT_NOTE_END: &str = " calling convention requires";
+
+fn kept_note_convention(format: &str) -> &'static str {
+    if format == "pe" {
+        "Microsoft x64"
+    } else {
+        "System V AMD64"
+    }
+}
+
+/// The register whose [`kept_register_note`] under `format` is `note`.
+fn kept_register_of(format: &str, note: &str) -> Option<usize> {
+    let (name, rest) = note.split_once(' ')?;
+    let convention = rest
+        .strip_prefix(KEPT_NOTE_MIDDLE)?
+        .strip_suffix(KEPT_NOTE_END)?;
+    if convention != kept_note_convention(format) {
+        return None;
+    }
+    (0..REGISTER_NAMES.len())
+        .find(|&index| preserved(format, index) && REGISTER_NAMES[index] == name)
 }
 
 /// The registers (bit `n` for register `n`) whose value across a call the
@@ -1087,10 +1109,7 @@ pub(super) fn kept_registers(format: &str, evidence: &JumpTableEvidence) -> Opti
     }
     let mut registers = 0u16;
     for assumption in &evidence.assumptions {
-        let index = (0..REGISTER_NAMES.len())
-            .filter(|&index| preserved(format, index))
-            .find(|&index| *assumption == kept_register_note(format, index))?;
-        registers |= 1 << index;
+        registers |= 1 << kept_register_of(format, assumption)?;
     }
     Some(registers)
 }
@@ -1116,12 +1135,22 @@ fn dispatch_and_entries(
 }
 
 /// The direct calls (address, raw target) of the blocks from which control
-/// can reach the dispatch that ends at `jump`: the only calls whose effect
-/// can reach the facts its guards see.
-pub(super) fn calls_reaching(graph: &FunctionGraph, jump: u64) -> Vec<(u64, u64)> {
-    let Some((_, entries)) = dispatch_and_entries(graph, jump) else {
+/// can reach one of the dispatches that end at `jumps`: the only calls whose
+/// effect can reach the facts their guards see. Sorted, each once; one walk
+/// over the function for all its tables.
+pub(super) fn calls_reaching(
+    graph: &FunctionGraph,
+    jumps: impl Iterator<Item = u64>,
+) -> Vec<(u64, u64)> {
+    let mut entries = Vec::new();
+    for jump in jumps {
+        if let Some((_, more)) = dispatch_and_entries(graph, jump) {
+            entries.extend(more);
+        }
+    }
+    if entries.is_empty() {
         return Vec::new();
-    };
+    }
     let index: BTreeMap<u64, usize> = graph
         .blocks
         .iter()
@@ -1158,6 +1187,7 @@ pub(super) fn calls_reaching(graph: &FunctionGraph, jump: u64) -> Vec<(u64, u64)
         }
         work.extend(predecessors[position].iter().copied());
     }
+    // Each block is walked once, so each call is listed once.
     calls.sort_unstable();
     calls
 }

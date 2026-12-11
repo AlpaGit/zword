@@ -85,12 +85,7 @@ pub(super) fn discharge(
     };
     // The calls on the way to any of them, each callee asked once: a proof
     // of more registers than one table needs is still a proof.
-    let mut calls: Vec<(u64, u64)> = assumed
-        .iter()
-        .flat_map(|&(jump, _)| crate::jump_table::calls_reaching(graph, jump))
-        .collect();
-    calls.sort_unstable();
-    calls.dedup();
+    let calls = crate::jump_table::calls_reaching(graph, assumed.iter().map(|&(jump, _)| jump));
     let mut answers: FastHashMap<u64, u16> = FastHashMap::default();
     let mut kept = FastHashMap::default();
     for (call, target) in calls {
