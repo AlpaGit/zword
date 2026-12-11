@@ -4563,6 +4563,12 @@ mod callee_log {
     // reports such a log as another version's (`other_version`).
     const SHOWN_ARITY_VERSION: u8 = 14;
     const DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION: u8 = 15;
+    // Logs that hold a proved callee-preserved register mask
+    // (`CalleeSource::callee_preserved`, profile bit 50) use version 16 (or 17
+    // with Darwin stack-check answers): the version-14 layout with the
+    // optional `callee_preserved` section appended to `Extension`.
+    const CALLEE_PRESERVED_VERSION: u8 = 16;
+    const DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION: u8 = 17;
     const MAX_CONVENTION_TAG: u8 = 35;
     /// The last shown-arity tag (`shown_arity_tag`).
     const MAX_SHOWN_ARITY_TAG: u8 = 38;
@@ -4645,6 +4651,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION
                     | SHOWN_ARITY_VERSION
                     | DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION
+                    | CALLEE_PRESERVED_VERSION
+                    | DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION
             )
         })
     }
@@ -5315,6 +5323,9 @@ mod callee_log {
         /// Encoded after `msvc_x64_helpers`, which is then written even when
         /// empty, only when there is one.
         pe32_thunks: BTreeMap<u64, Pe32ImportThunk>,
+        /// Proved callee-preserved register bitmasks (`(address, abi_wire_tag) -> mask`,
+        /// non-zero masks only), recorded under `PassSet::CALLEE_PRESERVED_REGS`.
+        callee_preserved: BTreeMap<(u64, u8), u64>,
     }
 
     impl Extension {
@@ -5340,6 +5351,7 @@ mod callee_log {
                 && self.slot_local_targets.is_empty()
                 && self.msvc_x64_helpers.is_empty()
                 && self.pe32_thunks.is_empty()
+                && self.callee_preserved.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -5362,7 +5374,8 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let has_thunks = !self.pe32_thunks.is_empty();
+            let has_preserved = !self.callee_preserved.is_empty();
+            let has_thunks = !self.pe32_thunks.is_empty() || has_preserved;
             let has_helpers = !self.msvc_x64_helpers.is_empty() || has_thunks;
             let has_slot_local = !self.slot_local_targets.is_empty() || has_helpers;
             let has_arities = !self.callee_arities.is_empty() || has_slot_local;
@@ -5477,6 +5490,16 @@ mod callee_log {
                     previous = thunk;
                 }
             }
+            if has_preserved {
+                push_varint(out, self.callee_preserved.len() as u64);
+                let mut previous = entry;
+                for (&(address, abi_tag), &mask) in &self.callee_preserved {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    out.push(abi_tag);
+                    push_varint(out, mask);
+                    previous = address;
+                }
+            }
         }
 
         fn decode(
@@ -5484,6 +5507,7 @@ mod callee_log {
             entry: u64,
             binary_sigs: bool,
             shown_arity: bool,
+            allow_preserved: bool,
         ) -> Result<Self> {
             let defined_names = read_keyed(input, entry, Reader::string)?;
             let name_evidence = read_keyed(input, entry, Reader::string)?;
@@ -5705,8 +5729,44 @@ mod callee_log {
                     })
                 })?;
                 ensure!(
-                    !answers.is_empty(),
+                    !answers.is_empty() || (allow_preserved && !input.0.is_empty()),
                     "callee answers have an empty PE32 import thunk section"
+                );
+                answers
+            };
+            let callee_preserved = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                ensure!(
+                    allow_preserved,
+                    "callee answers hold preserved registers under an earlier version"
+                );
+                let count = input.count()?;
+                let mut answers = BTreeMap::new();
+                let mut previous = entry;
+                let mut previous_key: Option<(u64, u8)> = None;
+                for _ in 0..count {
+                    let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let abi_tag = input.byte()?;
+                    let abi = crate::callee_effects::PreservedAbi::from_wire_tag(abi_tag)
+                        .context("callee answer has an invalid preserved-register ABI tag")?;
+                    let key = (address, abi_tag);
+                    ensure!(
+                        previous_key.is_none_or(|prev| key > prev),
+                        "callee preserved answers are not in canonical order"
+                    );
+                    let mask = input.varint()?;
+                    ensure!(
+                        mask != 0 && (mask & !abi.valid_mask()) == 0,
+                        "callee answer has an invalid preserved-register mask"
+                    );
+                    answers.insert(key, mask);
+                    previous = address;
+                    previous_key = Some(key);
+                }
+                ensure!(
+                    !answers.is_empty(),
+                    "callee answers have an empty preserved-register section"
                 );
                 answers
             };
@@ -5725,6 +5785,7 @@ mod callee_log {
                 slot_local_targets,
                 msvc_x64_helpers,
                 pe32_thunks,
+                callee_preserved,
             };
             ensure!(
                 !extension.is_empty(),
@@ -6058,6 +6119,7 @@ mod callee_log {
         fn has_late_sections(&self) -> bool {
             !self.extension.msvc_x64_helpers.is_empty()
                 || !self.extension.pe32_thunks.is_empty()
+                || !self.extension.callee_preserved.is_empty()
                 || self.render.has_late_answers()
                 || self.extension.has_shown_arity()
         }
@@ -6118,10 +6180,13 @@ mod callee_log {
         /// The version-10 layout: version 10 (11), or with `late` version 12
         /// (13), where the render section is written only when not empty.
         fn encode_layout10(&self, entry: u64, late: bool) -> Result<Vec<u8>> {
+            let preserved = late && !self.extension.callee_preserved.is_empty();
             let shown = late && self.extension.has_shown_arity();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
                 (false, true) => RENDER_ANSWERS_VERSION,
                 (false, false) => DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION,
+                (true, true) if preserved => CALLEE_PRESERVED_VERSION,
+                (true, false) if preserved => DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION,
                 (true, true) if shown => SHOWN_ARITY_VERSION,
                 (true, false) if shown => DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION,
                 (true, true) => LATE_SECTIONS_VERSION,
@@ -6160,10 +6225,15 @@ mod callee_log {
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
             let mut input = Reader(bytes);
             let version = input.byte()?;
-            let shown_arity = matches!(
+            let allow_preserved = matches!(
                 version,
-                SHOWN_ARITY_VERSION | DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION
+                CALLEE_PRESERVED_VERSION | DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION
             );
+            let shown_arity = allow_preserved
+                || matches!(
+                    version,
+                    SHOWN_ARITY_VERSION | DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION
+                );
             let late = shown_arity
                 || matches!(
                     version,
@@ -6185,13 +6255,15 @@ mod callee_log {
                 | BINARY_SIG_VERSION
                 | RENDER_ANSWERS_VERSION
                 | LATE_SECTIONS_VERSION
-                | SHOWN_ARITY_VERSION => BTreeMap::new(),
+                | SHOWN_ARITY_VERSION
+                | CALLEE_PRESERVED_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
                 | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
                 | DARWIN_STACK_CHECK_RENDER_ANSWERS_VERSION
                 | DARWIN_STACK_CHECK_LATE_SECTIONS_VERSION
-                | DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION => {
+                | DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION
+                | DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
                     slots
@@ -6246,7 +6318,13 @@ mod callee_log {
                         "callee answers extension length is invalid"
                     );
                     let mut ext_reader = Reader(input.take(ext_len)?);
-                    let ext = Extension::decode(&mut ext_reader, entry, true, shown_arity)?;
+                    let ext = Extension::decode(
+                        &mut ext_reader,
+                        entry,
+                        true,
+                        shown_arity,
+                        allow_preserved,
+                    )?;
                     ensure!(
                         ext_reader.0.is_empty(),
                         "callee answers extension has trailing bytes"
@@ -6278,7 +6356,7 @@ mod callee_log {
                 let extension = if input.0.is_empty() {
                     Extension::default()
                 } else {
-                    Extension::decode(&mut input, entry, binary_sigs, false)?
+                    Extension::decode(&mut input, entry, binary_sigs, false, false)?
                 };
                 (inferred_names, extension, RenderAnswers::default())
             };
@@ -6295,12 +6373,18 @@ mod callee_log {
                     "callee answers declare arity version with empty arity tables"
                 );
             }
-            // One encoding per log: a shown-arity answer takes version 14
-            // (15), and only it.
+            // One encoding per log: preserved-register answers take version 16
+            // (17), and without them shown-arity answers take version 14 (15).
             ensure!(
-                shown_arity == extension.has_shown_arity(),
-                "callee answers declare shown-arity version without shown-arity answers"
+                allow_preserved == !extension.callee_preserved.is_empty(),
+                "callee answers declare preserved-register version without preserved-register answers"
             );
+            if !allow_preserved {
+                ensure!(
+                    shown_arity == extension.has_shown_arity(),
+                    "callee answers declare shown-arity version without shown-arity answers"
+                );
+            }
             if matches!(
                 version,
                 BINARY_SIG_VERSION | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
@@ -6496,6 +6580,20 @@ mod callee_log {
 
         fn local_plt_target(&self, address: u64) -> Option<u64> {
             self.render.plt_targets.get(&address).copied()
+        }
+
+        fn callee_preserved(
+            &self,
+            address: u64,
+            abi: crate::callee_effects::PreservedAbi,
+            wanted: u64,
+        ) -> u64 {
+            self.extension
+                .callee_preserved
+                .get(&(address, abi.wire_tag()))
+                .copied()
+                .unwrap_or(0)
+                & wanted
         }
 
         fn string_at(&self, address: u64) -> Option<(String, bool)> {
@@ -6749,6 +6847,29 @@ mod callee_log {
                     .insert(address, target);
             }
             answer
+        }
+
+        fn is_import_stub(&self, address: u64) -> bool {
+            self.inner.is_import_stub(address)
+        }
+
+        fn callee_preserved(
+            &self,
+            address: u64,
+            abi: crate::callee_effects::PreservedAbi,
+            wanted: u64,
+        ) -> u64 {
+            let mask = self.inner.callee_preserved(address, abi, wanted) & abi.valid_mask();
+            if mask != 0 {
+                *self
+                    .log
+                    .borrow_mut()
+                    .extension
+                    .callee_preserved
+                    .entry((address, abi.wire_tag()))
+                    .or_insert(0) |= mask;
+            }
+            mask
         }
 
         fn string_at(&self, address: u64) -> Option<(String, bool)> {
@@ -7263,6 +7384,58 @@ mod callee_log_tests {
         assert_eq!(replay.data_name(0x404000), Source.data_name(0x404000));
         // A damaged log is refused, not misread.
         assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x401000).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn callee_preserved_answers_round_trip() -> anyhow::Result<()> {
+        use crate::callee_effects::PreservedAbi;
+        struct Source;
+        impl CalleeSource for Source {
+            fn callee_preserved(&self, address: u64, abi: PreservedAbi, wanted: u64) -> u64 {
+                let full = match (address, abi) {
+                    (0x402000, PreservedAbi::SysvAmd64) => 0x0000_0030_0000_00e0,
+                    (0x403000, PreservedAbi::ElfAapcs64) => 0x0000_8000_0000_8010,
+                    _ => 0,
+                };
+                full & wanted
+            }
+        }
+        let recording = Recording::new(&Source);
+        assert_eq!(
+            recording.callee_preserved(0x402000, PreservedAbi::SysvAmd64, u64::MAX),
+            0x0000_0030_0000_00e0
+        );
+        assert_eq!(
+            recording.callee_preserved(0x403000, PreservedAbi::ElfAapcs64, u64::MAX),
+            0x0000_8000_0000_8010
+        );
+        // Zero mask is not recorded.
+        assert_eq!(
+            recording.callee_preserved(0x404000, PreservedAbi::MicrosoftX64, u64::MAX),
+            0
+        );
+        let log = recording.into_log();
+        let bytes = log.encode_v2(0x401000)?;
+        assert_eq!(bytes[0], 16);
+        let replay = CalleeLog::decode(&bytes, 0x401000)?;
+        assert_eq!(replay, log);
+        assert_eq!(
+            replay.callee_preserved(0x402000, PreservedAbi::SysvAmd64, u64::MAX),
+            0x0000_0030_0000_00e0
+        );
+        assert_eq!(
+            replay.callee_preserved(0x403000, PreservedAbi::ElfAapcs64, u64::MAX),
+            0x0000_8000_0000_8010
+        );
+        assert_eq!(
+            replay.callee_preserved(0x404000, PreservedAbi::MicrosoftX64, u64::MAX),
+            0
+        );
+        // One canonical version: declaring version 14 with a preserved section fails.
+        let mut wrong_ver = bytes.clone();
+        wrong_ver[0] = 14;
+        assert!(CalleeLog::decode(&wrong_ver, 0x401000).is_err());
         Ok(())
     }
 
@@ -9957,15 +10130,17 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_unread_unknown_bits(profile::with_strict_shown_arity(
-                profile::with_shown_arity(profile::with_recorded_answers(
-                    profile::with_aapcs64_float_results(profile::with_mba_add(
-                        profile::with_use_types(profile::with_extended_abi_arity(
-                            profile::with_var_storage(profile::with_merged_exits(
-                                profile::with_sliced_strings(profile::with_callee_arity(
-                                    profile::with_field_types(profile::with_return_types(
-                                        profile::with_names(profile::with_cast_types(
-                                            profile::with_array_types(probe)
+            profile::with_callee_preserved_regs(profile::with_unread_unknown_bits(
+                profile::with_strict_shown_arity(profile::with_shown_arity(
+                    profile::with_recorded_answers(profile::with_aapcs64_float_results(
+                        profile::with_mba_add(profile::with_use_types(
+                            profile::with_extended_abi_arity(profile::with_var_storage(
+                                profile::with_merged_exits(profile::with_sliced_strings(
+                                    profile::with_callee_arity(profile::with_field_types(
+                                        profile::with_return_types(profile::with_names(
+                                            profile::with_cast_types(profile::with_array_types(
+                                                probe
+                                            ))
                                         ))
                                     ))
                                 ))

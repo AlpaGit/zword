@@ -1919,6 +1919,91 @@ pub(crate) fn analyze_for_callee_summary(
     Ok(graph)
 }
 
+/// Non-recursive graph analysis for the preserved-register prover
+/// (`PassSet::CALLEE_PRESERVED_REGS`): supports x86-64 and AArch64 across
+/// ELF, PE, and Mach-O with jump-table and noreturn refinement, import/slot
+/// annotations, and no `annotate_callee_preserves` recursion.
+pub(crate) fn analyze_for_preserved_summary(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+) -> Result<FunctionGraph> {
+    let Some(isa) = InstructionSet::for_image(image) else {
+        bail!(
+            "instruction analysis does not support {} images for {}",
+            image.info.format,
+            image.info.architecture
+        );
+    };
+    ensure!(
+        (isa == InstructionSet::X86 && image.info.architecture == "x86_64")
+            || isa == InstructionSet::Aarch64,
+        "analyze_for_preserved_summary supports x86-64 and AArch64 images only"
+    );
+    let go = AnalysisProfile::Current
+        .enables_go_calls_for(&image.info.format, &image.info.architecture)
+        .then(|| image.go_call_index())
+        .flatten();
+    let rules = noreturn_rules(
+        AnalysisProfile::Current,
+        &image.info.format,
+        &image.info.architecture,
+        || go.is_some(),
+    );
+    let aarch64_tail_jumps = image.info.format == "elf" && isa == InstructionSet::Aarch64;
+    let mut scratch = AnalysisScratch::default();
+    let initial = traverse_for_refinement_scratch(
+        image,
+        entry,
+        limits,
+        isa,
+        &[],
+        &BTreeMap::new(),
+        go,
+        AnalysisProfile::Current,
+        false,
+        None,
+        &mut scratch,
+    )?;
+    let mut graph = refine(
+        image,
+        entry,
+        limits,
+        isa,
+        go,
+        AnalysisProfile::Current,
+        initial,
+        MAX_NORETURN_DEPTH,
+        false,
+        None,
+        aarch64_tail_jumps,
+        rules,
+        &mut scratch,
+    )?;
+    graph.format = image.info.format.clone();
+    graph.architecture = image.info.architecture.clone();
+    if isa == InstructionSet::Aarch64 {
+        graph.schema_version = if matches!(graph.format.as_str(), "macho" | "pe") {
+            AARCH64_LITERAL_LOAD_SCHEMA
+        } else {
+            AARCH64_REGISTER_OFFSET_SCHEMA
+        };
+    }
+    if image.info.format == "pe" {
+        annotate_pe_imports(image, &mut graph, isa);
+        if isa == InstructionSet::X86 {
+            annotate_guard_dispatch_jumps(image, &mut graph);
+            annotate_delay_load_jump(image, &mut graph);
+        }
+    } else if matches!(image.info.format.as_str(), "elf" | "macho") {
+        annotate_slot_jumps(image, &mut graph, isa);
+    }
+    if let Some(go) = go {
+        annotate_go_abi(&mut graph, go, isa);
+    }
+    Ok(graph)
+}
+
 /// `analyze_function` with PE x64 language handlers read by kind, whatever
 /// [`pe_seh::HANDLER_KINDS_IN_CURRENT`] says.
 #[cfg(test)]
@@ -3908,7 +3993,7 @@ fn record_bytes<'a>(record: &InstructionRecord, buffer: &'a mut [u8; 15]) -> Opt
     (decoded == size).then_some(&buffer[..size])
 }
 
-fn direct_record_target(isa: InstructionSet, record: &InstructionRecord) -> Option<u64> {
+pub(crate) fn direct_record_target(isa: InstructionSet, record: &InstructionRecord) -> Option<u64> {
     let mut buffer = [0; 15];
     let bytes = record_bytes(record, &mut buffer)?;
     InstructionDecoder::new(isa, bytes, record.address)
@@ -5037,6 +5122,13 @@ pub(crate) fn is_aarch64_noreturn_trap(record: &InstructionRecord) -> bool {
         word |= u32::from(byte) << (8 * index);
     }
     word >> 16 == 0 || word & 0xffe0_001f == 0xd420_0000
+}
+
+/// Whether an x86-64 trap never returns (`ud2` or `int 0x29` fast-fail).
+/// `int3` inside a body (`__builtin_debugtrap`), `int 0x80`, and `syscall`
+/// may resume and are excluded.
+pub(crate) fn is_x86_noreturn_trap(record: &InstructionRecord) -> bool {
+    matches!(record.bytes.as_str(), "0f0b" | "cd29")
 }
 
 fn is_true_noreturn_trap(isa: InstructionSet, record: &InstructionRecord) -> bool {

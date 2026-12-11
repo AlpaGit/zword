@@ -1264,6 +1264,11 @@ pub fn parse_warning(prefix: &str, warning: &str) -> Vec<(u64, Vec<String>)> {
 fn whole_register(root: &str) -> Option<RegisterSlice> {
     let bits = if root.starts_with('r') || root.starts_with('x') {
         64
+    } else if root.starts_with("xmm")
+        || root.starts_with("ymmh")
+        || crate::ir::aarch64_vector_index(root).is_some()
+    {
+        128
     } else {
         return None;
     };
@@ -1424,6 +1429,14 @@ pub(crate) fn keep_registers_across(
     }
     changed
 }
+
+#[path = "callee_effects_preserved.rs"]
+mod preserved;
+pub use preserved::PreservedAbi;
+pub(crate) use preserved::{
+    PreservedBody, analyze_preserved_body, apply_proved_needed_calls,
+    collect_needed_preserved_calls, rollback_proved_calls, solve_preserved_fixpoint_for,
+};
 
 #[cfg(test)]
 #[path = "callee_effects_tests.rs"]

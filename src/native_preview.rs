@@ -653,6 +653,7 @@ fn analyze_image(
         let profile = decompile::profile::with_shown_arity(profile);
         let profile = decompile::profile::with_strict_shown_arity(profile);
         let profile = decompile::profile::with_unread_unknown_bits(profile);
+        let profile = decompile::profile::with_callee_preserved_regs(profile);
         let context = decompile::pipeline::Context::for_profile(profile);
         decompile::pipeline::run_with(&graph, &context, callees)
     };

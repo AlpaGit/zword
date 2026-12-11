@@ -870,6 +870,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_shown_arity)
         .map(profile::with_strict_shown_arity)
         .map(profile::with_unread_unknown_bits)
+        .map(profile::with_callee_preserved_regs)
     })
 }
 
@@ -1331,6 +1332,7 @@ fn native_with_scratch(
     scratch.ssa.reset_capped();
     match built {
         Ok(build) => {
+            let mut build_stats = build.stats;
             let mut function = build.function;
             if calls_pass {
                 if only_assumed_calls_are_inexact(&ir, side.as_ref()) {
@@ -1350,49 +1352,61 @@ fn native_with_scratch(
             // Cancellation is checked at each stage boundary below: a
             // cancelled run skips the stages left and returns the flat
             // listing, which its caller discards.
+            let run_simplify = |ir: &FunctionIr,
+                                function: &mut hir::Function,
+                                work_budget: u64,
+                                scratch: &mut super::scratch::DecompileScratch|
+             -> simplify::Stats {
+                let simplify_options = simplify::Options {
+                    work_budget,
+                    constants: true,
+                    conditions: profile.passes.contains(PassSet::CONDITIONS),
+                    aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
+                    mba_add: profile.has_mba_add(),
+                    unread_unknown_bits: profile.has_unread_unknown_bits(),
+                };
+                let mut stats =
+                    simplify::run_with_scratch(function, &simplify_options, &mut scratch.simplify);
+                // The use-types layer also folds the loads of constant data
+                // and Darwin's stack canary, which the image's own tables
+                // decide (`LiteralSource`). Both fold here, where every
+                // address simplification can make a constant is one, so
+                // that the simplification after pointer-authentication
+                // cleanup propagates them when it runs; the canary pass
+                // runs one when it did not.
+                let layer = callees
+                    .constant_literals()
+                    .filter(|_| profile.has_use_types());
+                let (folded, canary) = match layer {
+                    Some(source) if stats.limit.is_none() => (
+                        super::sccp::fold_read_only(function, &|address, bits| {
+                            source.read_only_value(address, bits)
+                        }),
+                        super::condense_canary::run_darwin(function, source),
+                    ),
+                    _ => (0, false),
+                };
+                stats.constants += folded;
+                let rounds = stats.rounds;
+                let stats = super::pac::run_and_simplify(function, ir, &simplify_options, stats);
+                let pending = (folded > 0 || canary) && stats.rounds == rounds;
+                super::condense_canary::run_and_simplify(
+                    function,
+                    &simplify_options,
+                    stats,
+                    pending,
+                )
+            };
             let mut cancelled = super::cancel::requested();
             let mut simplify =
                 (profile.passes.contains(PassSet::SIMPLIFY) && !cancelled).then(|| {
-                    let options = simplify::Options {
-                        work_budget: options
-                            .work_budget
-                            .saturating_sub(discarded_work.saturating_add(build.stats.work)),
-                        constants: true,
-                        conditions: profile.passes.contains(PassSet::CONDITIONS),
-                        aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
-                        mba_add: profile.has_mba_add(),
-                        unread_unknown_bits: profile.has_unread_unknown_bits(),
-                    };
-                    let mut stats =
-                        simplify::run_with_scratch(&mut function, &options, &mut scratch.simplify);
-                    // The use-types layer also folds the loads of constant data
-                    // and Darwin's stack canary, which the image's own tables
-                    // decide (`LiteralSource`). Both fold here, where every
-                    // address simplification can make a constant is one, so
-                    // that the simplification after pointer-authentication
-                    // cleanup propagates them when it runs; the canary pass
-                    // runs one when it did not.
-                    let layer = callees
-                        .constant_literals()
-                        .filter(|_| profile.has_use_types());
-                    let (folded, canary) = match layer {
-                        Some(source) if stats.limit.is_none() => (
-                            super::sccp::fold_read_only(&mut function, &|address, bits| {
-                                source.read_only_value(address, bits)
-                            }),
-                            super::condense_canary::run_darwin(&mut function, source),
-                        ),
-                        _ => (0, false),
-                    };
-                    stats.constants += folded;
-                    let rounds = stats.rounds;
-                    let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
-                    let pending = (folded > 0 || canary) && stats.rounds == rounds;
-                    super::condense_canary::run_and_simplify(
+                    run_simplify(
+                        &ir,
                         &mut function,
-                        &options,
-                        stats,
-                        pending,
+                        options
+                            .work_budget
+                            .saturating_sub(discarded_work.saturating_add(build_stats.work)),
+                        scratch,
                     )
                 });
             let mut fallback = None;
@@ -1400,17 +1414,7 @@ fn native_with_scratch(
             let mut provenance = None;
             cancelled = cancelled || super::cancel::requested();
             let decompilation = if profile.passes.contains(PassSet::EMIT) && !cancelled {
-                if profile.has_terminal_noreturn_abi()
-                    && let Some(side) = side.as_ref()
-                {
-                    discharge_terminal_noreturn_abi(&mut function, side);
-                }
-                calls::keep_checked_results(&mut function);
-                // The arena still has the room construction and rewriting
-                // needed; most of those values are gone, and nothing from
-                // here on adds one.
-                function.values.shrink_to_fit();
-                let recover = |function: &hir::Function| {
+                let recover = |function: &hir::Function, side: Option<&GraphSideInfo>| {
                     calls::recover_with_objc_arc(
                         function,
                         callees,
@@ -1422,58 +1426,194 @@ fn native_with_scratch(
                         profile.has_callee_arity(),
                         profile.has_extended_abi_arity(),
                         calls::ShownArity::of(profile),
-                        side.as_ref()
-                            .filter(|_| profile.has_use_types())
+                        side.filter(|_| profile.has_use_types())
                             .map(|side| side.format.as_str()),
                     )
                 };
-                let mut table = recover(&function);
-                // The unread-unknown-bits layer: an unknown that only the
-                // part a narrow write kept and call arguments read, and
-                // that no reader the text shows demands, leaves the text;
-                // the function is then simplified, and its calls recovered,
-                // again. It stands only if every call shows what it showed.
-                if profile.has_unread_unknown_bits()
-                    && let Some(stats) = simplify.as_mut()
-                    && stats.limit.is_none()
-                {
-                    let zeroed = super::condense_demand::unread_by_shown(&function, &table);
-                    if !zeroed.is_empty() {
-                        // Cloned only on the few functions with a candidate
-                        // unknown so we can roll back if call recovery changes.
-                        let before = function.clone();
-                        super::condense_demand::zero(&mut function, &zeroed);
-                        let spent = discarded_work
-                            .saturating_add(build.stats.work)
-                            .saturating_add(stats.work);
-                        let again = simplify::run(
-                            &mut function,
-                            &simplify::Options {
-                                work_budget: options.work_budget.saturating_sub(spent),
-                                constants: true,
-                                conditions: profile.passes.contains(PassSet::CONDITIONS),
-                                aarch64_signed_add: profile
-                                    .passes
-                                    .contains(PassSet::AARCH64_SIGNED_ADD),
-                                mba_add: profile.has_mba_add(),
-                                unread_unknown_bits: true,
-                            },
-                        );
-                        let recovered = recover(&function);
-                        if again.limit.is_none()
-                            && super::condense_demand::same_calls(&table, &recovered)
-                        {
-                            stats.absorb(again);
-                            table = recovered;
-                        } else {
-                            function = before;
+                let finish_recovery = |ir: &FunctionIr,
+                                       function: &mut hir::Function,
+                                       side: Option<&GraphSideInfo>,
+                                       simplify: &mut Option<simplify::Stats>,
+                                       discarded_work: u64,
+                                       build_work: u64|
+                 -> calls::CallTable {
+                    if profile.has_terminal_noreturn_abi()
+                        && let Some(side) = side
+                    {
+                        discharge_terminal_noreturn_abi(function, side);
+                    }
+                    calls::keep_checked_results(function);
+                    // The arena still has the room construction and rewriting
+                    // needed; most of those values are gone, and nothing from
+                    // here on adds one.
+                    function.values.shrink_to_fit();
+                    let mut table = recover(function, side);
+                    // The unread-unknown-bits layer: an unknown that only the
+                    // part a narrow write kept and call arguments read, and
+                    // that no reader the text shows demands, leaves the text;
+                    // the function is then simplified, and its calls recovered,
+                    // again. It stands only if every call shows what it showed.
+                    if profile.has_unread_unknown_bits()
+                        && let Some(stats) = simplify.as_mut()
+                        && stats.limit.is_none()
+                    {
+                        let zeroed = super::condense_demand::unread_by_shown(function, &table);
+                        if !zeroed.is_empty() {
+                            // Cloned only on the few functions with a candidate
+                            // unknown so we can roll back if call recovery changes.
+                            let before = function.clone();
+                            super::condense_demand::zero(function, &zeroed);
+                            let spent = discarded_work
+                                .saturating_add(build_work)
+                                .saturating_add(stats.work);
+                            let again = simplify::run(
+                                function,
+                                &simplify::Options {
+                                    work_budget: options.work_budget.saturating_sub(spent),
+                                    constants: true,
+                                    conditions: profile.passes.contains(PassSet::CONDITIONS),
+                                    aarch64_signed_add: profile
+                                        .passes
+                                        .contains(PassSet::AARCH64_SIGNED_ADD),
+                                    mba_add: profile.has_mba_add(),
+                                    unread_unknown_bits: true,
+                                },
+                            );
+                            let recovered = recover(function, side);
+                            if again.limit.is_none()
+                                && super::condense_demand::same_calls(&table, &recovered)
+                            {
+                                stats.absorb(again);
+                                table = recovered;
+                            } else {
+                                *function = before;
+                            }
                         }
                     }
-                }
-                // The floating-point values the recovered calls and
-                // returns show are no longer missing from the text.
-                if renders_xmm_values {
-                    super::xmm_results::discharge(&ir, &mut function, &table);
+                    // The floating-point values the recovered calls and
+                    // returns show are no longer missing from the text.
+                    if renders_xmm_values {
+                        super::xmm_results::discharge(ir, function, &table);
+                    }
+                    table
+                };
+                let mut table = finish_recovery(
+                    &ir,
+                    &mut function,
+                    side.as_ref(),
+                    &mut simplify,
+                    discarded_work,
+                    build_stats.work,
+                );
+                // Demand-driven callee-preserved register resolution (profile
+                // bit 50): only functions with a shown-live call-clobbered
+                // unknown, vector/extra call result, or undischarged float
+                // issue query `callee_preserved` and rebuild SSA.
+                if profile.has_callee_preserved_regs()
+                    && calls_pass
+                    && let Some(abi) = side.as_ref().and_then(|s| {
+                        let convention = calls::function_convention(&ir, Some(s))?;
+                        crate::callee_effects::PreservedAbi::for_image(
+                            &s.format,
+                            &s.architecture,
+                            convention,
+                        )
+                    })
+                {
+                    const MAX_PRESERVED_ROUNDS: usize = 8;
+                    let mut local_cache: Vec<(u64, u64, u64)> = Vec::new();
+                    let mut rollback: Vec<(usize, usize, usize)> = Vec::new();
+                    for _ in 0..MAX_PRESERVED_ROUNDS {
+                        let needed = crate::callee_effects::collect_needed_preserved_calls(
+                            &function, &table, abi,
+                        );
+                        if needed.is_empty() {
+                            break;
+                        }
+                        let added = crate::callee_effects::apply_proved_needed_calls(
+                            &mut ir,
+                            abi,
+                            &needed,
+                            &mut local_cache,
+                            &mut rollback,
+                            |target, wanted| callees.callee_preserved(target, abi, wanted),
+                        );
+                        if added == 0 {
+                            break;
+                        }
+                        let spent = discarded_work
+                            .saturating_add(build_stats.work)
+                            .saturating_add(simplify.as_ref().map_or(0, |s| s.work));
+                        if spent >= options.work_budget {
+                            crate::callee_effects::rollback_proved_calls(&mut ir, &rollback);
+                            break;
+                        }
+                        let retry_options = BuildOptions {
+                            work_budget: options.work_budget.saturating_sub(spent),
+                            ..options.clone()
+                        };
+                        let retry_sites = float_sites(&ir, side.as_ref());
+                        let retried = ssa_build::build_with_float_sites_scratch(
+                            &ir,
+                            &retry_options,
+                            &objc_arc_calls,
+                            &stack_checks,
+                            keeps_stack_check_x12,
+                            side.as_ref()
+                                .map_or(&[][..], |s| &s.callee_overwrites_preserved),
+                            &retry_sites,
+                            &mut scratch.ssa,
+                        );
+                        scratch.ssa.reset_capped();
+                        let Ok(retried) = retried else {
+                            crate::callee_effects::rollback_proved_calls(&mut ir, &rollback);
+                            break;
+                        };
+                        discarded_work = spent;
+                        build_stats = retried.stats;
+                        if let Some(side) = side.as_mut() {
+                            side.float_sites = retry_sites;
+                        }
+                        function = retried.function;
+                        call_shapes(
+                            &mut function,
+                            side.as_ref(),
+                            callees,
+                            &objc_arc_calls,
+                            profile.has_objc_arc_contracts(),
+                            profile.has_use_types(),
+                        );
+                        if only_assumed_calls_are_inexact(&ir, side.as_ref()) {
+                            function
+                                .issues
+                                .retain(|issue| issue.kind != IssueKind::SourcePartial);
+                        }
+                        if profile.reports_unrendered_xmm_results() && pe_format {
+                            super::xmm_results::report(&ir, &mut function);
+                        }
+                        cancelled = cancelled || super::cancel::requested();
+                        if cancelled {
+                            break;
+                        }
+                        simplify = profile.passes.contains(PassSet::SIMPLIFY).then(|| {
+                            run_simplify(
+                                &ir,
+                                &mut function,
+                                options.work_budget.saturating_sub(
+                                    discarded_work.saturating_add(build_stats.work),
+                                ),
+                                scratch,
+                            )
+                        });
+                        table = finish_recovery(
+                            &ir,
+                            &mut function,
+                            side.as_ref(),
+                            &mut simplify,
+                            discarded_work,
+                            build_stats.work,
+                        );
+                    }
                 }
                 if profile.renders_constant_literals() {
                     table.constants = if profile.has_names() {
@@ -1536,7 +1676,7 @@ fn native_with_scratch(
                     .name(function.entry)
                     .map(|name| super::callees::c_identifier(&name));
                 let spent = discarded_work
-                    .saturating_add(build.stats.work)
+                    .saturating_add(build_stats.work)
                     .saturating_add(simplify.as_ref().map_or(0, |stats| stats.work));
                 let budget = Budget::new(options.work_budget.saturating_sub(spent));
                 let counts = provenance::Counts {
@@ -1715,7 +1855,7 @@ fn native_with_scratch(
                 decompilation,
                 side,
                 fallback,
-                stats: Some(build.stats),
+                stats: Some(build_stats),
                 simplify,
                 emitted,
                 provenance,

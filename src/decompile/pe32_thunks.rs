@@ -228,6 +228,19 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.local_plt_target(address)
     }
 
+    fn is_import_stub(&self, address: u64) -> bool {
+        self.inner.is_import_stub(address)
+    }
+
+    fn callee_preserved(
+        &self,
+        address: u64,
+        abi: crate::callee_effects::PreservedAbi,
+        wanted: u64,
+    ) -> u64 {
+        self.inner.callee_preserved(address, abi, wanted)
+    }
+
     fn slot_local_target(&self, slot: u64) -> Option<u64> {
         self.inner.slot_local_target(slot)
     }

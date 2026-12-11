@@ -2418,6 +2418,12 @@ pub struct StoredReads {
     callers: Mutex<Option<Option<Arc<CallerIndex>>>>,
     /// Unread-result answers (the return-types layer), by entry.
     unread: ShardedCache<u64, Option<Arc<UnreadResult>>>,
+    /// Per-body preserved-register summaries (`PassSet::CALLEE_PRESERVED_REGS`),
+    /// by `(entry, abi_wire_tag)`.
+    preserved_bodies: ShardedCache<(u64, u8), Option<Arc<crate::callee_effects::PreservedBody>>>,
+    /// Resolved greatest-fixed-point preserved-register bitmasks, by
+    /// `(entry, abi_wire_tag)`.
+    preserved_masks: ShardedCache<(u64, u8), u64>,
 }
 
 impl fmt::Debug for StoredReads {
@@ -2443,6 +2449,8 @@ impl StoredReads {
             signatures: ShardedCache::new(MAX_CACHED),
             callers: Mutex::new(None),
             unread: ShardedCache::new(MAX_CACHED),
+            preserved_bodies: ShardedCache::new(MAX_CACHED),
+            preserved_masks: ShardedCache::new(MAX_CACHED),
         }
     }
 
@@ -2662,6 +2670,65 @@ impl StoredReads {
             || super::cancel::requested();
         if !tainted {
             cache.insert(target, key, found);
+        }
+        found
+    }
+
+    /// Prove which caller-saved registers the local, non-interposable callee
+    /// at `entry` hands back intact under `abi` (`PassSet::CALLEE_PRESERVED_REGS`).
+    pub(crate) fn callee_preserved(
+        &self,
+        entry: u64,
+        abi: crate::callee_effects::PreservedAbi,
+        wanted: u64,
+        callees: &dyn CalleeSource,
+    ) -> u64 {
+        let wanted = wanted & abi.valid_mask();
+        if wanted == 0 {
+            return 0;
+        }
+        let Some(image) = self.image() else {
+            return 0;
+        };
+        let resolve_local = |raw: u64| -> Option<u64> {
+            let target = if let Some(local) = callees.local_plt_target(raw) {
+                local
+            } else if callees.is_import_stub(raw) {
+                return None;
+            } else {
+                raw
+            };
+            if !image.is_executable_code_address(target) || image.is_interposable_elf_export(target)
+            {
+                return None;
+            }
+            Some(target)
+        };
+        let Some(target) = resolve_local(entry) else {
+            return 0;
+        };
+        let abi_tag = abi.wire_tag();
+        let key = (target, abi_tag);
+        if let Some(known) = self.preserved_masks.get(target, &key) {
+            return known;
+        }
+        let (found, is_full) =
+            crate::callee_effects::solve_preserved_fixpoint_for(target, wanted, |addr| {
+                let bkey = (addr, abi_tag);
+                if let Some(cached) = self.preserved_bodies.get(addr, &bkey) {
+                    return cached;
+                }
+                let body =
+                    crate::callee_effects::analyze_preserved_body(image, addr, abi, &resolve_local)
+                        .map(Arc::new);
+                if image.capture_failure().is_none() && !super::cancel::requested() {
+                    self.preserved_bodies
+                        .insert(addr, bkey, body.as_ref().map(Arc::clone));
+                }
+                body
+            });
+        if is_full && image.capture_failure().is_none() && !super::cancel::requested() {
+            self.preserved_masks.insert(target, key, found);
         }
         found
     }

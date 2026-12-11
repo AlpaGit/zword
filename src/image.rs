@@ -176,6 +176,10 @@ struct ImageTables {
     /// ELF64 RELRO / read-only slots bound by `R_X86_64_RELATIVE` or
     /// `R_AARCH64_RELATIVE` to a local executable address.
     elf_relro_code_slots: OnceLock<BTreeMap<u64, u64>>,
+    /// Defined `.dynsym` code addresses that a dynamic loader may interpose
+    /// (for example `STB_GLOBAL`/`STB_WEAK` `STV_DEFAULT` exports in an
+    /// `ET_DYN` shared library without `DT_SYMBOLIC`).
+    elf_interposable_exports: OnceLock<ElfInterposableExports>,
     /// Mach-O symbol stubs, read with the import slots.
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
@@ -202,6 +206,16 @@ type PeLoaderWriteSplit = (Vec<Range<u64>>, Vec<Range<u64>>);
 /// Exact constant-argument key for conditional noreturn proofs (up to 6 ABI
 /// integer argument slots, eliminating hash collisions).
 pub(crate) type ConstArgKey = [Option<u64>; 6];
+
+#[derive(Default)]
+struct ElfInterposableExports {
+    /// True for a shared library whose dynamic symbol table could not be
+    /// enumerated safely (for example section-stripped without `DT_HASH`), so
+    /// every address is conservatively treated as interposable.
+    all_interposable: bool,
+    /// Defined executable `.dynsym` addresses that a loader may interpose.
+    addresses: crate::fast_hash::FastHashSet<u64>,
+}
 
 #[derive(Default)]
 struct ArgProofCache {
@@ -1566,6 +1580,208 @@ impl Image {
             })
             .unwrap_or(0);
         self.elf_shared_library(flags_1)
+    }
+
+    /// Whether a direct call to `address` in this ELF image may be interposed
+    /// by another module at load time (`ET_DYN` shared library `.dynsym`
+    /// default-visibility global/weak export without `DT_SYMBOLIC`, or a weak
+    /// default-visibility dynamic export in an executable). Always `false` for
+    /// non-ELF images, static executables, `STB_LOCAL`, and `STV_HIDDEN` /
+    /// `STV_PROTECTED` symbols.
+    pub(crate) fn is_interposable_elf_export(&self, address: u64) -> bool {
+        if self.info.format != "elf" {
+            return false;
+        }
+        let exports = self
+            .function_evidence
+            .elf_interposable_exports
+            .get_or_init(|| self.compute_elf_interposable_exports());
+        exports.all_interposable || exports.addresses.contains(&address)
+    }
+
+    fn compute_elf_interposable_exports(&self) -> ElfInterposableExports {
+        const SYMBOL_BYTES: u64 = 24;
+        const MAX_SYMBOLS: u64 = 250_000;
+        const MAX_SECTIONS: usize = 16_384;
+        const DT_HASH: u64 = 4;
+        const DT_SYMTAB: u64 = 6;
+        const DT_SYMENT: u64 = 11;
+        const DT_SYMBOLIC: u64 = 16;
+        const DT_FLAGS: u64 = 30;
+        const DT_FLAGS_1: u64 = 0x6fff_fffb;
+        const DF_SYMBOLIC: u64 = 0x2;
+        const SHT_DYNSYM: u32 = 11;
+
+        let mut out = ElfInterposableExports::default();
+        if !self.elf_metadata.little_endian_elf64 {
+            return out;
+        }
+        let Ok(Some((dynamic, endian))) = self.elf_dynamic_bytes() else {
+            // Shared library without readable PT_DYNAMIC: conservatively block
+            // interposable assumptions.
+            if self.elf_shared_library(0) {
+                out.all_interposable = true;
+            }
+            return out;
+        };
+        let mut dt_flags = 0u64;
+        let mut dt_flags_1 = 0u64;
+        let mut has_symbolic_tag = false;
+        let mut dt_symtab = None;
+        let mut dt_syment = None;
+        let mut dt_hash = None;
+        for row in dynamic.as_chunks::<16>().0 {
+            let Ok(tag) = u64_at(row, 0, endian) else {
+                break;
+            };
+            if tag == 0 {
+                break;
+            }
+            let Ok(val) = u64_at(row, 8, endian) else {
+                break;
+            };
+            match tag {
+                DT_HASH => dt_hash.get_or_insert(val),
+                DT_SYMTAB => dt_symtab.get_or_insert(val),
+                DT_SYMENT => dt_syment.get_or_insert(val),
+                DT_SYMBOLIC => {
+                    has_symbolic_tag = true;
+                    continue;
+                }
+                DT_FLAGS => {
+                    dt_flags = val;
+                    continue;
+                }
+                DT_FLAGS_1 => {
+                    dt_flags_1 = val;
+                    continue;
+                }
+                _ => continue,
+            };
+        }
+        let symbolic = has_symbolic_tag || (dt_flags & DF_SYMBOLIC) != 0;
+        let is_shared_library = self.elf_shared_library(dt_flags_1);
+        if dt_syment.is_some_and(|size| size != SYMBOL_BYTES) {
+            if is_shared_library {
+                out.all_interposable = true;
+            }
+            return out;
+        }
+
+        let mut record_entries = |bytes: &[u8]| {
+            for sym in bytes.as_chunks::<{ SYMBOL_BYTES as usize }>().0 {
+                let st_info = sym[4];
+                let st_bind = st_info >> 4;
+                let st_type = st_info & 0xf;
+                let st_vis = sym[5] & 0x3;
+                let Ok(st_shndx) = u16_at(sym, 6, endian) else {
+                    continue;
+                };
+                if st_shndx == 0 || st_shndx >= 0xff00 || !matches!(st_type, 0 | 2 | 10) {
+                    continue;
+                }
+                let Ok(st_value) = u64_at(sym, 8, endian) else {
+                    continue;
+                };
+                let non_interposable = if is_shared_library {
+                    st_bind == 0 || st_vis != 0 || (symbolic && st_bind != 2)
+                } else {
+                    st_bind != 2 || st_vis != 0
+                };
+                if !non_interposable && self.is_executable_code_address(st_value) {
+                    out.addresses.insert(st_value);
+                }
+            }
+        };
+
+        // Prefer SHT_DYNSYM when section headers are present.
+        let mut header = [0u8; 64];
+        if self.read_source(0, 0, &mut header).is_ok()
+            && &header[..4] == b"\x7fELF"
+            && header[4] == 2
+        {
+            let shoff = u64_at(&header, 40, endian).unwrap_or(0);
+            let shentsize = u16_at(&header, 58, endian).unwrap_or(0) as u64;
+            let shnum = u16_at(&header, 60, endian).unwrap_or(0) as usize;
+            if shoff != 0 && shentsize == 64 && shnum > 0 && shnum <= MAX_SECTIONS {
+                let table_bytes = shnum as u64 * shentsize;
+                let mut shdrs = vec![0u8; table_bytes as usize];
+                if self.read_source(0, shoff, &mut shdrs).is_ok() {
+                    for shdr in shdrs.as_chunks::<64>().0 {
+                        let sh_type = u32_at(shdr, 4, endian).unwrap_or(0);
+                        if sh_type != SHT_DYNSYM {
+                            continue;
+                        }
+                        let sh_offset = u64_at(shdr, 24, endian).unwrap_or(0);
+                        let sh_size = u64_at(shdr, 32, endian).unwrap_or(0);
+                        let sh_entsize = u64_at(shdr, 56, endian).unwrap_or(0);
+                        if sh_entsize != SYMBOL_BYTES
+                            || !sh_size.is_multiple_of(SYMBOL_BYTES)
+                            || sh_size / SYMBOL_BYTES > MAX_SYMBOLS
+                        {
+                            if is_shared_library {
+                                out.all_interposable = true;
+                            }
+                            return out;
+                        }
+                        let total = sh_size / SYMBOL_BYTES;
+                        let mut index = 1u64;
+                        let mut chunk = Vec::new();
+                        while index < total {
+                            let batch = (total - index).min(2048);
+                            let byte_len = (batch * SYMBOL_BYTES) as usize;
+                            chunk.resize(byte_len, 0);
+                            let Some(offset) = sh_offset.checked_add(index * SYMBOL_BYTES) else {
+                                if is_shared_library {
+                                    out.all_interposable = true;
+                                }
+                                return out;
+                            };
+                            if self.read_source(0, offset, &mut chunk).is_err() {
+                                if is_shared_library {
+                                    out.all_interposable = true;
+                                }
+                                return out;
+                            }
+                            record_entries(&chunk);
+                            index += batch;
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+
+        // Section-stripped fallback: use DT_SYMTAB + DT_HASH nchain when
+        // available; otherwise conservatively block a shared library.
+        if let (Some(symtab), Some(hash_addr)) = (dt_symtab, dt_hash)
+            && let Ok(hash_hdr) = self.read_elf_metadata(hash_addr, 8)
+            && let Ok(nchain) = u32_at(&hash_hdr, 4, endian)
+        {
+            let total = u64::from(nchain);
+            if total <= MAX_SYMBOLS {
+                let mut index = 1u64;
+                while index < total {
+                    let batch = (total - index).min(2048);
+                    let Some(addr) = symtab.checked_add(index * SYMBOL_BYTES) else {
+                        break;
+                    };
+                    let Ok(chunk) = self.read_elf_metadata(addr, batch * SYMBOL_BYTES) else {
+                        if is_shared_library {
+                            out.all_interposable = true;
+                        }
+                        return out;
+                    };
+                    record_entries(&chunk);
+                    index += batch;
+                }
+                return out;
+            }
+        }
+        if is_shared_library && dt_symtab.is_some() {
+            out.all_interposable = true;
+        }
+        out
     }
 
     /// Limit import-specific stack-failure proofs on a fresh local preview.

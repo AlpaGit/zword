@@ -149,8 +149,9 @@ enum Step {
         writes: u32,
         shown: bool,
     },
-    /// A call, with the registers the text shows as its arguments.
-    Call { shown: u32 },
+    /// A call, with the registers the text shows as its arguments and any bank
+    /// registers proved preserved across it.
+    Call { shown: u32, kept: u32 },
     /// An instruction whose effect is unknown: nothing is said about it.
     Unknown,
 }
@@ -206,8 +207,15 @@ fn step(
     for effect in &instruction.effects {
         match effect {
             Effect::Call { .. } | Effect::AbiCall { .. } => {
+                let mut kept = 0u32;
+                for root in crate::callee_effects::kept_registers(&instruction.effects) {
+                    if let Some(bit) = bank.root(root) {
+                        kept |= bit;
+                    }
+                }
                 return Step::Call {
                     shown: u32::from(rendered.shown(instruction.address)),
+                    kept,
                 };
             }
             Effect::Opaque { .. } => return Step::Unknown,
@@ -327,7 +335,7 @@ fn live_before(step: Step, after: u32, volatile: u32) -> u32 {
             let result_shown = shown || writes & after != 0;
             (after & !writes) | if result_shown { reads } else { 0 }
         }
-        Step::Call { shown } => (after & !volatile) | shown,
+        Step::Call { shown, kept } => (after & !(volatile & !kept)) | shown,
         Step::Unknown => after,
     }
 }

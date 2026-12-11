@@ -481,6 +481,28 @@ pub trait CalleeSource {
         None
     }
 
+    /// Whether `address` is an import stub or import slot thunk (such as an
+    /// ELF PLT stub, Mach-O stub, or PE import thunk) without a local
+    /// non-interposable definition.
+    fn is_import_stub(&self, _address: u64) -> bool {
+        false
+    }
+
+    /// Candidate registers outside the convention's preserved set that the
+    /// local, non-interposable callee at `address` is proved to hand back
+    /// intact (`PassSet::CALLEE_PRESERVED_REGS`), encoded as a `u64` bitmask
+    /// under `abi`. `wanted` names the bits the caller actually demands so
+    /// implementations may skip transitive search when none of them can
+    /// survive.
+    fn callee_preserved(
+        &self,
+        _address: u64,
+        _abi: crate::callee_effects::PreservedAbi,
+        _wanted: u64,
+    ) -> u64 {
+        0
+    }
+
     /// When `slot` is an ELF GOT/RELRO slot bound to a local executable
     /// function (`R_X86_64_RELATIVE` / `R_AARCH64_RELATIVE` in `PT_GNU_RELRO`
     /// or read-only segments, or exported local `GLOB_DAT` / `JUMP_SLOT`),
@@ -1873,7 +1895,7 @@ pub struct RecoveredCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_evidence: Option<SignatureEvidence>,
     #[serde(skip)]
-    pub(super) incomplete_arguments: bool,
+    pub(crate) incomplete_arguments: bool,
     /// XMM argument registers (bit N for XMM N) that hold a value the
     /// function computed and may equally be a temporary, at a position
     /// whose integer register may be the argument instead
@@ -1887,7 +1909,7 @@ pub struct RecoveredCall {
     #[serde(skip)]
     pub(super) float_duplicated: u8,
     #[serde(skip)]
-    pub(super) hide_arguments: bool,
+    pub(crate) hide_arguments: bool,
     /// The selector stub does not prove the method's full arity, but x0 is
     /// still its receiver. Keep that one observed input in the text.
     #[serde(skip)]

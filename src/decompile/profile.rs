@@ -294,6 +294,13 @@ impl PassSet {
     /// keep their old text. Applied last, over `STRICT_SHOWN_ARITY` (profile
     /// bit 49).
     pub const UNREAD_UNKNOWN_BITS: Self = Self(1 << 42);
+    /// Proved callee-preserved registers across local, non-interposable direct
+    /// callees (integer and vector/FP registers never written on any
+    /// return-reaching path or saved full-width to a private frame slot and
+    /// restored, solved as a bounded greatest fixed point across transitive
+    /// calls, local direct tail calls, and call cycles). Applied last, over
+    /// `UNREAD_UNKNOWN_BITS` (profile bit 50).
+    pub const CALLEE_PRESERVED_REGS: Self = Self(1 << 43);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -659,6 +666,12 @@ impl SemanticProfile {
         self.passes.contains(PassSet::UNREAD_UNKNOWN_BITS)
     }
 
+    /// Whether this profile applies the callee-preserved-registers layer
+    /// (`PassSet::CALLEE_PRESERVED_REGS`): the twins at offset `1 << 50`.
+    pub(crate) const fn has_callee_preserved_regs(&self) -> bool {
+        self.passes.contains(PassSet::CALLEE_PRESERVED_REGS)
+    }
+
     /// Whether the library-types layer may type a pointer the text steps
     /// by a constant, with the emitter printing the step in the pointer's
     /// elements (or through `char*`) because C scales it: the use-types
@@ -932,6 +945,11 @@ const STRICT_SHOWN_ARITY_PROFILE_OFFSET: ProfileId = 1 << 48;
 /// row, for every format, applied last, over the strict shown-arity layer
 /// (bit 49).
 const UNREAD_UNKNOWN_BITS_PROFILE_OFFSET: ProfileId = 1 << 49;
+/// The callee-preserved-registers layer (`PassSet::CALLEE_PRESERVED_REGS`),
+/// from the sweep semantic key after the unread-unknown-bits key: a twin of
+/// every row, for every format, applied last, over the unread-unknown-bits
+/// layer (bit 50).
+const CALLEE_PRESERVED_REGS_PROFILE_OFFSET: ProfileId = 1 << 50;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// (`1 << 46`, then `1 << 47`, ...) here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
@@ -951,7 +969,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | RECORDED_ANSWERS_PROFILE_OFFSET
     | SHOWN_ARITY_PROFILE_OFFSET
     | STRICT_SHOWN_ARITY_PROFILE_OFFSET
-    | UNREAD_UNKNOWN_BITS_PROFILE_OFFSET;
+    | UNREAD_UNKNOWN_BITS_PROFILE_OFFSET
+    | CALLEE_PRESERVED_REGS_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1429,6 +1448,9 @@ fn lazy_twin_shared(
         if lazy & UNREAD_UNKNOWN_BITS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::UNREAD_UNKNOWN_BITS);
         }
+        if lazy & CALLEE_PRESERVED_REGS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::CALLEE_PRESERVED_REGS);
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -1853,6 +1875,21 @@ pub(crate) fn without_unread_unknown_bits(
     base: &'static SemanticProfile,
 ) -> &'static SemanticProfile {
     with_offsets(base, 0, UNREAD_UNKNOWN_BITS_PROFILE_OFFSET)
+}
+
+/// The callee-preserved-registers twin of a native profile; any other profile
+/// as it is.
+pub(crate) fn with_callee_preserved_regs(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, CALLEE_PRESERVED_REGS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn without_callee_preserved_regs(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, CALLEE_PRESERVED_REGS_PROFILE_OFFSET)
 }
 
 /// The Objective-C message twin of a selection for a Mach-O graph, the
@@ -2337,6 +2374,12 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_callee_preserved_regs(before_callee_preserved_regs())
+}
+
+/// The dispatcher of `current()` before the callee-preserved-registers layer:
+/// the unread-unknown-bits twin of the one before (Iteration 28).
+pub(crate) fn before_callee_preserved_regs() -> &'static SemanticProfile {
     with_unread_unknown_bits(before_unread_unknown_bits())
 }
 
@@ -3443,7 +3486,7 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 50)), None);
+        assert_eq!(profile(current.id | (1 << 51)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -3462,6 +3505,7 @@ mod tests {
         assert_eq!(profile(1 << 47), None);
         assert_eq!(profile(1 << 48), None);
         assert_eq!(profile(1 << 49), None);
+        assert_eq!(profile(1 << 50), None);
     }
 
     #[test]
@@ -3749,9 +3793,26 @@ mod tests {
     }
 
     #[test]
+    fn the_callee_preserved_regs_layer_is_bit_50_over_unread_unknown_bits() {
+        let before = before_callee_preserved_regs();
+        let now = current();
+        assert_eq!(now, with_callee_preserved_regs(before));
+        assert_eq!(now.id, before.id | CALLEE_PRESERVED_REGS_PROFILE_OFFSET);
+        assert_eq!(
+            now.passes,
+            before.passes.union(PassSet::CALLEE_PRESERVED_REGS)
+        );
+        assert!(now.has_unread_unknown_bits() && now.has_callee_preserved_regs());
+        assert!(before.has_unread_unknown_bits() && !before.has_callee_preserved_regs());
+        assert_eq!(without_callee_preserved_regs(now), before);
+        assert_eq!(profile(now.id), Some(now));
+        assert_eq!(base_profile_id(now.id), base_profile_id(before.id));
+    }
+
+    #[test]
     fn the_unread_unknown_bits_layer_is_bit_49_over_strict_shown_arity() {
         let before = before_unread_unknown_bits();
-        let now = current();
+        let now = before_callee_preserved_regs();
         assert_eq!(now, with_unread_unknown_bits(before));
         assert_eq!(now.id, before.id | UNREAD_UNKNOWN_BITS_PROFILE_OFFSET);
         assert_eq!(
@@ -4040,7 +4101,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b056);
         assert_eq!(
             current().id,
-            UNREAD_UNKNOWN_BITS_PROFILE_OFFSET
+            CALLEE_PRESERVED_REGS_PROFILE_OFFSET
+                + UNREAD_UNKNOWN_BITS_PROFILE_OFFSET
                 + STRICT_SHOWN_ARITY_PROFILE_OFFSET
                 + SHOWN_ARITY_PROFILE_OFFSET
                 + RECORDED_ANSWERS_PROFILE_OFFSET
@@ -4547,6 +4609,7 @@ mod tests {
             SHOWN_ARITY_PROFILE_OFFSET,
             STRICT_SHOWN_ARITY_PROFILE_OFFSET,
             UNREAD_UNKNOWN_BITS_PROFILE_OFFSET,
+            CALLEE_PRESERVED_REGS_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -4688,6 +4751,10 @@ mod tests {
                     twin.has_unread_unknown_bits(),
                     lazy & UNREAD_UNKNOWN_BITS_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_callee_preserved_regs(),
+                    lazy & CALLEE_PRESERVED_REGS_PROFILE_OFFSET != 0
+                );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
@@ -4761,7 +4828,8 @@ mod tests {
         assert_eq!(before_shown_arity().id, 0x7fff_ffff_b056);
         assert_eq!(before_strict_shown_arity().id, 0xffff_ffff_b056);
         assert_eq!(before_unread_unknown_bits().id, 0x1_ffff_ffff_b056);
-        assert_eq!(current().id, 0x3_ffff_ffff_b056);
+        assert_eq!(before_callee_preserved_regs().id, 0x3_ffff_ffff_b056);
+        assert_eq!(current().id, 0x7_ffff_ffff_b056);
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -4854,8 +4922,12 @@ mod tests {
             before_strict_shown_arity()
         );
         assert_eq!(
-            without_unread_unknown_bits(current()),
+            without_unread_unknown_bits(before_callee_preserved_regs()),
             before_unread_unknown_bits()
+        );
+        assert_eq!(
+            without_callee_preserved_regs(current()),
+            before_callee_preserved_regs()
         );
     }
 

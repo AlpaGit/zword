@@ -159,7 +159,23 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if !semantic.has_unread_unknown_bits() {
         return digest;
     }
-    unread_unknown_bits_digest(digest)
+    let digest = unread_unknown_bits_digest(digest);
+    if !semantic.has_callee_preserved_regs() {
+        return digest;
+    }
+    callee_preserved_regs_digest(digest)
+}
+
+/// The digest of a profile whose recorded runs also keep proved
+/// callee-preserved register bitmasks (`CalleeSource::callee_preserved`,
+/// `PassSet::CALLEE_PRESERVED_REGS`): an earlier log holds none of those
+/// answers, so it is never read for them. Called once per profile
+/// ([`source_digest_for_profile`] keeps the answer).
+fn callee_preserved_regs_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0callee-preserved-regs/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
 /// The digest of a profile whose recorded runs keep the answers of callees
@@ -1992,6 +2008,26 @@ impl CalleeSource for CalleeNames {
 
     fn local_plt_target(&self, address: u64) -> Option<u64> {
         self.local_plt_targets.get(&address).copied()
+    }
+
+    fn is_import_stub(&self, address: u64) -> bool {
+        self.functions.get(&address).is_some_and(|entry| {
+            matches!(
+                entry.source,
+                NameSource::ImportStub | NameSource::ImportSlot
+            )
+        })
+    }
+
+    fn callee_preserved(
+        &self,
+        address: u64,
+        abi: crate::callee_effects::PreservedAbi,
+        wanted: u64,
+    ) -> u64 {
+        self.reads.as_ref().map_or(0, |reads| {
+            reads.callee_preserved(address, abi, wanted, self)
+        })
     }
 
     fn slot_local_target(&self, slot: u64) -> Option<u64> {
