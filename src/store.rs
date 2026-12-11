@@ -246,6 +246,7 @@ fn analyzer_version(
                 | AnalysisProfile::PreTrapNoReturn
                 | AnalysisProfile::PreStrictTraps
                 | AnalysisProfile::PreRustTables
+                | AnalysisProfile::PreRowBounds
         ) && format == "pe"
             && architecture == "i386")
     {
@@ -255,7 +256,9 @@ fn analyzer_version(
     let elf_aarch64 = format == "elf" && crate::aarch64::is_aarch64(architecture);
     if elf_aarch64 {
         match profile {
-            AnalysisProfile::Current | AnalysisProfile::PreRustTables => {
+            AnalysisProfile::Current
+            | AnalysisProfile::PreRustTables
+            | AnalysisProfile::PreRowBounds => {
                 return ELF_AARCH64_STRICT_TRAP_ANALYZER;
             }
             AnalysisProfile::PreStrictTraps => return ELF_AARCH64_TRAP_NORETURN_ANALYZER,
@@ -268,7 +271,9 @@ fn analyzer_version(
     }
     if format == "elf" && architecture == "x86_64" {
         match profile {
-            AnalysisProfile::Current => return ELF_X64_RUST_TABLES_ANALYZER,
+            AnalysisProfile::Current | AnalysisProfile::PreRowBounds => {
+                return ELF_X64_RUST_TABLES_ANALYZER;
+            }
             AnalysisProfile::PreRustTables => return ELF_X64_STRICT_TRAP_ANALYZER,
             AnalysisProfile::PreStrictTraps => return ELF_X64_TRAP_NORETURN_ANALYZER,
             _ => {}
@@ -281,7 +286,8 @@ fn analyzer_version(
         | AnalysisProfile::PreAarch64CalleeEffectsV2
         | AnalysisProfile::PreTrapNoReturn
         | AnalysisProfile::PreStrictTraps
-        | AnalysisProfile::PreRustTables => AnalysisProfile::Current,
+        | AnalysisProfile::PreRustTables
+        | AnalysisProfile::PreRowBounds => AnalysisProfile::Current,
         profile => profile,
     };
     if matches!(profile, AnalysisProfile::MachoEarlyStackFailure)
@@ -3467,6 +3473,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreTrapNoReturn
             | AnalysisProfile::PreStrictTraps
             | AnalysisProfile::PreRustTables
+            | AnalysisProfile::PreRowBounds
             | AnalysisProfile::Current,
         ) => MACHO_CLEANUP_ANALYZER,
         None => concat!(

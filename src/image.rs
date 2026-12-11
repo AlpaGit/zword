@@ -180,6 +180,8 @@ struct ImageTables {
     /// (for example `STB_GLOBAL`/`STB_WEAK` `STV_DEFAULT` exports in an
     /// `ET_DYN` shared library without `DT_SYMBOLIC`).
     elf_interposable_exports: OnceLock<ElfInterposableExports>,
+    /// [`Image::is_interposable_elf_export_strict`]: computed once on first use.
+    elf_interposable_exports_strict: OnceLock<ElfInterposableExports>,
     /// Mach-O symbol stubs, read with the import slots.
     macho_stubs: OnceLock<Vec<(u64, u64)>>,
     /// See [`Image::unwind_facts`].
@@ -1599,7 +1601,31 @@ impl Image {
         exports.all_interposable || exports.addresses.contains(&address)
     }
 
+    /// [`Self::is_interposable_elf_export`] under the rules of the preserved
+    /// registers proof of profile bit 52: every `ET_DYN` image without
+    /// `DF_1_PIE` is a shared library, whether or not it names an
+    /// interpreter (`libc.so.6` does, and the executable or `LD_PRELOAD`
+    /// still interposes its `malloc`); an `ET_DYN` image whose dynamic table
+    /// is not read (not little-endian ELF64) has every address interposable;
+    /// and a `gnu_ifunc` symbol's address, its resolver, is never the code a
+    /// call through it runs. An older PIE without `DF_1_PIE` only loses
+    /// precision.
+    pub(crate) fn is_interposable_elf_export_strict(&self, address: u64) -> bool {
+        if self.info.format != "elf" {
+            return false;
+        }
+        let exports = self
+            .function_evidence
+            .elf_interposable_exports_strict
+            .get_or_init(|| self.compute_elf_interposable_exports_with(true));
+        exports.all_interposable || exports.addresses.contains(&address)
+    }
+
     fn compute_elf_interposable_exports(&self) -> ElfInterposableExports {
+        self.compute_elf_interposable_exports_with(false)
+    }
+
+    fn compute_elf_interposable_exports_with(&self, strict: bool) -> ElfInterposableExports {
         const SYMBOL_BYTES: u64 = 24;
         const MAX_SYMBOLS: u64 = 250_000;
         const MAX_SECTIONS: usize = 16_384;
@@ -1613,13 +1639,15 @@ impl Image {
         const SHT_DYNSYM: u32 = 11;
 
         let mut out = ElfInterposableExports::default();
+        let dynamic_object = self.elf_metadata.lifecycle_file_type == Some(elf::ET_DYN);
         if !self.elf_metadata.little_endian_elf64 {
+            out.all_interposable = strict && dynamic_object;
             return out;
         }
         let Ok(Some((dynamic, endian))) = self.elf_dynamic_bytes() else {
             // Shared library without readable PT_DYNAMIC: conservatively block
             // interposable assumptions.
-            if self.elf_shared_library(0) {
+            if self.elf_shared_library(0) || (strict && dynamic_object) {
                 out.all_interposable = true;
             }
             return out;
@@ -1660,7 +1688,12 @@ impl Image {
             };
         }
         let symbolic = has_symbolic_tag || (dt_flags & DF_SYMBOLIC) != 0;
-        let is_shared_library = self.elf_shared_library(dt_flags_1);
+        const DF_1_PIE: u64 = 0x0800_0000;
+        let is_shared_library = if strict {
+            dynamic_object && dt_flags_1 & DF_1_PIE == 0
+        } else {
+            self.elf_shared_library(dt_flags_1)
+        };
         if dt_syment.is_some_and(|size| size != SYMBOL_BYTES) {
             if is_shared_library {
                 out.all_interposable = true;
@@ -1683,7 +1716,10 @@ impl Image {
                 let Ok(st_value) = u64_at(sym, 8, endian) else {
                     continue;
                 };
-                let non_interposable = if is_shared_library {
+                let non_interposable = if strict && st_type == 10 {
+                    // `STT_GNU_IFUNC`: the address is the resolver's.
+                    false
+                } else if is_shared_library {
                     st_bind == 0 || st_vis != 0 || (symbolic && st_bind != 2)
                 } else {
                     st_bind != 2 || st_vis != 0

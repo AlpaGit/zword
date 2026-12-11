@@ -2785,7 +2785,13 @@ fn replay_v2_verified(
                 "SHA-256 verification failed for recorded callee answers"
             );
             match CalleeLog::decode(&bytes, manifest.address) {
-                Ok(log) => log,
+                Ok(log) => {
+                    ensure!(
+                        log.preserved_tags_match(profile.preserved_rules()),
+                        "recorded callee answers hold preserved registers of another layer"
+                    );
+                    log
+                }
                 Err(error) if callee_log::other_version(&bytes) => {
                     return Err(stale_unless_frozen(
                         manifest.semantic_profile,
@@ -2968,7 +2974,13 @@ fn derive_document(
                 let bytes = storage.read_blob(blob)?;
                 hasher.update(&bytes);
                 let log = match CalleeLog::decode(&bytes, manifest.address) {
-                    Ok(log) => log,
+                    Ok(log) => {
+                        ensure!(
+                            log.preserved_tags_match(profile.preserved_rules()),
+                            "recorded callee answers hold preserved registers of another layer"
+                        );
+                        log
+                    }
                     Err(error) if callee_log::other_version(&bytes) => {
                         return Err(stale_unless_frozen(
                             manifest.semantic_profile,
@@ -6029,6 +6041,19 @@ mod callee_log {
     }
 
     impl CalleeLog {
+        /// Whether every recorded preserved-register answer carries a tag of
+        /// the rules `rules` records (`SemanticProfile::preserved_rules`):
+        /// a log of one layer never holds another's answers.
+        pub(crate) fn preserved_tags_match(
+            &self,
+            rules: Option<crate::callee_effects::PreservedRules>,
+        ) -> bool {
+            self.extension.callee_preserved.keys().all(|&(_, tag)| {
+                crate::callee_effects::PreservedAbi::from_wire_tag(tag)
+                    .is_some_and(|abi| Some(abi.rules()) == rules)
+            })
+        }
+
         pub(crate) fn is_empty(&self) -> bool {
             let Self {
                 darwin_stack_checks,
@@ -7436,6 +7461,47 @@ mod callee_log_tests {
         let mut wrong_ver = bytes.clone();
         wrong_ver[0] = 14;
         assert!(CalleeLog::decode(&wrong_ver, 0x401000).is_err());
+        Ok(())
+    }
+
+    /// A log holds the preserved-register answers of its own layer only:
+    /// tags 1 to 4 under bit 50, 5 to 10 under bit 51, 11 to 16 under 52.
+    #[test]
+    fn preserved_answers_of_another_layer_do_not_match_the_profile() -> anyhow::Result<()> {
+        use crate::callee_effects::{PreservedAbi, PreservedRules};
+        struct Source;
+        impl CalleeSource for Source {
+            fn callee_preserved(&self, _: u64, _: PreservedAbi, wanted: u64) -> u64 {
+                wanted
+            }
+        }
+        let log_of = |abi: PreservedAbi| {
+            let recording = Recording::new(&Source);
+            recording.callee_preserved(0x402000, abi, 1);
+            recording.into_log()
+        };
+        for (abi, rules) in [
+            (PreservedAbi::SysvAmd64, PreservedRules::LowestBlock),
+            (PreservedAbi::SysvAmd64CalleeSaved, PreservedRules::Entry),
+            (PreservedAbi::MicrosoftX64FromEntry, PreservedRules::Entry),
+            (
+                PreservedAbi::SysvAmd64CalleeSavedStrict,
+                PreservedRules::Strict,
+            ),
+        ] {
+            let log = CalleeLog::decode(&log_of(abi).encode_v2(0x401000)?, 0x401000)?;
+            for other in [
+                PreservedRules::LowestBlock,
+                PreservedRules::Entry,
+                PreservedRules::Strict,
+            ] {
+                assert_eq!(log.preserved_tags_match(Some(other)), other == rules);
+            }
+            assert!(!log.preserved_tags_match(None));
+        }
+        assert!(CalleeLog::default().preserved_tags_match(None));
+        let current = crate::decompile::profile::current();
+        assert_eq!(current.preserved_rules(), Some(PreservedRules::Strict));
         Ok(())
     }
 
@@ -10130,16 +10196,18 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_callee_saved_table_bases(profile::with_callee_preserved_regs(
-                profile::with_unread_unknown_bits(profile::with_strict_shown_arity(
-                    profile::with_shown_arity(profile::with_recorded_answers(
-                        profile::with_aapcs64_float_results(profile::with_mba_add(
-                            profile::with_use_types(profile::with_extended_abi_arity(
-                                profile::with_var_storage(profile::with_merged_exits(
-                                    profile::with_sliced_strings(profile::with_callee_arity(
-                                        profile::with_field_types(profile::with_return_types(
-                                            profile::with_names(profile::with_cast_types(
-                                                profile::with_array_types(probe)
+            profile::with_strict_callee_proofs(profile::with_callee_saved_table_bases(
+                profile::with_callee_preserved_regs(profile::with_unread_unknown_bits(
+                    profile::with_strict_shown_arity(profile::with_shown_arity(
+                        profile::with_recorded_answers(profile::with_aapcs64_float_results(
+                            profile::with_mba_add(profile::with_use_types(
+                                profile::with_extended_abi_arity(profile::with_var_storage(
+                                    profile::with_merged_exits(profile::with_sliced_strings(
+                                        profile::with_callee_arity(profile::with_field_types(
+                                            profile::with_return_types(profile::with_names(
+                                                profile::with_cast_types(
+                                                    profile::with_array_types(probe)
+                                                )
                                             ))
                                         ))
                                     ))

@@ -311,14 +311,16 @@ pub(crate) fn calls_reaching(graph: &FunctionGraph, jump: u64) -> Vec<(u64, u64)
 /// For each table, by the address of its jump with the registers it takes
 /// as kept across calls (from [`kept_registers`]), whether it holds without
 /// that assumption when each direct call in `kept` (by address) is proved
-/// to keep the registers it names.
+/// to keep the registers it names. With `guarded_entries`, a dispatch with
+/// an entry that is not a guard is not proved.
 pub(crate) fn proves_kept(
     format: &str,
     graph: &FunctionGraph,
     tables: &[(u64, u16)],
     kept: crate::fast_hash::FastHashMap<u64, u16>,
+    guarded_entries: bool,
 ) -> Vec<bool> {
-    general::proves_kept(format, graph, tables, kept)
+    general::proves_kept(format, graph, tables, kept, guarded_entries)
 }
 
 pub(crate) fn replays_guarded_setup(graph: &FunctionGraph, table: &Dispatch) -> bool {

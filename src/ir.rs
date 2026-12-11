@@ -2027,6 +2027,20 @@ pub enum X86SystemOp {
     LinuxSystemCall,
 }
 
+impl X86SystemOp {
+    /// The registers this operation writes besides any its effect lists,
+    /// for the operations that write fixed registers: `cpuid` writes `rax`,
+    /// `rbx`, `rcx` and `rdx`; `rdtsc` and `xgetbv` write `rax` and `rdx`.
+    /// Every reader of the effect takes the list from here.
+    pub const fn register_writes(self) -> &'static [&'static str] {
+        match self {
+            Self::Cpuid => &["rax", "rbx", "rcx", "rdx"],
+            Self::Rdtsc | Self::Xgetbv => &["rax", "rdx"],
+            _ => &[],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Aarch64RoundingMode {

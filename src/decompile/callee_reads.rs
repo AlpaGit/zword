@@ -2454,6 +2454,14 @@ impl StoredReads {
         }
     }
 
+    /// A reader of `image` alone, for tests of the answers it gives.
+    #[cfg(test)]
+    pub(crate) fn with_image(image: Image) -> Self {
+        let reads = Self::new(PathBuf::new(), String::new());
+        let _ = reads.image.set(Some(Box::new(image)));
+        reads
+    }
+
     /// Set the input before publishing this private reader to sweep workers.
     pub(super) fn use_owned_snapshot(&mut self, snapshot: OwnedSnapshot) {
         self.snapshot = Some(snapshot);
@@ -2698,8 +2706,12 @@ impl StoredReads {
             } else {
                 raw
             };
-            if !image.is_executable_code_address(target) || image.is_interposable_elf_export(target)
-            {
+            let interposable = if abi.is_strict() {
+                image.is_interposable_elf_export_strict(target)
+            } else {
+                image.is_interposable_elf_export(target)
+            };
+            if !image.is_executable_code_address(target) || interposable {
                 return None;
             }
             Some(target)
@@ -2709,8 +2721,13 @@ impl StoredReads {
         };
         let abi_tag = abi.wire_tag();
         let key = (target, abi_tag);
+        // Under the strict layouts (bit 52), only the asked bits, as a
+        // replay of the recorded answer gives them: the answer never depends
+        // on what an earlier caller asked. Tags 1 to 10 keep the answers
+        // their plans recorded, the whole mask found.
+        let asked = if abi.is_strict() { wanted } else { u64::MAX };
         if let Some(known) = self.preserved_masks.get(target, &key) {
-            return known;
+            return known & asked;
         }
         let (found, is_full) =
             crate::callee_effects::solve_preserved_fixpoint_for(target, wanted, |addr| {
@@ -2730,7 +2747,7 @@ impl StoredReads {
         if is_full && image.capture_failure().is_none() && !super::cancel::requested() {
             self.preserved_masks.insert(target, key, found);
         }
-        found
+        found & asked
     }
 }
 

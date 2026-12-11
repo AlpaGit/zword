@@ -284,8 +284,7 @@ fn vex_callee_preserves_gpr_and_vector_regs_and_completes_caller_under_bit_50() 
     struct ProvedCallee(u64);
     impl CalleeSource for ProvedCallee {
         fn callee_preserved(&self, address: u64, req_abi: PreservedAbi, wanted: u64) -> u64 {
-            if address == 0x1020 && req_abi.entry_proved() == PreservedAbi::SysvAmd64.entry_proved()
-            {
+            if address == 0x1020 && req_abi.strict() == PreservedAbi::SysvAmd64.strict() {
                 self.0 & wanted
             } else {
                 0
@@ -935,8 +934,7 @@ fn unmentioned_entry_register_is_not_forwarded_across_preserved_callee() {
     struct Proved(u64);
     impl CalleeSource for Proved {
         fn callee_preserved(&self, address: u64, req_abi: PreservedAbi, wanted: u64) -> u64 {
-            if address == 0x1020 && req_abi.entry_proved() == PreservedAbi::SysvAmd64.entry_proved()
-            {
+            if address == 0x1020 && req_abi.strict() == PreservedAbi::SysvAmd64.strict() {
                 self.0 & wanted
             } else {
                 0
@@ -1074,7 +1072,7 @@ fn table_base_kept_in_r12_across_a_proved_callee_is_a_complete_switch_under_bit_
     struct Proved(u64);
     impl CalleeSource for Proved {
         fn callee_preserved(&self, address: u64, abi: PreservedAbi, wanted: u64) -> u64 {
-            if address == 0x1100 && abi == PreservedAbi::SysvAmd64CalleeSaved {
+            if address == 0x1100 && abi.strict() == PreservedAbi::SysvAmd64CalleeSavedStrict {
                 self.0 & wanted
             } else {
                 0
@@ -1229,4 +1227,266 @@ fn a_cold_part_below_the_entry_misleads_the_lowest_block_proof_but_not_the_entry
     );
     drop(image);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn cpuid_writes_rbx_under_the_strict_rules_and_a_saved_rbx_survives_it() {
+    let kept = |code: &[u8], abi: PreservedAbi, name: &str| {
+        let (path, image) = temp_image(name, &minimal_elf64(62, code));
+        let body = analyze_preserved_body(&image, 0x1000, abi, &|addr| {
+            image.is_executable_code_address(addr).then_some(addr)
+        })
+        .expect(name);
+        drop(image);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        body.upper_bound()
+    };
+    // mov eax, 7; xor ecx, ecx; cpuid; mov eax, ebx; ret
+    let reads_cpu: &[u8] = &[0xb8, 7, 0, 0, 0, 0x31, 0xc9, 0x0f, 0xa2, 0x89, 0xd8, 0xc3];
+    let lenient = PreservedAbi::SysvAmd64CalleeSaved;
+    let strict = lenient.strict();
+    assert_eq!(strict, PreservedAbi::SysvAmd64CalleeSavedStrict);
+    // Tag 5 keeps the answer it recorded, without `rbx` among the writes.
+    assert_ne!(
+        kept(reads_cpu, lenient, "cpuid_lenient") & bit(lenient, "rbx"),
+        0
+    );
+    assert_eq!(
+        kept(reads_cpu, strict, "cpuid_strict") & bit(strict, "rbx"),
+        0,
+        "cpuid writes rbx"
+    );
+    // push rbx; cpuid; pop rbx; ret
+    let saved: &[u8] = &[0x53, 0x0f, 0xa2, 0x5b, 0xc3];
+    assert_ne!(
+        kept(saved, strict, "cpuid_saved") & bit(strict, "rbx"),
+        0,
+        "rbx saved around cpuid"
+    );
+}
+
+#[test]
+fn a_callee_table_taking_its_rows_for_granted_proves_nothing_under_the_strict_rules() {
+    let insn = |address: u64, bytes: &str, flow: &str, successors: Vec<u64>| InstructionRecord {
+        address,
+        size: (bytes.len() / 2) as u32,
+        bytes: bytes.to_owned(),
+        text: String::new(),
+        flow: flow.to_owned(),
+        successors,
+        jump_table: None,
+        go_call: None,
+        thumb_it: None,
+        pe_import: None,
+        xbe_kernel_import: None,
+    };
+    let mut dispatch = insn(0x1000, "ffe0", "indirect_branch", vec![0x1010, 0x1020]);
+    dispatch.jump_table = Some(JumpTableEvidence {
+        encoding: "x86_64_rip_relative_i32".to_owned(),
+        selector: "rax".to_owned(),
+        guard_address: 0x0ff0,
+        alternate_guard_address: None,
+        extra_guard_addresses: vec![],
+        reentry_guards: vec![],
+        default_address: None,
+        table_address: 0x2000,
+        table_file_offset: 0x2000,
+        target_base: None,
+        index_remap: None,
+        selector_proof: None,
+        entries: vec![],
+        assumptions: vec![
+            "no guard bounds the selector: rows are read while their \
+            destinations stay inside the function extent the ELF function table declares, \
+            up to another table the function addresses"
+                .to_owned(),
+        ],
+    });
+    // Two cases, neither writing r9: a third, cut off with the rows the
+    // table took for granted, may.
+    let graph = FunctionGraph {
+        schema_version: 2,
+        stage: "reachable_disassembly".to_owned(),
+        entry: 0x1000,
+        format: "elf".to_owned(),
+        architecture: "x86_64".to_owned(),
+        arm_mode: None,
+        limits: Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        },
+        status: AnalysisStatus::Complete,
+        boundary_confidence: BoundaryConfidence::Verified,
+        instruction_count: 3,
+        blocks: vec![
+            Block {
+                start: 0x1000,
+                instructions: vec![dispatch],
+                successors: vec![0x1010, 0x1020],
+            },
+            Block {
+                start: 0x1010,
+                instructions: vec![insn(0x1010, "c3", "return", vec![])],
+                successors: vec![],
+            },
+            Block {
+                start: 0x1020,
+                instructions: vec![insn(0x1020, "c3", "return", vec![])],
+                successors: vec![],
+            },
+        ],
+        exception_cleanup: None,
+        call_targets: vec![],
+        warnings: vec![],
+    };
+    let lenient = PreservedAbi::SysvAmd64;
+    assert!(
+        analyze_preserved_graph(&graph, lenient, InstructionSet::X86, &Some)
+            .is_some_and(|body| body.unwritten_kept & bit(lenient, "r9") != 0)
+    );
+    assert!(
+        analyze_preserved_graph(&graph, lenient.strict(), InstructionSet::X86, &Some).is_none(),
+        "a table with an assumption may miss cases"
+    );
+}
+
+/// [`elf64_dso_with_exports`] with a `PT_INTERP`, as `libc.so.6` has.
+fn with_interpreter(mut bytes: Vec<u8>) -> Vec<u8> {
+    let interp = b"/lib64/ld-linux-x86-64.so.2\0";
+    bytes[0x2600..0x2600 + interp.len()].copy_from_slice(interp);
+    bytes[56..58].copy_from_slice(&4u16.to_le_bytes()); // e_phnum
+    let ph = 64 + 3 * 56;
+    bytes[ph..ph + 4].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+    bytes[ph + 4..ph + 8].copy_from_slice(&4u32.to_le_bytes());
+    for (offset, value) in [
+        (8, 0x2600u64),
+        (16, 0x2600),
+        (24, 0x2600),
+        (32, interp.len() as u64),
+        (40, interp.len() as u64),
+        (48, 1),
+    ] {
+        bytes[ph + offset..ph + offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn an_executable_shared_object_interposes_its_exports_under_the_strict_rules() {
+    // `free` at 0x1000 (global, default visibility, a function), `pick` at
+    // 0x1010 the resolver of a `gnu_ifunc`.
+    let code = [0xc3u8; 0x20];
+    let symbols = [("free", 1u8, 0u8, 0x1000u64), ("pick", 1, 0, 0x1010)];
+    let ifunc = |mut bytes: Vec<u8>| {
+        let row = 0x2100 + 2 * 24;
+        bytes[row + 4] = (1 << 4) | 10; // STB_GLOBAL | STT_GNU_IFUNC
+        bytes
+    };
+    // A shared object that names an interpreter, without DF_1_PIE.
+    let (path, image) = temp_image(
+        "dso_with_interp",
+        &ifunc(with_interpreter(elf64_dso_with_exports(
+            false, false, &code, &symbols,
+        ))),
+    );
+    assert!(
+        !image.is_interposable_elf_export(0x1000),
+        "bit 50 and 51 rules"
+    );
+    assert!(
+        image.is_interposable_elf_export_strict(0x1000),
+        "executable or LD_PRELOAD interpose free"
+    );
+    assert!(
+        image.is_interposable_elf_export_strict(0x1010),
+        "a gnu_ifunc resolver"
+    );
+    drop(image);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    // A PIE executable (DF_1_PIE) with an interpreter comes first in the
+    // lookup scope: its global function is not interposed, its resolver is
+    // still no implementation.
+    let (path, image) = temp_image(
+        "pie_with_interp",
+        &ifunc(with_interpreter(elf64_dso_with_exports(
+            true, false, &code, &symbols,
+        ))),
+    );
+    assert!(!image.is_interposable_elf_export_strict(0x1000));
+    assert!(image.is_interposable_elf_export_strict(0x1010));
+    drop(image);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn a_plt_call_to_an_own_export_of_a_shared_object_proves_nothing_under_the_strict_rules() {
+    // `free` at 0x1000: ret. Its PLT stub at 0x1020 binds to it.
+    let code = [0xc3u8; 0x30];
+    let bytes = with_interpreter(elf64_dso_with_exports(
+        false,
+        false,
+        &code,
+        &[("free", 1, 0, 0x1000)],
+    ));
+    let (path, image) = temp_image("dso_plt_own_export", &bytes);
+    let reads = crate::decompile::callee_reads::StoredReads::with_image(image);
+    struct Plt;
+    impl CalleeSource for Plt {
+        fn local_plt_target(&self, address: u64) -> Option<u64> {
+            (address == 0x1020).then_some(0x1000)
+        }
+    }
+    let lenient = PreservedAbi::SysvAmd64FromEntry;
+    let all = lenient.valid_mask();
+    assert_ne!(reads.callee_preserved(0x1020, lenient, all, &Plt), 0);
+    assert_eq!(
+        reads.callee_preserved(0x1020, lenient.strict(), all, &Plt),
+        0
+    );
+    drop(reads);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn a_preserved_answer_holds_the_asked_bits_whether_the_cache_is_empty_or_full() {
+    // 0x1000: ret, which keeps every register.
+    let (path, image) = temp_image("preserved_cache", &minimal_elf64(62, &[0xc3]));
+    let reads = crate::decompile::callee_reads::StoredReads::with_image(image);
+    let abi = PreservedAbi::SysvAmd64CalleeSavedStrict;
+    let r12 = bit(abi, "r12");
+    let rbx = bit(abi, "rbx");
+    let source = crate::decompile::calls::NoCallees;
+    // Cold cache, then warm: the same bits, those asked, as a replay of the
+    // recorded answer (`stored & wanted`) gives them.
+    assert_eq!(reads.callee_preserved(0x1000, abi, r12, &source), r12);
+    assert_eq!(
+        reads.callee_preserved(0x1000, abi, r12 | rbx, &source),
+        r12 | rbx
+    );
+    assert_eq!(reads.callee_preserved(0x1000, abi, r12, &source), r12);
+    assert_eq!(reads.callee_preserved(0x1000, abi, rbx, &source), rbx);
+    drop(reads);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn every_tag_builds_its_callee_graph_under_the_rules_it_was_made_with() {
+    for tag in 1..=16 {
+        let abi = PreservedAbi::from_wire_tag(tag).unwrap();
+        assert_eq!(abi.wire_tag(), tag);
+        let frozen = if tag >= 11 {
+            matches!(
+                abi.graph_profile(),
+                crate::analysis::AnalysisProfile::PreRowBounds
+            )
+        } else {
+            matches!(
+                abi.graph_profile(),
+                crate::analysis::AnalysisProfile::PreRustTables
+            )
+        };
+        assert!(frozen, "tag {tag}");
+        assert_eq!(abi.is_strict(), tag >= 11, "tag {tag}");
+    }
+    assert_eq!(PreservedAbi::from_wire_tag(17), None);
 }

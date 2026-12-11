@@ -3430,12 +3430,14 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             X86SystemOp::Cpuid => {
                 reads.insert(register("rax"));
                 reads.insert(register("rcx"));
-                writes.extend(["rax", "rbx", "rcx", "rdx"].map(register));
+                writes.extend(op.register_writes().iter().map(|root| register(root)));
             }
-            X86SystemOp::Rdtsc => writes.extend(["rax", "rdx"].map(register)),
+            X86SystemOp::Rdtsc => {
+                writes.extend(op.register_writes().iter().map(|root| register(root)))
+            }
             X86SystemOp::Xgetbv => {
                 reads.insert(register("rcx"));
-                writes.extend(["rax", "rdx"].map(register));
+                writes.extend(op.register_writes().iter().map(|root| register(root)));
             }
             X86SystemOp::Syscall => {
                 reads.extend(["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9", "rsp"].map(register));

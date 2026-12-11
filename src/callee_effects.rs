@@ -1433,6 +1433,7 @@ pub(crate) fn keep_registers_across(
 #[path = "callee_effects_preserved.rs"]
 mod preserved;
 pub use preserved::PreservedAbi;
+pub(crate) use preserved::PreservedRules;
 pub(crate) use preserved::{
     PreservedBody, analyze_preserved_body, apply_proved_needed_calls,
     collect_needed_preserved_calls, rollback_proved_calls, solve_preserved_fixpoint_for,

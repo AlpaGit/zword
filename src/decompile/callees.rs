@@ -167,7 +167,21 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if !semantic.has_callee_saved_table_bases() {
         return digest;
     }
-    callee_saved_table_bases_digest(digest)
+    let digest = callee_saved_table_bases_digest(digest);
+    if !semantic.has_strict_callee_proofs() {
+        return digest;
+    }
+    strict_callee_proofs_digest(digest)
+}
+
+/// The digest of a profile whose recorded runs keep the answers of the
+/// strict callee proofs (`PassSet::STRICT_CALLEE_PROOFS`, callee log tags 11
+/// to 16): an earlier log holds none of them, so it is never read for them.
+fn strict_callee_proofs_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0strict-callee-proofs/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
 /// The digest of a profile whose recorded runs also keep the proved masks of

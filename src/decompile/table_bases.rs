@@ -39,10 +39,18 @@ const GPR_NAMES: [&str; 16] = [
 
 /// Clear the assumptions of each table in `tables` whose only assumption,
 /// registers kept across calls, the callees on its way are proved to honour.
+///
+/// Under `strict` (profile bit 52) the callees are asked under the strict
+/// layouts for every callee-saved register, so that a proof never depends
+/// on which registers this function happens to want (a copy of another
+/// kept register into a table base is then proved the same way whatever
+/// was asked before), and only a dispatch whose every entry is a guard
+/// (`cmp` then a conditional jump) is read.
 pub(super) fn discharge(
     graph: &FunctionGraph,
     tables: &mut [(u64, JumpTableEvidence)],
     callees: &dyn CalleeSource,
+    strict: bool,
 ) {
     if graph.architecture != "x86_64" {
         return;
@@ -52,6 +60,7 @@ pub(super) fn discharge(
         "pe" => ("pe", PreservedAbi::MicrosoftX64CalleeSaved),
         _ => return,
     };
+    let abi = if strict { abi.strict() } else { abi };
     // The tables that take registers as kept, with those registers: most
     // functions have none, and pay for nothing more than this scan.
     let assumed: Vec<(u64, u16)> = tables
@@ -64,12 +73,16 @@ pub(super) fn discharge(
     if assumed.is_empty() {
         return;
     }
-    let wanted = abi_bits(
-        abi,
-        assumed
-            .iter()
-            .fold(0, |registers, &(_, more)| registers | more),
-    );
+    let wanted = if strict {
+        abi.valid_mask()
+    } else {
+        abi_bits(
+            abi,
+            assumed
+                .iter()
+                .fold(0, |registers, &(_, more)| registers | more),
+        )
+    };
     // The calls on the way to any of them, each callee asked once: a proof
     // of more registers than one table needs is still a proof.
     let mut calls: Vec<(u64, u64)> = assumed
@@ -88,7 +101,7 @@ pub(super) fn discharge(
             kept.insert(call, proved);
         }
     }
-    let proved = crate::jump_table::proves_kept(format, graph, &assumed, kept);
+    let proved = crate::jump_table::proves_kept(format, graph, &assumed, kept, strict);
     for (&(jump, _), proved) in assumed.iter().zip(proved) {
         if proved && let Some((_, evidence)) = tables.iter_mut().find(|(at, _)| *at == jump) {
             evidence.assumptions.clear();

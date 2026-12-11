@@ -1405,6 +1405,12 @@ pub(crate) enum AnalysisProfile {
     /// that lead into its cases' instructions leave it unresolved.
     /// Identical to `Current` for every other format and architecture.
     PreRustTables,
+    /// `Current` as sweep v139 saved it for ELF x86-64: an unguarded table's
+    /// rows are read under `jump_table::UnguardedRows::Proved`. The strict
+    /// callee proofs of profile bit 52 build their callees' graphs under it,
+    /// whatever `Current` later becomes. Identical to `Current` for every
+    /// other format and architecture.
+    PreRowBounds,
     /// From sweep v124 for PE32+ x64, v139 for ELF x86-64, v138 for ELF
     /// AArch64, and one-function commands.
     Current,
@@ -1440,6 +1446,7 @@ impl AnalysisProfile {
                 | Self::PreTrapNoReturn
                 | Self::PreStrictTraps
                 | Self::PreRustTables
+                | Self::PreRowBounds
                 | Self::Current
         )
     }
@@ -1466,6 +1473,7 @@ impl AnalysisProfile {
             | Self::PreTrapNoReturn
             | Self::PreStrictTraps
             | Self::PreRustTables
+            | Self::PreRowBounds
             | Self::PrePeDispatchReentry => Self::Current,
             other => other,
         }
@@ -1756,18 +1764,12 @@ pub(crate) fn analyze_function_with_profile_scratch(
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
     // `Current` on ELF x86-64 (sweep v139, one-function commands) reads an
-    // unguarded table's rows under the proved rules; v137 plans arrive as
-    // `PreRustTables`, which is `Current` with the extent rule.
-    let unguarded_rows = if matches!(profile, AnalysisProfile::Current)
-        && image.info.format == "elf"
-        && image.info.architecture == "x86_64"
-    {
-        crate::jump_table::UnguardedRows::Proved
-    } else {
-        crate::jump_table::UnguardedRows::Extent
-    };
+    // unguarded table's rows under the proved rules, as `PreRowBounds`
+    // does; v137 plans arrive as `PreRustTables`, which is `Current` with
+    // the extent rule.
+    let unguarded_rows = unguarded_rows_of(image, profile);
     let profile = match profile {
-        AnalysisProfile::PreRustTables => AnalysisProfile::Current,
+        AnalysisProfile::PreRustTables | AnalysisProfile::PreRowBounds => AnalysisProfile::Current,
         profile => profile,
     };
     // One-function commands analyze a PE i386 function as sweeps v120 and
@@ -1944,15 +1946,40 @@ pub(crate) fn analyze_for_callee_summary(
     Ok(graph)
 }
 
+/// How `profile` reads the rows of an unguarded table of `image`.
+fn unguarded_rows_of(image: &Image, profile: AnalysisProfile) -> crate::jump_table::UnguardedRows {
+    if matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::PreRowBounds
+    ) && image.info.format == "elf"
+        && image.info.architecture == "x86_64"
+    {
+        crate::jump_table::UnguardedRows::Proved
+    } else {
+        crate::jump_table::UnguardedRows::Extent
+    }
+}
+
 /// Non-recursive graph analysis for the preserved-register prover
 /// (`PassSet::CALLEE_PRESERVED_REGS`): supports x86-64 and AArch64 across
 /// ELF, PE, and Mach-O with jump-table and noreturn refinement, import/slot
 /// annotations, and no `annotate_callee_preserves` recursion.
+///
+/// `frozen` names the rules the graph is built under, fixed by the callee
+/// log tag that asks (`PreservedAbi::graph_profile`), never the rules of
+/// whatever build runs: `PreRustTables` is `Current` with the extent rule
+/// for unguarded tables, `PreRowBounds` with the proved rule of sweep v139.
 pub(crate) fn analyze_for_preserved_summary(
     image: &Image,
     entry: u64,
     limits: Limits,
+    frozen: AnalysisProfile,
 ) -> Result<FunctionGraph> {
+    let unguarded_rows = unguarded_rows_of(image, frozen);
+    let profile = match frozen {
+        AnalysisProfile::PreRustTables | AnalysisProfile::PreRowBounds => AnalysisProfile::Current,
+        profile => profile,
+    };
     let Some(isa) = InstructionSet::for_image(image) else {
         bail!(
             "instruction analysis does not support {} images for {}",
@@ -1965,12 +1992,12 @@ pub(crate) fn analyze_for_preserved_summary(
             || isa == InstructionSet::Aarch64,
         "analyze_for_preserved_summary supports x86-64 and AArch64 images only"
     );
-    let go = AnalysisProfile::Current
+    let go = profile
         .enables_go_calls_for(&image.info.format, &image.info.architecture)
         .then(|| image.go_call_index())
         .flatten();
     let rules = noreturn_rules(
-        AnalysisProfile::Current,
+        profile,
         &image.info.format,
         &image.info.architecture,
         || go.is_some(),
@@ -1985,7 +2012,7 @@ pub(crate) fn analyze_for_preserved_summary(
         &[],
         &BTreeMap::new(),
         go,
-        AnalysisProfile::Current,
+        profile,
         false,
         None,
         &mut scratch,
@@ -1996,14 +2023,14 @@ pub(crate) fn analyze_for_preserved_summary(
         limits,
         isa,
         go,
-        AnalysisProfile::Current,
+        profile,
         initial,
         MAX_NORETURN_DEPTH,
         false,
         None,
         aarch64_tail_jumps,
         rules,
-        crate::jump_table::UnguardedRows::Extent,
+        unguarded_rows,
         &mut scratch,
     )?;
     graph.format = image.info.format.clone();

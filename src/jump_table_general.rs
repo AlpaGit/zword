@@ -1173,6 +1173,7 @@ pub(super) fn proves_kept(
     graph: &FunctionGraph,
     tables: &[(u64, u16)],
     kept: FastHashMap<u64, u16>,
+    guarded_entries: bool,
 ) -> Vec<bool> {
     if kept.is_empty() {
         return vec![false; tables.len()];
@@ -1192,7 +1193,8 @@ pub(super) fn proves_kept(
         .map(|&(jump, registers)| {
             registers != 0
                 && dispatch_and_entries(graph, jump).is_some_and(|(_, entries)| {
-                    entries_keep(format, &assumed, &proved, &entries, registers)
+                    (!guarded_entries || entries.iter().all(|entry| is_guard(entry)))
+                        && entries_keep(format, &assumed, &proved, &entries, registers)
                 })
         })
         .collect()
@@ -1201,6 +1203,20 @@ pub(super) fn proves_kept(
 /// Whether, before the comparison that ends each of `entries`, every register
 /// in `registers` holds under `proved` the fact it holds under `assumed`,
 /// without the assumption `assumed` takes for it.
+/// Whether a block ends in a guard: a `cmp` and the conditional jump right
+/// after it, the only entries `infer` reads facts at (a bridging `jmp` it
+/// skips is none).
+fn is_guard(block: &crate::analysis::Block) -> bool {
+    let [.., compare, branch] = block.instructions.as_slice() else {
+        return false;
+    };
+    branch.flow == "conditional_branch"
+        && decode_any(compare).is_some_and(|instruction| {
+            instruction.mnemonic() == iced_x86::Mnemonic::Cmp
+                && instruction.next_ip() == branch.address
+        })
+}
+
 fn entries_keep(
     format: &str,
     assumed: &Facts,
@@ -1593,6 +1609,29 @@ mod tests {
     /// and RDI. Go's internal ABI (Go `abi-internal.md`, amd64 register
     /// table) keeps no general-purpose register a table base could live in,
     /// so a call the Go tables describe keeps nothing but RSP.
+    #[test]
+    fn only_a_compare_and_its_conditional_jump_is_a_guard() {
+        let mut ja = record(0x1003, &[0x77, 0x10]);
+        ja.flow = "conditional_branch".to_owned();
+        let mut bridge = record(0x1002, &[0xeb, 0x10]);
+        bridge.flow = "branch".to_owned();
+        let block = |instructions| crate::analysis::Block {
+            start: 0x1000,
+            instructions,
+            successors: vec![],
+        };
+        // cmp ebx, 3; ja
+        assert!(is_guard(&block(vec![
+            record(0x1000, &[0x83, 0xfb, 0x03]),
+            ja
+        ])));
+        // mov eax, ebx; jmp: a bridge `infer` skips, whose facts it never read.
+        assert!(!is_guard(&block(vec![
+            record(0x1000, &[0x89, 0xd8]),
+            bridge
+        ])));
+    }
+
     #[test]
     fn calls_keep_only_what_their_convention_preserves() {
         let mut call = record(0x1000, &[0xe8, 0, 0, 0, 0]);

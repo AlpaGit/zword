@@ -233,7 +233,12 @@ impl GraphSideInfo {
                 side.terminal_noreturn_zero_args = terminal_noreturn_zero_args(graph, callees);
             }
             if profile.has_callee_saved_table_bases() {
-                super::table_bases::discharge(graph, &mut side.jump_tables, callees);
+                super::table_bases::discharge(
+                    graph,
+                    &mut side.jump_tables,
+                    callees,
+                    profile.has_strict_callee_proofs(),
+                );
             }
             if profile.renders_pe_catch_continuations() && pe_catch::has_continuations(graph) {
                 // The continuations are rendered after the body
@@ -875,6 +880,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_unread_unknown_bits)
         .map(profile::with_callee_preserved_regs)
         .map(profile::with_callee_saved_table_bases)
+        .map(profile::with_strict_callee_proofs)
     })
 }
 
@@ -1525,7 +1531,9 @@ fn native_with_scratch(
                         // Bit 51 proves from the callee's entry block
                         // (`PreservedAbi::entry_proved`), under answers of its
                         // own; bit 50 keeps its answers and its text.
-                        Some(if profile.has_callee_saved_table_bases() {
+                        Some(if profile.has_strict_callee_proofs() {
+                            abi.strict()
+                        } else if profile.has_callee_saved_table_bases() {
                             abi.entry_proved()
                         } else {
                             abi

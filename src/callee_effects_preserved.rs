@@ -100,6 +100,38 @@ pub enum PreservedAbi {
     ElfAapcs64FromEntry,
     /// [`Self::PlatformAapcs64`] from the entry block (profile bit 51).
     PlatformAapcs64FromEntry,
+    /// [`Self::SysvAmd64`] under the strict rules of profile bit 52
+    /// ([`PreservedAbi::strict`]).
+    SysvAmd64Strict,
+    /// [`Self::MicrosoftX64`] under the strict rules of profile bit 52.
+    MicrosoftX64Strict,
+    /// [`Self::ElfAapcs64`] under the strict rules of profile bit 52.
+    ElfAapcs64Strict,
+    /// [`Self::PlatformAapcs64`] under the strict rules of profile bit 52.
+    PlatformAapcs64Strict,
+    /// [`Self::SysvAmd64CalleeSaved`] under the strict rules of profile bit
+    /// 52.
+    SysvAmd64CalleeSavedStrict,
+    /// [`Self::MicrosoftX64CalleeSaved`] under the strict rules of profile
+    /// bit 52.
+    MicrosoftX64CalleeSavedStrict,
+}
+
+/// The rules a [`PreservedAbi`] proves under, each with its own callee log
+/// tags so that the answers of one never stand for another's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreservedRules {
+    /// Profile bit 50 (tags 1 to 4): the save proof starts at the lowest
+    /// block of the callee's graph.
+    LowestBlock,
+    /// Profile bit 51 (tags 5 to 10): it starts at the entry block.
+    Entry,
+    /// Profile bit 52 (tags 11 to 16): from the entry block, with every
+    /// register `cpuid`, `rdtsc` and `xgetbv` write, no callee jump table
+    /// whose evidence takes anything beyond its bytes for granted, and the
+    /// stricter ELF interposition of
+    /// [`crate::image::Image::is_interposable_elf_export_strict`].
+    Strict,
 }
 
 /// The register layouts of [`PreservedAbi`], each with its candidates in bit
@@ -147,7 +179,7 @@ const PLATFORM_AAPCS64_CANDIDATES: [&str; 47] = [
 ];
 
 impl PreservedAbi {
-    /// Stable wire tag (`1..=10`) stored in `CalleeLog`.
+    /// Stable wire tag (`1..=16`) stored in `CalleeLog`.
     pub(crate) const fn wire_tag(self) -> u8 {
         match self {
             Self::SysvAmd64 => 1,
@@ -160,6 +192,12 @@ impl PreservedAbi {
             Self::MicrosoftX64FromEntry => 8,
             Self::ElfAapcs64FromEntry => 9,
             Self::PlatformAapcs64FromEntry => 10,
+            Self::SysvAmd64Strict => 11,
+            Self::MicrosoftX64Strict => 12,
+            Self::ElfAapcs64Strict => 13,
+            Self::PlatformAapcs64Strict => 14,
+            Self::SysvAmd64CalleeSavedStrict => 15,
+            Self::MicrosoftX64CalleeSavedStrict => 16,
         }
     }
 
@@ -176,6 +214,12 @@ impl PreservedAbi {
             8 => Some(Self::MicrosoftX64FromEntry),
             9 => Some(Self::ElfAapcs64FromEntry),
             10 => Some(Self::PlatformAapcs64FromEntry),
+            11 => Some(Self::SysvAmd64Strict),
+            12 => Some(Self::MicrosoftX64Strict),
+            13 => Some(Self::ElfAapcs64Strict),
+            14 => Some(Self::PlatformAapcs64Strict),
+            15 => Some(Self::SysvAmd64CalleeSavedStrict),
+            16 => Some(Self::MicrosoftX64CalleeSavedStrict),
             _ => None,
         }
     }
@@ -202,12 +246,77 @@ impl PreservedAbi {
 
     const fn layout(self) -> Layout {
         match self {
-            Self::SysvAmd64 | Self::SysvAmd64FromEntry => Layout::SysvAmd64,
-            Self::MicrosoftX64 | Self::MicrosoftX64FromEntry => Layout::MicrosoftX64,
-            Self::ElfAapcs64 | Self::ElfAapcs64FromEntry => Layout::ElfAapcs64,
-            Self::PlatformAapcs64 | Self::PlatformAapcs64FromEntry => Layout::PlatformAapcs64,
-            Self::SysvAmd64CalleeSaved => Layout::SysvAmd64CalleeSaved,
-            Self::MicrosoftX64CalleeSaved => Layout::MicrosoftX64CalleeSaved,
+            Self::SysvAmd64 | Self::SysvAmd64FromEntry | Self::SysvAmd64Strict => Layout::SysvAmd64,
+            Self::MicrosoftX64 | Self::MicrosoftX64FromEntry | Self::MicrosoftX64Strict => {
+                Layout::MicrosoftX64
+            }
+            Self::ElfAapcs64 | Self::ElfAapcs64FromEntry | Self::ElfAapcs64Strict => {
+                Layout::ElfAapcs64
+            }
+            Self::PlatformAapcs64
+            | Self::PlatformAapcs64FromEntry
+            | Self::PlatformAapcs64Strict => Layout::PlatformAapcs64,
+            Self::SysvAmd64CalleeSaved | Self::SysvAmd64CalleeSavedStrict => {
+                Layout::SysvAmd64CalleeSaved
+            }
+            Self::MicrosoftX64CalleeSaved | Self::MicrosoftX64CalleeSavedStrict => {
+                Layout::MicrosoftX64CalleeSaved
+            }
+        }
+    }
+
+    /// The rules this layout proves under.
+    pub(crate) const fn rules(self) -> PreservedRules {
+        match self {
+            Self::SysvAmd64 | Self::MicrosoftX64 | Self::ElfAapcs64 | Self::PlatformAapcs64 => {
+                PreservedRules::LowestBlock
+            }
+            Self::SysvAmd64CalleeSaved
+            | Self::MicrosoftX64CalleeSaved
+            | Self::SysvAmd64FromEntry
+            | Self::MicrosoftX64FromEntry
+            | Self::ElfAapcs64FromEntry
+            | Self::PlatformAapcs64FromEntry => PreservedRules::Entry,
+            Self::SysvAmd64Strict
+            | Self::MicrosoftX64Strict
+            | Self::ElfAapcs64Strict
+            | Self::PlatformAapcs64Strict
+            | Self::SysvAmd64CalleeSavedStrict
+            | Self::MicrosoftX64CalleeSavedStrict => PreservedRules::Strict,
+        }
+    }
+
+    /// The same layout under the strict rules of profile bit 52
+    /// ([`PreservedRules::Strict`]).
+    pub(crate) const fn strict(self) -> Self {
+        match self.layout() {
+            Layout::SysvAmd64 => Self::SysvAmd64Strict,
+            Layout::MicrosoftX64 => Self::MicrosoftX64Strict,
+            Layout::ElfAapcs64 => Self::ElfAapcs64Strict,
+            Layout::PlatformAapcs64 => Self::PlatformAapcs64Strict,
+            Layout::SysvAmd64CalleeSaved => Self::SysvAmd64CalleeSavedStrict,
+            Layout::MicrosoftX64CalleeSaved => Self::MicrosoftX64CalleeSavedStrict,
+        }
+    }
+
+    pub(crate) const fn is_strict(self) -> bool {
+        matches!(self.rules(), PreservedRules::Strict)
+    }
+
+    /// The analysis profile a callee's graph is built under for this
+    /// layout: fixed per tag, so that a later change of
+    /// `AnalysisProfile::Current` never changes the answers a plan of an
+    /// earlier layer recorded or resumes with. Tags 1 to 10 read the graph
+    /// the build that made them built: `Current` with the extent rule for
+    /// unguarded tables (`PreRustTables`). The strict tags (11 to 16) read
+    /// the rules of sweep v139 (`PreRowBounds`), under which a table whose
+    /// selector is masked is bounded without assumption. A later rule
+    /// takes new tags.
+    pub(crate) const fn graph_profile(self) -> crate::analysis::AnalysisProfile {
+        if self.is_strict() {
+            crate::analysis::AnalysisProfile::PreRowBounds
+        } else {
+            crate::analysis::AnalysisProfile::PreRustTables
         }
     }
 
@@ -230,10 +339,7 @@ impl PreservedAbi {
     /// Whether the save proof starts at the callee's entry block rather than
     /// at its lowest block.
     pub(crate) const fn starts_at_entry(self) -> bool {
-        !matches!(
-            self,
-            Self::SysvAmd64 | Self::MicrosoftX64 | Self::ElfAapcs64 | Self::PlatformAapcs64
-        )
+        !matches!(self.rules(), PreservedRules::LowestBlock)
     }
 
     /// Whether the layout holds the registers the convention has a callee
@@ -471,8 +577,13 @@ pub(crate) fn analyze_preserved_body(
     } else {
         InstructionSet::Aarch64
     };
-    let graph =
-        crate::analysis::analyze_for_preserved_summary(image, entry, PRESERVED_LIMITS).ok()?;
+    let graph = crate::analysis::analyze_for_preserved_summary(
+        image,
+        entry,
+        PRESERVED_LIMITS,
+        abi.graph_profile(),
+    )
+    .ok()?;
     analyze_preserved_graph(&graph, abi, isa, resolve_local)
 }
 
@@ -529,6 +640,17 @@ pub(crate) fn analyze_preserved_graph(
                 // Only a verified complete jump table whose every target lands
                 // in a recovered block of this function is safe.
                 if last.jump_table.is_none() || last.successors.is_empty() {
+                    return None;
+                }
+                // Under the strict rules a table whose evidence takes
+                // anything beyond its bytes for granted (an unguarded row
+                // count, a register kept across a call) may miss cases.
+                if abi.is_strict()
+                    && last
+                        .jump_table
+                        .as_ref()
+                        .is_some_and(|table| !table.assumptions.is_empty())
+                {
                     return None;
                 }
                 for &succ_addr in &last.successors {
@@ -828,6 +950,15 @@ pub(crate) fn analyze_preserved_graph(
                             && let Some(bit) = abi.bit_of_root("rcx")
                         {
                             written_mask |= 1u64 << bit;
+                        }
+                    }
+                    Effect::X86System { op }
+                        if abi.is_strict() && !op.register_writes().is_empty() =>
+                    {
+                        for reg in op.register_writes() {
+                            if let Some(bit) = abi.bit_of_root(reg) {
+                                written_mask |= 1u64 << bit;
+                            }
                         }
                     }
                     Effect::X86System { op } => match op {
@@ -1528,6 +1659,15 @@ fn prove_saved_and_restored(
                             && let Some(bit) = abi.bit_of_root("rcx")
                         {
                             state.reg_holds_entry &= !(1u64 << bit);
+                        }
+                    }
+                    Effect::X86System { op }
+                        if abi.is_strict() && !op.register_writes().is_empty() =>
+                    {
+                        for reg in op.register_writes() {
+                            if let Some(bit) = abi.bit_of_root(reg) {
+                                state.reg_holds_entry &= !(1u64 << bit);
+                            }
                         }
                     }
                     Effect::X86System { op } => match op {

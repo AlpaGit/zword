@@ -820,6 +820,54 @@ mod tests {
         Ok(())
     }
 
+    /// The graph of a callee for the preserved-register proof is built
+    /// under the profile its tag names, not under the rules of the build
+    /// that runs: the extent rule of `PreRustTables` (tags 1 to 10) rejects
+    /// this masked table, which the rules of sweep v139 (`PreRowBounds`,
+    /// the strict tags) read.
+    #[test]
+    fn a_callee_graph_follows_the_frozen_profile_not_the_current_rules() -> anyhow::Result<()> {
+        use crate::analysis::AnalysisProfile;
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x89, 0xf8, 0x83, 0xe0, 0x03,
+            0x48, 0x8d, 0x0d, 0xf4, 0x0f, 0x00, 0x00,
+            0x48, 0x63, 0x14, 0x81, 0x48, 0x01, 0xca, 0xff, 0xe2,
+            0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3,
+            0xb8, 3, 0, 0, 0, 0xc3, 0xb8, 4, 0, 0, 0, 0xc3,
+        ];
+        let rodata = rows_to(&[0x40_1015, 0x40_101b, 0x40_1021, 0x40_1027, 0x40_1016]);
+        let path =
+            std::env::temp_dir().join(format!("zword-elf-frozen-callee-{}", std::process::id()));
+        std::fs::write(&path, build_elf(&code, &rodata))?;
+        let result = (|| -> anyhow::Result<()> {
+            let image = Image::open(&path)?;
+            let limits = Limits {
+                max_instructions: 256,
+                max_blocks: 64,
+            };
+            let table = |profile| -> anyhow::Result<bool> {
+                let graph = crate::analysis::analyze_for_preserved_summary(
+                    &image, 0x40_1000, limits, profile,
+                )?;
+                Ok(graph
+                    .blocks
+                    .iter()
+                    .filter_map(|block| block.instructions.last())
+                    .any(|record| record.jump_table.is_some()))
+            };
+            use crate::callee_effects::PreservedAbi;
+            assert!(table(AnalysisProfile::Current)?);
+            assert!(!table(PreservedAbi::SysvAmd64CalleeSaved.graph_profile())?);
+            assert!(table(
+                PreservedAbi::SysvAmd64CalleeSavedStrict.graph_profile()
+            )?);
+            Ok(())
+        })();
+        std::fs::remove_file(&path)?;
+        result
+    }
+
     #[test]
     fn unbounded_rows_stop_at_the_first_destination_inside_a_decoded_instruction()
     -> anyhow::Result<()> {
