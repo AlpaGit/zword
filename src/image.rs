@@ -150,6 +150,8 @@ pub struct PeCliDirectory {
 /// table's initializer may read other tables, never one that reads it back.
 #[derive(Default)]
 struct ImageTables {
+    /// See [`Image::code_lea_targets`].
+    code_lea_targets: OnceLock<Box<[u64]>>,
     /// Every function start a table of the image declares, with the
     /// exclusive end when the table declares one.
     extents: OnceLock<BTreeMap<u64, Option<u64>>>,
@@ -4168,6 +4170,46 @@ impl Image {
             addresses.push((address, fde));
         }
         Ok(addresses)
+    }
+
+    /// Every address a `lea r64, [rip + disp32]` in the image's executable
+    /// segments computes, ascending and once each, every byte offset tried
+    /// (`decompile::callees::rip_lea_targets`): a superset of the tables and
+    /// data the image's code addresses. Read once per capture, on first use;
+    /// a read the image refuses ends the scan of its segment.
+    pub(crate) fn code_lea_targets(&self) -> &[u64] {
+        /// Bytes read at once; consecutive windows overlap by the six bytes
+        /// a `lea` may start before a window's end.
+        const WINDOW: usize = 64 * 1024;
+        const LEA_BYTES: usize = 7;
+        self.function_evidence.code_lea_targets.get_or_init(|| {
+            let mut targets = Vec::new();
+            for segment in self
+                .info
+                .segments
+                .iter()
+                .filter(|segment| segment.executable)
+            {
+                let backed = segment.file_size.min(segment.memory_size);
+                let mut offset = 0;
+                while offset < backed {
+                    let want =
+                        usize::try_from(backed - offset).map_or(WINDOW, |left| left.min(WINDOW));
+                    let address = segment.address + offset;
+                    let Ok(bytes) = self.read_code(address, want) else {
+                        break;
+                    };
+                    targets.extend(crate::decompile::callees::rip_lea_targets(address, &bytes));
+                    if bytes.len() < WINDOW {
+                        break;
+                    }
+                    offset += (WINDOW - (LEA_BYTES - 1)) as u64;
+                }
+            }
+            targets.sort_unstable();
+            targets.dedup();
+            targets.into_boxed_slice()
+        })
     }
 
     /// What the ELF unwind index's frame descriptions say about the code at

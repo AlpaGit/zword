@@ -2393,21 +2393,18 @@ const MAX_RTTI_NAME: usize = 256;
 /// computes: REX.W (48, or 4C for r8..r15), 8D, a ModRM byte with mod 00
 /// and r/m 101. Every byte offset is tried; the caller keeps only targets
 /// that pass its own checks.
-pub fn rip_lea_targets(base: u64, bytes: &[u8]) -> Vec<u64> {
-    let mut found = Vec::new();
-    for at in 0..bytes.len().saturating_sub(6) {
-        if bytes[at] & 0xfb != 0x48 || bytes[at + 1] != 0x8d || bytes[at + 2] & 0xc7 != 0x05 {
-            continue;
+pub fn rip_lea_targets(base: u64, bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    bytes.windows(7).enumerate().filter_map(move |(at, lea)| {
+        if lea[0] & 0xfb != 0x48 || lea[1] != 0x8d || lea[2] & 0xc7 != 0x05 {
+            return None;
         }
-        let displacement =
-            i32::from_le_bytes([bytes[at + 3], bytes[at + 4], bytes[at + 5], bytes[at + 6]]);
-        found.push(
+        let displacement = i32::from_le_bytes([lea[3], lea[4], lea[5], lea[6]]);
+        Some(
             base.wrapping_add(at as u64)
                 .wrapping_add(7)
                 .wrapping_add_signed(i64::from(displacement)),
-        );
-    }
-    found
+        )
+    })
 }
 
 /// The read-only data of an image, by address.

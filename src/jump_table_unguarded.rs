@@ -27,13 +27,26 @@
 //! mostly do not. The analysis reads the table again on the graph its first
 //! rows give, so that rows past the table that reach into the cases'
 //! instructions end it there.
+//!
+//! Under [`UnguardedRows::Bounded`] (ELF x86-64 sweep v140), rows a mask
+//! does not bound also stop at the next table the image's code addresses
+//! (any RIP-relative `lea` target of its code), a destination outside the
+//! extent is a case when it lies in a part of the function (an instruction
+//! its graph decodes, or a range the unwind table enters in another
+//! function's frame, a GCC `.cold` part), and it ends the rows when it is
+//! not code. Rows that end any other way (a destination in other code or
+//! inside an instruction, or the most rows read) prove nothing about the
+//! table's end: its assumption then starts with [`UNBOUNDED_ROWS`], and its
+//! switch is not taken as exhaustive.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
 
 use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register};
 
-use super::{Dispatch, JumpTableEntry, JumpTableEvidence, UnguardedRows, decode_any};
+use super::{
+    Dispatch, JumpTableEntry, JumpTableEvidence, UNBOUNDED_ROWS, UnguardedRows, decode_any,
+};
 use crate::analysis::{Block, FunctionGraph};
 use crate::image::Image;
 
@@ -135,7 +148,9 @@ pub(super) fn infer(
         base_assumed = assumed;
     }
     let table = table?;
-    let proved = rows_rule == UnguardedRows::Proved && image.info.format == "elf";
+    let elf = image.info.format == "elf";
+    let proved = matches!(rows_rule, UnguardedRows::Proved | UnguardedRows::Bounded) && elf;
+    let bounded = rows_rule == UnguardedRows::Bounded && elf;
     // The rows a masked selector admits, when the setup's last write to it
     // is `and` with an immediate to its 32- or 64-bit register.
     let masked_rows = proved
@@ -147,23 +162,43 @@ pub(super) fn infer(
     let max_rows = masked_rows.unwrap_or(MAX_ROWS);
     // Built once per function on the first candidate whose setup matches.
     let others = lea_targets.get_or_insert_with(|| rip_relative_lea_targets(graph));
-    let next_aligned_target = others
-        .range((table + 1)..)
-        .copied()
-        .find(|&address| (address - table).is_multiple_of(4));
+    let aligned = |address: &u64| (address - table).is_multiple_of(4);
+    let next_function_table = others.range((table + 1)..).copied().find(aligned);
+    // Under the bounded rules, rows no mask bounds also stop at the next
+    // table any code of the image addresses.
+    let next_image_table = (bounded && masked_rows.is_none())
+        .then(|| {
+            let tables = image.code_lea_targets();
+            let last_row = table.saturating_add(4 * MAX_ROWS as u64);
+            tables[tables.partition_point(|&address| address <= table)..]
+                .iter()
+                .copied()
+                .take_while(|&address| address < last_row)
+                .find(aligned)
+        })
+        .flatten();
+    let next_aligned_target = [next_function_table, next_image_table]
+        .into_iter()
+        .flatten()
+        .min();
     let jump_end = jump.next_ip();
     let mut entries = Vec::new();
     let mut table_file_offset = None;
     let mut row_address = table;
+    // Whether the rows ended at a bound: another table, the end of the
+    // data the image keeps as it is, or a row that leads outside code.
+    let mut ends_at_bound = false;
     'rows: while entries.len() < max_rows {
         let mut rows = CHUNK_ROWS.min(max_rows - entries.len());
         if let Some(stop) = next_aligned_target {
             if row_address >= stop {
+                ends_at_bound = true;
                 break;
             }
             let remaining = ((stop - row_address) / 4) as usize;
             rows = rows.min(remaining);
             if rows == 0 {
+                ends_at_bound = true;
                 break;
             }
         }
@@ -173,7 +208,10 @@ pub(super) fn infer(
             // keep as they are; its first rows may still be readable alone.
             Err(_) => match image.read_static_dispatch_table(row_address, 4) {
                 Ok(row) => row,
-                Err(_) => break,
+                Err(_) => {
+                    ends_at_bound = true;
+                    break;
+                }
             },
         };
         let (offset, bytes) = chunk;
@@ -181,11 +219,18 @@ pub(super) fn infer(
         for (index, row) in bytes.as_chunks::<4>().0.iter().enumerate() {
             let entry_address = row_address + (index * 4) as u64;
             if entry_address != table && others.contains(&entry_address) {
+                ends_at_bound = true;
                 break 'rows;
             }
             let word = i32::from_le_bytes(*row);
             let target_address = table.checked_add_signed(i64::from(word))?;
-            if !extent.contains(&target_address)
+            let outside = !extent.contains(&target_address);
+            if bounded && outside && !image.is_executable_code_address(target_address) {
+                // No case of a table leads outside code.
+                ends_at_bound = true;
+                break 'rows;
+            }
+            if (outside && !(bounded && in_function_part(image, graph, target_address)))
                 || (jump.ip()..jump_end).contains(&target_address)
                 || (proved && inside_instruction(graph, target_address))
             {
@@ -210,6 +255,18 @@ pub(super) fn infer(
         Some(rows) if entries.len() == rows => Vec::new(),
         // Fewer rows than the mask admits: the selector may reach past them.
         Some(_) => return None,
+        None if bounded && ends_at_bound => vec![format!(
+            "no guard bounds the selector: rows are read while their destinations stay \
+             inside the function extent {extent_source} declares or in a part of the \
+             function outside it, none inside an instruction the function decodes, up to \
+             the next table the image's code addresses, the end of the readable data or a \
+             row that leads outside code"
+        )],
+        None if bounded => vec![format!(
+            "{UNBOUNDED_ROWS}: they stop at the first destination outside the function \
+             extent {extent_source} declares and the function's parts, or inside an \
+             instruction it decodes, which rows past the table need not reach"
+        )],
         None if proved => vec![format!(
             "no guard bounds the selector: rows are read while their destinations stay \
              inside the function extent {extent_source} declares and none lies inside \
@@ -291,6 +348,25 @@ fn masked_selector_rows(
             .map(|mask| mask + 1);
     }
     None
+}
+
+/// Whether `address`, outside the function's declared extent, lies in a
+/// part of it: an instruction its graph decodes starts there, or the unwind
+/// table describes a range holding it as code entered in another function's
+/// frame (a compiler-split cold part, [`crate::unwind_fragments`]).
+fn in_function_part(image: &Image, graph: &FunctionGraph, address: u64) -> bool {
+    let after = graph.blocks.partition_point(|block| block.start <= address);
+    graph.blocks[..after].iter().rev().take(4).any(|block| {
+        block
+            .instructions
+            .binary_search_by_key(&address, |record| record.address)
+            .is_ok()
+    }) || image
+        .unwind_facts()
+        .fragments
+        .range(..=address)
+        .next_back()
+        .is_some_and(|(_, &end)| address < end)
 }
 
 /// Whether `address` lies inside, not at the start of, an instruction of
@@ -559,9 +635,14 @@ mod tests {
     /// An ELF x86-64 executable with `code` at `TEXT_VA` (one function
     /// symbol over all of it) and `rodata` at `RODATA_VA`.
     fn build_elf(code: &[u8], rodata: &[u8]) -> Vec<u8> {
+        build_elf_sized(code, rodata, code.len() as u64)
+    }
+
+    /// As [`build_elf`], the function symbol over the first `fn_len` bytes
+    /// of `code` only: the rest is code outside the function's extent.
+    fn build_elf_sized(code: &[u8], rodata: &[u8], fn_len: u64) -> Vec<u8> {
         const TEXT_VA: u64 = 0x40_1000;
         const RODATA_VA: u64 = 0x40_2000;
-        let fn_len = code.len() as u64;
         let strtab = b"\0switch_fn\0";
         let mut symtab = vec![0u8; 48];
         symtab[24..28].copy_from_slice(&1u32.to_le_bytes());
@@ -750,9 +831,22 @@ mod tests {
         profile: crate::analysis::AnalysisProfile,
         name: &str,
     ) -> anyhow::Result<Option<crate::jump_table::JumpTableEvidence>> {
+        elf_table_sized(code, code.len() as u64, rodata, jump, profile, name)
+    }
+
+    /// As [`elf_table_under`], the function's extent the first `fn_len`
+    /// bytes of `code`.
+    fn elf_table_sized(
+        code: &[u8],
+        fn_len: u64,
+        rodata: &[u8],
+        jump: u64,
+        profile: crate::analysis::AnalysisProfile,
+        name: &str,
+    ) -> anyhow::Result<Option<crate::jump_table::JumpTableEvidence>> {
         let path =
             std::env::temp_dir().join(format!("zword-elf-unguarded-{name}-{}", std::process::id()));
-        std::fs::write(&path, build_elf(code, rodata))?;
+        std::fs::write(&path, build_elf_sized(code, rodata, fn_len))?;
         let result = (|| -> anyhow::Result<_> {
             let image = Image::open(&path)?;
             let graph = crate::analysis::analyze_function_with_profile(
@@ -888,13 +982,31 @@ mod tests {
         let rodata = rows_to(&[
             0x40_1013, 0x40_1019, 0x40_101f, 0x40_1014, 0x40_101f, 0x40_1200,
         ]);
+        let table = elf_table_under(
+            &code,
+            &rodata,
+            0x40_1011,
+            AnalysisProfile::PreRowBounds,
+            "stop-v139",
+        )?
+        .expect("the table is recovered up to the row inside an instruction");
+        let targets: Vec<u64> = table.entries.iter().map(|row| row.target_address).collect();
+        assert_eq!(targets, [0x40_1013, 0x40_1019, 0x40_101f]);
+        assert_eq!(table.assumptions.len(), 1);
+        assert!(
+            table.assumptions[0].contains("none lies inside an instruction the function decodes"),
+            "{:?}",
+            table.assumptions
+        );
+        // v140: no other table follows, so nothing bounds these rows; the
+        // table is kept, its switch not exhaustive.
         let table = elf_table_under(&code, &rodata, 0x40_1011, AnalysisProfile::Current, "stop")?
             .expect("the table is recovered up to the row inside an instruction");
         let targets: Vec<u64> = table.entries.iter().map(|row| row.target_address).collect();
         assert_eq!(targets, [0x40_1013, 0x40_1019, 0x40_101f]);
         assert_eq!(table.assumptions.len(), 1);
         assert!(
-            table.assumptions[0].contains("none lies inside an instruction the function decodes"),
+            table.assumptions[0].starts_with(super::UNBOUNDED_ROWS),
             "{:?}",
             table.assumptions
         );
@@ -906,6 +1018,98 @@ mod tests {
             "stop-v137",
         )?;
         assert!(v137.is_none());
+        Ok(())
+    }
+
+    /// Rows past a table that lead to instruction starts of the function are
+    /// not cases: v139 reads them up to a row inside an instruction, v140
+    /// stops at the next table the image's code addresses, here one a `lea`
+    /// the function never runs names.
+    #[test]
+    fn rows_stop_at_the_next_table_the_image_addresses() -> anyhow::Result<()> {
+        use crate::analysis::AnalysisProfile;
+        #[rustfmt::skip]
+        let code: Vec<u8> = vec![
+            0x48, 0x8d, 0x0d, 0xf9, 0x0f, 0x00, 0x00, // 0x401000 lea rcx, [rip + 0xff9]
+            0x48, 0x63, 0x14, 0x81,                   // 0x401007 movsxd rdx, [rcx + rax*4]
+            0x48, 0x01, 0xca,                         // 0x40100b add rdx, rcx
+            0xff, 0xe2,                               // 0x40100e jmp rdx
+            0xb8, 1, 0, 0, 0, 0xc3,                   // 0x401010 mov eax, 1; ret
+            0xb8, 2, 0, 0, 0, 0xc3,                   // 0x401016
+            0xb8, 3, 0, 0, 0, 0xc3,                   // 0x40101c
+            0xb8, 4, 0, 0, 0, 0xc3,                   // 0x401022
+            0x48, 0x8d, 0x05, 0xdd, 0x0f, 0x00, 0x00, // 0x401028 lea rax, [rip + 0xfdd]: 0x40200c
+            0xc3,                                     // 0x40102f ret
+        ];
+        // The table's three rows, then the next table's first row, which
+        // read from this base leads to the start of 0x401022, then a row
+        // outside the function.
+        let rodata = rows_to(&[0x40_1010, 0x40_1016, 0x40_101c, 0x40_1022, 0x40_1200]);
+        let rows = |profile, name| -> anyhow::Result<(Vec<u64>, Vec<String>)> {
+            let table = elf_table_under(&code, &rodata, 0x40_100e, profile, name)?
+                .expect("the table is recovered");
+            Ok((
+                table.entries.iter().map(|row| row.target_address).collect(),
+                table.assumptions,
+            ))
+        };
+        let (v139, _) = rows(AnalysisProfile::PreRowBounds, "next-table-v139")?;
+        assert_eq!(v139, [0x40_1010, 0x40_1016, 0x40_101c, 0x40_1022]);
+        let (v140, assumptions) = rows(AnalysisProfile::Current, "next-table")?;
+        assert_eq!(v140, [0x40_1010, 0x40_1016, 0x40_101c]);
+        assert!(
+            assumptions[0].contains("up to the next table the image's code addresses"),
+            "{assumptions:?}"
+        );
+        Ok(())
+    }
+
+    /// A row that leads into code outside the function's extent ends the
+    /// table under v139. Under v140 it is a case when the function's graph
+    /// decodes that code (a GCC `.cold` part it jumps to), and the rows
+    /// continue to the next table; when nothing ties that code to the
+    /// function, the rows have no bound and the switch is not exhaustive,
+    /// never two cases taken for all of them.
+    #[test]
+    fn a_row_into_a_cold_part_of_the_function_is_a_case() -> anyhow::Result<()> {
+        use crate::analysis::AnalysisProfile;
+        #[rustfmt::skip]
+        let mut code: Vec<u8> = vec![
+            0x85, 0xff,                               // 0x401000 test edi, edi
+            0x0f, 0x85, 0x38, 0x00, 0x00, 0x00,       // 0x401002 jne 0x401040 (the cold part)
+            0x48, 0x8d, 0x0d, 0xf1, 0x0f, 0x00, 0x00, // 0x401008 lea rcx, [rip + 0xff1]
+            0x48, 0x63, 0x14, 0x81,                   // 0x40100f movsxd rdx, [rcx + rax*4]
+            0x48, 0x01, 0xca,                         // 0x401013 add rdx, rcx
+            0xff, 0xe2,                               // 0x401016 jmp rdx
+            0xb8, 1, 0, 0, 0, 0xc3,                   // 0x401018 mov eax, 1; ret
+            0xb8, 2, 0, 0, 0, 0xc3,                   // 0x40101e
+            0xb8, 3, 0, 0, 0, 0xc3,                   // 0x401024
+            0x48, 0x8d, 0x05, 0xdf, 0x0f, 0x00, 0x00, // 0x40102a lea rax, [rip + 0xfdf]: 0x402010
+            0xc3,                                     // 0x401031 ret
+        ];
+        code.resize(0x40, 0xcc);
+        code.extend([0xb8, 4, 0, 0, 0, 0xc3]); // 0x401040 mov eax, 4; ret: the cold part
+        // Four rows, the third into the cold part, then the next table.
+        let rodata = rows_to(&[0x40_1018, 0x40_101e, 0x40_1040, 0x40_1024, 0x40_1018]);
+        let table = |code: &[u8], profile, name| {
+            elf_table_sized(code, 0x40, &rodata, 0x40_1016, profile, name)
+        };
+        let v139 = table(&code, AnalysisProfile::PreRowBounds, "cold-v139")?.expect("v139 table");
+        assert_eq!(v139.entries.len(), 2);
+        let v140 = table(&code, AnalysisProfile::Current, "cold")?.expect("v140 table");
+        let targets: Vec<u64> = v140.entries.iter().map(|row| row.target_address).collect();
+        assert_eq!(targets, [0x40_1018, 0x40_101e, 0x40_1040, 0x40_1024]);
+        assert!(!v140.assumptions[0].starts_with(super::UNBOUNDED_ROWS));
+        // Without the jump, nothing ties the code at 0x401040 to the
+        // function: two rows, which no bound ends.
+        code[2..8].copy_from_slice(&[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00]);
+        let loose = table(&code, AnalysisProfile::Current, "cold-loose")?.expect("v140 table");
+        assert_eq!(loose.entries.len(), 2);
+        assert!(
+            loose.assumptions[0].starts_with(super::UNBOUNDED_ROWS),
+            "{:?}",
+            loose.assumptions
+        );
         Ok(())
     }
 

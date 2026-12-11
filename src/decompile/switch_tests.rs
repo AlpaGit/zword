@@ -728,14 +728,13 @@ fn case_labels_merge_runs_of_three_or_more_values() {
     assert_eq!(case_labels(&[16, 17, 18, 19]), "case 0x10 ... 0x13:");
 }
 
-#[test]
-fn exhaustive_unguarded_jump_table_without_default_recovers_complete_switch() {
-    use crate::decompile::DecompilationStatus;
+/// The unguarded dispatch of the tests below: three rows, no guard, and
+/// the table's assumption.
+fn unguarded_dispatch(assumption: &str) -> Output {
     let dests: [u64; 3] = [0x10, 0x20, 0x20];
     let mut ev = evidence(&dests);
     ev.default_address = None;
-    ev.assumptions
-        .push("no guard bounds the selector".to_owned());
+    ev.assumptions.push(assumption.to_owned());
     let mut ir = defaulted_dispatch();
     // Replace block 0 with a direct unconditional jump into the dispatch block
     // (removing the guard comparison so there is no `default` branch).
@@ -752,7 +751,13 @@ fn exhaustive_unguarded_jump_table_without_default_recovers_complete_switch() {
     );
     ir.blocks[1].successors.retain(|&s| s != 0x100);
     ir.blocks.retain(|b| b.start != 0x100);
-    let output = run(&ir, Some(pe_side(3, ev)));
+    run(&ir, Some(pe_side(3, ev)))
+}
+
+#[test]
+fn exhaustive_unguarded_jump_table_without_default_recovers_complete_switch() {
+    use crate::decompile::DecompilationStatus;
+    let output = unguarded_dispatch("no guard bounds the selector");
     let text = text(&output);
     assert!(text.contains("switch ("), "expected switch in:\n{text}");
     assert_eq!(
@@ -760,5 +765,22 @@ fn exhaustive_unguarded_jump_table_without_default_recovers_complete_switch() {
         DecompilationStatus::Complete,
         "expected Complete for exhaustive unguarded switch, got unknowns: {:?}",
         output.decompilation.unknowns
+    );
+}
+
+/// A table whose rows no bound ends (sweep v140) may miss cases: its
+/// dispatch never makes the function complete.
+#[test]
+fn an_unguarded_table_without_a_bound_on_its_rows_is_not_exhaustive() {
+    use crate::decompile::DecompilationStatus;
+    let output = unguarded_dispatch(&format!(
+        "{}: they stop at the first destination inside an instruction",
+        crate::jump_table::UNBOUNDED_ROWS
+    ));
+    assert_ne!(
+        output.decompilation.status,
+        DecompilationStatus::Complete,
+        "{}",
+        text(&output)
     );
 }

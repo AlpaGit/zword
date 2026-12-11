@@ -1411,7 +1411,7 @@ pub(crate) enum AnalysisProfile {
     /// whatever `Current` later becomes. Identical to `Current` for every
     /// other format and architecture.
     PreRowBounds,
-    /// From sweep v124 for PE32+ x64, v139 for ELF x86-64, v138 for ELF
+    /// From sweep v124 for PE32+ x64, v140 for ELF x86-64, v138 for ELF
     /// AArch64, and one-function commands.
     Current,
     /// Sweep v120 for PE i386 inputs, and one-function commands on them
@@ -1763,10 +1763,10 @@ pub(crate) fn analyze_function_with_profile_scratch(
     inferred_arm_mode: Option<ArmMode>,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
-    // `Current` on ELF x86-64 (sweep v139, one-function commands) reads an
-    // unguarded table's rows under the proved rules, as `PreRowBounds`
-    // does; v137 plans arrive as `PreRustTables`, which is `Current` with
-    // the extent rule.
+    // `Current` on ELF x86-64 (sweep v140, one-function commands) reads an
+    // unguarded table's rows under the bounded rules; v139 plans arrive as
+    // `PreRowBounds`, with the proved rules, and v137 plans as
+    // `PreRustTables`, with the extent rule.
     let unguarded_rows = unguarded_rows_of(image, profile);
     let profile = match profile {
         AnalysisProfile::PreRustTables | AnalysisProfile::PreRowBounds => AnalysisProfile::Current,
@@ -1946,17 +1946,18 @@ pub(crate) fn analyze_for_callee_summary(
     Ok(graph)
 }
 
-/// How `profile` reads the rows of an unguarded table of `image`.
+/// How `profile` reads the rows of an unguarded table of `image`: on ELF
+/// x86-64, `Current` (sweep v140) under the bounded rules, `PreRowBounds`
+/// (v139) under the proved ones, every earlier profile under the extent.
 fn unguarded_rows_of(image: &Image, profile: AnalysisProfile) -> crate::jump_table::UnguardedRows {
-    if matches!(
-        profile,
-        AnalysisProfile::Current | AnalysisProfile::PreRowBounds
-    ) && image.info.format == "elf"
-        && image.info.architecture == "x86_64"
-    {
-        crate::jump_table::UnguardedRows::Proved
-    } else {
-        crate::jump_table::UnguardedRows::Extent
+    use crate::jump_table::UnguardedRows;
+    if image.info.format != "elf" || image.info.architecture != "x86_64" {
+        return UnguardedRows::Extent;
+    }
+    match profile {
+        AnalysisProfile::Current => UnguardedRows::Bounded,
+        AnalysisProfile::PreRowBounds => UnguardedRows::Proved,
+        _ => UnguardedRows::Extent,
     }
 }
 
@@ -4006,8 +4007,8 @@ fn aarch64_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
 const MAX_UNGUARDED_RETRIES: usize = 3;
 
 /// The unguarded table that ends at the jump of `table`, read again on the
-/// graph its proposal gave, when the proved rows rule reads fewer rows
-/// there (and at least two).
+/// graph its proposal gave, when the proved or bounded rows rule reads
+/// fewer rows there (and at least two).
 fn shorter_unguarded(
     image: &Image,
     candidate: &FunctionGraph,
@@ -4017,8 +4018,10 @@ fn shorter_unguarded(
     table: Option<&crate::jump_table::Dispatch>,
 ) -> Option<crate::jump_table::Dispatch> {
     let table = table?;
-    if unguarded_rows != crate::jump_table::UnguardedRows::Proved
-        || table.evidence.default_address.is_some()
+    if !matches!(
+        unguarded_rows,
+        crate::jump_table::UnguardedRows::Proved | crate::jump_table::UnguardedRows::Bounded
+    ) || table.evidence.default_address.is_some()
     {
         return None;
     }

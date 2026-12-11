@@ -116,7 +116,25 @@ pub(crate) enum UnguardedRows {
     /// read; and reading stops at the first row whose destination lies
     /// inside an instruction the function's graph decodes.
     Proved,
+    /// On ELF x86-64 under `AnalysisProfile::Current` (sweep v140), as
+    /// `Proved` does, with bounds for the rows of a table no mask bounds:
+    /// they stop at the next table the image's code addresses (any
+    /// RIP-relative `lea` target, [`crate::image::Image::code_lea_targets`]);
+    /// a destination outside the function's extent is a case when it lies
+    /// in a part of the function (an instruction its graph decodes, or a
+    /// range the unwind table describes as entered in another function's
+    /// frame, a GCC `.cold` part), and ends the rows when it is not code;
+    /// and a table whose rows end any other way (a destination in other
+    /// code, inside an instruction, or after the most rows read) keeps
+    /// an assumption starting with [`UNBOUNDED_ROWS`], under which its
+    /// switch is not exhaustive.
+    Bounded,
 }
+
+/// How the assumption of an unguarded table whose rows no bound ends
+/// starts (`UnguardedRows::Bounded`): its rows may be too many or too few,
+/// so its switch is never taken as exhaustive.
+pub(crate) const UNBOUNDED_ROWS: &str = "no guard bounds the selector and nothing bounds its rows";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PeSwitchProfile {

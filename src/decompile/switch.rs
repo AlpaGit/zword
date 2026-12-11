@@ -402,7 +402,13 @@ fn recover_one(
             return None;
         }
         let sel = find_unguarded_selector(function, *target, evidence.table_address)?;
-        (sel, count - 1, None, true)
+        // A table whose rows no bound ends (sweep v140) may have too many
+        // or too few: shown, never exhaustive.
+        let bounded = !evidence
+            .assumptions
+            .iter()
+            .any(|assumption| assumption.starts_with(crate::jump_table::UNBOUNDED_ROWS));
+        (sel, count - 1, None, bounded)
     };
     let rounded = match &evidence.selector_proof {
         Some(SelectorProof::RoundedUnsigned {

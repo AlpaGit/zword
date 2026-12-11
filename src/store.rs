@@ -200,8 +200,18 @@ const ELF_AARCH64_TRAP_NORETURN_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-aarch64-callee-effects-v3"
 );
 
-/// ELF x86-64 under `AnalysisProfile::Current` (sweep v139 and one-function
-/// commands): v137's graphs, an unguarded table's rows read under
+/// ELF x86-64 under `AnalysisProfile::Current` (sweep v140 and one-function
+/// commands): v139's graphs, an unguarded table's rows read under
+/// `jump_table::UnguardedRows::Bounded` (they stop at the next table the
+/// image's code addresses, a destination in a part of the function outside
+/// its extent is a case, and a table no bound ends is not exhaustive).
+const ELF_X64_ROW_BOUNDS_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-elf-x64-unguarded-rows-v2"
+);
+
+/// ELF x86-64 sweeps v139 (`AnalysisProfile::PreRowBounds`): v137's graphs,
+/// an unguarded table's rows read under
 /// `jump_table::UnguardedRows::Proved` (a masked selector bounds the rows,
 /// and they stop at the first destination inside a decoded instruction).
 const ELF_X64_RUST_TABLES_ANALYZER: &str = concat!(
@@ -271,9 +281,8 @@ fn analyzer_version(
     }
     if format == "elf" && architecture == "x86_64" {
         match profile {
-            AnalysisProfile::Current | AnalysisProfile::PreRowBounds => {
-                return ELF_X64_RUST_TABLES_ANALYZER;
-            }
+            AnalysisProfile::Current => return ELF_X64_ROW_BOUNDS_ANALYZER,
+            AnalysisProfile::PreRowBounds => return ELF_X64_RUST_TABLES_ANALYZER,
             AnalysisProfile::PreRustTables => return ELF_X64_STRICT_TRAP_ANALYZER,
             AnalysisProfile::PreStrictTraps => return ELF_X64_TRAP_NORETURN_ANALYZER,
             _ => {}
@@ -3352,6 +3361,7 @@ fn current_manifest(
                     | ELF_AARCH64_TRAP_NORETURN_ANALYZER
                     | ELF_X64_STRICT_TRAP_ANALYZER
                     | ELF_X64_RUST_TABLES_ANALYZER
+                    | ELF_X64_ROW_BOUNDS_ANALYZER
                     | ELF_AARCH64_STRICT_TRAP_ANALYZER
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
@@ -5283,6 +5293,7 @@ mod derived {
                 | ELF_AARCH64_TRAP_NORETURN_ANALYZER
                 | ELF_X64_STRICT_TRAP_ANALYZER
                 | ELF_X64_RUST_TABLES_ANALYZER
+                | ELF_X64_ROW_BOUNDS_ANALYZER
                 | ELF_AARCH64_STRICT_TRAP_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
@@ -5290,6 +5301,7 @@ mod derived {
                 // `Current` names a PE i386 graph with the i386 ABI analyzer;
                 // a v70 graph of it keeps the function-bounds name.
                 | PE_I386_ABI_ANALYZER => &[
+                    AnalysisProfile::PreRowBounds,
                     AnalysisProfile::PreRustTables,
                     AnalysisProfile::PreStrictTraps,
                     AnalysisProfile::PreTrapNoReturn,
