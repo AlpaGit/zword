@@ -126,7 +126,7 @@ fn entry_offset(function: &Function, id: ValueId, sp: VarId, depth: u32) -> Opti
 /// address of a table entry does: a product or left shift of a variable by
 /// a constant. A computation too large to walk counts as one.
 ///
-/// Under the indirect-tail-targets layer (`call_results`, profile bit 53)
+/// Under the indirect-tail-targets layer (`call_results`, profile bit 60)
 /// the value a call returned is no index, whatever the call was given: a
 /// pointer read from what a call returned (`call f; jmp [rax + 8]`) is not
 /// an entry of a table this function indexes, even when an argument of the
@@ -250,7 +250,7 @@ fn is_dynamic_vtable_slot(function: &Function, mut addr: ValueId) -> bool {
 /// A jump through a static table entry (`[0x5000 + idx * 8]`) may be a
 /// switch whose table was not recovered; it stays as it is.
 ///
-/// `known` is the indirect-tail-targets layer (profile bit 53): with it, a
+/// `known` is the indirect-tail-targets layer (profile bit 60): with it, a
 /// target that can only be constants at which the tables declare another
 /// function (`only_function_starts`) leaves the function, and a call's
 /// result is no table index (`scales_an_index`).
@@ -294,7 +294,7 @@ fn tail_target(function: &Function, mut target: ValueId, known: Option<&dyn Call
     false
 }
 
-/// The callees of the static-jump-targets layer (profile bit 54) for
+/// The callees of the static-jump-targets layer (profile bit 61) for
 /// `only_function_starts`: a start the image's function table declares
 /// (`CalleeSource::declared_start`) is a function even without a name. Only
 /// `start` is asked of it.
@@ -583,7 +583,7 @@ fn resolver_arguments(
 /// returned that forwards its entry arguments (`resolver_arguments`) passes
 /// them as the caller's own; one whose arguments are not proved stays the
 /// tail call `tail_target` makes of it, with the registers it jumps with.
-/// `known` is the indirect-tail-targets layer (profile bit 53, see
+/// `known` is the indirect-tail-targets layer (profile bit 60, see
 /// `tail_target`).
 pub fn indirect_tail_calls(
     function: &mut Function,

@@ -17,7 +17,7 @@
 //! function addresses, or after [`MAX_ROWS`]. The evidence says so in its
 //! assumptions, and has no default destination.
 //!
-//! On ELF x86-64 under [`UnguardedRows::Proved`] (sweep v139), two more
+//! On ELF x86-64 under [`UnguardedRows::Proved`] (sweep v150), two more
 //! rules hold. A selector the setup last writes with `and` to a 32- or
 //! 64-bit register (`and eax, 3`) is at most the mask: the table has at most
 //! the mask plus one rows, and when all of them are read it is bounded
@@ -28,7 +28,7 @@
 //! rows give, so that rows past the table that reach into the cases'
 //! instructions end it there.
 //!
-//! Under [`UnguardedRows::Bounded`] (ELF x86-64 sweep v140), rows a mask
+//! Under [`UnguardedRows::Bounded`] (ELF x86-64 sweep v151), rows a mask
 //! does not bound also stop at the next table the image's code addresses
 //! (any RIP-relative `lea` target of its code), a destination outside the
 //! extent is a case when it lies in a part of the function (an instruction
@@ -902,21 +902,21 @@ mod tests {
         let targets: Vec<u64> = table.entries.iter().map(|row| row.target_address).collect();
         assert_eq!(targets, [0x40_1015, 0x40_101b, 0x40_1021, 0x40_1027]);
         assert!(table.assumptions.is_empty(), "{:?}", table.assumptions);
-        // v137 reads the fifth row too, and its graph then rejects the table.
-        let v137 = elf_table_under(
+        // v148 reads the fifth row too, and its graph then rejects the table.
+        let v148 = elf_table_under(
             &code,
             &rodata,
             0x40_1013,
             AnalysisProfile::PreRustTables,
-            "mask-v137",
+            "mask-v148",
         )?;
-        assert!(v137.is_none());
+        assert!(v148.is_none());
         Ok(())
     }
 
     /// A masked selector with fewer readable rows than the mask admits may
     /// reach past them: the table is refused, where the extent rule of
-    /// v137 kept its three rows.
+    /// v148 kept its three rows.
     #[test]
     fn a_mask_with_fewer_rows_than_it_admits_refuses_the_table() -> anyhow::Result<()> {
         use crate::analysis::AnalysisProfile;
@@ -936,15 +936,15 @@ mod tests {
         let rodata = rows_to(&[0x40_1015, 0x40_101b, 0x40_1021, 0x50_0000]);
         let masked = elf_table_under(&code, &rodata, 0x40_1013, AnalysisProfile::Current, "short")?;
         assert!(masked.is_none(), "{masked:?}");
-        let v137 = elf_table_under(
+        let v148 = elf_table_under(
             &code,
             &rodata,
             0x40_1013,
             AnalysisProfile::PreRustTables,
-            "short-v137",
+            "short-v148",
         )?
-        .expect("v137 keeps the rows it reads");
-        assert_eq!(v137.entries.len(), 3);
+        .expect("v148 keeps the rows it reads");
+        assert_eq!(v148.entries.len(), 3);
         Ok(())
     }
 
@@ -984,7 +984,7 @@ mod tests {
     /// The graph of a callee for the preserved-register proof is built
     /// under the profile its tag names, not under the rules of the build
     /// that runs: the extent rule of `PreRustTables` (tags 1 to 10) rejects
-    /// this masked table, which the rules of sweep v139 (`PreRowBounds`,
+    /// this masked table, which the rules of sweep v150 (`PreRowBounds`,
     /// the strict tags) read.
     #[test]
     fn a_callee_graph_follows_the_frozen_profile_not_the_current_rules() -> anyhow::Result<()> {
@@ -1054,7 +1054,7 @@ mod tests {
             &rodata,
             0x40_1011,
             AnalysisProfile::PreRowBounds,
-            "stop-v139",
+            "stop-v150",
         )?
         .expect("the table is recovered up to the row inside an instruction");
         let targets: Vec<u64> = table.entries.iter().map(|row| row.target_address).collect();
@@ -1065,7 +1065,7 @@ mod tests {
             "{:?}",
             table.assumptions
         );
-        // v140: no other table follows, so nothing bounds these rows; the
+        // v151: no other table follows, so nothing bounds these rows; the
         // table is kept, its switch not exhaustive.
         let table = elf_table_under(&code, &rodata, 0x40_1011, AnalysisProfile::Current, "stop")?
             .expect("the table is recovered up to the row inside an instruction");
@@ -1077,19 +1077,19 @@ mod tests {
             "{:?}",
             table.assumptions
         );
-        let v137 = elf_table_under(
+        let v148 = elf_table_under(
             &code,
             &rodata,
             0x40_1011,
             AnalysisProfile::PreRustTables,
-            "stop-v137",
+            "stop-v148",
         )?;
-        assert!(v137.is_none());
+        assert!(v148.is_none());
         Ok(())
     }
 
     /// Rows past a table that lead to instruction starts of the function are
-    /// not cases: v139 reads them up to a row inside an instruction, v140
+    /// not cases: v150 reads them up to a row inside an instruction, v151
     /// stops at the next table the image's code addresses, here one a `lea`
     /// the function never runs names.
     #[test]
@@ -1120,10 +1120,10 @@ mod tests {
                 table.assumptions,
             ))
         };
-        let (v139, _) = rows(AnalysisProfile::PreRowBounds, "next-table-v139")?;
-        assert_eq!(v139, [0x40_1010, 0x40_1016, 0x40_101c, 0x40_1022]);
-        let (v140, assumptions) = rows(AnalysisProfile::Current, "next-table")?;
-        assert_eq!(v140, [0x40_1010, 0x40_1016, 0x40_101c]);
+        let (v150, _) = rows(AnalysisProfile::PreRowBounds, "next-table-v150")?;
+        assert_eq!(v150, [0x40_1010, 0x40_1016, 0x40_101c, 0x40_1022]);
+        let (v151, assumptions) = rows(AnalysisProfile::Current, "next-table")?;
+        assert_eq!(v151, [0x40_1010, 0x40_1016, 0x40_101c]);
         assert!(
             assumptions[0].contains("up to the next table the image's code addresses"),
             "{assumptions:?}"
@@ -1132,7 +1132,7 @@ mod tests {
     }
 
     /// A row that leads into code outside the function's extent ends the
-    /// table under v139. Under v140 it is a case when the function's graph
+    /// table under v150. Under v151 it is a case when the function's graph
     /// decodes that code (a GCC `.cold` part it jumps to), and the rows
     /// continue to the next table; when nothing ties that code to the
     /// function, the rows have no bound and the switch is not exhaustive,
@@ -1161,16 +1161,16 @@ mod tests {
         let table = |code: &[u8], profile, name| {
             elf_table_sized(code, 0x40, &rodata, 0x40_1016, profile, name)
         };
-        let v139 = table(&code, AnalysisProfile::PreRowBounds, "cold-v139")?.expect("v139 table");
-        assert_eq!(v139.entries.len(), 2);
-        let v140 = table(&code, AnalysisProfile::Current, "cold")?.expect("v140 table");
-        let targets: Vec<u64> = v140.entries.iter().map(|row| row.target_address).collect();
+        let v150 = table(&code, AnalysisProfile::PreRowBounds, "cold-v150")?.expect("v150 table");
+        assert_eq!(v150.entries.len(), 2);
+        let v151 = table(&code, AnalysisProfile::Current, "cold")?.expect("v151 table");
+        let targets: Vec<u64> = v151.entries.iter().map(|row| row.target_address).collect();
         assert_eq!(targets, [0x40_1018, 0x40_101e, 0x40_1040, 0x40_1024]);
-        assert!(!v140.assumptions[0].starts_with(super::UNBOUNDED_ROWS));
+        assert!(!v151.assumptions[0].starts_with(super::UNBOUNDED_ROWS));
         // Without the jump, nothing ties the code at 0x401040 to the
         // function: two rows, which no bound ends.
         code[2..8].copy_from_slice(&[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00]);
-        let loose = table(&code, AnalysisProfile::Current, "cold-loose")?.expect("v140 table");
+        let loose = table(&code, AnalysisProfile::Current, "cold-loose")?.expect("v151 table");
         assert_eq!(loose.entries.len(), 2);
         assert!(
             loose.assumptions[0].starts_with(super::UNBOUNDED_ROWS),

@@ -196,8 +196,8 @@ pub struct Prototype {
     pub row: u32,
 }
 
-/// Which shown-arity rules a profile prints (`PassSet::SHOWN_ARITY`, bit 47,
-/// and `PassSet::STRICT_SHOWN_ARITY`, bit 48).
+/// Which shown-arity rules a profile prints (`PassSet::SHOWN_ARITY`, bit 54,
+/// and `PassSet::STRICT_SHOWN_ARITY`, bit 55).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShownArity {
     /// Before the shown-arity layer.

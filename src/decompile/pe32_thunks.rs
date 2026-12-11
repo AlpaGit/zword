@@ -1,5 +1,5 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
-//! Names of PE32 i386 import thunks (semantic row 86, upstream row 84, tester
+//! Names of PE32 i386 import thunks (semantic row 84, as upstream numbers it, tester
 //! report H6).
 //!
 //! A 32-bit Windows linker (MinGW's `ld`, and MSVC for a function declared
@@ -12,7 +12,7 @@
 //! (`callees::Builder::pe_thunks`).
 //!
 //! The thunk's bytes and the slot's import table row are observed; that the
-//! call reaches the import is the thunk's one instruction. Only row 86 and
+//! call reaches the import is the thunk's one instruction. Only row 84 and
 //! its twins wrap their callee source with it, so every earlier profile keeps
 //! its text byte for byte.
 

@@ -68,7 +68,7 @@ pub(crate) const SUMMARY_LIMITS: Limits = Limits {
 };
 
 /// Expanded callee analysis bound for ELF AArch64 under `SummaryMode::Current`
-/// (`v133`), covering medium helpers with jump tables or stack-canary checks.
+/// (`v145`), covering medium helpers with jump tables or stack-canary checks.
 pub(crate) const SUMMARY_LIMITS_V2: Limits = Limits {
     max_instructions: 1024,
     max_blocks: 128,
@@ -78,11 +78,11 @@ pub(crate) const SUMMARY_LIMITS_V2: Limits = Limits {
 pub(crate) const MAX_SUMMARIZED_CALLEES: usize = 64;
 
 /// Expanded per-function callee budget for ELF AArch64 under
-/// `SummaryMode::Current` (`v133`).
+/// `SummaryMode::Current` (`v145`).
 pub(crate) const MAX_SUMMARIZED_CALLEES_V2: usize = 256;
 
-/// Selects between the historical pre-v130 callee-summary rules (`Legacy`),
-/// the archived v130 ELF AArch64 rules (`BoundedV1`), and the current v133
+/// Selects between the historical pre-v142 callee-summary rules (`Legacy`),
+/// the archived v142 ELF AArch64 rules (`BoundedV1`), and the current v145
 /// ELF AArch64 rules (`Current`: consumes `Effect::BoundedOpaque` register sets,
 /// summarizes `Partial` graphs whose `Return`-reaching paths are complete with
 /// trap-only off-path blocks, follows local direct tail jumps `b target`, and
@@ -91,24 +91,24 @@ pub(crate) const MAX_SUMMARIZED_CALLEES_V2: usize = 256;
 pub(crate) enum SummaryMode {
     Legacy,
     BoundedV1,
-    /// The ELF AArch64 summaries of sweep `v133` (`AnalysisProfile::PreTrapNoReturn`).
+    /// The ELF AArch64 summaries of sweep `v145` (`AnalysisProfile::PreTrapNoReturn`).
     Current,
     /// `Current` with a partial graph summarized only when every trap that
     /// ends one of its paths is `brk #1` or `udf`
     /// (`partial_graph_traps_never_return`): the ELF AArch64 summaries of
-    /// sweep `v136` (`AnalysisProfile::PreStrictTraps`).
+    /// sweep `v147` (`AnalysisProfile::PreStrictTraps`).
     TrapChecked,
     /// `Current` with a partial graph summarized only when every warning it
     /// carries is one a summary explains (`partial_graph_is_explained`): a
     /// call that does not return, a tail jump, an unresolved indirect call,
     /// a nested callee's effects, or a trap that never returns, any
     /// `brk #imm16` (GCC's `brk #1000` among them) or `udf #imm16`. ELF
-    /// AArch64 under `AnalysisProfile::Current` (sweep `v138`).
+    /// AArch64 under `AnalysisProfile::Current` (sweep `v149`).
     TrapCheckedStrict,
 }
 
 impl SummaryMode {
-    /// The v2 rules (`v133` and later): `x18`, bounded opaque register
+    /// The v2 rules (`v145` and later): `x18`, bounded opaque register
     /// sets, partial graphs, direct tail jumps and the raised caps.
     pub(crate) const fn is_v2(self) -> bool {
         matches!(
@@ -117,7 +117,7 @@ impl SummaryMode {
         )
     }
 
-    /// The extended AArch64 analysis (`v130` and later).
+    /// The extended AArch64 analysis (`v142` and later).
     pub(crate) const fn is_extended(self) -> bool {
         matches!(
             self,
@@ -306,21 +306,21 @@ fn still_holds(image: &crate::image::Image, fingerprint: &Fingerprint) -> bool {
 /// hand registers back (an MSVC constructor calling member constructors)
 /// hands them back too.
 pub(crate) const NESTED_DEPTH: u32 = 2;
-/// Nesting depth for ELF AArch64 under `SummaryMode::Current` (`v133`).
+/// Nesting depth for ELF AArch64 under `SummaryMode::Current` (`v145`).
 const NESTED_DEPTH_V2: u32 = 3;
 /// Distinct direct callees of one summarized callee summarized in turn.
 const MAX_NESTED_CALLEES: usize = 4;
-/// Distinct direct callees/tail-callees summarized in turn under `v133`.
+/// Distinct direct callees/tail-callees summarized in turn under `v145`.
 const MAX_NESTED_CALLEES_V2: usize = 12;
 /// Instructions of a callee whose own callees are summarized in turn: the
 /// callees that hand registers back through further calls are short
 /// wrappers and constructors, and summarizing the callees of every callee
 /// would cost more than all the rest of a sweep's callee summaries.
 const MAX_NESTING_INSTRUCTIONS: usize = 32;
-/// Expanded nesting bound under `SummaryMode::BoundedV1` (`v130`) for local
+/// Expanded nesting bound under `SummaryMode::BoundedV1` (`v142`) for local
 /// AArch64 helpers.
 const MAX_NESTING_INSTRUCTIONS_CURRENT: usize = 128;
-/// Expanded nesting bound under `SummaryMode::Current` (`v133`) for local
+/// Expanded nesting bound under `SummaryMode::Current` (`v145`) for local
 /// AArch64 helpers.
 const MAX_NESTING_INSTRUCTIONS_V2: usize = 512;
 
@@ -533,14 +533,14 @@ fn summarize_uncached_at(
         fingerprint(&graph, keep_fp)
     };
     let check_preserved = image.info.format == "macho" && image.info.architecture == "aarch64";
-    // Under `SummaryMode::Current` (`v133`), a `Partial` AArch64 graph none
+    // Under `SummaryMode::Current` (`v145`), a `Partial` AArch64 graph none
     // of whose warnings names a limit, an unresolved indirect branch, code
     // outside the executable range, an overlap or a decoding failure is
     // still summarized: its `Unrecovered` exits (a trap or a system call)
-    // then give the default summary below, as `v133` was published.
-    // Under `SummaryMode::TrapChecked` (`v136`) a trap warning is accepted
+    // then give the default summary below, as `v145` was published.
+    // Under `SummaryMode::TrapChecked` (`v147`) a trap warning is accepted
     // only for `brk #1` or `udf` (`partial_graph_traps_never_return`).
-    // Under `SummaryMode::TrapCheckedStrict` (`v138`) the check is positive:
+    // Under `SummaryMode::TrapCheckedStrict` (`v149`) the check is positive:
     // every warning must be one a summary explains
     // (`partial_graph_is_explained`).
     if graph.status != AnalysisStatus::Complete {

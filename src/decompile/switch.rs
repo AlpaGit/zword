@@ -402,7 +402,7 @@ fn recover_one(
             return None;
         }
         let sel = find_unguarded_selector(function, *target, evidence.table_address)?;
-        // A table whose rows no bound ends (sweep v140) may have too many
+        // A table whose rows no bound ends (sweep v151) may have too many
         // or too few: shown, never exhaustive.
         let bounded = !evidence
             .assumptions

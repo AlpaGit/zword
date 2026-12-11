@@ -66,58 +66,44 @@ fn executable_loader_profile(format: &str) -> &'static str {
 
 const DIRECT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v2");
 const X86_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v3");
-const AARCH64_TABLE_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v4");
+const AARCH64_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v4");
 const MACHO_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v5");
 const PE_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v6");
 const GO_CALL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v7");
 const PE_GO_CALL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v8");
 const PE_IMPORT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v9");
-const I386_GO_CALL_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v10");
+const I386_GO_CALL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v10");
 const THUMB_IT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v11");
-const ARM32_TRANSFERS_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v12");
-const ARM32_PARALLEL_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v13");
+const ARM32_TRANSFERS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v12");
+const ARM32_PARALLEL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v13");
 /// Sweep profile v46: evidence-based noreturn calls, table guards outside
 /// the entry block, several tables per function, classified boundaries.
-const FUNCTION_BOUNDS_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v14");
-const BOUNDED_DISPATCH_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v15");
-const EXTENDED_DISPATCH_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v16");
-const MACHO_CLEANUP_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v17");
+const FUNCTION_BOUNDS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v14");
+const BOUNDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v15");
+const EXTENDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v16");
+const MACHO_CLEANUP_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v17");
 
 const MIPS_DELAY_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v18");
 
 const MIPS_O32_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v19");
-const PE_EXCEPTION_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v20");
+const PE_EXCEPTION_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v20");
 const VERIFIED_PE_HANDLER_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v21");
 const PE_DISPATCH_REENTRY_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v22");
 const PE_REMAPPED_SWITCH_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v23");
-const PE_SWITCH_BOUNDS_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v24");
+const PE_SWITCH_BOUNDS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v24");
 const PE_FH4_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v25");
-const GO_PANIC_RECOVERY_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v26");
-const MACHO_TYPED_LSDA_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v27");
+const GO_PANIC_RECOVERY_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v26");
+const MACHO_TYPED_LSDA_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v27");
 /// Mach-O arm64 with the detached traversal also seeded by landing pads that
 /// have catch or filter actions (sweep profiles v93 and v94).
-const MACHO_ACTION_PAD_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v32");
+const MACHO_ACTION_PAD_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v32");
 /// Mach-O arm64 graphs include observed writes to preserved registers.
 const MACHO_CALLEE_WRITES_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v43");
-const XBE_KERNEL_IMPORT_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v28");
+const XBE_KERNEL_IMPORT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v28");
 const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v29");
 /// Little-endian RISC-V ELF graphs (sweep profile v95).
 const RISCV_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v33");
@@ -134,21 +120,17 @@ const XTENSA_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassemb
 const MACHO_EARLY_STACK_FAILURE_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v30");
 /// PE x64 with language handlers identified by kind (sweep profile v92).
-const PE_HANDLER_KIND_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v31");
+const PE_HANDLER_KIND_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v31");
 /// PE x64 with witnessed nonreturning FH4 rethrows (sweep profile v112).
-const PE_FH4_RETHROW_ANALYZER: &str =
-    concat!(identity_version!(), "+reachable-disassembly-v44");
+const PE_FH4_RETHROW_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v44");
 /// PE ARM64 graphs with A64 literal loads and, in an ARM64X image, the
 /// code map's instruction set per range (sweep profile v121). The x64
 /// functions of an ARM64X image are saved as PE x86-64 graphs.
 const PE_AARCH64_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v49");
 /// PE i386 with 32-bit import slots and callee stack evidence (sweep
 /// profile v120, `AnalysisProfile::I386Abi`).
-const PE_I386_ABI_ANALYZER: &str = concat!(
-    identity_version!(),
-    "+reachable-disassembly-i386-abi-v1"
-);
+const PE_I386_ABI_ANALYZER: &str =
+    concat!(identity_version!(), "+reachable-disassembly-i386-abi-v1");
 /// PE x64 under `AnalysisProfile::Current` (sweep profile v124 and
 /// one-function commands): v112's rules, with unwind records also read from
 /// read-only code where no loader write reaches them. Sweeps v112 to v123
@@ -158,20 +140,20 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-pe-unwind-in-code-v1"
 );
-/// ELF AArch64 under `AnalysisProfile::Current` (sweep profile v130 and
-/// one-function commands): extended AArch64 callee summaries (`x18`, schema 61
+/// ELF AArch64 under `AnalysisProfile::Current` (sweep profile v142 and
+/// one-function commands): extended AArch64 callee summaries (`x18`, schema 62
 /// callee lifting, non-recursive `noreturn`/jump-table analysis, and `NoReturn`
-/// path filtering). Sweeps up to v128 arrive as `PreAarch64CalleeEffects` and
+/// path filtering). Sweeps up to v140 arrive as `PreAarch64CalleeEffects` and
 /// keep `GO_PANIC_ANALYZER`.
 const ELF_AARCH64_CALLEE_EFFECTS_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-elf-aarch64-callee-effects-v1"
 );
 
-/// From sweep v133 for little-endian ELF AArch64: callee summaries consume
+/// From sweep v145 for little-endian ELF AArch64: callee summaries consume
 /// `Effect::BoundedOpaque` register sets, allow `Partial` graphs with
 /// off-path trap blocks, propagate across local direct tail jumps `b target`,
-/// and raise nesting/callee caps. v130 sweeps arrive as
+/// and raise nesting/callee caps. v142 sweeps arrive as
 /// `AnalysisProfile::PreAarch64CalleeEffectsV2` and keep
 /// `ELF_AARCH64_CALLEE_EFFECTS_ANALYZER`.
 const ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER: &str = concat!(
@@ -179,20 +161,20 @@ const ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-aarch64-callee-effects-v2"
 );
 
-/// ELF x86-64 sweeps v135 (`AnalysisProfile::PreStrictTraps`) for an image
+/// ELF x86-64 sweeps v146 (`AnalysisProfile::PreStrictTraps`) for an image
 /// without Go functions: a call whose callee ends every path in a call
 /// followed by a trap does not return
-/// (`analysis::NoReturnRules::TrapAfterCallV1`). v132 and earlier sweeps
+/// (`analysis::NoReturnRules::TrapAfterCallV1`). v144 and earlier sweeps
 /// arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
 const ELF_X64_TRAP_NORETURN_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-elf-x64-trap-noreturn-v1"
 );
 
-/// ELF AArch64 sweeps v136 (`AnalysisProfile::PreStrictTraps`): v3 callee
+/// ELF AArch64 sweeps v147 (`AnalysisProfile::PreStrictTraps`): v3 callee
 /// summaries (`callee_effects::SummaryMode::TrapChecked`), which summarize
 /// a partial graph only when every trap that ends one of its paths is
-/// `brk #1` or `udf`. v133 sweeps arrive as
+/// `brk #1` or `udf`. v145 sweeps arrive as
 /// `AnalysisProfile::PreTrapNoReturn` and keep
 /// `ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER`.
 const ELF_AARCH64_TRAP_NORETURN_ANALYZER: &str = concat!(
@@ -200,8 +182,8 @@ const ELF_AARCH64_TRAP_NORETURN_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-aarch64-callee-effects-v3"
 );
 
-/// ELF x86-64 under `AnalysisProfile::Current` (sweep v140 and one-function
-/// commands): v139's graphs, an unguarded table's rows read under
+/// ELF x86-64 under `AnalysisProfile::Current` (sweep v151 and one-function
+/// commands): v150's graphs, an unguarded table's rows read under
 /// `jump_table::UnguardedRows::Bounded` (they stop at the next table the
 /// image's code addresses, a destination in a part of the function outside
 /// its extent is a case, and a table no bound ends is not exhaustive).
@@ -210,7 +192,7 @@ const ELF_X64_ROW_BOUNDS_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-x64-unguarded-rows-v2"
 );
 
-/// ELF x86-64 sweeps v139 (`AnalysisProfile::PreRowBounds`): v137's graphs,
+/// ELF x86-64 sweeps v150 (`AnalysisProfile::PreRowBounds`): v148's graphs,
 /// an unguarded table's rows read under
 /// `jump_table::UnguardedRows::Proved` (a masked selector bounds the rows,
 /// and they stop at the first destination inside a decoded instruction).
@@ -219,8 +201,8 @@ const ELF_X64_RUST_TABLES_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-x64-unguarded-rows-v1"
 );
 
-/// ELF x86-64 sweeps v137 (`AnalysisProfile::PreRustTables`) for an image
-/// without Go functions: v135's proofs, where only
+/// ELF x86-64 sweeps v148 (`AnalysisProfile::PreRustTables`) for an image
+/// without Go functions: v146's proofs, where only
 /// `ud2`, `int 0x29` or `int3` padding past the function's declared end
 /// after a call ends a path, and a nested call that needs its call site's
 /// evidence grounds nothing (`analysis::NoReturnRules::TrapAfterCall`).
@@ -229,7 +211,7 @@ const ELF_X64_STRICT_TRAP_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-x64-trap-noreturn-v2"
 );
 
-/// ELF AArch64 under `AnalysisProfile::Current` (sweep v138 and
+/// ELF AArch64 under `AnalysisProfile::Current` (sweep v149 and
 /// one-function commands): v4 callee summaries
 /// (`callee_effects::SummaryMode::TrapCheckedStrict`), which summarize a
 /// partial graph only when every warning is one a summary explains, any
@@ -3486,10 +3468,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreRowBounds
             | AnalysisProfile::Current,
         ) => MACHO_CLEANUP_ANALYZER,
-        None => concat!(
-            identity_version!(),
-            "+reachable-disassembly-unpinned-v17"
-        ),
+        None => concat!(identity_version!(), "+reachable-disassembly-unpinned-v17"),
     };
     // Readers of legacy or read-only stores can still verify manifests directly.
     let lookup = lock_lookup(dir).ok();

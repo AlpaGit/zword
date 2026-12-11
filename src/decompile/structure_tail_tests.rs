@@ -444,7 +444,7 @@ fn run_under(
 
 /// `jmp [rax + 8]` right after `rax = f(rcx << 3)`: the pointer read from
 /// what a call returned is no entry of a table this function indexes, even
-/// though the call was given a scaled index (profile bit 53).
+/// though the call was given a scaled index (profile bit 60).
 #[test]
 fn a_jump_through_what_a_call_returned_is_a_tail_call_whatever_the_call_was_given() {
     use crate::decompile::profile::{before_indirect_tail_targets, current};
@@ -482,7 +482,7 @@ fn a_jump_through_what_a_call_returned_is_a_tail_call_whatever_the_call_was_give
 
 /// A dispatcher that picks one of two declared functions and jumps there
 /// (`memchr`'s CPU feature detection) leaves the function: its target can
-/// only be a start the tables declare (profile bit 53). A target that may
+/// only be a start the tables declare (profile bit 60). A target that may
 /// be an undeclared address stays the indirect jump it is.
 #[test]
 fn a_jump_to_one_of_several_declared_functions_is_a_tail_call() {
@@ -537,7 +537,7 @@ fn a_jump_to_one_of_several_declared_functions_is_a_tail_call() {
 
 /// In a stripped image the only evidence of the two implementations is the
 /// image's function table (`CalleeSource::declared_start`): the
-/// static-jump-targets layer (profile bit 54) counts such starts, the
+/// static-jump-targets layer (profile bit 61) counts such starts, the
 /// layer below does not.
 #[test]
 fn a_dispatcher_over_starts_only_the_function_table_declares_is_a_tail_call() {

@@ -4512,7 +4512,7 @@ fn sync_directory(_directory: &Path) -> Result<()> {
 /// slot names       the same, for pointer slots
 /// starts           count; per start: address delta, what starts there
 ///                  (0 a function, 1 a Go function, 2 a split-off fragment;
-///                  3, profile bit 54 only, no start of a name but one the
+///                  3, profile bit 61 only, no start of a name but one the
 ///                  image's unwind table declares)
 /// objc selectors   as the names, for Objective-C selector-reference slots
 /// objc classes     as the names, for Objective-C class-reference slots
@@ -4586,7 +4586,7 @@ mod callee_log {
     const SHOWN_ARITY_VERSION: u8 = 14;
     const DARWIN_STACK_CHECK_SHOWN_ARITY_VERSION: u8 = 15;
     // Logs that hold a proved callee-preserved register mask
-    // (`CalleeSource::callee_preserved`, profile bit 50) use version 16 (or 17
+    // (`CalleeSource::callee_preserved`, profile bit 57) use version 16 (or 17
     // with Darwin stack-check answers): the version-14 layout with the
     // optional `callee_preserved` section appended to `Extension`.
     const CALLEE_PRESERVED_VERSION: u8 = 16;
@@ -5340,7 +5340,7 @@ mod callee_log {
         /// `slot_local_targets`, which is then written even when empty, only
         /// when there is one.
         msvc_x64_helpers: BTreeMap<u64, MsvcX64Helper>,
-        /// `CalleeSource::pe32_import_thunk` answers (semantic row 86), by
+        /// `CalleeSource::pe32_import_thunk` answers (semantic row 84), by
         /// thunk address: the slot, the library, the name and the ordinal.
         /// Encoded after `msvc_x64_helpers`, which is then written even when
         /// empty, only when there is one.
@@ -5846,7 +5846,7 @@ mod callee_log {
         /// The `CalleeSource::start` answer.
         Start(Start),
         /// No `CalleeSource::start` answer, and a start the image's unwind
-        /// table declares (`CalleeSource::declared_start`, profile bit 54).
+        /// table declares (`CalleeSource::declared_start`, profile bit 61).
         Declared,
     }
 
@@ -6077,7 +6077,7 @@ mod callee_log {
         }
 
         /// Whether a declared start (code 3) appears only in a log of a
-        /// profile that asks for it (bit 54).
+        /// profile that asks for it (bit 61).
         pub(crate) fn declared_starts_match(&self, static_jump_targets: bool) -> bool {
             static_jump_targets || !self.has_declared_starts()
         }
@@ -7530,7 +7530,7 @@ mod callee_log_tests {
     }
 
     /// A log holds the preserved-register answers of its own layer only:
-    /// tags 1 to 4 under bit 50, 5 to 10 under bit 51, 11 to 16 under 52.
+    /// tags 1 to 4 under bit 57, 5 to 10 under bit 58, 11 to 16 under 52.
     #[test]
     fn preserved_answers_of_another_layer_do_not_match_the_profile() -> anyhow::Result<()> {
         use crate::callee_effects::{PreservedAbi, PreservedRules};
@@ -7570,10 +7570,10 @@ mod callee_log_tests {
         Ok(())
     }
 
-    /// A sweep under a profile before the recorded-answers layer (bit 46),
-    /// the 23C one (bit 45) among them, neither gives nor keeps those
+    /// A sweep under a profile before the recorded-answers layer (bit 53),
+    /// the 23C one (bit 52) among them, neither gives nor keeps those
     /// answers, so it prints what it printed under its key; a run under the
-    /// current profile, or under a plan Iteration 23D made with bit 45 and
+    /// current profile, or under a plan Iteration 23D made with bit 52 and
     /// the recorded-answers digest (`callees::rendering_profile`), gives and
     /// keeps them.
     #[test]
@@ -7612,9 +7612,9 @@ mod callee_log_tests {
             assert_eq!(recording.data_name(0x404000), None);
             assert_ne!(recording.into_log().encode_v2(0x401000)?[0], 12);
         }
-        // A 23D plan: bit 45 with the digest that build gave it.
+        // A 23D plan: bit 52 with the digest that build gave it.
         let digest = callees::recorded_answers_digest_on_float_results(float_results)
-            .context("bit 45 has the 23D digest")?;
+            .context("bit 52 has the 23D digest")?;
         assert_eq!(digest, callees::source_digest_for_profile(current.id));
         let resumed = callees::rendering_profile(float_results, Some(digest));
         assert_eq!(resumed, current);
@@ -7629,7 +7629,7 @@ mod callee_log_tests {
         Ok(())
     }
 
-    /// Row 86's PE32 import thunk answers replay from the log, after the
+    /// Row 84's PE32 import thunk answers replay from the log, after the
     /// run-time routines, written empty when none were asked; a log with
     /// either section takes version 12, which a reader of an older version
     /// refuses instead of misreading.
@@ -10826,11 +10826,11 @@ mod tests {
     }
 
     /// A sweep asks the image whether its unwind table declares a start
-    /// (`CalleeSource::declared_start`, profile bit 54) through the source
+    /// (`CalleeSource::declared_start`, profile bit 61) through the source
     /// that records its answers, and the log replays it: a stripped
     /// dispatcher's jump to such a start is then a tail call in the sweep
     /// and in a document derived from the store alike. Only a log of a
-    /// profile with bit 54 may hold one.
+    /// profile with bit 61 may hold one.
     #[test]
     fn a_declared_start_is_recorded_and_replayed() -> Result<()> {
         use crate::decompile::calls::CalleeSource;
@@ -11258,10 +11258,10 @@ mod tests {
     }
 
     /// A compact artifact of the AAPCS64 floating-point results profile
-    /// (bit 45) reads back whichever build wrote it: Iteration 23C with the
+    /// (bit 52) reads back whichever build wrote it: Iteration 23C with the
     /// use-types callee digest, the profile's digest again, or Iteration 23D
-    /// with the recorded-answers digest it gave bit 45, whose output the
-    /// recorded-answers twin (bit 46) renders and replays. Any other digest
+    /// with the recorded-answers digest it gave bit 52, whose output the
+    /// recorded-answers twin (bit 53) renders and replays. Any other digest
     /// is refused (audit B1 of 016cc11).
     #[test]
     fn bit_45_artifacts_of_iterations_23c_and_23d_read_back() -> Result<()> {
@@ -11289,7 +11289,7 @@ mod tests {
         assert_eq!(encoded.manifest.semantic_profile, float_results.id);
         let recipe = compact_manifest::encode(&encoded.manifest)
             .context("expected native manifest to encode compactly")?;
-        // 23C: bit 45's digest is again the use-types one it was written with.
+        // 23C: bit 52's digest is again the use-types one it was written with.
         assert_eq!(
             callees::source_digest_for_profile(float_results.id),
             callees::source_digest_before_literal_answers(float_results.id)
@@ -11298,7 +11298,7 @@ mod tests {
         assert_eq!(stored_profile(&read), Some(float_results));
         // 23D: the same recipe under the identifier that build's digest gave.
         let digest = callees::recorded_answers_digest_on_float_results(float_results)
-            .context("bit 45 has the 23D digest")?;
+            .context("bit 52 has the 23D digest")?;
         let mut written = encoded.manifest;
         written.dependencies = Some(std::collections::BTreeMap::from([(
             CALLEE_SOURCES.to_owned(),

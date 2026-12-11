@@ -107,16 +107,16 @@ mod rounded_mask {
 pub(crate) enum UnguardedRows {
     /// While each destination stays inside the function's declared extent,
     /// up to another table the function addresses (every profile before
-    /// ELF x86-64 sweep v139).
+    /// ELF x86-64 sweep v150).
     Extent,
-    /// On ELF x86-64 under `AnalysisProfile::Current` (sweep v139), as
+    /// On ELF x86-64 under `AnalysisProfile::Current` (sweep v150), as
     /// `Extent` does, with two more rules: a selector the setup masks with
     /// `and` to a 32- or 64-bit register admits at most the mask plus one
     /// rows, which bounds the table without assumption when all of them are
     /// read; and reading stops at the first row whose destination lies
     /// inside an instruction the function's graph decodes.
     Proved,
-    /// On ELF x86-64 under `AnalysisProfile::Current` (sweep v140), as
+    /// On ELF x86-64 under `AnalysisProfile::Current` (sweep v151), as
     /// `Proved` does, with bounds for the rows of a table no mask bounds:
     /// they stop at the next table the image's code addresses (any
     /// RIP-relative `lea` target, [`crate::image::Image::code_lea_targets`]);

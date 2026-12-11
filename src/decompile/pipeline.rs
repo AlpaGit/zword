@@ -547,7 +547,7 @@ pub fn run(graph: &FunctionGraph, context: &Context) -> Output {
 pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSource) -> Output {
     super::cancel::scoped(context.token(), || {
         let profile = profile::for_graph_with_callees(context.profile, graph, callees);
-        // Row 86 names the PE32 import thunks a direct call reaches.
+        // Row 84 names the PE32 import thunks a direct call reaches.
         let thunks = super::pe32_thunks::Pe32ImportThunks::for_profile(profile, callees);
         let callees: &dyn CalleeSource = match &thunks {
             Some(thunks) => thunks,
@@ -603,7 +603,7 @@ pub(crate) fn run_owned_with_scratch(
 ) -> Output {
     super::cancel::scoped(context.token(), || {
         let profile = profile::for_graph_with_callees(context.profile, &graph, callees);
-        // Row 86 names the PE32 import thunks a direct call reaches.
+        // Row 84 names the PE32 import thunks a direct call reaches.
         let thunks = super::pe32_thunks::Pe32ImportThunks::for_profile(profile, callees);
         let callees: &dyn CalleeSource = match &thunks {
             Some(thunks) => thunks,
@@ -1569,7 +1569,7 @@ fn native_with_scratch(
                     build_stats.work,
                 );
                 // Demand-driven callee-preserved register resolution (profile
-                // bit 50): only functions with a shown-live call-clobbered
+                // bit 57): only functions with a shown-live call-clobbered
                 // unknown, vector/extra call result, or undischarged float
                 // issue query `callee_preserved` and rebuild SSA.
                 if profile.has_callee_preserved_regs()
@@ -1581,9 +1581,9 @@ fn native_with_scratch(
                             &s.architecture,
                             convention,
                         )?;
-                        // Bit 51 proves from the callee's entry block
+                        // Bit 58 proves from the callee's entry block
                         // (`PreservedAbi::entry_proved`), under answers of its
-                        // own; bit 50 keeps its answers and its text.
+                        // own; bit 57 keeps its answers and its text.
                         Some(if profile.has_strict_callee_proofs() {
                             abi.strict()
                         } else if profile.has_callee_saved_table_bases() {

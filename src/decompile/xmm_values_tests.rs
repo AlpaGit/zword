@@ -1546,7 +1546,6 @@ fn sysv_float_prototype_calls_pass_exact_integer_and_xmm_banks_without_phantom_r
     );
 }
 
-
 #[test]
 fn a_float_parameter_and_a_stack_parameter_keep_their_positions() {
     // addsd xmm0, xmm0; movsd [rsp+0x30], xmm0; mov eax, [rsp+0x28]; ret:

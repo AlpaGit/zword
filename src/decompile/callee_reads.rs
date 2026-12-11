@@ -2734,7 +2734,7 @@ impl StoredReads {
         };
         let abi_tag = abi.wire_tag();
         let key = (target, abi_tag);
-        // Under the strict layouts (bit 52), only the asked bits, as a
+        // Under the strict layouts (bit 59), only the asked bits, as a
         // replay of the recorded answer gives them: the answer never depends
         // on what an earlier caller asked. Tags 1 to 10 keep the answers
         // their plans recorded, the whole mask found.

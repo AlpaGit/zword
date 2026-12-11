@@ -270,8 +270,8 @@ fn vex_callee_preserves_gpr_and_vector_regs_and_completes_caller_under_bit_50() 
         "VEX.128 vmovdqu xmm0 must zero/clobber ymmh0"
     );
 
-    // End-to-end check: caller fails with unknown_r9 / unknown_xmm1 before bit 50,
-    // and completes cleanly with bit 50 enabled.
+    // End-to-end check: caller fails with unknown_r9 / unknown_xmm1 before bit 57,
+    // and completes cleanly with bit 57 enabled.
     let graph = crate::analysis::analyze_function(
         &image,
         0x1000,
@@ -315,32 +315,32 @@ fn vex_callee_preserves_gpr_and_vector_regs_and_completes_caller_under_bit_50() 
     assert_eq!(
         before.decompilation.status,
         crate::decompile::DecompilationStatus::Partial,
-        "without bit 50, VEX callee should leave caller partial:\n{before_text}"
+        "without bit 57, VEX callee should leave caller partial:\n{before_text}"
     );
     assert!(
         before_text.contains("unknown_rdi"),
-        "without bit 50, VEX callee should leave rdi unknown:\n{before_text}"
+        "without bit 57, VEX callee should leave rdi unknown:\n{before_text}"
     );
     assert!(
         before_text.contains("__result_xmm1"),
-        "without bit 50, VEX callee should treat xmm1 as clobbered:\n{before_text}"
+        "without bit 57, VEX callee should treat xmm1 as clobbered:\n{before_text}"
     );
     assert!(
         !after_text.contains("unknown_"),
-        "with bit 50, caller must have zero unknown values:\n{after_text}"
+        "with bit 57, caller must have zero unknown values:\n{after_text}"
     );
     assert!(
         !after_text.contains("__result_xmm1"),
-        "with bit 50, caller must keep xmm1 across the VEX callee:\n{after_text}"
+        "with bit 57, caller must keep xmm1 across the VEX callee:\n{after_text}"
     );
     assert!(
         after_text.contains("return rdi;"),
-        "with bit 50, caller must keep r9 (holding rdi) across the VEX callee:\n{after_text}"
+        "with bit 57, caller must keep r9 (holding rdi) across the VEX callee:\n{after_text}"
     );
     assert_eq!(
         after.decompilation.status,
         crate::decompile::DecompilationStatus::Complete,
-        "with bit 50, caller must be complete:\n{after_text}"
+        "with bit 57, caller must be complete:\n{after_text}"
     );
 
     drop(image);
@@ -1185,7 +1185,7 @@ fn a_cold_part_below_the_entry_misleads_the_lowest_block_proof_but_not_the_entry
     let resolve = |addr: u64| image.is_executable_code_address(addr).then_some(addr);
     let from_lowest = analyze_preserved_body(&image, 0x1010, lowest, &resolve).unwrap();
     let from_entry = analyze_preserved_body(&image, 0x1010, entry, &resolve).unwrap();
-    // Bit 50 keeps what it answered: started in the split part, which
+    // Bit 57 keeps what it answered: started in the split part, which
     // returns at once, its save proof wrongly keeps rsi.
     assert_ne!(from_lowest.upper_bound() & bit(lowest, "rsi"), 0);
     assert_eq!(
@@ -1391,7 +1391,7 @@ fn an_executable_shared_object_interposes_its_exports_under_the_strict_rules() {
     );
     assert!(
         !image.is_interposable_elf_export(0x1000),
-        "bit 50 and 51 rules"
+        "bit 57 and 58 rules"
     );
     assert!(
         image.is_interposable_elf_export_strict(0x1000),

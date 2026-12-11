@@ -191,33 +191,33 @@ impl PassSet {
     /// data is never an element step of a typed pointer, and a structure
     /// pointer may step by its own size, take a field's address and keep
     /// accesses the layout cannot hold under their casts. Archived profiles
-    /// keep their old text. Applied over `RETURN_TYPES` (profile bit 37).
+    /// keep their old text. Applied over `RETURN_TYPES` (profile bit 46).
     pub const FIELD_TYPES: Self = Self(1 << 30);
     /// Internal-callee arity read from the callee's own body (`callee_reads`):
     /// cross-register argument forwarding and known prototypes of forwarded
     /// calls count as reads, and a complete closed callee fixes its exact
     /// argument count (including zero-argument callees and trimming caller
     /// register writes the callee never reads). Archived profiles keep their
-    /// old text. Applied over `FIELD_TYPES` (profile bit 38).
+    /// old text. Applied over `FIELD_TYPES` (profile bit 47).
     pub const CALLEE_ARITY: Self = Self(1 << 31);
     /// Length-sliced string literals (`names::sliced_string`): a computed
     /// read-only data pointer passed alongside a consistent constant byte
     /// length in the adjacent ABI argument slot (such as Rust `&str` or Go
     /// `string` slices) renders those exact bytes as a C string literal when
     /// NUL-terminated detection fails or truncates a packed string pool.
-    /// Applied over `CALLEE_ARITY` (profile bit 39).
+    /// Applied over `CALLEE_ARITY` (profile bit 48).
     pub const SLICED_STRINGS: Self = Self(1 << 32);
     /// Merged exit epilogues and loop-header cleanup (`structure_merge`,
     /// `emit::build_with_layout_options`): repeated 4-to-7 line exit epilogues
     /// (such as duplicated drop/free blocks) are merged before forward-jump
     /// folding, intervening named labels are guarded during folding, and
     /// `clean_loops` applies to non-SIMD functions as well. Applied last, over
-    /// `SLICED_STRINGS` (profile bit 40).
+    /// `SLICED_STRINGS` (profile bit 49).
     pub const MERGED_EXITS: Self = Self(1 << 33);
     /// Per-variable storage comments on declarations (`emit_text`): each
     /// variable, frame slot, and global declaration carries a trailing comment
     /// naming its observed register and memory backing (`// eax | ram 0x4060`).
-    /// Applied over `MERGED_EXITS` (profile bit 41).
+    /// Applied over `MERGED_EXITS` (profile bit 50).
     pub const VAR_STORAGE: Self = Self(1 << 34);
     /// Extended Go ABI and noreturn callee arity (`calls`, `summary`,
     /// `callee_reads`): recovers Go floating-point parameters and arguments
@@ -225,7 +225,7 @@ impl PassSet {
     /// runtime stack-growth and write-barrier stubs as zero user-argument
     /// calls, and recovers exact arity for closed `NoReturn`/trap helpers and
     /// zero-read wrappers that overwrite the first argument register before
-    /// forwarding. Applied over `VAR_STORAGE` (profile bit 42).
+    /// forwarding. Applied over `VAR_STORAGE` (profile bit 51).
     pub const EXTENDED_ABI_ARITY: Self = Self(1 << 35);
     /// Types read from how values are used (`use_types`): a parameter
     /// whose every read is signed is `int32_t` (`int64_t`), and a bit
@@ -238,19 +238,19 @@ impl PassSet {
     /// fields print as local structures, globals and byte tables take the
     /// names of their data symbols, and typed pointer steps print in
     /// elements. Archived profiles keep their old text. Applied over
-    /// `EXTENDED_ABI_ARITY` (profile bit 43).
+    /// `EXTENDED_ABI_ARITY` (profile bit 37).
     pub const USE_TYPES: Self = Self(1 << 36);
     /// Mixed Boolean-arithmetic in the simplifier: `(x & y) + (x | y)`
     /// is `x + y` when both bitwise operations read the same two values
     /// at the addition's width. Archived profiles keep their old text.
-    /// Applied over `USE_TYPES` (profile bit 44).
-    pub const MBA_ADD: Self = Self(1 << 37);
+    /// Applied over `USE_TYPES` (profile bit 38).
+    pub const MBA_ADD: Self = Self(1 << 46);
     /// AAPCS64 floating-point results: a value an AArch64 function leaves
     /// in V0 for its return, which nothing else in the text shows, is the
     /// value its return statement shows (`xmm_results::sites_for`), under
     /// the type its writer's width gives. Archived profiles keep their old
-    /// text. Applied last, over `MBA_ADD` (profile bit 45).
-    pub const AAPCS64_FLOAT_RESULTS: Self = Self(1 << 38);
+    /// text. Applied last, over `MBA_ADD` (profile bit 52).
+    pub const AAPCS64_FLOAT_RESULTS: Self = Self(1 << 47);
     /// Recorded answers: a recorded run gives and keeps in its callee log
     /// every answer the direct decompile reads (`callees::records_every_answer`),
     /// under the `recorded-answers/v1` callee digest. The layer also carries
@@ -259,8 +259,8 @@ impl PassSet {
     /// intrinsic that writes a V register reads all of them for the
     /// floating-point results, and those results cover AArch64 ILP32.
     /// Archived profiles keep their old text. Applied last, over
-    /// `AAPCS64_FLOAT_RESULTS` (profile bit 46).
-    pub const RECORDED_ANSWERS: Self = Self(1 << 39);
+    /// `AAPCS64_FLOAT_RESULTS` (profile bit 53).
+    pub const RECORDED_ANSWERS: Self = Self(1 << 48);
     /// Shown arity: a callee's argument count is proved against what the
     /// text shows (`callee_reads::StoredReads::shown_arity`). A call cycle
     /// is read as its least fixpoint, an unresolved indirect call reads the
@@ -268,8 +268,8 @@ impl PassSet {
     /// no read of the registers it stores; an argument whose low bits the
     /// caller wrote over the register's entry value is those bits. Archived
     /// profiles keep their old text. Applied last, over `RECORDED_ANSWERS`
-    /// (profile bit 47).
-    pub const SHOWN_ARITY: Self = Self(1 << 40);
+    /// (profile bit 54).
+    pub const SHOWN_ARITY: Self = Self(1 << 49);
     /// Strict shown arity: the shown-arity layer's proofs without what the
     /// review of `895fd36` found they over-read (B2, I2, I3). An unresolved
     /// indirect call or tail jump that leaves an argument register past the
@@ -278,8 +278,8 @@ impl PassSet {
     /// register's entry value is not narrowed to them; and a direct tail
     /// jump to a callee with a prototype is no forward of the body.
     /// Archived profiles keep their old text. Applied last, over
-    /// `SHOWN_ARITY` (profile bit 48).
-    pub const STRICT_SHOWN_ARITY: Self = Self(1 << 41);
+    /// `SHOWN_ARITY` (profile bit 55).
+    pub const STRICT_SHOWN_ARITY: Self = Self(1 << 50);
     /// Unknown bits nothing reads: a register an x86-64 call left unknown
     /// and the function then wrote in its low 8 or 16 bits only is an
     /// argument or result of that width to the bit demand (both x86-64
@@ -292,15 +292,15 @@ impl PassSet {
     /// itself is all ones whatever the register held; and bitwise `and`
     /// demands no bit provably zero in the other operand. Archived profiles
     /// keep their old text. Applied last, over `STRICT_SHOWN_ARITY` (profile
-    /// bit 49).
-    pub const UNREAD_UNKNOWN_BITS: Self = Self(1 << 42);
+    /// bit 56).
+    pub const UNREAD_UNKNOWN_BITS: Self = Self(1 << 51);
     /// Proved callee-preserved registers across local, non-interposable direct
     /// callees (integer and vector/FP registers never written on any
     /// return-reaching path or saved full-width to a private frame slot and
     /// restored, solved as a bounded greatest fixed point across transitive
     /// calls, local direct tail calls, and call cycles). Applied last, over
-    /// `UNREAD_UNKNOWN_BITS` (profile bit 50).
-    pub const CALLEE_PRESERVED_REGS: Self = Self(1 << 43);
+    /// `UNREAD_UNKNOWN_BITS` (profile bit 57).
+    pub const CALLEE_PRESERVED_REGS: Self = Self(1 << 37);
     /// Jump tables whose base or selector stays in a register the calling
     /// convention has a callee preserve, across calls to local,
     /// non-interposable direct callees proved to keep it (the proof of
@@ -308,7 +308,7 @@ impl PassSet {
     /// takes nothing beyond the table's bytes for granted, and the dispatch
     /// is a switch. Applied last, over `CALLEE_PRESERVED_REGS` (profile bit
     /// 51).
-    pub const CALLEE_SAVED_TABLE_BASES: Self = Self(1 << 44);
+    pub const CALLEE_SAVED_TABLE_BASES: Self = Self(1 << 38);
     /// The callee proofs of `CALLEE_PRESERVED_REGS` and
     /// `CALLEE_SAVED_TABLE_BASES` under strict rules (the strict
     /// `PreservedAbi` layouts, callee log tags 11 to 16): `cpuid`, `rdtsc` and
@@ -318,23 +318,23 @@ impl PassSet {
     /// graph is built under rules fixed by the tag, a table's callees are
     /// asked for every callee-saved register, and only guarded entries of
     /// the dispatch are read. Applied last, over `CALLEE_SAVED_TABLE_BASES`
-    /// (profile bit 52).
-    pub const STRICT_CALLEE_PROOFS: Self = Self(1 << 45);
+    /// (profile bit 59).
+    pub const STRICT_CALLEE_PROOFS: Self = Self(1 << 52);
     /// Indirect jumps that leave the function, read further: a jump at
     /// entry stack through a pointer read from what a call returned is a
     /// tail call whatever the call was given (a call's result is no table
     /// index), and so is a jump whose target can only be constants at
     /// which the tables declare another function. Applied last, over
-    /// `STRICT_CALLEE_PROOFS` (profile bit 53).
-    pub const INDIRECT_TAIL_TARGETS: Self = Self(1 << 46);
+    /// `STRICT_CALLEE_PROOFS` (profile bit 60).
+    pub const INDIRECT_TAIL_TARGETS: Self = Self(1 << 53);
     /// Indirect jumps whose target the image's static data decides: a load
     /// of a fixed row of a recovered jump table is that row's value, a jump
     /// whose target then folds to one of its recorded targets goes there,
     /// and a function start the image's function table declares (an ELF
     /// frame description, a stripped image's only one) counts for
     /// `INDIRECT_TAIL_TARGETS` as a named one does. Applied last, over
-    /// `INDIRECT_TAIL_TARGETS` (profile bit 54).
-    pub const STATIC_JUMP_TARGETS: Self = Self(1 << 47);
+    /// `INDIRECT_TAIL_TARGETS` (profile bit 61).
+    pub const STATIC_JUMP_TARGETS: Self = Self(1 << 54);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -487,7 +487,7 @@ impl SemanticProfile {
     }
 
     /// Whether this profile shows a direct call of a PE32 i386 import thunk
-    /// under the import's name and prototype (`pe32_thunks`): row 86 and its
+    /// under the import's name and prototype (`pe32_thunks`): row 84 and its
     /// twins, which only PE32 i386 graphs select.
     pub const fn names_pe32_import_thunks(&self) -> bool {
         base_profile_id(self.id) == PE_I386_IMPORT_THUNKS_PROFILE
@@ -622,117 +622,117 @@ impl SemanticProfile {
     }
 
     /// Whether this profile prints the field-types layer: the field-types
-    /// twins (offset `1 << 37`).
+    /// twins (offset `1 << 46`).
     pub const fn has_field_types(&self) -> bool {
         self.passes.contains(PassSet::FIELD_TYPES)
     }
 
     /// Whether this profile recovers internal-callee arity from complete
-    /// callee bodies and cross-register call forwarding (offset `1 << 38`).
+    /// callee bodies and cross-register call forwarding (offset `1 << 47`).
     pub const fn has_callee_arity(&self) -> bool {
         self.passes.contains(PassSet::CALLEE_ARITY)
     }
 
     /// Whether this profile renders length-sliced `(ptr, const_len)` read-only
-    /// string literals (offset `1 << 39`).
+    /// string literals (offset `1 << 48`).
     pub const fn has_sliced_strings(&self) -> bool {
         self.passes.contains(PassSet::SLICED_STRINGS)
     }
 
     /// Whether this profile merges repeated 4-to-7 line exit epilogues and
-    /// enables `clean_loops` across all functions (offset `1 << 40`).
+    /// enables `clean_loops` across all functions (offset `1 << 49`).
     pub const fn has_merged_exits(&self) -> bool {
         self.passes.contains(PassSet::MERGED_EXITS)
     }
 
     /// Whether this profile prints per-variable storage comments on
-    /// declarations (offset `1 << 41`).
+    /// declarations (offset `1 << 50`).
     pub const fn has_var_storage(&self) -> bool {
         self.passes.contains(PassSet::VAR_STORAGE)
     }
 
     /// Whether this profile recovers Go floating-point ABI parameters and
     /// arguments, Go zero-arg runtime stubs, and `NoReturn`/prefix callee
-    /// arity (offset `1 << 42`).
+    /// arity (offset `1 << 51`).
     pub const fn has_extended_abi_arity(&self) -> bool {
         self.passes.contains(PassSet::EXTENDED_ABI_ARITY)
     }
 
     /// Whether this profile prints the use-types layer: the use-types
-    /// twins (offset `1 << 43`).
+    /// twins (offset `1 << 37`).
     pub const fn has_use_types(&self) -> bool {
         self.passes.contains(PassSet::USE_TYPES)
     }
 
     /// Whether this profile recovers additions from mixed
-    /// Boolean-arithmetic: the twins at offset `1 << 44`.
+    /// Boolean-arithmetic: the twins at offset `1 << 38`.
     pub(crate) const fn has_mba_add(&self) -> bool {
         self.passes.contains(PassSet::MBA_ADD)
     }
 
     /// Whether an AArch64 return shows the floating-point value the
-    /// function leaves in V0: the twins at offset `1 << 45`.
+    /// function leaves in V0: the twins at offset `1 << 52`.
     pub(crate) const fn has_aapcs64_float_results(&self) -> bool {
         self.passes.contains(PassSet::AAPCS64_FLOAT_RESULTS)
     }
 
     /// Whether a recorded run keeps every answer and the review's three text
-    /// corrections apply: the twins at offset `1 << 46`.
+    /// corrections apply: the twins at offset `1 << 53`.
     pub(crate) const fn has_recorded_answers(&self) -> bool {
         self.passes.contains(PassSet::RECORDED_ANSWERS)
     }
 
     /// Whether callee arity is proved against the text and the shown-arity
-    /// corrections apply: the twins at offset `1 << 47`.
+    /// corrections apply: the twins at offset `1 << 54`.
     pub(crate) const fn has_shown_arity(&self) -> bool {
         self.passes.contains(PassSet::SHOWN_ARITY)
     }
 
     /// Whether the shown-arity layer's proofs are strict
-    /// (`PassSet::STRICT_SHOWN_ARITY`): the twins at offset `1 << 48`.
+    /// (`PassSet::STRICT_SHOWN_ARITY`): the twins at offset `1 << 55`.
     pub(crate) const fn has_strict_shown_arity(&self) -> bool {
         self.passes.contains(PassSet::STRICT_SHOWN_ARITY)
     }
 
     /// Whether unknown bits nothing reads leave the text
-    /// (`PassSet::UNREAD_UNKNOWN_BITS`): the twins at offset `1 << 49`.
+    /// (`PassSet::UNREAD_UNKNOWN_BITS`): the twins at offset `1 << 56`.
     pub(crate) const fn has_unread_unknown_bits(&self) -> bool {
         self.passes.contains(PassSet::UNREAD_UNKNOWN_BITS)
     }
 
     /// Whether this profile applies the callee-preserved-registers layer
-    /// (`PassSet::CALLEE_PRESERVED_REGS`): the twins at offset `1 << 50`.
+    /// (`PassSet::CALLEE_PRESERVED_REGS`): the twins at offset `1 << 57`.
     pub(crate) const fn has_callee_preserved_regs(&self) -> bool {
         self.passes.contains(PassSet::CALLEE_PRESERVED_REGS)
     }
 
     /// Whether this profile applies the callee-saved table-bases layer
-    /// (`PassSet::CALLEE_SAVED_TABLE_BASES`): the twins at offset `1 << 51`.
+    /// (`PassSet::CALLEE_SAVED_TABLE_BASES`): the twins at offset `1 << 58`.
     pub(crate) const fn has_callee_saved_table_bases(&self) -> bool {
         self.passes.contains(PassSet::CALLEE_SAVED_TABLE_BASES)
     }
 
     /// Whether this profile proves callees under the strict rules
-    /// (`PassSet::STRICT_CALLEE_PROOFS`): the twins at offset `1 << 52`.
+    /// (`PassSet::STRICT_CALLEE_PROOFS`): the twins at offset `1 << 59`.
     pub(crate) const fn has_strict_callee_proofs(&self) -> bool {
         self.passes.contains(PassSet::STRICT_CALLEE_PROOFS)
     }
 
     /// Whether this profile reads indirect jumps further as tail calls
-    /// (`PassSet::INDIRECT_TAIL_TARGETS`): the twins at offset `1 << 53`.
+    /// (`PassSet::INDIRECT_TAIL_TARGETS`): the twins at offset `1 << 60`.
     pub(crate) const fn has_indirect_tail_targets(&self) -> bool {
         self.passes.contains(PassSet::INDIRECT_TAIL_TARGETS)
     }
 
     /// Whether this profile resolves jumps the image's static data decides
-    /// (`PassSet::STATIC_JUMP_TARGETS`): the twins at offset `1 << 54`.
+    /// (`PassSet::STATIC_JUMP_TARGETS`): the twins at offset `1 << 61`.
     pub(crate) const fn has_static_jump_targets(&self) -> bool {
         self.passes.contains(PassSet::STATIC_JUMP_TARGETS)
     }
 
     /// The callee log tags of preserved-register answers this profile
-    /// records: 1 to 4 under bit 50, 5 to 10 under bit 51, 11 to 16 under
-    /// bit 52, none below.
+    /// records: 1 to 4 under bit 57, 5 to 10 under bit 58, 11 to 16 under
+    /// bit 59, none below.
     pub(crate) const fn preserved_rules(&self) -> Option<crate::callee_effects::PreservedRules> {
         if self.has_strict_callee_proofs() {
             Some(crate::callee_effects::PreservedRules::Strict)
@@ -829,9 +829,12 @@ pub const X86_FLOAT_VALUES_PROFILE: ProfileId = 74;
 /// carried return register whose value is a load is shown whatever came
 /// before the load in memory. It lifts with IR schema 48.
 pub const X86_CARRIED_LOAD_PROFILE: ProfileId = 75;
-/// Ids 76 to 78 were never assigned: no landing claimed them. No profile
-/// has them, and `twin_slot` refuses them and their twins.
-const UNASSIGNED_ROWS: (ProfileId, ProfileId) = (76, 78);
+/// Ids 76 to 78 were never assigned: no landing claimed them. Ids 83 and
+/// 85 are upstream's (its System V AMD64 and AAPCS64 float-values row,
+/// which this tree does not carry, and its 32-bit Arm indirect row, not
+/// merged yet). No profile has them, and `twin_slot` refuses them and
+/// their twins.
+const UNASSIGNED_ROWS: [ProfileId; 5] = [76, 77, 78, 83, 85];
 /// The dispatcher of `current()` from sweep profile v120, and the profile
 /// it selects for a PE32 i386 graph whose selection is the plain native
 /// row: 32-bit x86 calls modeled under their conventions (IR schema 49,
@@ -864,24 +867,24 @@ pub const PE_RESOURCE_CALLS_PROFILE: ProfileId = 82;
 /// instruction that schema 50 lifts (`graph_has_x86_simd`): row 82's
 /// selection otherwise. It keeps every PE x64 feature of rows 72 to 82 on PE
 /// graphs and lifts x86-64 vector instructions as Intel intrinsics.
-pub const X86_SIMD_PROFILE: ProfileId = 83;
-/// The dispatcher of `current()` from IR schema 61 (sweep profile v130), and
+pub const X86_SIMD_PROFILE: ProfileId = 86;
+/// The dispatcher of `current()` from IR schema 62 (sweep profile v142), and
 /// the profile it selects for a PE or ELF AArch64 graph with an instruction
-/// IR schema 61 lifts or bounds (`graph_has_aarch64_bounded_opaque`): row 83's
+/// IR schema 62 lifts or bounds (`graph_has_aarch64_bounded_opaque`): row 86's
 /// selection otherwise. Every x86-64 graph and every AArch64 graph without a
 /// schema-61-only instruction keeps its earlier selection byte for byte.
-pub const AARCH64_BOUNDED_OPAQUE_PROFILE: ProfileId = 84;
+pub const AARCH64_BOUNDED_OPAQUE_PROFILE: ProfileId = 87;
 /// x86-64 graphs with an EVEX AVX-512 integer or basic x87 FPU instruction
-/// that IR schema 51 lifts (`graph_has_x86_avx512_or_x87`): row 84's
+/// that IR schema 51 lifts (`graph_has_x86_avx512_or_x87`): row 87's
 /// dispatcher, and the profile selected for those x86-64 graphs.
-pub const X86_AVX512_X87_PROFILE: ProfileId = 85;
-/// The dispatcher of `current()` from sweep profile v134, and the profile it
+pub const X86_AVX512_X87_PROFILE: ProfileId = 88;
+/// The dispatcher of `current()` from sweep profile v128, and the profile it
 /// selects for a PE32 i386 graph with a direct call whose earlier selection
 /// is row 79: it shows a direct call of a 32-bit import thunk (`jmp dword
 /// ptr [slot]`) under the import's name and with its declared prototype
-/// (`pe32_thunks`, upstream row 84, tester report H6). Every other graph
-/// keeps row 85's selection byte for byte.
-pub const PE_I386_IMPORT_THUNKS_PROFILE: ProfileId = 86;
+/// (`pe32_thunks`, upstream's row 84, tester report H6). Every other graph
+/// keeps row 88's selection byte for byte.
+pub const PE_I386_IMPORT_THUNKS_PROFILE: ProfileId = 84;
 /// Native ids are below 0x1000; a twin's id is its native row's id plus the
 /// offsets of what it adds. Call-site evidence (0x1000), readability
 /// (0x2000), and explicit call arguments (0x8000) apply to all native rows.
@@ -964,87 +967,88 @@ const NAMES_PROFILE_OFFSET: ProfileId = 1 << 35;
 const RETURN_TYPES_PROFILE_OFFSET: ProfileId = 1 << 36;
 /// The field-types layer (`PassSet::FIELD_TYPES`), from the sweep semantic
 /// key after the return-types key: a twin of every row, for every format,
-/// applied over the return-types layer (bit 37).
-const FIELD_TYPES_PROFILE_OFFSET: ProfileId = 1 << 37;
+/// applied over the return-types layer (bit 46).
+const FIELD_TYPES_PROFILE_OFFSET: ProfileId = 1 << 46;
 /// The callee-arity layer (`PassSet::CALLEE_ARITY`), from the sweep semantic
 /// key after the field-types key: a twin of every row, for every format,
-/// applied over the field-types layer (bit 38).
-const CALLEE_ARITY_PROFILE_OFFSET: ProfileId = 1 << 38;
+/// applied over the field-types layer (bit 47).
+const CALLEE_ARITY_PROFILE_OFFSET: ProfileId = 1 << 47;
 /// The sliced-strings layer (`PassSet::SLICED_STRINGS`), from the sweep
 /// semantic key after the callee-arity key: a twin of every row, for every
-/// format, applied over the callee-arity layer (bit 39).
-const SLICED_STRINGS_PROFILE_OFFSET: ProfileId = 1 << 39;
+/// format, applied over the callee-arity layer (bit 48).
+const SLICED_STRINGS_PROFILE_OFFSET: ProfileId = 1 << 48;
 /// The merged-exits layer (`PassSet::MERGED_EXITS`), from the sweep semantic
 /// key after the sliced-strings key: a twin of every row, for every format,
-/// applied last, over the sliced-strings layer (bit 40).
-const MERGED_EXITS_PROFILE_OFFSET: ProfileId = 1 << 40;
+/// applied last, over the sliced-strings layer (bit 49).
+const MERGED_EXITS_PROFILE_OFFSET: ProfileId = 1 << 49;
 /// The variable-storage comment layer (`PassSet::VAR_STORAGE`), from the sweep
 /// semantic key after the merged-exits key: a twin of every row, for every
-/// format, applied over the merged-exits layer (bit 41).
-const VAR_STORAGE_PROFILE_OFFSET: ProfileId = 1 << 41;
+/// format, applied over the merged-exits layer (bit 50).
+const VAR_STORAGE_PROFILE_OFFSET: ProfileId = 1 << 50;
 /// The extended Go ABI and noreturn callee-arity layer
 /// (`PassSet::EXTENDED_ABI_ARITY`), from the sweep semantic key after the
 /// variable-storage key: a twin of every row, for every format, applied over
-/// the variable-storage layer (bit 42).
-const EXTENDED_ABI_ARITY_PROFILE_OFFSET: ProfileId = 1 << 42;
+/// the variable-storage layer (bit 51).
+const EXTENDED_ABI_ARITY_PROFILE_OFFSET: ProfileId = 1 << 51;
 /// The use-types layer (`PassSet::USE_TYPES`), from the sweep semantic key
 /// after the extended-ABI-arity key: a twin of every row, for every format,
-/// applied over the extended-ABI-arity layer (bit 43).
-const USE_TYPES_PROFILE_OFFSET: ProfileId = 1 << 43;
+/// applied over the extended-ABI-arity layer (bit 37).
+const USE_TYPES_PROFILE_OFFSET: ProfileId = 1 << 37;
 /// The mixed Boolean-arithmetic layer (`PassSet::MBA_ADD`), from the sweep
 /// semantic key after the use-types key: a twin of every row, for every
-/// format, applied over the use-types layer (bit 44).
-const MBA_ADD_PROFILE_OFFSET: ProfileId = 1 << 44;
+/// format, applied over the use-types layer (bit 38).
+const MBA_ADD_PROFILE_OFFSET: ProfileId = 1 << 38;
 /// The AAPCS64 floating-point results layer
 /// (`PassSet::AAPCS64_FLOAT_RESULTS`), from the sweep semantic key after the
 /// mixed Boolean-arithmetic key: a twin of every row, for every format,
-/// applied last, over the mixed Boolean-arithmetic layer (bit 45).
-const AAPCS64_FLOAT_RESULTS_PROFILE_OFFSET: ProfileId = 1 << 45;
+/// applied last, over the mixed Boolean-arithmetic layer (bit 52).
+const AAPCS64_FLOAT_RESULTS_PROFILE_OFFSET: ProfileId = 1 << 52;
 /// The recorded-answers layer (`PassSet::RECORDED_ANSWERS`), from the sweep
 /// semantic key after the AAPCS64 floating-point results key: a twin of
 /// every row, for every format, applied last, over the AAPCS64
-/// floating-point results layer (bit 46).
-const RECORDED_ANSWERS_PROFILE_OFFSET: ProfileId = 1 << 46;
+/// floating-point results layer (bit 53).
+const RECORDED_ANSWERS_PROFILE_OFFSET: ProfileId = 1 << 53;
 /// The shown-arity layer (`PassSet::SHOWN_ARITY`), from the sweep semantic
 /// key after the recorded-answers key: a twin of every row, for every
-/// format, applied last, over the recorded-answers layer (bit 47).
-const SHOWN_ARITY_PROFILE_OFFSET: ProfileId = 1 << 47;
+/// format, applied last, over the recorded-answers layer (bit 54).
+const SHOWN_ARITY_PROFILE_OFFSET: ProfileId = 1 << 54;
 /// The strict shown-arity layer (`PassSet::STRICT_SHOWN_ARITY`), from the
 /// sweep semantic key after the shown-arity key: a twin of every row, for
-/// every format, applied last, over the shown-arity layer (bit 48).
-const STRICT_SHOWN_ARITY_PROFILE_OFFSET: ProfileId = 1 << 48;
+/// every format, applied last, over the shown-arity layer (bit 55).
+const STRICT_SHOWN_ARITY_PROFILE_OFFSET: ProfileId = 1 << 55;
 /// The unread-unknown-bits layer (`PassSet::UNREAD_UNKNOWN_BITS`), from the
 /// sweep semantic key after the strict shown-arity key: a twin of every
 /// row, for every format, applied last, over the strict shown-arity layer
-/// (bit 49).
-const UNREAD_UNKNOWN_BITS_PROFILE_OFFSET: ProfileId = 1 << 49;
+/// (bit 56).
+const UNREAD_UNKNOWN_BITS_PROFILE_OFFSET: ProfileId = 1 << 56;
 /// The callee-preserved-registers layer (`PassSet::CALLEE_PRESERVED_REGS`),
 /// from the sweep semantic key after the unread-unknown-bits key: a twin of
 /// every row, for every format, applied last, over the unread-unknown-bits
-/// layer (bit 50).
-const CALLEE_PRESERVED_REGS_PROFILE_OFFSET: ProfileId = 1 << 50;
+/// layer (bit 57).
+const CALLEE_PRESERVED_REGS_PROFILE_OFFSET: ProfileId = 1 << 57;
 /// The callee-saved table-bases layer (`PassSet::CALLEE_SAVED_TABLE_BASES`),
 /// from the sweep semantic key after the callee-preserved-registers key: a
 /// twin of every row, for every format, applied last, over the
-/// callee-preserved-registers layer (bit 51).
-const CALLEE_SAVED_TABLE_BASES_PROFILE_OFFSET: ProfileId = 1 << 51;
+/// callee-preserved-registers layer (bit 58).
+const CALLEE_SAVED_TABLE_BASES_PROFILE_OFFSET: ProfileId = 1 << 58;
 /// The strict callee proofs layer (`PassSet::STRICT_CALLEE_PROOFS`), from
 /// the sweep semantic key after the callee-saved table-bases key: a twin of
 /// every row, for every format, applied last, over the callee-saved
-/// table-bases layer (bit 52).
-const STRICT_CALLEE_PROOFS_PROFILE_OFFSET: ProfileId = 1 << 52;
+/// table-bases layer (bit 59).
+const STRICT_CALLEE_PROOFS_PROFILE_OFFSET: ProfileId = 1 << 59;
 /// The indirect-tail-targets layer (`PassSet::INDIRECT_TAIL_TARGETS`), from
 /// the sweep semantic key after the strict callee proofs key: a twin of
 /// every row, for every format, applied last, over the strict callee proofs
-/// layer (bit 53).
-const INDIRECT_TAIL_TARGETS_PROFILE_OFFSET: ProfileId = 1 << 53;
+/// layer (bit 60).
+const INDIRECT_TAIL_TARGETS_PROFILE_OFFSET: ProfileId = 1 << 60;
 /// The static-jump-targets layer (`PassSet::STATIC_JUMP_TARGETS`), from the
 /// sweep semantic key after the indirect-tail-targets key: a twin of every
 /// row, for every format, applied last, over the indirect-tail-targets
-/// layer (bit 54).
-const STATIC_JUMP_TARGETS_PROFILE_OFFSET: ProfileId = 1 << 54;
+/// layer (bit 61).
+const STATIC_JUMP_TARGETS_PROFILE_OFFSET: ProfileId = 1 << 61;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
-/// (`1 << 46`, then `1 << 47`, ...) here and its pass in `lazy_twin`.
+/// (`1 << 62`, then `1 << 63`; bits 39 to 45 are upstream 0.2.1's) here
+/// and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
@@ -1101,16 +1105,26 @@ const TABLE_OFFSETS: ProfileId = CALL_SITE_PROFILE_OFFSET
     | QUALIFIED_ABI_HEADER_PROFILE_OFFSET;
 const TWIN_COMBINATIONS: usize = (TABLE_OFFSETS >> 12) as usize + 1;
 /// The highest native row with twins.
-const LAST_TWIN_ROW: ProfileId = PE_I386_IMPORT_THUNKS_PROFILE;
+const LAST_TWIN_ROW: ProfileId = X86_AVX512_X87_PROFILE;
 /// Native rows with twins: 36 to `LAST_TWIN_ROW`, without the unassigned
 /// ids.
 const TWIN_ROWS: usize = (LAST_TWIN_ROW - NATIVE_HIR_PROFILE + 1) as usize;
 
+/// Whether `base` is one of `UNASSIGNED_ROWS`.
+const fn is_unassigned_row(base: ProfileId) -> bool {
+    let mut index = 0;
+    while index < UNASSIGNED_ROWS.len() {
+        if UNASSIGNED_ROWS[index] == base {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
 /// Whether `base` (an id without twin offsets) is a native row with twins.
 const fn is_twin_row(base: ProfileId) -> bool {
-    base >= NATIVE_HIR_PROFILE
-        && base <= LAST_TWIN_ROW
-        && !(base >= UNASSIGNED_ROWS.0 && base <= UNASSIGNED_ROWS.1)
+    base >= NATIVE_HIR_PROFILE && base <= LAST_TWIN_ROW && !is_unassigned_row(base)
 }
 
 const LEGACY_COUNT: usize = (IR_SCHEMA_VERSION - LEGACY_IR_SCHEMA_VERSION + 1) as usize;
@@ -1290,7 +1304,7 @@ static X86_AVX512_X87: SemanticProfile =
 static AARCH64_PE_GAPS: SemanticProfile =
     native_row(AARCH64_PE_GAPS_PROFILE, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
 
-/// Row 86 lifts a PE32 i386 graph as row 79 does.
+/// Row 84 lifts a PE32 i386 graph as row 79 does.
 static PE_I386_IMPORT_THUNKS: SemanticProfile =
     native_row(PE_I386_IMPORT_THUNKS_PROFILE, I386_ABI_IR_SCHEMA_VERSION);
 
@@ -2207,8 +2221,8 @@ pub(crate) fn x86_avx512_x87() -> &'static SemanticProfile {
     &TWINS[0][(X86_AVX512_X87_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
-/// Row 85 for an x86-64 graph (any format) that selected an x86-64 native row
-/// (plain native, VEX extract, rows 72 to 83) and has an EVEX AVX-512 integer
+/// Row 88 for an x86-64 graph (any format) that selected an x86-64 native row
+/// (plain native, VEX extract, rows 72 to 82 and 86) and has an EVEX AVX-512 integer
 /// or basic x87 instruction IR schema 51 lifts (`graph_has_x86_avx512_or_x87`);
 /// otherwise the profile itself, so any other function keeps its earlier bytes.
 pub(crate) fn with_x86_avx512_x87(
@@ -2233,12 +2247,12 @@ pub(crate) fn with_x86_avx512_x87(
 }
 
 /// `current()`'s dispatcher without call-site evidence or readability, and
-/// the profile row 86 selects for PE32 i386 graphs with a direct call.
+/// the profile row 84 selects for PE32 i386 graphs with a direct call.
 pub(crate) fn pe_i386_import_thunks() -> &'static SemanticProfile {
     &TWINS[0][(PE_I386_IMPORT_THUNKS_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
-/// Row 86 for a PE32 i386 graph with a direct call whose earlier selection
+/// Row 84 for a PE32 i386 graph with a direct call whose earlier selection
 /// is row 79 (`i386_abi`); otherwise the profile itself, so any other
 /// function keeps the bytes of its earlier profile.
 pub(crate) fn with_pe_i386_import_thunks(
@@ -2259,15 +2273,15 @@ pub(crate) fn with_pe_i386_import_thunks(
     }
 }
 
-/// The dispatcher of sweep profile v130 without call-site evidence or
-/// readability (IR schema 61).
+/// The dispatcher of sweep profile v142 without call-site evidence or
+/// readability (IR schema 62).
 pub(crate) fn aarch64_bounded_opaque() -> &'static SemanticProfile {
     &TWINS[0][(AARCH64_BOUNDED_OPAQUE_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
-/// Row 84 for a PE or ELF AArch64 graph whose selection is a plain AArch64
+/// Row 87 for a PE or ELF AArch64 graph whose selection is a plain AArch64
 /// row (native, compare-add, AES, PE gaps, or a system twin of one) and that
-/// has an instruction IR schema 61 lifts or bounds (`MRS`/`MSR` on
+/// has an instruction IR schema 62 lifts or bounds (`MRS`/`MSR` on
 /// `FPCR`/`FPSR`/`NZCV`, or conservative `BoundedOpaque`); otherwise the
 /// selection itself, so every other function keeps its earlier bytes.
 pub(crate) fn with_aarch64_bounded_opaque(
@@ -2291,13 +2305,13 @@ pub(crate) fn with_aarch64_bounded_opaque(
     }
 }
 
-/// The dispatcher of sweep profiles v126 to v129 without call-site evidence
+/// The dispatcher of sweep profiles v138 to v141 without call-site evidence
 /// or readability (IR schema 50).
 pub(crate) fn x86_simd() -> &'static SemanticProfile {
     &TWINS[0][(X86_SIMD_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
-/// Row 83 for an x86-64 graph (any format) that selected an x86-64 native row
+/// Row 86 for an x86-64 graph (any format) that selected an x86-64 native row
 /// (plain native, VEX extract, or rows 72 to 82) and has an instruction IR
 /// schema 50 lifts (`graph_has_x86_simd`); otherwise the profile itself, so
 /// any other function keeps the bytes of its earlier profile.
@@ -3567,13 +3581,13 @@ mod tests {
     const U32_LAZY_OFFSETS: ProfileId = 0xffe0_0000;
 
     /// The id `before_callee_types()` served with row 82 (the former `u32`
-    /// ceiling) and now with row 83. Saved pins, sweep keys and cache names
+    /// ceiling) and now with row 86. Saved pins, sweep keys and cache names
     /// carry the row 82 id; widening the id must not move it.
     const CURRENT_U32_ID: ProfileId = 0xffff_b052;
-    const SIMD_U32_ID: ProfileId = 0xffff_b053;
-    const AARCH64_BOUNDED_U32_ID: ProfileId = 0xffff_b054;
-    const X86_AVX512_X87_U32_ID: ProfileId = 0xffff_b055;
-    const PE_I386_IMPORT_THUNKS_U32_ID: ProfileId = 0xffff_b056;
+    const SIMD_U32_ID: ProfileId = 0xffff_b056;
+    const AARCH64_BOUNDED_U32_ID: ProfileId = 0xffff_b057;
+    const X86_AVX512_X87_U32_ID: ProfileId = 0xffff_b058;
+    const PE_I386_IMPORT_THUNKS_U32_ID: ProfileId = 0xffff_b054;
 
     #[test]
     fn every_u32_id_keeps_its_profile_and_its_persisted_digits() {
@@ -3677,30 +3691,33 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 55)), None);
+        assert_eq!(profile(current.id | (1 << 62)), None);
+        // Upstream 0.2.1's layer bits (39 to 45) are not this tree's.
+        assert_eq!(profile(current.id | (1 << 39)), None);
+        assert_eq!(profile(current.id | (1 << 45)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
         assert_eq!(profile(1 << 35), None);
         assert_eq!(profile(1 << 36), None);
-        assert_eq!(profile(1 << 37), None);
-        assert_eq!(profile(1 << 38), None);
-        assert_eq!(profile(1 << 39), None);
-        assert_eq!(profile(1 << 40), None);
-        assert_eq!(profile(1 << 41), None);
-        assert_eq!(profile(1 << 42), None);
-        assert_eq!(profile(1 << 43), None);
-        assert_eq!(profile(1 << 44), None);
-        assert_eq!(profile(1 << 45), None);
         assert_eq!(profile(1 << 46), None);
         assert_eq!(profile(1 << 47), None);
         assert_eq!(profile(1 << 48), None);
         assert_eq!(profile(1 << 49), None);
         assert_eq!(profile(1 << 50), None);
         assert_eq!(profile(1 << 51), None);
+        assert_eq!(profile(1 << 37), None);
+        assert_eq!(profile(1 << 38), None);
         assert_eq!(profile(1 << 52), None);
         assert_eq!(profile(1 << 53), None);
         assert_eq!(profile(1 << 54), None);
+        assert_eq!(profile(1 << 55), None);
+        assert_eq!(profile(1 << 56), None);
+        assert_eq!(profile(1 << 57), None);
+        assert_eq!(profile(1 << 58), None);
+        assert_eq!(profile(1 << 59), None);
+        assert_eq!(profile(1 << 60), None);
+        assert_eq!(profile(1 << 61), None);
     }
 
     #[test]
@@ -3715,8 +3732,8 @@ mod tests {
             ))))
         );
         assert_eq!(now.id, before.id | NAMES_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x7_ffff_b056);
-        assert_eq!(now.id, 0xf_ffff_b056);
+        assert_eq!(before.id, 0x7_ffff_b054);
+        assert_eq!(now.id, 0xf_ffff_b054);
         assert_eq!(now.passes, before.passes.union(PassSet::NAMES));
         assert!(now.has_names() && !before.has_names());
         assert!(now.has_cast_types() && now.has_array_types() && now.has_callee_types());
@@ -3735,14 +3752,14 @@ mod tests {
         );
         assert!(without_array_types(now).has_names());
         assert!(!without_array_types(now).has_array_types());
-        assert_eq!(with_array_types(before_array_types()).id, 0x3_ffff_b056);
+        assert_eq!(with_array_types(before_array_types()).id, 0x3_ffff_b054);
         // The names twin over array types alone keeps its id.
         let names_over_arrays = with_names(before_cast_types());
-        assert_eq!(names_over_arrays.id, 0xb_ffff_b056);
-        assert_eq!(profile(0xb_ffff_b056), Some(names_over_arrays));
+        assert_eq!(names_over_arrays.id, 0xb_ffff_b054);
+        assert_eq!(profile(0xb_ffff_b054), Some(names_over_arrays));
         assert!(names_over_arrays.has_names() && !names_over_arrays.has_cast_types());
         let text = serde_json::to_string(&now.id).unwrap();
-        assert_eq!(text, "68719456342");
+        assert_eq!(text, "68719456340");
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
 
@@ -3758,8 +3775,8 @@ mod tests {
             ))))
         );
         assert_eq!(now.id, before.id | RETURN_TYPES_PROFILE_OFFSET);
-        assert_eq!(before.id, 0xf_ffff_b056);
-        assert_eq!(now.id, 0x1f_ffff_b056);
+        assert_eq!(before.id, 0xf_ffff_b054);
+        assert_eq!(now.id, 0x1f_ffff_b054);
         assert_eq!(now.passes, before.passes.union(PassSet::RETURN_TYPES));
         assert!(now.has_return_types() && !before.has_return_types());
         assert!(now.has_names() && now.has_cast_types() && now.has_array_types());
@@ -3774,16 +3791,16 @@ mod tests {
         assert!(!without_names(now).has_names());
         // The return-types twin over array types alone keeps its id.
         let returns_over_arrays = with_return_types(before_cast_types());
-        assert_eq!(returns_over_arrays.id, 0x13_ffff_b056);
-        assert_eq!(profile(0x13_ffff_b056), Some(returns_over_arrays));
+        assert_eq!(returns_over_arrays.id, 0x13_ffff_b054);
+        assert_eq!(profile(0x13_ffff_b054), Some(returns_over_arrays));
         assert!(!returns_over_arrays.has_names() && !returns_over_arrays.has_cast_types());
         let text = serde_json::to_string(&now.id).unwrap();
-        assert_eq!(text, "137438933078");
+        assert_eq!(text, "137438933076");
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
 
     #[test]
-    fn the_field_types_layer_is_bit_37_over_return_types() {
+    fn the_field_types_layer_is_bit_46_over_return_types() {
         let before = before_field_types();
         let now = with_field_types(before);
         assert_eq!(now, before_callee_arity());
@@ -3794,8 +3811,8 @@ mod tests {
             ))))
         );
         assert_eq!(now.id, before.id | FIELD_TYPES_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x1f_ffff_b056);
-        assert_eq!(now.id, 0x3f_ffff_b056);
+        assert_eq!(before.id, 0x1f_ffff_b054);
+        assert_eq!(now.id, 0x401f_ffff_b054);
         assert_eq!(now.passes, before.passes.union(PassSet::FIELD_TYPES));
         assert!(now.has_field_types() && !before.has_field_types());
         assert!(now.has_return_types() && now.has_struct_types() && now.has_array_types());
@@ -3809,12 +3826,12 @@ mod tests {
         assert!(without_return_types(now).has_field_types());
         assert!(!without_return_types(now).has_return_types());
         let text = serde_json::to_string(&now.id).unwrap();
-        assert_eq!(text, "274877886550");
+        assert_eq!(text, "70506183110740");
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(now));
     }
 
     #[test]
-    fn the_callee_arity_layer_is_bit_38_over_field_types() {
+    fn the_callee_arity_layer_is_bit_47_over_field_types() {
         let before = before_callee_arity();
         let now = with_callee_arity(before);
         assert_eq!(now, before_sliced_strings());
@@ -3825,8 +3842,8 @@ mod tests {
             ))))
         );
         assert_eq!(now.id, before.id | CALLEE_ARITY_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x3f_ffff_b056);
-        assert_eq!(now.id, 0x7f_ffff_b056);
+        assert_eq!(before.id, 0x401f_ffff_b054);
+        assert_eq!(now.id, 0xc01f_ffff_b054);
         assert_eq!(now.passes, before.passes.union(PassSet::CALLEE_ARITY));
         assert!(now.has_callee_arity() && !before.has_callee_arity());
         assert!(now.has_field_types() && now.has_return_types());
@@ -3843,7 +3860,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sliced_strings_layer_is_bit_39_over_callee_arity() {
+    fn the_sliced_strings_layer_is_bit_48_over_callee_arity() {
         let before = before_sliced_strings();
         let now = with_sliced_strings(before);
         assert_eq!(now, before_merged_exits());
@@ -3852,8 +3869,8 @@ mod tests {
             with_extended_abi_arity(with_var_storage(with_merged_exits(now)))
         );
         assert_eq!(now.id, before.id | SLICED_STRINGS_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x7f_ffff_b056);
-        assert_eq!(now.id, 0xff_ffff_b056);
+        assert_eq!(before.id, 0xc01f_ffff_b054);
+        assert_eq!(now.id, 0x1_c01f_ffff_b054);
         assert_eq!(now.passes, before.passes.union(PassSet::SLICED_STRINGS));
         assert!(now.has_sliced_strings() && !before.has_sliced_strings());
         assert!(now.has_callee_arity() && now.has_field_types());
@@ -3870,7 +3887,7 @@ mod tests {
     }
 
     #[test]
-    fn the_merged_exits_layer_is_bit_40_over_sliced_strings() {
+    fn the_merged_exits_layer_is_bit_49_over_sliced_strings() {
         let before = before_merged_exits();
         let now = with_merged_exits(before);
         assert_eq!(now, before_var_storage());
@@ -3879,8 +3896,8 @@ mod tests {
             with_extended_abi_arity(with_var_storage(now))
         );
         assert_eq!(now.id, before.id | MERGED_EXITS_PROFILE_OFFSET);
-        assert_eq!(before.id, 0xff_ffff_b056);
-        assert_eq!(now.id, 0x1ff_ffff_b056);
+        assert_eq!(before.id, 0x1_c01f_ffff_b054);
+        assert_eq!(now.id, 0x3_c01f_ffff_b054);
         assert_eq!(now.passes, before.passes.union(PassSet::MERGED_EXITS));
         assert!(now.has_merged_exits() && !before.has_merged_exits());
         assert!(now.has_sliced_strings() && now.has_callee_arity());
@@ -3897,14 +3914,14 @@ mod tests {
     }
 
     #[test]
-    fn the_var_storage_layer_is_bit_41_over_merged_exits() {
+    fn the_var_storage_layer_is_bit_50_over_merged_exits() {
         let before = before_var_storage();
         let now = with_var_storage(before);
         assert_eq!(now, before_extended_abi_arity());
         assert_eq!(before_use_types(), with_extended_abi_arity(now));
         assert_eq!(now.id, before.id | VAR_STORAGE_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x1ff_ffff_b056);
-        assert_eq!(now.id, 0x3ff_ffff_b056);
+        assert_eq!(before.id, 0x3_c01f_ffff_b054);
+        assert_eq!(now.id, 0x7_c01f_ffff_b054);
         assert_eq!(now.passes, before.passes.union(PassSet::VAR_STORAGE));
         assert!(now.has_var_storage() && !before.has_var_storage());
         assert!(now.has_merged_exits() && now.has_sliced_strings());
@@ -3943,7 +3960,7 @@ mod tests {
     }
 
     #[test]
-    fn the_aapcs64_float_results_layer_is_bit_45_over_mba_add() {
+    fn the_aapcs64_float_results_layer_is_bit_52_over_mba_add() {
         let before = before_aapcs64_float_results();
         let now = before_recorded_answers();
         assert_eq!(now, with_aapcs64_float_results(before));
@@ -3960,7 +3977,7 @@ mod tests {
     }
 
     #[test]
-    fn the_recorded_answers_layer_is_bit_46_over_aapcs64_float_results() {
+    fn the_recorded_answers_layer_is_bit_53_over_aapcs64_float_results() {
         let before = before_recorded_answers();
         let now = before_shown_arity();
         assert_eq!(now, with_recorded_answers(before));
@@ -3974,7 +3991,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shown_arity_layer_is_bit_47_over_recorded_answers() {
+    fn the_shown_arity_layer_is_bit_54_over_recorded_answers() {
         let before = before_shown_arity();
         let now = before_strict_shown_arity();
         assert_eq!(now, with_shown_arity(before));
@@ -3988,7 +4005,7 @@ mod tests {
     }
 
     #[test]
-    fn the_static_jump_targets_layer_is_bit_54_over_indirect_tail_targets() {
+    fn the_static_jump_targets_layer_is_bit_61_over_indirect_tail_targets() {
         let before = before_static_jump_targets();
         let now = current();
         assert_eq!(now, with_static_jump_targets(before));
@@ -4005,7 +4022,7 @@ mod tests {
     }
 
     #[test]
-    fn the_indirect_tail_targets_layer_is_bit_53_over_strict_callee_proofs() {
+    fn the_indirect_tail_targets_layer_is_bit_60_over_strict_callee_proofs() {
         let before = before_indirect_tail_targets();
         let now = before_static_jump_targets();
         assert_eq!(now, with_indirect_tail_targets(before));
@@ -4022,7 +4039,7 @@ mod tests {
     }
 
     #[test]
-    fn the_strict_callee_proofs_layer_is_bit_52_over_callee_saved_table_bases() {
+    fn the_strict_callee_proofs_layer_is_bit_59_over_callee_saved_table_bases() {
         let before = before_strict_callee_proofs();
         let now = before_indirect_tail_targets();
         assert_eq!(now, with_strict_callee_proofs(before));
@@ -4039,7 +4056,7 @@ mod tests {
     }
 
     #[test]
-    fn the_callee_saved_table_bases_layer_is_bit_51_over_callee_preserved_regs() {
+    fn the_callee_saved_table_bases_layer_is_bit_58_over_callee_preserved_regs() {
         let before = before_callee_saved_table_bases();
         let now = before_strict_callee_proofs();
         assert_eq!(now, with_callee_saved_table_bases(before));
@@ -4056,7 +4073,7 @@ mod tests {
     }
 
     #[test]
-    fn the_callee_preserved_regs_layer_is_bit_50_over_unread_unknown_bits() {
+    fn the_callee_preserved_regs_layer_is_bit_57_over_unread_unknown_bits() {
         let before = before_callee_preserved_regs();
         let now = before_callee_saved_table_bases();
         assert_eq!(now, with_callee_preserved_regs(before));
@@ -4073,7 +4090,7 @@ mod tests {
     }
 
     #[test]
-    fn the_unread_unknown_bits_layer_is_bit_49_over_strict_shown_arity() {
+    fn the_unread_unknown_bits_layer_is_bit_56_over_strict_shown_arity() {
         let before = before_unread_unknown_bits();
         let now = before_callee_preserved_regs();
         assert_eq!(now, with_unread_unknown_bits(before));
@@ -4090,7 +4107,7 @@ mod tests {
     }
 
     #[test]
-    fn the_strict_shown_arity_layer_is_bit_48_over_shown_arity() {
+    fn the_strict_shown_arity_layer_is_bit_55_over_shown_arity() {
         let before = before_strict_shown_arity();
         let now = before_unread_unknown_bits();
         assert_eq!(now, with_strict_shown_arity(before));
@@ -4104,13 +4121,13 @@ mod tests {
     }
 
     #[test]
-    fn the_extended_abi_arity_layer_is_bit_42_over_var_storage() {
+    fn the_extended_abi_arity_layer_is_bit_51_over_var_storage() {
         let before = before_extended_abi_arity();
         let now = with_extended_abi_arity(before);
         assert_eq!(now, before_use_types());
         assert_eq!(now.id, before.id | EXTENDED_ABI_ARITY_PROFILE_OFFSET);
-        assert_eq!(before.id, 0x3ff_ffff_b056);
-        assert_eq!(now.id, 0x7ff_ffff_b056);
+        assert_eq!(before.id, 0x7_c01f_ffff_b054);
+        assert_eq!(now.id, 0xf_c01f_ffff_b054);
         assert_eq!(now.passes, before.passes.union(PassSet::EXTENDED_ABI_ARITY));
         assert!(now.has_extended_abi_arity() && !before.has_extended_abi_arity());
         assert!(now.has_var_storage() && now.has_callee_arity());
@@ -4132,7 +4149,7 @@ mod tests {
         let now = with_array_types(before);
         assert_eq!(now, before_cast_types());
         assert_eq!(now.id, before.id | ARRAY_TYPES_PROFILE_OFFSET);
-        assert_eq!(now.id, 0x3_ffff_b056);
+        assert_eq!(now.id, 0x3_ffff_b054);
         assert_eq!(now.passes, before.passes.union(PassSet::ARRAY_TYPES));
         assert!(now.has_array_types() && !before.has_array_types());
         assert!(now.has_callee_types());
@@ -4161,14 +4178,14 @@ mod tests {
             ))))
         );
         assert_eq!(now.id, before.id | CAST_TYPES_PROFILE_OFFSET);
-        assert_eq!(now.id, 0x7_ffff_b056);
+        assert_eq!(now.id, 0x7_ffff_b054);
         assert_eq!(now.passes, before.passes.union(PassSet::CAST_TYPES));
         assert!(now.has_cast_types() && !before.has_cast_types());
         assert!(now.has_array_types() && now.has_callee_types());
         assert_eq!(profile(now.id), Some(now));
         assert_eq!(without_cast_types(now), before);
         // The ids below it keep their numbers and their passes.
-        assert_eq!(before.id, 0x3_ffff_b056);
+        assert_eq!(before.id, 0x3_ffff_b054);
         assert!(!before_array_types().has_cast_types());
         // It composes with the array-types layer below it.
         assert_eq!(
@@ -4274,8 +4291,8 @@ mod tests {
         assert_eq!(macho_darwin_stack_check_x12_dispatch().ir_schema, 44);
         assert_eq!(aarch64_aes_dispatch().ir_schema, 45);
         assert_eq!(before_readable().ir_schema, 46);
-        // Row 86 lifts the PE32 i386 graphs it selects as row 79 does; every
-        // other graph keeps the schema of the row it selects (51 for row 85).
+        // Row 84 lifts the PE32 i386 graphs it selects as row 79 does; every
+        // other graph keeps the schema of the row it selects (51 for row 88).
         assert_eq!(current().ir_schema, 49);
         assert_eq!(x86_avx512_x87().ir_schema, 51);
         assert_eq!(go_recovery().ir_schema, native.ir_schema);
@@ -4328,9 +4345,9 @@ mod tests {
             without_terminal_noreturn_abi(without_qualified_abi_header(before_objc_messages())),
         ));
         let prior = signed_add_dispatch_base(previous).unwrap();
-        assert_eq!(without_explicit_call_arguments(prior).id, 0x3056);
-        assert_eq!(prior.id, 0xb056);
-        assert_eq!(previous.id, 0x1b056);
+        assert_eq!(without_explicit_call_arguments(prior).id, 0x3054);
+        assert_eq!(prior.id, 0xb054);
+        assert_eq!(previous.id, 0x1_b054);
         // The twins of row 70, the dispatcher before IR schema 48, keep
         // their published ids, and so do those of row 72, the dispatcher
         // before sweep profile v114, and of row 73, the dispatcher of v114.
@@ -4361,7 +4378,7 @@ mod tests {
             assert!(!row.carries_registers_through_loads());
         }
         // The published dispatcher before the lazy twins keeps its id.
-        assert_eq!(before_objc_messages().id, 0x1f_b056);
+        assert_eq!(before_objc_messages().id, 0x1f_b054);
         assert_eq!(
             current().id,
             STATIC_JUMP_TARGETS_PROFILE_OFFSET
@@ -5088,39 +5105,39 @@ mod tests {
             ))),
             before_use_types()
         );
-        assert_eq!(before_objc_messages().id, 0x1f_b056);
-        assert_eq!(before_readable_text().id, 0xff_b056);
-        assert_eq!(before_inferred_types().id, 0x1ff_b056);
-        assert_eq!(before_readable_structure().id, 0x3ff_b056);
-        assert_eq!(before_readable_declarations().id, 0x7ff_b056);
-        assert_eq!(before_named_types().id, 0xfff_b056);
-        assert_eq!(before_exact_casts().id, 0x1fff_b056);
-        assert_eq!(before_struct_types().id, 0x3fff_b056);
-        assert_eq!(before_propagated_types().id, 0x7fff_b056);
-        assert_eq!(before_callee_types().id, 0xffff_b056);
-        assert_eq!(before_array_types().id, 0x1_ffff_b056);
-        assert_eq!(before_cast_types().id, 0x3_ffff_b056);
-        assert_eq!(before_names().id, 0x7_ffff_b056);
-        assert_eq!(before_return_types().id, 0xf_ffff_b056);
-        assert_eq!(before_field_types().id, 0x1f_ffff_b056);
-        assert_eq!(before_callee_arity().id, 0x3f_ffff_b056);
-        assert_eq!(before_sliced_strings().id, 0x7f_ffff_b056);
-        assert_eq!(before_merged_exits().id, 0xff_ffff_b056);
-        assert_eq!(before_var_storage().id, 0x1ff_ffff_b056);
-        assert_eq!(before_extended_abi_arity().id, 0x3ff_ffff_b056);
-        assert_eq!(before_use_types().id, 0x7ff_ffff_b056);
-        assert_eq!(before_mba_add().id, 0xfff_ffff_b056);
-        assert_eq!(before_aapcs64_float_results().id, 0x1fff_ffff_b056);
-        assert_eq!(before_recorded_answers().id, 0x3fff_ffff_b056);
-        assert_eq!(before_shown_arity().id, 0x7fff_ffff_b056);
-        assert_eq!(before_strict_shown_arity().id, 0xffff_ffff_b056);
-        assert_eq!(before_unread_unknown_bits().id, 0x1_ffff_ffff_b056);
-        assert_eq!(before_callee_preserved_regs().id, 0x3_ffff_ffff_b056);
-        assert_eq!(before_callee_saved_table_bases().id, 0x7_ffff_ffff_b056);
-        assert_eq!(before_strict_callee_proofs().id, 0xf_ffff_ffff_b056);
-        assert_eq!(before_indirect_tail_targets().id, 0x1f_ffff_ffff_b056);
-        assert_eq!(before_static_jump_targets().id, 0x3f_ffff_ffff_b056);
-        assert_eq!(current().id, 0x7f_ffff_ffff_b056);
+        assert_eq!(before_objc_messages().id, 0x1f_b054);
+        assert_eq!(before_readable_text().id, 0xff_b054);
+        assert_eq!(before_inferred_types().id, 0x1ff_b054);
+        assert_eq!(before_readable_structure().id, 0x3ff_b054);
+        assert_eq!(before_readable_declarations().id, 0x7ff_b054);
+        assert_eq!(before_named_types().id, 0xfff_b054);
+        assert_eq!(before_exact_casts().id, 0x1fff_b054);
+        assert_eq!(before_struct_types().id, 0x3fff_b054);
+        assert_eq!(before_propagated_types().id, 0x7fff_b054);
+        assert_eq!(before_callee_types().id, 0xffff_b054);
+        assert_eq!(before_array_types().id, 0x1_ffff_b054);
+        assert_eq!(before_cast_types().id, 0x3_ffff_b054);
+        assert_eq!(before_names().id, 0x7_ffff_b054);
+        assert_eq!(before_return_types().id, 0xf_ffff_b054);
+        assert_eq!(before_field_types().id, 0x1f_ffff_b054);
+        assert_eq!(before_callee_arity().id, 0x401f_ffff_b054);
+        assert_eq!(before_sliced_strings().id, 0xc01f_ffff_b054);
+        assert_eq!(before_merged_exits().id, 0x1_c01f_ffff_b054);
+        assert_eq!(before_var_storage().id, 0x3_c01f_ffff_b054);
+        assert_eq!(before_extended_abi_arity().id, 0x7_c01f_ffff_b054);
+        assert_eq!(before_use_types().id, 0xf_c01f_ffff_b054);
+        assert_eq!(before_mba_add().id, 0xf_c03f_ffff_b054);
+        assert_eq!(before_aapcs64_float_results().id, 0xf_c07f_ffff_b054);
+        assert_eq!(before_recorded_answers().id, 0x1f_c07f_ffff_b054);
+        assert_eq!(before_shown_arity().id, 0x3f_c07f_ffff_b054);
+        assert_eq!(before_strict_shown_arity().id, 0x7f_c07f_ffff_b054);
+        assert_eq!(before_unread_unknown_bits().id, 0xff_c07f_ffff_b054);
+        assert_eq!(before_callee_preserved_regs().id, 0x1ff_c07f_ffff_b054);
+        assert_eq!(before_callee_saved_table_bases().id, 0x3ff_c07f_ffff_b054);
+        assert_eq!(before_strict_callee_proofs().id, 0x7ff_c07f_ffff_b054);
+        assert_eq!(before_indirect_tail_targets().id, 0xfff_c07f_ffff_b054);
+        assert_eq!(before_static_jump_targets().id, 0x1fff_c07f_ffff_b054);
+        assert_eq!(current().id, 0x3fff_c07f_ffff_b054);
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -5281,7 +5298,7 @@ mod tests {
     /// name no profile.
     #[test]
     fn row_80_dispatches_over_row_75_and_unassigned_ids_have_no_profile() {
-        for id in UNASSIGNED_ROWS.0..=UNASSIGNED_ROWS.1 {
+        for id in UNASSIGNED_ROWS {
             for flags in [0, READABLE_PROFILE_OFFSET, 0x1fb000, LAZY_OFFSETS] {
                 assert_eq!(profile(id | flags), None, "{:#x}", id | flags);
                 assert_eq!(base_profile_id(id | flags), id | flags);

@@ -1,6 +1,6 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Bitmask-based preserved-register proof for local, non-interposable direct
-//! callees (`PassSet::CALLEE_PRESERVED_REGS`, profile bit 50).
+//! callees (`PassSet::CALLEE_PRESERVED_REGS`, profile bit 57).
 //!
 //! Compilers with interprocedural register allocation (such as GCC `-fipa-ra`
 //! or link-time code generation) keep caller values live in caller-saved
@@ -85,35 +85,35 @@ pub enum PreservedAbi {
     /// ELF or Mach-O x86-64 (`CallConvention::SysvAmd64`), the registers the
     /// convention has a callee preserve: `rbx`, `rbp`, `r12..r15` (6 bits).
     /// Proved, not assumed, for the jump-table bases a caller keeps in them
-    /// (`PassSet::CALLEE_SAVED_TABLE_BASES`, profile bit 51).
+    /// (`PassSet::CALLEE_SAVED_TABLE_BASES`, profile bit 58).
     SysvAmd64CalleeSaved,
     /// PE x86-64 (`CallConvention::MicrosoftX64`), the registers the
     /// convention has a callee preserve: `rbx`, `rbp`, `rsi`, `rdi`,
     /// `r12..r15` (8 bits), as [`Self::SysvAmd64CalleeSaved`].
     MicrosoftX64CalleeSaved,
     /// [`Self::SysvAmd64`], its save proof started at the callee's entry
-    /// block (profile bit 51) rather than at its lowest block.
+    /// block (profile bit 58) rather than at its lowest block.
     SysvAmd64FromEntry,
-    /// [`Self::MicrosoftX64`] from the entry block (profile bit 51).
+    /// [`Self::MicrosoftX64`] from the entry block (profile bit 58).
     MicrosoftX64FromEntry,
-    /// [`Self::ElfAapcs64`] from the entry block (profile bit 51).
+    /// [`Self::ElfAapcs64`] from the entry block (profile bit 58).
     ElfAapcs64FromEntry,
-    /// [`Self::PlatformAapcs64`] from the entry block (profile bit 51).
+    /// [`Self::PlatformAapcs64`] from the entry block (profile bit 58).
     PlatformAapcs64FromEntry,
-    /// [`Self::SysvAmd64`] under the strict rules of profile bit 52
+    /// [`Self::SysvAmd64`] under the strict rules of profile bit 59
     /// ([`PreservedAbi::strict`]).
     SysvAmd64Strict,
-    /// [`Self::MicrosoftX64`] under the strict rules of profile bit 52.
+    /// [`Self::MicrosoftX64`] under the strict rules of profile bit 59.
     MicrosoftX64Strict,
-    /// [`Self::ElfAapcs64`] under the strict rules of profile bit 52.
+    /// [`Self::ElfAapcs64`] under the strict rules of profile bit 59.
     ElfAapcs64Strict,
-    /// [`Self::PlatformAapcs64`] under the strict rules of profile bit 52.
+    /// [`Self::PlatformAapcs64`] under the strict rules of profile bit 59.
     PlatformAapcs64Strict,
     /// [`Self::SysvAmd64CalleeSaved`] under the strict rules of profile bit
     /// 52.
     SysvAmd64CalleeSavedStrict,
     /// [`Self::MicrosoftX64CalleeSaved`] under the strict rules of profile
-    /// bit 52.
+    /// bit 59.
     MicrosoftX64CalleeSavedStrict,
 }
 
@@ -121,12 +121,12 @@ pub enum PreservedAbi {
 /// tags so that the answers of one never stand for another's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreservedRules {
-    /// Profile bit 50 (tags 1 to 4): the save proof starts at the lowest
+    /// Profile bit 57 (tags 1 to 4): the save proof starts at the lowest
     /// block of the callee's graph.
     LowestBlock,
-    /// Profile bit 51 (tags 5 to 10): it starts at the entry block.
+    /// Profile bit 58 (tags 5 to 10): it starts at the entry block.
     Entry,
-    /// Profile bit 52 (tags 11 to 16): from the entry block, with every
+    /// Profile bit 59 (tags 11 to 16): from the entry block, with every
     /// register `cpuid`, `rdtsc` and `xgetbv` write, no callee jump table
     /// whose evidence takes anything beyond its bytes for granted, and the
     /// stricter ELF interposition of
@@ -286,7 +286,7 @@ impl PreservedAbi {
         }
     }
 
-    /// The same layout under the strict rules of profile bit 52
+    /// The same layout under the strict rules of profile bit 59
     /// ([`PreservedRules::Strict`]).
     pub(crate) const fn strict(self) -> Self {
         match self.layout() {
@@ -309,7 +309,7 @@ impl PreservedAbi {
     /// earlier layer recorded or resumes with. Tags 1 to 10 read the graph
     /// the build that made them built: `Current` with the extent rule for
     /// unguarded tables (`PreRustTables`). The strict tags (11 to 16) read
-    /// the rules of sweep v139 (`PreRowBounds`), under which a table whose
+    /// the rules of sweep v150 (`PreRowBounds`), under which a table whose
     /// selector is masked is bounded without assumption. A later rule
     /// takes new tags.
     pub(crate) const fn graph_profile(self) -> crate::analysis::AnalysisProfile {
@@ -321,7 +321,7 @@ impl PreservedAbi {
     }
 
     /// The same layout, its save proof started at the callee's entry block
-    /// (profile bit 51). The layouts of bit 50 start at the lowest block, as
+    /// (profile bit 58). The layouts of bit 57 start at the lowest block, as
     /// their recorded answers did: a compiler-split part laid out below the
     /// function (a GCC `.cold` block in `.text.unlikely`) is then where the
     /// proof starts, which proves too little, and can prove a register
@@ -760,7 +760,7 @@ pub(crate) fn analyze_preserved_graph(
         }
     }
     // The block control enters by (`PreservedAbi::entry_proved`). The layouts
-    // of bit 50 keep reading block 0, the lowest address, as their entry, as
+    // of bit 57 keep reading block 0, the lowest address, as their entry, as
     // their recorded answers did.
     let entry_block = if abi.starts_at_entry() {
         *block_index.get(&graph.entry)?

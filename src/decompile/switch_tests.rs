@@ -768,7 +768,7 @@ fn exhaustive_unguarded_jump_table_without_default_recovers_complete_switch() {
     );
 }
 
-/// A table whose rows no bound ends (sweep v140) may miss cases: its
+/// A table whose rows no bound ends (sweep v151) may miss cases: its
 /// dispatch never makes the function complete.
 #[test]
 fn an_unguarded_table_without_a_bound_on_its_rows_is_not_exhaustive() {
@@ -786,7 +786,7 @@ fn an_unguarded_table_without_a_bound_on_its_rows_is_not_exhaustive() {
 }
 
 /// A copy of a dispatch whose selector is a constant reads one fixed row of
-/// its table: under the static-jump-targets layer (profile bit 54) that row
+/// its table: under the static-jump-targets layer (profile bit 61) that row
 /// is its value, and the jump goes to its destination.
 #[test]
 fn a_dispatch_with_a_constant_selector_jumps_where_its_row_says() {

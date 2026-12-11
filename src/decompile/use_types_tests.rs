@@ -312,3 +312,18 @@ fn an_arithmetic_shift_sign_extended_keeps_its_casts() {
 }"
     );
 }
+
+/// The use-types and mixed Boolean-arithmetic layers keep the bits upstream
+/// published them under (37 and 38); the fork's own layers take the bits
+/// past upstream's.
+#[test]
+fn the_layer_is_bit_37_and_the_mixed_boolean_arithmetic_layer_bit_38() {
+    let before = profile::before_use_types();
+    let now = profile::with_use_types(before);
+    assert_eq!(now, profile::before_mba_add());
+    assert_eq!(now.id, before.id | (1 << 37));
+    assert_eq!(profile::with_mba_add(now).id, now.id | (1 << 38));
+    assert!(now.has_use_types() && !before.has_use_types());
+    assert_eq!(profile::profile(now.id), Some(now));
+    assert_eq!(profile::without_use_types(now), before);
+}

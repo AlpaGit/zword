@@ -305,16 +305,16 @@ fn recorded_answers_digest(base: &'static str) -> &'static str {
 
 /// Whether a recorded run under `profile` gives and keeps every answer the
 /// direct decompile reads, as the `recorded-answers/v1` digest says: the
-/// recorded-answers layer (profile bit 46). An earlier profile's runs leave
+/// recorded-answers layer (profile bit 53). An earlier profile's runs leave
 /// those answers unasked, as they always did.
 pub(crate) fn records_every_answer(profile: &super::profile::SemanticProfile) -> bool {
     profile.has_recorded_answers()
 }
 
 /// The callee digest Iteration 23D (`c2cda87`) gave a profile of the AAPCS64
-/// floating-point results layer (bit 45) without the recorded-answers layer
-/// (bit 46), when it kept the recorded answers and the review's corrections
-/// under bit 45 itself: the digest of that profile's recorded-answers twin.
+/// floating-point results layer (bit 52) without the recorded-answers layer
+/// (bit 53), when it kept the recorded answers and the review's corrections
+/// under bit 52 itself: the digest of that profile's recorded-answers twin.
 /// `None` for any other profile.
 pub(crate) fn recorded_answers_digest_on_float_results(
     profile: &super::profile::SemanticProfile,
@@ -493,7 +493,7 @@ fn source_digest_before_structure(profile: super::profile::ProfileId) -> &'stati
     let thunks = super::profile::profile(profile)
         .is_some_and(super::profile::SemanticProfile::names_pe32_import_thunks);
     let digest = source_digest_with_resources(profile);
-    // Row 86 also asks which import a PE32 i386 thunk reaches.
+    // Row 84 also asks which import a PE32 i386 thunk reaches.
     if thunks {
         pe32_thunk_digest(digest)
     } else {
@@ -518,7 +518,7 @@ fn pe32_thunk_digest(digest: &'static str) -> &'static str {
 }
 
 /// The digest with resource notes for the profiles that ask for them: row
-/// 82 and the dispatchers over it, row 86 included, whose selection for a
+/// 82 and the dispatchers over it, row 84 included, whose selection for a
 /// PE32+ x86-64 graph can be row 82.
 fn source_digest_with_resources(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_resources(profile);

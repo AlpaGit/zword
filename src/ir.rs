@@ -129,8 +129,8 @@ pub(crate) const X86_PACKED_CONVERT_IR_SCHEMA_VERSION: u32 = 48;
 pub(crate) const AARCH64_PE_GAPS_IR_SCHEMA_VERSION: u32 = 60;
 /// A64 `MRS`/`MSR` on `FPCR`/`FPSR`/`NZCV` and conservative `yaxpeax-arm`
 /// `Effect::BoundedOpaque` for unmodeled pure register/FP/AdvSIMD compute
-/// instructions (semantic row 84 and sweep profile v130).
-pub(crate) const AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION: u32 = 61;
+/// instructions (semantic row 87 and sweep profile v142).
+pub(crate) const AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION: u32 = 62;
 /// 32-bit x86 Windows calls (PE i386 graphs): indirect calls, and calls
 /// modeled under `__cdecl`, `__stdcall`, `__fastcall` or `__thiscall` from
 /// the evidence `crate::x86_32_abi` reads (`CallConvention::I386`).
@@ -199,7 +199,7 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
     )
 }
 
-/// Whether schema 61 lifts or bounds an A64 instruction of this graph that
+/// Whether schema 62 lifts or bounds an A64 instruction of this graph that
 /// `earlier_schema` leaves opaque.
 pub(crate) fn graph_has_aarch64_bounded_opaque(graph: &FunctionGraph, earlier_schema: u32) -> bool {
     crate::aarch64::is_aarch64(&graph.architecture)

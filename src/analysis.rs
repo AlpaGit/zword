@@ -1380,38 +1380,38 @@ pub(crate) enum AnalysisProfile {
     /// data, never from read-only code. Identical to `Current` for every
     /// other format and architecture.
     PrePeUnwindInCode,
-    /// `Current` before AArch64 callee summaries included `x18`, schema 61
+    /// `Current` before AArch64 callee summaries included `x18`, schema 62
     /// lifting, `noreturn`/jump-table callee analysis, and `NoReturn` path
-    /// filtering (sweeps up to v129). Identical to `Current` on non-AArch64.
+    /// filtering (sweeps up to v141). Identical to `Current` on non-AArch64.
     PreAarch64CalleeEffects,
-    /// `Current` as sweep v130 saved it for ELF AArch64 (schema 61 callee
+    /// `Current` as sweep v142 saved it for ELF AArch64 (schema 62 callee
     /// summaries before `BoundedOpaque` consumption, partial-with-trap graphs,
     /// direct tail-jump propagation, and v2 nesting/callee caps). Identical to
     /// `Current` on non-ELF-AArch64.
     PreAarch64CalleeEffectsV2,
-    /// `Current` as sweeps up to v133 saved it for ELF x86-64 (v132 and
-    /// earlier) and ELF AArch64 (v133): noreturn proofs under
-    /// `NoReturnRules::Archived` and the `v133` AArch64 callee summaries.
+    /// `Current` as sweeps up to v145 saved it for ELF x86-64 (v144 and
+    /// earlier) and ELF AArch64 (v145): noreturn proofs under
+    /// `NoReturnRules::Archived` and the `v145` AArch64 callee summaries.
     /// Identical to `Current` for every other format and architecture.
     PreTrapNoReturn,
-    /// `Current` as sweeps v135 (ELF x86-64) and v136 (ELF AArch64) saved
+    /// `Current` as sweeps v146 (ELF x86-64) and v147 (ELF AArch64) saved
     /// it: noreturn proofs under `NoReturnRules::TrapAfterCallV1` and the
-    /// `v136` AArch64 callee summaries (`SummaryMode::TrapChecked`).
+    /// `v147` AArch64 callee summaries (`SummaryMode::TrapChecked`).
     /// Identical to `Current` for every other format and architecture.
     PreStrictTraps,
-    /// `Current` as sweep v137 saved it for ELF x86-64: an unguarded table's
+    /// `Current` as sweep v148 saved it for ELF x86-64: an unguarded table's
     /// rows are read while their destinations stay inside the function's
     /// extent (`jump_table::UnguardedRows::Extent`), so rows past a table
     /// that lead into its cases' instructions leave it unresolved.
     /// Identical to `Current` for every other format and architecture.
     PreRustTables,
-    /// `Current` as sweep v139 saved it for ELF x86-64: an unguarded table's
+    /// `Current` as sweep v150 saved it for ELF x86-64: an unguarded table's
     /// rows are read under `jump_table::UnguardedRows::Proved`. The strict
-    /// callee proofs of profile bit 52 build their callees' graphs under it,
+    /// callee proofs of profile bit 59 build their callees' graphs under it,
     /// whatever `Current` later becomes. Identical to `Current` for every
     /// other format and architecture.
     PreRowBounds,
-    /// From sweep v124 for PE32+ x64, v140 for ELF x86-64, v138 for ELF
+    /// From sweep v124 for PE32+ x64, v151 for ELF x86-64, v149 for ELF
     /// AArch64, and one-function commands.
     Current,
     /// Sweep v120 for PE i386 inputs, and one-function commands on them
@@ -1763,9 +1763,9 @@ pub(crate) fn analyze_function_with_profile_scratch(
     inferred_arm_mode: Option<ArmMode>,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
-    // `Current` on ELF x86-64 (sweep v140, one-function commands) reads an
-    // unguarded table's rows under the bounded rules; v139 plans arrive as
-    // `PreRowBounds`, with the proved rules, and v137 plans as
+    // `Current` on ELF x86-64 (sweep v151, one-function commands) reads an
+    // unguarded table's rows under the bounded rules; v150 plans arrive as
+    // `PreRowBounds`, with the proved rules, and v148 plans as
     // `PreRustTables`, with the extent rule.
     let unguarded_rows = unguarded_rows_of(image, profile);
     let profile = match profile {
@@ -1773,7 +1773,7 @@ pub(crate) fn analyze_function_with_profile_scratch(
         profile => profile,
     };
     // One-function commands analyze a PE i386 function as sweeps v120 and
-    // v134 do (tester report H6): `Current` and `PreXbeKernelImports` build
+    // v128 do (tester report H6): `Current` and `PreXbeKernelImports` build
     // the same PE i386 graph, and `I386Abi` adds its import slots and callee
     // stack evidence. No sweep analyzes a PE i386 image under `Current` or
     // `PrePeUnwindInCode` (which is `Current` outside PE x64), and
@@ -1799,9 +1799,9 @@ pub(crate) fn analyze_function_with_profile_scratch(
     let elf_aarch64 =
         image.info.format == "elf" && crate::aarch64::is_aarch64(&image.info.architecture);
     // Select the ELF AArch64 callee-effects summary mode matching
-    // `store::analyzer_version`: `Current` uses v4 (`v138`), `PreStrictTraps`
-    // keeps v3 (`v136`), `PreTrapNoReturn` keeps v2 (`v133`),
-    // `PreAarch64CalleeEffectsV2` keeps v1 (`v130`), and earlier profiles
+    // `store::analyzer_version`: `Current` uses v4 (`v149`), `PreStrictTraps`
+    // keeps v3 (`v147`), `PreTrapNoReturn` keeps v2 (`v145`),
+    // `PreAarch64CalleeEffectsV2` keeps v1 (`v142`), and earlier profiles
     // plus Mach-O/PE AArch64 keep `Legacy`.
     let aarch64_callee_mode = if !elf_aarch64 {
         crate::callee_effects::SummaryMode::Legacy
@@ -1816,10 +1816,10 @@ pub(crate) fn analyze_function_with_profile_scratch(
             _ => crate::callee_effects::SummaryMode::Legacy,
         }
     };
-    // `Current` for ELF x86-64 images without Go functions (sweep v137,
+    // `Current` for ELF x86-64 images without Go functions (sweep v148,
     // one-function commands) proves calls that end in a trap noreturn
-    // (`NoReturnRules::TrapAfterCall`), and `PreStrictTraps` (sweep v135)
-    // as v135 did (`NoReturnRules::TrapAfterCallV1`); every earlier profile
+    // (`NoReturnRules::TrapAfterCall`), and `PreStrictTraps` (sweep v146)
+    // as v146 did (`NoReturnRules::TrapAfterCallV1`); every earlier profile
     // keeps the archived rules, `PreTrapNoReturn` among them. Only x86-64
     // ELF images read the unwind facts that ground such a proof.
     let rules = noreturn_rules(
@@ -1829,7 +1829,7 @@ pub(crate) fn analyze_function_with_profile_scratch(
         || image.go_call_index().is_some(),
     );
     // Stack-verified AArch64 tail-jump splitting was introduced for ELF AArch64
-    // in sweep v128 (`PreAarch64CalleeEffects`) and kept in v130 (`PreAarch64CalleeEffectsV2`)
+    // in sweep v140 (`PreAarch64CalleeEffects`) and kept in v142 (`PreAarch64CalleeEffectsV2`)
     // and `Current`. Earlier sweeps (`PrePeUnwindInCode` and older) and Mach-O/PE AArch64
     // did not enable it and share their archived `analyzer_version`.
     let aarch64_tail_jumps = matches!(
@@ -1947,8 +1947,8 @@ pub(crate) fn analyze_for_callee_summary(
 }
 
 /// How `profile` reads the rows of an unguarded table of `image`: on ELF
-/// x86-64, `Current` (sweep v140) under the bounded rules, `PreRowBounds`
-/// (v139) under the proved ones, every earlier profile under the extent.
+/// x86-64, `Current` (sweep v151) under the bounded rules, `PreRowBounds`
+/// (v150) under the proved ones, every earlier profile under the extent.
 fn unguarded_rows_of(image: &Image, profile: AnalysisProfile) -> crate::jump_table::UnguardedRows {
     use crate::jump_table::UnguardedRows;
     if image.info.format != "elf" || image.info.architecture != "x86_64" {
@@ -1969,7 +1969,7 @@ fn unguarded_rows_of(image: &Image, profile: AnalysisProfile) -> crate::jump_tab
 /// `frozen` names the rules the graph is built under, fixed by the callee
 /// log tag that asks (`PreservedAbi::graph_profile`), never the rules of
 /// whatever build runs: `PreRustTables` is `Current` with the extent rule
-/// for unguarded tables, `PreRowBounds` with the proved rule of sweep v139.
+/// for unguarded tables, `PreRowBounds` with the proved rule of sweep v150.
 pub(crate) fn analyze_for_preserved_summary(
     image: &Image,
     entry: u64,
@@ -4370,13 +4370,13 @@ pub(crate) enum NoReturnRules {
     /// grounds nothing (Go's `BL runtime.newstack; UNDEF` returns to its
     /// caller another way), and `int3` ends no path.
     Archived,
-    /// The rules of sweep v135 (`AnalysisProfile::PreStrictTraps`), kept so
+    /// The rules of sweep v146 (`AnalysisProfile::PreStrictTraps`), kept so
     /// its graphs keep their bytes: any instruction that ends a path as a
     /// trap right after a call grounds the proof, and a nested call that
     /// needs its call site's evidence counts as one that stands alone.
     TrapAfterCallV1,
     /// `AnalysisProfile::Current` for ELF x86-64 images without Go
-    /// functions (sweep v137): a trap that never returns (`ud2`,
+    /// functions (sweep v148): a trap that never returns (`ud2`,
     /// `int 0x29`) or `int3` padding right after a call ends that path and
     /// grounds the proof as a call that does not return does. The compiler
     /// of the callee put it there because the call does not return: LLVM
@@ -5438,7 +5438,7 @@ fn proves_no_return_inner(
         let mut trap_after_call = false;
         // The ends of the calls, built once per proof (a few hundred
         // instructions at most): a trap may start a block of its own, so the
-        // previous record in its block is not enough. The v135 rules take
+        // previous record in its block is not enough. The v146 rules take
         // every block; the strict rules only the reached ones, and only when
         // a reached block holds a trap.
         let call_ends: crate::fast_hash::FastHashSet<u64> = match rules {
@@ -5551,7 +5551,7 @@ fn proves_no_return_inner(
         // `core::result::unwrap_failed` unproved in a binary with symbols,
         // which its stripped twin proves. The strict rules lift only that:
         // a nested call whose evidence needs its own call site still
-        // grounds nothing. The v135 rules lifted both.
+        // grounds nothing. The v146 rules lifted both.
         let nested_grounded = match rules {
             NoReturnRules::Archived => reached_all_strong,
             NoReturnRules::TrapAfterCallV1 => true,
@@ -8054,7 +8054,7 @@ mod tests {
             "Current ELF AArch64 splits tail jump: {:?}",
             current.warnings
         );
-        let v128 = analyze_function_with_profile(
+        let v140 = analyze_function_with_profile(
             &image,
             0x1008,
             limits,
@@ -8063,11 +8063,11 @@ mod tests {
         )
         .unwrap();
         assert!(
-            v128.warnings
+            v140.warnings
                 .iter()
                 .any(|w| w.starts_with(TAIL_JUMP_WARNING_PREFIX)),
-            "PreAarch64CalleeEffects (v128) keeps ELF AArch64 tail jump: {:?}",
-            v128.warnings
+            "PreAarch64CalleeEffects (v140) keeps ELF AArch64 tail jump: {:?}",
+            v140.warnings
         );
         let pre_v128 = analyze_function_with_profile(
             &image,
@@ -9764,7 +9764,7 @@ mod table_proposal_tests {
                 reaches_after_call(&bytes, caller, AnalysisProfile::Current)?,
                 "{caller:x}"
             );
-            // As v135 printed them, they did not (review of 895fd36, B1).
+            // As v146 printed them, they did not (review of 895fd36, B1).
             assert!(
                 !reaches_after_call(&bytes, caller, AnalysisProfile::PreStrictTraps)?,
                 "{caller:x}"
@@ -9787,7 +9787,7 @@ mod table_proposal_tests {
         let bytes = elf64_with_unwind(&code, &[(0x1010, 5), (0x1020, 0x12)], &[]);
         // The helper's proof rests on a nested call that needs its call
         // site: it does not stand alone, and its caller keeps the
-        // fallthrough. v135 lifted that too.
+        // fallthrough. v146 lifted that too.
         assert!(reaches_after_call(
             &bytes,
             0x1020,

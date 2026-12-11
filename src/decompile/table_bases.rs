@@ -1,7 +1,7 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Jump tables whose base or selector a caller keeps in a register the
 //! calling convention has a callee preserve (`PassSet::CALLEE_SAVED_TABLE_BASES`,
-//! profile bit 51).
+//! profile bit 58).
 //!
 //! GCC and Clang hoist a table's base (`lea r12, [rip + table]`) out of a
 //! loop and keep it in a callee-saved register across the calls of the loop
@@ -40,7 +40,7 @@ const GPR_NAMES: [&str; 16] = [
 /// Clear the assumptions of each table in `tables` whose only assumption,
 /// registers kept across calls, the callees on its way are proved to honour.
 ///
-/// Under `strict` (profile bit 52) the callees are asked under the strict
+/// Under `strict` (profile bit 59) the callees are asked under the strict
 /// layouts for every callee-saved register, so that a proof never depends
 /// on which registers this function happens to want (a copy of another
 /// kept register into a table base is then proved the same way whatever

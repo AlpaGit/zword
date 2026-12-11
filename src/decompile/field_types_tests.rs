@@ -1,6 +1,6 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 // Added in the AlpaGit/zword fork; see "About this fork" in README.md.
-//! The field-types layer (`PassSet::FIELD_TYPES`, profile bit 37): each
+//! The field-types layer (`PassSet::FIELD_TYPES`, profile bit 46): each
 //! case is a PE32+ x86-64 function given by its instruction bytes, decoded
 //! and lifted through the whole pipeline, printed under the dispatcher
 //! before the layer and under `current()`. The expected text is worked out

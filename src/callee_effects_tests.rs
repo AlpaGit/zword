@@ -646,7 +646,7 @@ fn aarch64_current_preserves_x18_and_filters_noreturn_stack_canary_paths() {
     let legacy = summarize_with_mode(&image, key, 0x1020, SummaryMode::Legacy);
     assert_eq!(legacy, Summary::default());
 
-    // Under Current mode, schema 61 lifts mrs/dmb/crc32x, noreturn cuts bl abort_stub,
+    // Under Current mode, schema 62 lifts mrs/dmb/crc32x, noreturn cuts bl abort_stub,
     // backward reachability excludes the NoReturn block, and x9..x15 + x18 are preserved!
     let current = summarize_with_mode(&image, key, 0x1020, SummaryMode::Current);
     assert!(current.kept.contains(&"x9"), "{current:?}");
@@ -755,7 +755,7 @@ fn aarch64_v2_consumes_bounded_opaque_handles_partial_trap_and_propagates_tail_j
     let v1 = summarize_with_mode(&image1, key1, 0x1000, SummaryMode::BoundedV1);
     assert!(
         v1.kept.is_empty(),
-        "BoundedV1 (v130) must reject BoundedOpaque / Partial trap graph: {v1:?}"
+        "BoundedV1 (v142) must reject BoundedOpaque / Partial trap graph: {v1:?}"
     );
     let v2 = summarize_with_mode(&image1, key1, 0x1000, SummaryMode::Current);
     assert!(
@@ -805,7 +805,7 @@ fn aarch64_v2_consumes_bounded_opaque_handles_partial_trap_and_propagates_tail_j
     let v1_tail = summarize_with_mode(&image2, key2, 0x1008, SummaryMode::BoundedV1);
     assert!(
         v1_tail.kept.is_empty(),
-        "BoundedV1 (v130) must not propagate across tail jump: {v1_tail:?}"
+        "BoundedV1 (v142) must not propagate across tail jump: {v1_tail:?}"
     );
     let v2_tail = summarize_with_mode(&image2, key2, 0x1008, SummaryMode::Current);
     assert!(
@@ -841,14 +841,14 @@ fn aarch64_trap_checked_summarizes_a_partial_graph_only_through_traps_that_never
         let words = [0xb400_0040, 0xd65f_03c0, trap, 0xd280_0029, 0xd65f_03c0];
         let (path, image) = aarch64_elf_image(&words);
         let key = image_key(&image);
-        // v133 as it was published: every trap ends its path.
-        let v133 = summarize_with_mode(&image, key, 0x1000, SummaryMode::Current);
-        assert!(v133.kept.contains(&"x9"), "{trap:#x}: {v133:?}");
-        let v136 = summarize_with_mode(&image, key, 0x1000, SummaryMode::TrapChecked);
+        // v145 as it was published: every trap ends its path.
+        let v145 = summarize_with_mode(&image, key, 0x1000, SummaryMode::Current);
+        assert!(v145.kept.contains(&"x9"), "{trap:#x}: {v145:?}");
+        let v147 = summarize_with_mode(&image, key, 0x1000, SummaryMode::TrapChecked);
         assert_eq!(
-            v136.kept.contains(&"x9"),
+            v147.kept.contains(&"x9"),
             never_returns,
-            "{trap:#x}: {v136:?}"
+            "{trap:#x}: {v147:?}"
         );
         drop(image);
         let _ = std::fs::remove_file(&path);
@@ -872,7 +872,7 @@ fn aarch64_strict_trap_check_takes_any_brk_and_rejects_what_it_cannot_explain() 
     };
     // GCC's `__builtin_trap` on Linux, `brk #1000`: it never returns.
     assert!(summarize(0xd420_7d00, SummaryMode::TrapCheckedStrict));
-    // v136 took only `brk #1` (review of 895fd36, I1).
+    // v147 took only `brk #1` (review of 895fd36, I1).
     assert!(!summarize(0xd420_7d00, SummaryMode::TrapChecked));
     // A system call returns to the next instruction, which writes x9.
     assert!(!summarize(0xd400_0001, SummaryMode::TrapCheckedStrict));

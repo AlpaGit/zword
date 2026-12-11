@@ -202,14 +202,10 @@ const CELL_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v75"
 const PPU_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v76");
 const SPU_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v77");
 const R5900_FRAME_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v78");
-const R5900_CONDITIONAL_MOVE_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v79");
-const R5900_FLOAT_MEMORY_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v80");
-const R5900_QUADWORD_MEMORY_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v81");
-const MACHO_SELECTOR_TAIL_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v82");
+const R5900_CONDITIONAL_MOVE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v79");
+const R5900_FLOAT_MEMORY_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v80");
+const R5900_QUADWORD_MEMORY_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v81");
+const MACHO_SELECTOR_TAIL_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v82");
 const MACHO_ARC_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v83");
 const AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+image-sweep-v84");
@@ -233,8 +229,7 @@ const MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE: &str =
 /// Mach-O arm64 from v96: v93's graphs, with A64 system instructions
 /// (system registers, barriers, hints, SVC; IR schema 47) lifted in the
 /// functions that have them, under the system twin of v93's selection.
-const MACHO_AARCH64_SYSTEM_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v96");
+const MACHO_AARCH64_SYSTEM_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v96");
 /// The same for the thin desktop executables of v94, over v94's selection.
 const THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+image-sweep-v97");
@@ -255,13 +250,10 @@ const MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE: &str =
 /// From v106: new sweeps of ELF AArch64 inputs (v98 before), with v98's
 /// graphs (`AnalysisProfile::PreXbeKernelImports`) and the readable twin of
 /// the system dispatcher of v97.
-const ELF_AARCH64_SYSTEM_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v106");
+const ELF_AARCH64_SYSTEM_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v106");
 const AARCH64_AES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v89");
-const MACHO_AARCH64_AES_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v90");
-const PE_X64_VEX_EXTRACT_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v91");
+const MACHO_AARCH64_AES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v90");
+const PE_X64_VEX_EXTRACT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v91");
 /// From v98 (track `readable`): new sweeps of PE x64, ELF x86-64 and ELF
 /// AArch64 inputs, which v91, v70 and v89 made, with the same graphs
 /// (`AnalysisProfile::PreXbeKernelImports`) and the readable twin of the
@@ -275,17 +267,14 @@ const MACHO_READABLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-
 /// by kind (analyzer `+reachable-disassembly-v31`, `image::pe_eh::kinds`).
 /// v98 and v91 sweeps keep the template-proved
 /// handlers they were made with. ELF x86-64 stays on v98.
-const PE_X64_HANDLER_KIND_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v92");
+const PE_X64_HANDLER_KIND_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v92");
 /// v92 with proof of FH4 catches that exit by throwing without a normal continuation.
-const PE_X64_FH4_THROW_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v112");
+const PE_X64_FH4_THROW_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v112");
 /// From v113: new sweeps of PE32+ x64 inputs (v112 before), with v112's
 /// graphs and the readable twin of the dispatcher that lifts SSE2 packed
 /// conversions with IR schema 48 (semantic row 72). A function without one
 /// keeps the pseudocode v112 gives it; v112 and earlier sweeps keep theirs.
-const PE_X64_PACKED_CONVERT_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v113");
+const PE_X64_PACKED_CONVERT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v113");
 /// From v114: new sweeps of PE32+ x64 inputs (v113 before), with v113's
 /// graphs and the readable twin of the dispatcher that renders the
 /// continuations only an exception reaches (semantic row 73). A function
@@ -299,16 +288,14 @@ const PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE: &str =
 /// sweeps (v116 landed first and layers over row 74); plans made under it
 /// keep it. A function row 72's rule does not pick keeps the pseudocode
 /// v114 gives it.
-const PE_X64_FLOAT_VALUES_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v115");
+const PE_X64_FLOAT_VALUES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v115");
 /// From v116: new sweeps of PE32+ x64 inputs (v114 before), with v113's
 /// graphs and the readable twin of the dispatcher that shows a carried
 /// return register whose value is a load however long the history of that
 /// memory (semantic row 75, layered over row 74). A function without a
 /// call keeps the pseudocode v115 gives it; v115 and earlier sweeps keep
 /// theirs.
-const PE_X64_CARRIED_LOAD_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v116");
+const PE_X64_CARRIED_LOAD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v116");
 /// From v121: new sweeps of PE32+ ARM64 inputs, ARM64X hybrids included
 /// (v70 before), with the current analyzer (A64 literal loads, and the
 /// ARM64X code map choosing x64 or AArch64 decoding per range; discovery
@@ -321,28 +308,25 @@ const PE_AARCH64_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-swee
 /// dispatcher that models 32-bit x86 calls (semantic row 79). v70 and
 /// earlier sweeps keep their keys.
 const PE_I386_ABI_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v120");
-/// From v134: new sweeps of PE32 i386 inputs (v120 before), with v120's
+/// From v128: new sweeps of PE32 i386 inputs (v120 before), with v120's
 /// graphs (`AnalysisProfile::I386Abi`) and IR schema, and the readable twin
-/// of semantic row 86, which shows a direct call of a 32-bit import thunk
-/// under the import's name and prototype (upstream sweep v128). v120 and
+/// of semantic row 84, which shows a direct call of a 32-bit import thunk
+/// under the import's name and prototype (upstream sweep v128 too). v120 and
 /// earlier sweeps keep their keys.
-const PE_I386_IMPORT_THUNKS_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v134");
+const PE_I386_IMPORT_THUNKS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v128");
 /// From v122: new sweeps of PE32+ x64 inputs (v116 before),
 /// with v116's graphs and the
 /// readable twin of the dispatcher that shows a Control Flow Guard
 /// dispatch whose target no table names as a call through the target
 /// (semantic row 81). A function without a call keeps the pseudocode v116
 /// gives it; v116 and earlier sweeps keep theirs.
-const PE_X64_GUARD_DISPATCH_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v122");
+const PE_X64_GUARD_DISPATCH_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v122");
 /// From v123: new sweeps of PE32+ x64 inputs (v122 before), with v116's
 /// graphs and the readable twin of the dispatcher that names the resource a
 /// resource-loading call with constant arguments loads (semantic row 82). A
 /// function that calls no resource loader keeps the pseudocode v122 gives
 /// it; v122 and earlier sweeps keep theirs.
-const PE_X64_RESOURCE_CALLS_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v123");
+const PE_X64_RESOURCE_CALLS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v123");
 /// From v124: new sweeps of PE32+ x64 inputs (v123 before), with v123's IR
 /// schema and semantic profile (the readable twin of row 82) over graphs
 /// made under `AnalysisProfile::Current`, which also reads unwind records
@@ -352,98 +336,89 @@ const PE_X64_RESOURCE_CALLS_SWEEP_PROFILE: &str =
 /// records are all in read-only data gets the graphs, statuses and
 /// pseudocode v123 gives it, under new graph ids. v112 to v123 sweeps arrive
 /// as `AnalysisProfile::PrePeUnwindInCode` and keep theirs.
-const PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v124");
-/// From v126: new sweeps of PE32+ x64 inputs (v124 before), with v124's graphs
-/// and the readable twin of semantic row 83 (IR schema 50, x86 SIMD and AVX
+const PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v124");
+/// From v138: new sweeps of PE32+ x64 inputs (v124 before), with v124's graphs
+/// and the readable twin of semantic row 86 (IR schema 50, x86 SIMD and AVX
 /// intrinsics). v124 and earlier sweeps keep theirs.
-const PE_X64_SIMD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v126");
-/// From v127: new sweeps of little-endian x86-64 ELF inputs (v98 before),
-/// with v98's graphs and the readable twin of semantic row 83 (IR schema 50,
+const PE_X64_SIMD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v138");
+/// From v139: new sweeps of little-endian x86-64 ELF inputs (v98 before),
+/// with v98's graphs and the readable twin of semantic row 86 (IR schema 50,
 /// x86 SIMD and AVX intrinsics). v98 sweeps keep theirs.
-const ELF_X64_SIMD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v127");
-/// From v128: new sweeps of little-endian AArch64 ELF inputs (v106 before),
+const ELF_X64_SIMD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v139");
+/// From v140: new sweeps of little-endian AArch64 ELF inputs (v106 before),
 /// with `AnalysisProfile::Current` (AArch64 tail jumps and 512-entry jump
 /// tables) and the readable twin of semantic row 80 (IR schema 60, NEON
 /// interleaved and single-lane structure transfers). v106 sweeps keep theirs.
-const ELF_AARCH64_NEON_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v128");
-/// From v129: new sweeps of little-endian x86-64 ELF inputs (v127 before),
+const ELF_AARCH64_NEON_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v140");
+/// From v141: new sweeps of little-endian x86-64 ELF inputs (v139 before),
 /// with `AnalysisProfile::Current` (unguarded signed 32-bit RIP-relative
 /// jump tables within verified ELF function extents) and the readable twin
-/// of semantic row 83 (IR schema 50, x86 SIMD and AVX intrinsics). v127
+/// of semantic row 86 (IR schema 50, x86 SIMD and AVX intrinsics). v139
 /// sweeps keep theirs.
-const ELF_X64_JUMP_TABLE_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v129");
-/// From v130: new sweeps of little-endian AArch64 ELF inputs (v128 before),
+const ELF_X64_JUMP_TABLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v141");
+/// From v142: new sweeps of little-endian AArch64 ELF inputs (v140 before),
 /// with `AnalysisProfile::Current` (extended AArch64 callee summaries with
-/// `x18`, schema 61 callee lifting, non-recursive `noreturn`/jump-table callee
+/// `x18`, schema 62 callee lifting, non-recursive `noreturn`/jump-table callee
 /// analysis, and `NoReturn` path filtering) and the readable twin of semantic
-/// row 84 (IR schema 61, `MRS`/`MSR` `FPCR`/`FPSR`/`NZCV` and conservative
-/// `Effect::BoundedOpaque`). v128 sweeps keep theirs.
-const ELF_AARCH64_BOUNDED_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v130");
-/// From v131: new sweeps of PE32+ x86-64 inputs (v126 before), with v126's
-/// graphs and the readable twin of semantic row 85 (IR schema 51, EVEX AVX-512
-/// integer families and basic x87 FPU lifting). v126 sweeps keep theirs.
-const PE_X64_AVX512_X87_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v131");
-/// From v132: new sweeps of little-endian x86-64 ELF inputs (v129 before),
-/// with v129's graphs and the readable twin of semantic row 85 (IR schema 51,
-/// EVEX AVX-512 integer families and basic x87 FPU lifting). v129 sweeps keep
+/// row 87 (IR schema 62, `MRS`/`MSR` `FPCR`/`FPSR`/`NZCV` and conservative
+/// `Effect::BoundedOpaque`). v140 sweeps keep theirs.
+const ELF_AARCH64_BOUNDED_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v142");
+/// From v143: new sweeps of PE32+ x86-64 inputs (v138 before), with v138's
+/// graphs and the readable twin of semantic row 88 (IR schema 51, EVEX AVX-512
+/// integer families and basic x87 FPU lifting). v138 sweeps keep theirs.
+const PE_X64_AVX512_X87_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v143");
+/// From v144: new sweeps of little-endian x86-64 ELF inputs (v141 before),
+/// with v141's graphs and the readable twin of semantic row 88 (IR schema 51,
+/// EVEX AVX-512 integer families and basic x87 FPU lifting). v141 sweeps keep
 /// theirs.
-const ELF_X64_AVX512_X87_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v132");
-/// From v133: new sweeps of little-endian AArch64 ELF inputs (v130 before),
+const ELF_X64_AVX512_X87_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v144");
+/// From v145: new sweeps of little-endian AArch64 ELF inputs (v142 before),
 /// with `AnalysisProfile::Current` (v2 ELF AArch64 callee summaries: consumes
 /// `Effect::BoundedOpaque` register sets, summarizes `Partial` graphs with
 /// off-path trap blocks, follows local direct tail jumps `b target`, and raises
-/// nesting/callee caps) and the readable twin of semantic row 84 (IR schema 61).
-/// v130 sweeps arrive as `PreAarch64CalleeEffectsV2` and keep theirs.
+/// nesting/callee caps) and the readable twin of semantic row 87 (IR schema 62).
+/// v142 sweeps arrive as `PreAarch64CalleeEffectsV2` and keep theirs.
 const ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v133");
-/// v135: sweeps of little-endian x86-64 ELF inputs (v132 before, v137
-/// after), with v132's IR schema and semantic profile over graphs made under
+    concat!(identity_version!(), "+image-sweep-v145");
+/// v146: sweeps of little-endian x86-64 ELF inputs (v144 before, v148
+/// after), with v144's IR schema and semantic profile over graphs made under
 /// what is now `AnalysisProfile::PreStrictTraps`, which proves that a call does not return
 /// when every path of its callee ends in such a call or in a call that a
 /// trap or `int3` follows (`analysis::NoReturnRules::TrapAfterCallV1`,
 /// images without Go functions; analyzer
-/// `+reachable-disassembly-elf-x64-trap-noreturn-v1`). v132 and earlier
+/// `+reachable-disassembly-elf-x64-trap-noreturn-v1`). v144 and earlier
 /// sweeps arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
-const ELF_X64_TRAP_NORETURN_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v135");
-/// v136: sweeps of little-endian AArch64 ELF inputs (v133 before, v138
-/// after), with v133's IR schema and semantic profile over graphs made under
+const ELF_X64_TRAP_NORETURN_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v146");
+/// v147: sweeps of little-endian AArch64 ELF inputs (v145 before, v149
+/// after), with v145's IR schema and semantic profile over graphs made under
 /// what is now `AnalysisProfile::PreStrictTraps`: v3 callee summaries, which summarize a
 /// `Partial` graph only when every trap that ends one of its paths never
 /// returns, a `brk` or `udf` (`callee_effects::SummaryMode::TrapChecked`;
 /// analyzer
-/// `+reachable-disassembly-elf-aarch64-callee-effects-v3`). v133 sweeps
+/// `+reachable-disassembly-elf-aarch64-callee-effects-v3`). v145 sweeps
 /// arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
 const ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v136");
-/// v137: sweeps of little-endian x86-64 ELF inputs (v135 before, v139
-/// after), with v135's IR schema and semantic profile over graphs made under
+    concat!(identity_version!(), "+image-sweep-v147");
+/// v148: sweeps of little-endian x86-64 ELF inputs (v146 before, v150
+/// after), with v146's IR schema and semantic profile over graphs made under
 /// what is now `AnalysisProfile::PreRustTables`, whose noreturn proofs take
 /// only `ud2`, `int 0x29` or `int3` padding past the function's declared end
 /// after a call as the end of a path, and no nested call whose evidence
 /// needs its call site (`analysis::NoReturnRules::TrapAfterCall`; analyzer
-/// `+reachable-disassembly-elf-x64-trap-noreturn-v2`). v135 sweeps arrive as
+/// `+reachable-disassembly-elf-x64-trap-noreturn-v2`). v146 sweeps arrive as
 /// `AnalysisProfile::PreStrictTraps` and keep theirs.
-const ELF_X64_STRICT_TRAP_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v137");
-/// v139: sweeps of little-endian x86-64 ELF inputs (v137 before, v140
-/// after), with v137's IR schema and semantic profile over graphs made under
+const ELF_X64_STRICT_TRAP_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v148");
+/// v150: sweeps of little-endian x86-64 ELF inputs (v148 before, v151
+/// after), with v148's IR schema and semantic profile over graphs made under
 /// what is now `AnalysisProfile::PreRowBounds`, whose unguarded tables read
 /// their rows under `jump_table::UnguardedRows::Proved`: a selector masked
 /// with `and` bounds the rows without assumption, and the rows stop at the
 /// first destination inside an instruction the function decodes (analyzer
-/// `+reachable-disassembly-elf-x64-unguarded-rows-v1`). v137 sweeps arrive
+/// `+reachable-disassembly-elf-x64-unguarded-rows-v1`). v148 sweeps arrive
 /// as `AnalysisProfile::PreRustTables` and keep theirs.
-const ELF_X64_RUST_TABLES_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v139");
-/// From v140: new sweeps of little-endian x86-64 ELF inputs (v139 before),
-/// with v139's IR schema and semantic profile over graphs made under
+const ELF_X64_RUST_TABLES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v150");
+/// From v151: new sweeps of little-endian x86-64 ELF inputs (v150 before),
+/// with v150's IR schema and semantic profile over graphs made under
 /// `AnalysisProfile::Current`, whose unguarded tables read their rows under
 /// `jump_table::UnguardedRows::Bounded`: rows stop at the next table the
 /// image's code addresses, a destination outside the function extent is a
@@ -451,19 +426,18 @@ const ELF_X64_RUST_TABLES_SWEEP_PROFILE: &str =
 /// decodes, a range the unwind table enters in another frame), and a table
 /// that no such bound ends keeps an assumption under which its switch is
 /// not exhaustive (analyzer `+reachable-disassembly-elf-x64-unguarded-rows-v2`).
-/// v139 sweeps arrive as `AnalysisProfile::PreRowBounds` and keep theirs.
-const ELF_X64_ROW_BOUNDS_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v140");
-/// From v138: new sweeps of little-endian AArch64 ELF inputs (v136 before),
-/// with v136's IR schema and semantic profile over graphs made under
+/// v150 sweeps arrive as `AnalysisProfile::PreRowBounds` and keep theirs.
+const ELF_X64_ROW_BOUNDS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v151");
+/// From v149: new sweeps of little-endian AArch64 ELF inputs (v147 before),
+/// with v147's IR schema and semantic profile over graphs made under
 /// `AnalysisProfile::Current`: v4 callee summaries, which summarize a
 /// `Partial` graph only when every warning is one a summary explains, any
 /// `brk #imm16` or `udf #imm16` among the traps
 /// (`callee_effects::SummaryMode::TrapCheckedStrict`; analyzer
-/// `+reachable-disassembly-elf-aarch64-callee-effects-v4`). v136 sweeps
+/// `+reachable-disassembly-elf-aarch64-callee-effects-v4`). v147 sweeps
 /// arrive as `AnalysisProfile::PreStrictTraps` and keep theirs.
 const ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE: &str =
-    concat!(identity_version!(), "+image-sweep-v138");
+    concat!(identity_version!(), "+image-sweep-v149");
 /// Little-endian RISC-V ELF images (RV64 and RV32), whose sweeps under
 /// v70 were sealed `unsupported`. A separate profile keeps those plans and
 /// their sweep ids as they were.
@@ -1410,7 +1384,7 @@ fn field_types_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the callee-arity layer over field types
-/// (`PassSet::CALLEE_ARITY`, profile bit 38): exact arity from complete
+/// (`PassSet::CALLEE_ARITY`, profile bit 47): exact arity from complete
 /// closed callee bodies and cross-register argument forwarding. Plans made
 /// under the field-types key, or an earlier one, keep it and their bytes.
 fn callee_arity_semantic_key(key: ProfileKey) -> ProfileKey {
@@ -1431,7 +1405,7 @@ fn callee_arity_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the sliced-strings layer over callee arity
-/// (`PassSet::SLICED_STRINGS`, profile bit 39): length-sliced `(ptr, len)`
+/// (`PassSet::SLICED_STRINGS`, profile bit 48): length-sliced `(ptr, len)`
 /// read-only string literals when NUL-terminated detection fails or truncates
 /// a packed pool. The layer asks the callee source nothing new, so the callee
 /// sources keep the callee-arity digest.
@@ -1451,7 +1425,7 @@ fn sliced_strings_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans created under the merged-exits layer (`PassSet::MERGED_EXITS`,
-/// profile bit 40), before variable-storage comments.
+/// profile bit 49), before variable-storage comments.
 fn merged_exits_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = sliced_strings_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
@@ -1465,7 +1439,7 @@ fn merged_exits_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans created under the variable-storage comment layer
-/// (`PassSet::VAR_STORAGE`, profile bit 41), before extended Go ABI and
+/// (`PassSet::VAR_STORAGE`, profile bit 50), before extended Go ABI and
 /// noreturn callee arity.
 fn var_storage_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = merged_exits_semantic_key(key);
@@ -1480,7 +1454,7 @@ fn var_storage_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the extended Go ABI and noreturn callee-arity layer over
-/// variable-storage comments (`PassSet::EXTENDED_ABI_ARITY`, profile bit 42).
+/// variable-storage comments (`PassSet::EXTENDED_ABI_ARITY`, profile bit 51).
 /// The layer asks the callee source nothing new, so the callee sources keep
 /// the callee-arity digest. Plans made under the variable-storage key, or an
 /// earlier one, keep it and their bytes.
@@ -1500,7 +1474,7 @@ fn extended_abi_arity_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the use-types layer over the extended ABI arity layer
-/// (`PassSet::USE_TYPES`, profile bit 43): parameters read only as signed
+/// (`PassSet::USE_TYPES`, profile bit 37): parameters read only as signed
 /// numbers are signed, an unsigned widening of a value the text already
 /// prints with an unsigned cast prints no second cast, frame objects of
 /// several fields are local structures and globals take their data symbols'
@@ -1528,7 +1502,7 @@ fn use_types_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the mixed Boolean-arithmetic layer over use types
-/// (`PassSet::MBA_ADD`, profile bit 44): `(x & y) + (x | y)` is `x + y`.
+/// (`PassSet::MBA_ADD`, profile bit 38): `(x & y) + (x | y)` is `x + y`.
 /// Plans made under the use-types key, or an earlier one, keep it and their
 /// bytes. The layer asks the callee source nothing, so the callee sources
 /// keep the use-types digest.
@@ -1548,7 +1522,7 @@ fn mba_add_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the AAPCS64 floating-point results layer over mixed
-/// Boolean-arithmetic (`PassSet::AAPCS64_FLOAT_RESULTS`, profile bit 45) in
+/// Boolean-arithmetic (`PassSet::AAPCS64_FLOAT_RESULTS`, profile bit 52) in
 /// Iteration 23C, with the use-types callee digest: their callee logs hold
 /// none of the answers recorded runs used to lose. Such plans keep the key
 /// and their bytes.
@@ -1567,10 +1541,10 @@ fn aapcs64_float_results_v1_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans Iteration 23D (`c2cda87`) made: the AAPCS64 floating-point results
-/// profile (bit 45) with the recorded-answers callee digest that build gave
+/// profile (bit 52) with the recorded-answers callee digest that build gave
 /// it (`callees::recorded_answers_digest_on_float_results`). Such plans keep
 /// the key and resume under that build's rules, which the recorded-answers
-/// twin (bit 46) holds (`rendering_profile_of`).
+/// twin (bit 53) holds (`rendering_profile_of`).
 fn recorded_answers_on_float_results_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = aapcs64_float_results_v1_semantic_key(key);
     if let Some(digest) = crate::decompile::callees::recorded_answers_digest_on_float_results(
@@ -1588,7 +1562,7 @@ fn recorded_answers_on_float_results_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the recorded-answers layer over the AAPCS64
-/// floating-point results layer (profile bit 46), Iteration 24B: their
+/// floating-point results layer (profile bit 53), Iteration 24B: their
 /// callee sources take the recorded-answers digest
 /// (`callees::source_digest_for_profile`), a recorded run keeps every answer
 /// it uses (the use-types layer's import pointers and read-only values, void
@@ -1612,7 +1586,7 @@ fn recorded_answers_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the shown-arity layer over the recorded-answers layer
-/// (profile bit 47), Iteration 26: a callee's argument count is proved
+/// (profile bit 54), Iteration 26: a callee's argument count is proved
 /// against what the text shows, and their callee sources take the
 /// shown-arity digest (`callees::source_digest_for_profile`), whose
 /// recorded runs keep the shown-arity answers. Such plans keep the key and
@@ -1634,7 +1608,7 @@ fn shown_arity_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the strict shown-arity layer over the shown-arity layer
-/// (profile bit 48), Iteration 27B: an unresolved indirect call or tail
+/// (profile bit 55), Iteration 27B: an unresolved indirect call or tail
 /// jump that leaves an argument register past what it shows holding the
 /// entry value leaves its body open, an argument a prototype declares wider
 /// than the bits written is not narrowed, and a direct tail jump to a
@@ -1658,7 +1632,7 @@ fn strict_shown_arity_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the unread-unknown-bits layer over the strict
-/// shown-arity layer (profile bit 49), Iteration 28: unknown bits nothing
+/// shown-arity layer (profile bit 56), Iteration 28: unknown bits nothing
 /// reads leave the text. Their callee sources take the layer's digest, whose
 /// recorded runs keep the answers of callees decompiled under it. Such plans
 /// keep the key and their bytes.
@@ -1679,7 +1653,7 @@ fn unread_unknown_bits_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the callee-preserved-registers layer over the
-/// unread-unknown-bits layer (profile bit 50), Iteration 29: caller-saved
+/// unread-unknown-bits layer (profile bit 57), Iteration 29: caller-saved
 /// integer and vector registers proved intact across local, non-interposable
 /// direct callees stay live across calls. Their callee sources take the
 /// layer's digest, whose recorded runs keep the proved preserved masks. Such
@@ -1701,7 +1675,7 @@ fn callee_preserved_regs_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the callee-saved table-bases layer over the
-/// callee-preserved-registers layer (profile bit 51), Iteration 30: a jump
+/// callee-preserved-registers layer (profile bit 58), Iteration 30: a jump
 /// table whose base a caller keeps in a callee-saved register across calls
 /// to callees proved to keep it is a switch. Their callee sources take the
 /// layer's digest. Such plans keep the key and their bytes.
@@ -1721,7 +1695,7 @@ fn callee_saved_table_bases_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(callee_saved_table_bases_semantic_key(key))
 }
 
-/// Plans made under the strict callee proofs (profile bit 52) over the
+/// Plans made under the strict callee proofs (profile bit 59) over the
 /// callee-saved table-bases layer, Iteration 31: callees proved under the
 /// strict layouts (tags 11 to 16). Their callee sources take the layer's
 /// digest. Such plans keep the key and their bytes.
@@ -1741,7 +1715,7 @@ fn strict_callee_proofs_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(strict_callee_proofs_semantic_key(key))
 }
 
-/// Plans made under the indirect-tail-targets layer (profile bit 53) over
+/// Plans made under the indirect-tail-targets layer (profile bit 60) over
 /// the strict callee proofs, Iteration 32. Their callee sources take the
 /// layer's digest. Such plans keep the key and their bytes.
 fn indirect_tail_targets_semantic_key(key: ProfileKey) -> ProfileKey {
@@ -1776,10 +1750,10 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
-/// Whether a plan was made under rules a review found wrong: sweep v135,
+/// Whether a plan was made under rules a review found wrong: sweep v146,
 /// whose noreturn proofs took a call that a trap or `int3` follows
 /// (`analysis::NoReturnRules::TrapAfterCallV1`), or the callee
-/// preserved-registers layer of bit 50 alone, which proved a register kept
+/// preserved-registers layer of bit 57 alone, which proved a register kept
 /// from the lowest block of a callee (`PreservedRules::LowestBlock`). Such
 /// a plan stays readable, its rows and artifacts as they were written, but
 /// is never resumed: finishing it would add rows under those rules. A new
@@ -1900,7 +1874,7 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         (recorded_marked != recorded).then_some(recorded_marked),
         (recorded != recorded_v1).then_some(recorded),
         // A v125 plan of Iteration 23D, which kept the recorded answers under
-        // bit 45: its key with the discovery marker.
+        // bit 52: its key with the discovery marker.
         (recorded_v1_marked != recorded_v1).then_some(recorded_v1_marked),
         (recorded_v1 != float_results_v1).then_some(recorded_v1),
         // A v125 plan of the AAPCS64 floating-point results layer made before
@@ -2353,7 +2327,7 @@ fn profile(name: &str) -> ProfileKey {
 }
 
 /// The semantic profile that renders the functions of a plan: the one its
-/// key pins, or for a plan of Iteration 23D under bit 45 with the
+/// key pins, or for a plan of Iteration 23D under bit 52 with the
 /// recorded-answers digest, the recorded-answers twin that keeps that
 /// build's rules (`callees::rendering_profile`).
 fn rendering_profile_of(profile: Option<&ProfileKey>) -> &'static SemanticProfile {
@@ -4388,8 +4362,8 @@ impl SweepRunner {
                         || *key == merged_exits_semantic_key(profile(&key.name))
                         || *key == merged_exits_newest_key(profile(&key.name))
                         // The plans of Iteration 24B (recorded answers), of
-                        // Iterations 26 and 27 (shown arity, sweeps v135
-                        // and v136 among them) and of Iteration 27B (strict
+                        // Iterations 26 and 27 (shown arity, sweeps v146
+                        // and v147 among them) and of Iteration 27B (strict
                         // shown arity) resume under their own semantic
                         // profile, callee digest and analysis profile, so a
                         // plan never mixes renderings.
@@ -4458,21 +4432,21 @@ impl SweepRunner {
                 | ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
             ) => AnalysisProfile::Current,
             // `Current` before ELF x86-64 unguarded tables stopped at the
-            // next table of the image and took bounds for their rows (v140).
+            // next table of the image and took bounds for their rows (v151).
             Some(ELF_X64_RUST_TABLES_SWEEP_PROFILE) => AnalysisProfile::PreRowBounds,
             // `Current` before ELF x86-64 unguarded tables read their rows
-            // under the proved rules (v139).
+            // under the proved rules (v150).
             Some(ELF_X64_STRICT_TRAP_SWEEP_PROFILE) => AnalysisProfile::PreRustTables,
             // `Current` before ELF x86-64 noreturn proofs took only a trap
-            // that never returns or `int3` padding after a call (v137) and
+            // that never returns or `int3` padding after a call (v148) and
             // ELF AArch64 callee summaries read every warning positively
-            // (v138).
+            // (v149).
             Some(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE) => {
                 AnalysisProfile::PreStrictTraps
             }
             // `Current` before ELF x86-64 noreturn proofs accepted a trap
-            // after a call (v135) and ELF AArch64 callee summaries checked
-            // their traps (v136).
+            // after a call (v146) and ELF AArch64 callee summaries checked
+            // their traps (v147).
             Some(
                 ELF_X64_JUMP_TABLE_SWEEP_PROFILE
                 | ELF_X64_AVX512_X87_SWEEP_PROFILE
@@ -7380,7 +7354,7 @@ mod tests {
             || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
         )?;
         // The default ELF AArch64 profile now advances the analyzer revision
-        // (v130); prepare v89 by name to test frozen graph sharing against v78.
+        // (v142); prepare v89 by name to test frozen graph sharing against v78.
         let current = fixture.prepare_profile(AARCH64_AES_SWEEP_PROFILE);
         assert_ne!(old.sweep_id, current.sweep_id);
         let candidate = |sweep: &str| -> Result<SweepResult> {
@@ -8294,11 +8268,11 @@ mod tests {
                 &latest_semantic_key(profile(ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE))
             )?
         );
-        assert!(ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE.ends_with("+image-sweep-v138"));
-        assert!(ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE.ends_with("+image-sweep-v136"));
-        assert!(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE.ends_with("+image-sweep-v133"));
-        assert!(ELF_AARCH64_BOUNDED_SWEEP_PROFILE.ends_with("+image-sweep-v130"));
-        assert!(ELF_AARCH64_NEON_SWEEP_PROFILE.ends_with("+image-sweep-v128"));
+        assert!(ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE.ends_with("+image-sweep-v149"));
+        assert!(ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE.ends_with("+image-sweep-v147"));
+        assert!(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE.ends_with("+image-sweep-v145"));
+        assert!(ELF_AARCH64_BOUNDED_SWEEP_PROFILE.ends_with("+image-sweep-v142"));
+        assert!(ELF_AARCH64_NEON_SWEEP_PROFILE.ends_with("+image-sweep-v140"));
         assert!(ELF_AARCH64_SYSTEM_SWEEP_PROFILE.ends_with("+image-sweep-v106"));
         let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &default.sweep_id)?;
         assert!(runner.writable);
@@ -8306,9 +8280,9 @@ mod tests {
             runner.context.analysis_profile,
             AnalysisProfile::Current
         ));
-        let v128 = profile(ELF_AARCH64_NEON_SWEEP_PROFILE);
+        let v140 = profile(ELF_AARCH64_NEON_SWEEP_PROFILE);
         assert_eq!(
-            v128.ir_schema_version,
+            v140.ir_schema_version,
             crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
         );
         let v106 = profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE);
@@ -8318,32 +8292,32 @@ mod tests {
             v106.ir_schema_version,
             crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION
         );
-        // v128 keeps v98's graph artifact ID (`PreAarch64CalleeEffects`), while
-        // v138 (`default`) uses the strictly trap-checked AArch64
-        // callee-effects analyzer and schema 61 lift. A v133 plan opens under
-        // `PreTrapNoReturn` and a v136 plan under `PreStrictTraps`, each with
+        // v140 keeps v98's graph artifact ID (`PreAarch64CalleeEffects`), while
+        // v149 (`default`) uses the strictly trap-checked AArch64
+        // callee-effects analyzer and schema 62 lift. A v145 plan opens under
+        // `PreTrapNoReturn` and a v147 plan under `PreStrictTraps`, each with
         // its own graph artifact ID.
         let v98 = fixture.prepare_profile(READABLE_SWEEP_PROFILE);
-        let v128_plan = fixture.prepare_profile(ELF_AARCH64_NEON_SWEEP_PROFILE);
-        let v133_plan = fixture.prepare_profile(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE);
-        let v136_plan = fixture.prepare_profile(ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE);
+        let v140_plan = fixture.prepare_profile(ELF_AARCH64_NEON_SWEEP_PROFILE);
+        let v145_plan = fixture.prepare_profile(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE);
+        let v147_plan = fixture.prepare_profile(ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE);
         assert!(matches!(
-            SweepRunner::open(&fixture.root, &fixture.binary_id, &v133_plan.sweep_id)?
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v145_plan.sweep_id)?
                 .context
                 .analysis_profile,
             AnalysisProfile::PreTrapNoReturn
         ));
         assert!(matches!(
-            SweepRunner::open(&fixture.root, &fixture.binary_id, &v136_plan.sweep_id)?
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v147_plan.sweep_id)?
                 .context
                 .analysis_profile,
             AnalysisProfile::PreStrictTraps
         ));
         for id in [
             &v98.sweep_id,
-            &v128_plan.sweep_id,
-            &v133_plan.sweep_id,
-            &v136_plan.sweep_id,
+            &v140_plan.sweep_id,
+            &v145_plan.sweep_id,
+            &v147_plan.sweep_id,
             &default.sweep_id,
         ] {
             assert_eq!(
@@ -8359,25 +8333,25 @@ mod tests {
                 .and_then(|row| row.result)
                 .context("missing stored AArch64 entry")
         };
-        let (old, prev, v133, v136, new) = (
+        let (old, prev, v145, v147, new) = (
             row(&v98.sweep_id)?,
-            row(&v128_plan.sweep_id)?,
-            row(&v133_plan.sweep_id)?,
-            row(&v136_plan.sweep_id)?,
+            row(&v140_plan.sweep_id)?,
+            row(&v145_plan.sweep_id)?,
+            row(&v147_plan.sweep_id)?,
             row(&default.sweep_id)?,
         );
-        assert_ne!(v136.graph_artifact_id, new.graph_artifact_id);
-        assert_ne!(v136.graph_artifact_id, v133.graph_artifact_id);
+        assert_ne!(v147.graph_artifact_id, new.graph_artifact_id);
+        assert_ne!(v147.graph_artifact_id, v145.graph_artifact_id);
         assert_eq!(old.graph_artifact_id, prev.graph_artifact_id);
         assert_ne!(old.graph_artifact_id, new.graph_artifact_id);
-        assert_ne!(v133.graph_artifact_id, new.graph_artifact_id);
-        assert_eq!(v133.status, new.status);
+        assert_ne!(v145.graph_artifact_id, new.graph_artifact_id);
+        assert_eq!(v145.status, new.status);
         assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
         Ok(())
     }
 
     #[test]
-    fn v134_is_the_default_for_pe32_i386_and_v120_and_v70_keep_their_keys() -> Result<()> {
+    fn v128_is_the_default_for_pe32_i386_and_v120_and_v70_keep_their_keys() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "zword-sweep-v120-{}-{}",
             std::process::id(),
@@ -8399,14 +8373,14 @@ mod tests {
         let other = snapshot_sweep_profile(&path).0;
         let _ = fs::remove_dir_all(&root);
         assert_eq!(picked, PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
-        // New PE32 i386 plans select v134 (semantic row 86, PE32 import
+        // New PE32 i386 plans select v128 (semantic row 84, PE32 import
         // thunks named), with v120's graphs and IR schema.
-        assert!(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE.ends_with("+image-sweep-v134"));
+        assert!(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE.ends_with("+image-sweep-v128"));
         assert!(is_sealed_profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE));
-        let v134 = profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
-        assert_eq!(v134.ir_schema_version, 49);
+        let v128 = profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
+        assert_eq!(v128.ir_schema_version, 49);
         assert_eq!(
-            v134.semantic_profile,
+            v128.semantic_profile,
             semantic_profiles::with_readable(semantic_profiles::pe_i386_import_thunks()).id
         );
         assert_eq!(other, SWEEP_PROFILE);
@@ -8454,9 +8428,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert_eq!(picked, PE_X64_AVX512_X87_SWEEP_PROFILE);
         assert_eq!(pe32, SWEEP_PROFILE);
-        assert!(PE_X64_AVX512_X87_SWEEP_PROFILE.ends_with("+image-sweep-v131"));
+        assert!(PE_X64_AVX512_X87_SWEEP_PROFILE.ends_with("+image-sweep-v143"));
         assert!(is_sealed_profile(PE_X64_AVX512_X87_SWEEP_PROFILE));
-        assert!(PE_X64_SIMD_SWEEP_PROFILE.ends_with("+image-sweep-v126"));
+        assert!(PE_X64_SIMD_SWEEP_PROFILE.ends_with("+image-sweep-v138"));
         assert!(is_sealed_profile(PE_X64_SIMD_SWEEP_PROFILE));
         assert!(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE.ends_with("+image-sweep-v124"));
         assert!(is_sealed_profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE));
@@ -9983,10 +9957,10 @@ mod tests {
         }
     }
 
-    /// The recorded-answers layer (bit 46) over the AAPCS64 floating-point
+    /// The recorded-answers layer (bit 53) over the AAPCS64 floating-point
     /// results layer, whatever the architecture, under the shown-arity layer
-    /// today. The plans of Iteration 23D (bit 45 with the recorded-answers
-    /// digest), of Iteration 23C (bit 45 with the use-types digest) and of
+    /// today. The plans of Iteration 23D (bit 52 with the recorded-answers
+    /// digest), of Iteration 23C (bit 52 with the use-types digest) and of
     /// the mixed Boolean-arithmetic layer stay findable, each with its own
     /// sweep id; a 23D plan resumes under the recorded-answers twin, a 23C
     /// plan under its own profile (audit B1 of 016cc11).
@@ -10070,7 +10044,7 @@ mod tests {
         }
     }
 
-    /// New plans print the shown-arity layer (bit 47) over the recorded
+    /// New plans print the shown-arity layer (bit 54) over the recorded
     /// answers, with a callee digest of their own; the recorded-answers
     /// plans of Iteration 24B stay findable and render under their own
     /// profile.
@@ -10109,7 +10083,7 @@ mod tests {
         }
     }
 
-    /// New plans resolve static jump targets (bit 54) over the indirect tail
+    /// New plans resolve static jump targets (bit 61) over the indirect tail
     /// targets, with a callee digest of their own; the plans of Iteration 32
     /// stay findable and render under their own profile.
     #[test]
@@ -10148,7 +10122,7 @@ mod tests {
         }
     }
 
-    /// The indirect tail targets (bit 53) over the strict callee proofs,
+    /// The indirect tail targets (bit 60) over the strict callee proofs,
     /// with a callee digest of their own; the plans of Iteration 31 stay
     /// findable and render under their own profile.
     #[test]
@@ -10187,7 +10161,7 @@ mod tests {
         }
     }
 
-    /// The strict callee proofs (bit 52) over the callee-saved table-bases
+    /// The strict callee proofs (bit 59) over the callee-saved table-bases
     /// layer, with a callee digest of their own; the table-bases plans of
     /// Iteration 30 stay findable and render under their own profile.
     #[test]
@@ -10226,7 +10200,7 @@ mod tests {
         }
     }
 
-    /// The callee-saved table-bases layer (bit 51) over the
+    /// The callee-saved table-bases layer (bit 58) over the
     /// callee-preserved-registers layer, with a callee digest of its own;
     /// the callee-preserved-registers plans of Iteration 29 stay findable and
     /// render under their own profile.
@@ -10268,7 +10242,7 @@ mod tests {
         }
     }
 
-    /// The callee-preserved-registers layer (bit 50) over the
+    /// The callee-preserved-registers layer (bit 57) over the
     /// unread-unknown-bits layer, with a callee digest of its own; the
     /// unread-unknown-bits plans of Iteration 28 stay findable and render
     /// under their own profile.
@@ -10308,7 +10282,7 @@ mod tests {
         }
     }
 
-    /// The unread-unknown-bits layer (bit 49) over the strict shown arity,
+    /// The unread-unknown-bits layer (bit 56) over the strict shown arity,
     /// with a callee digest of its own; the strict shown-arity plans of
     /// Iteration 27B stay findable and render under their own profile.
     #[test]
@@ -10347,7 +10321,7 @@ mod tests {
         }
     }
 
-    /// The strict shown-arity layer (bit 48) over the shown arity, with a
+    /// The strict shown-arity layer (bit 55) over the shown arity, with a
     /// callee digest of its own; the shown-arity plans of Iteration 26 stay
     /// findable and render under their own profile.
     #[test]
@@ -10567,10 +10541,10 @@ mod tests {
         let fixture = Fixture::build(62);
         let limits = DiscoveryLimits::default();
         let default = fixture.prepare();
-        // New plans carry the v125 discovery marker over v140's latest key
+        // New plans carry the v125 discovery marker over v151's latest key
         // (IR schema 51, EVEX AVX-512 integer + x87, Current noreturn proofs
-        // through a trap after a call, bounded unguarded rows); v98, v129,
-        // v132, v135, v137 and v139 keep their keys.
+        // through a trap after a call, bounded unguarded rows); v98, v141,
+        // v144, v146, v148 and v150 keep their keys.
         assert_eq!(
             default.sweep_id,
             profile_id_for(
@@ -10578,8 +10552,8 @@ mod tests {
                 &newest_key(profile(ELF_X64_ROW_BOUNDS_SWEEP_PROFILE))
             )?
         );
-        assert!(ELF_X64_ROW_BOUNDS_SWEEP_PROFILE.ends_with("+image-sweep-v140"));
-        assert!(ELF_X64_RUST_TABLES_SWEEP_PROFILE.ends_with("+image-sweep-v139"));
+        assert!(ELF_X64_ROW_BOUNDS_SWEEP_PROFILE.ends_with("+image-sweep-v151"));
+        assert!(ELF_X64_RUST_TABLES_SWEEP_PROFILE.ends_with("+image-sweep-v150"));
         assert_ne!(
             default.sweep_id,
             profile_id_for(
@@ -10587,7 +10561,7 @@ mod tests {
                 &newest_key(profile(ELF_X64_RUST_TABLES_SWEEP_PROFILE))
             )?
         );
-        assert!(ELF_X64_STRICT_TRAP_SWEEP_PROFILE.ends_with("+image-sweep-v137"));
+        assert!(ELF_X64_STRICT_TRAP_SWEEP_PROFILE.ends_with("+image-sweep-v148"));
         assert_ne!(
             default.sweep_id,
             profile_id_for(
@@ -10595,7 +10569,7 @@ mod tests {
                 &newest_key(profile(ELF_X64_STRICT_TRAP_SWEEP_PROFILE))
             )?
         );
-        assert!(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE.ends_with("+image-sweep-v135"));
+        assert!(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE.ends_with("+image-sweep-v146"));
         assert_ne!(
             default.sweep_id,
             profile_id_for(
@@ -10643,43 +10617,43 @@ mod tests {
         expected.name = v98.name.clone();
         expected.semantic_profile = v98.semantic_profile;
         assert_eq!(v98, expected);
-        // v132's graphs are v70's; the pseudocode is the readable twin's.
-        // v135 names its graphs with its own analyzer; a v132 plan opens
+        // v144's graphs are v70's; the pseudocode is the readable twin's.
+        // v146 names its graphs with its own analyzer; a v144 plan opens
         // under `PreTrapNoReturn` and keeps v70's.
         let old = fixture.prepare_profile(SWEEP_PROFILE);
-        let v132 = fixture.prepare_profile(ELF_X64_AVX512_X87_SWEEP_PROFILE);
-        let v135 = fixture.prepare_profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE);
-        let v137 = fixture.prepare_profile(ELF_X64_STRICT_TRAP_SWEEP_PROFILE);
-        let v139 = fixture.prepare_profile(ELF_X64_RUST_TABLES_SWEEP_PROFILE);
+        let v144 = fixture.prepare_profile(ELF_X64_AVX512_X87_SWEEP_PROFILE);
+        let v146 = fixture.prepare_profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE);
+        let v148 = fixture.prepare_profile(ELF_X64_STRICT_TRAP_SWEEP_PROFILE);
+        let v150 = fixture.prepare_profile(ELF_X64_RUST_TABLES_SWEEP_PROFILE);
         assert!(matches!(
-            SweepRunner::open(&fixture.root, &fixture.binary_id, &v139.sweep_id)?
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v150.sweep_id)?
                 .context
                 .analysis_profile,
             AnalysisProfile::PreRowBounds
         ));
         assert!(matches!(
-            SweepRunner::open(&fixture.root, &fixture.binary_id, &v137.sweep_id)?
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v148.sweep_id)?
                 .context
                 .analysis_profile,
             AnalysisProfile::PreRustTables
         ));
         assert!(matches!(
-            SweepRunner::open(&fixture.root, &fixture.binary_id, &v132.sweep_id)?
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v144.sweep_id)?
                 .context
                 .analysis_profile,
             AnalysisProfile::PreTrapNoReturn
         ));
         assert!(matches!(
-            SweepRunner::open(&fixture.root, &fixture.binary_id, &v135.sweep_id)?
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v146.sweep_id)?
                 .context
                 .analysis_profile,
             AnalysisProfile::PreStrictTraps
         ));
         for id in [
             &old.sweep_id,
-            &v132.sweep_id,
-            &v137.sweep_id,
-            &v139.sweep_id,
+            &v144.sweep_id,
+            &v148.sweep_id,
+            &v150.sweep_id,
             &default.sweep_id,
         ] {
             assert_eq!(
@@ -10687,8 +10661,8 @@ mod tests {
                 0
             );
         }
-        // v135's noreturn rule was found wrong: its plan is read, not run.
-        assert!(run_sweep_slice(&fixture.root, &fixture.binary_id, &v135.sweep_id, 8).is_err());
+        // v146's noreturn rule was found wrong: its plan is read, not run.
+        assert!(run_sweep_slice(&fixture.root, &fixture.binary_id, &v146.sweep_id, 8).is_err());
         let rows = |id: &str| -> Result<Vec<SweepResult>> {
             Ok(
                 read_sweep_page(&fixture.root, &fixture.binary_id, id, 0, 8)?
@@ -10698,32 +10672,32 @@ mod tests {
                     .collect(),
             )
         };
-        let (old_rows, v132_rows, v137_rows, v139_rows, new_rows) = (
+        let (old_rows, v144_rows, v148_rows, v150_rows, new_rows) = (
             rows(&old.sweep_id)?,
-            rows(&v132.sweep_id)?,
-            rows(&v137.sweep_id)?,
-            rows(&v139.sweep_id)?,
+            rows(&v144.sweep_id)?,
+            rows(&v148.sweep_id)?,
+            rows(&v150.sweep_id)?,
             rows(&default.sweep_id)?,
         );
-        assert!(rows(&v135.sweep_id)?.is_empty());
+        assert!(rows(&v146.sweep_id)?.is_empty());
         assert_eq!(old_rows.len(), new_rows.len());
-        assert_eq!(v132_rows.len(), new_rows.len());
-        assert_eq!(v137_rows.len(), new_rows.len());
-        assert_eq!(v139_rows.len(), new_rows.len());
-        for ((((old, v132), v137), v139), new) in old_rows
+        assert_eq!(v144_rows.len(), new_rows.len());
+        assert_eq!(v148_rows.len(), new_rows.len());
+        assert_eq!(v150_rows.len(), new_rows.len());
+        for ((((old, v144), v148), v150), new) in old_rows
             .iter()
-            .zip(&v132_rows)
-            .zip(&v137_rows)
-            .zip(&v139_rows)
+            .zip(&v144_rows)
+            .zip(&v148_rows)
+            .zip(&v150_rows)
             .zip(&new_rows)
         {
             assert_eq!(old.status, new.status);
-            assert_eq!(old.graph_artifact_id, v132.graph_artifact_id);
+            assert_eq!(old.graph_artifact_id, v144.graph_artifact_id);
             assert_ne!(old.graph_artifact_id, new.graph_artifact_id);
-            // v137, v139 and v140 name their graphs with their own analyzers.
-            assert_ne!(v137.graph_artifact_id, new.graph_artifact_id);
-            assert_ne!(v139.graph_artifact_id, new.graph_artifact_id);
-            assert_ne!(v139.graph_artifact_id, v137.graph_artifact_id);
+            // v148, v150 and v151 name their graphs with their own analyzers.
+            assert_ne!(v148.graph_artifact_id, new.graph_artifact_id);
+            assert_ne!(v150.graph_artifact_id, new.graph_artifact_id);
+            assert_ne!(v150.graph_artifact_id, v148.graph_artifact_id);
             assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
         }
         Ok(())
@@ -10771,9 +10745,9 @@ mod tests {
         };
         let before = read(&archived.sweep_id)?;
         let after = read(&current.sweep_id)?;
-        // v135 names its graphs with its own analyzer; v132 keeps v98's.
-        let v132 = fixture.prepare_profile(ELF_X64_AVX512_X87_SWEEP_PROFILE);
-        assert_eq!(before.0, read(&v132.sweep_id)?.0);
+        // v146 names its graphs with its own analyzer; v144 keeps v98's.
+        let v144 = fixture.prepare_profile(ELF_X64_AVX512_X87_SWEEP_PROFILE);
+        assert_eq!(before.0, read(&v144.sweep_id)?.0);
         assert_ne!(before.0, after.0);
         assert_ne!(before.1, after.1);
         assert!(before.2.contains("sub_1007()"), "{}", before.2);
@@ -10859,13 +10833,13 @@ mod tests {
         Ok(())
     }
 
-    /// A v135 plan, as Iteration 27 wrote it (the shown-arity key of bit 47
-    /// over sweep v135), opens under this build with the rules it was made
+    /// A v146 plan, as Iteration 27 wrote it (the shown-arity key of bit 54
+    /// over sweep v146), opens under this build with the rules it was made
     /// with (`AnalysisProfile::PreStrictTraps` and its own semantic profile,
-    /// never the strict layer of bit 48) but is not resumed: its noreturn
+    /// never the strict layer of bit 55) but is not resumed: its noreturn
     /// rule was found wrong. Its manifest keeps its bytes.
     #[test]
-    fn a_v135_plan_of_iteration_27_opens_under_its_own_rules_but_does_not_resume() -> Result<()> {
+    fn a_v146_plan_of_iteration_27_opens_under_its_own_rules_but_does_not_resume() -> Result<()> {
         let fixture = Fixture::build(62);
         let current = fixture.prepare();
         let root = &fixture.root;
@@ -10919,9 +10893,9 @@ mod tests {
         Ok(())
     }
 
-    /// Plans of the callee preserved-registers layer alone (bit 50, whose
+    /// Plans of the callee preserved-registers layer alone (bit 57, whose
     /// lowest-block proofs were found wrong) open but are not resumed;
-    /// those of bit 51 and of the current layer are.
+    /// those of bit 58 and of the current layer are.
     #[test]
     fn bit_50_plans_stay_readable_but_do_not_resume() -> Result<()> {
         let fixture = Fixture::build(62);
