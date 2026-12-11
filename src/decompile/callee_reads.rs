@@ -2481,6 +2481,19 @@ impl StoredReads {
             .as_deref()
     }
 
+    /// Whether the ELF x86-64 image's frame description entries start a
+    /// function at `address` that is not a compiler-split part of another
+    /// one (`CalleeSource::declared_start`). Other images answer nothing:
+    /// only there are such parts told apart (`Image::unwind_facts`).
+    pub(crate) fn declared_function_start(&self, address: u64) -> bool {
+        self.image().is_some_and(|image| {
+            image.info.format == "elf"
+                && image.info.architecture == "x86_64"
+                && image.function_extents().contains_key(&address)
+                && !image.unwind_facts().fragments.contains_key(&address)
+        })
+    }
+
     fn body(&self, entry: u64, convention: CallConvention) -> Option<Arc<BodyReads>> {
         let key = (entry, convention_key(convention));
         if let Some(known) = self.bodies.get(entry, &key) {

@@ -148,6 +148,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         })
     }
 
+    fn declared_start(&self, address: u64) -> bool {
+        self.inner.declared_start(address)
+    }
+
     fn objc_selector(&self, slot: u64) -> Option<String> {
         self.inner.objc_selector(slot)
     }

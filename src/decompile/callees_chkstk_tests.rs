@@ -399,7 +399,7 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
             profile::without_strict_shown_arity(profile::without_unread_unknown_bits(
                 profile::without_callee_preserved_regs(profile::without_callee_saved_table_bases(
                     profile::without_strict_callee_proofs(profile::without_indirect_tail_targets(
-                        unverified.profile,
+                        profile::without_static_jump_targets(unverified.profile),
                     )),
                 )),
             )),

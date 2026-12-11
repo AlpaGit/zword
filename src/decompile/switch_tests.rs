@@ -784,3 +784,40 @@ fn an_unguarded_table_without_a_bound_on_its_rows_is_not_exhaustive() {
         text(&output)
     );
 }
+
+/// A copy of a dispatch whose selector is a constant reads one fixed row of
+/// its table: under the static-jump-targets layer (profile bit 54) that row
+/// is its value, and the jump goes to its destination.
+#[test]
+fn a_dispatch_with_a_constant_selector_jumps_where_its_row_says() {
+    use crate::decompile::emit::tests::run_profile;
+    use crate::decompile::profile::{before_static_jump_targets, current};
+    // 0x00: rcx = 2; 0x01: jmp [0x5000 + rcx * 8]; row 2 leads to 0x10.
+    let ir = function(vec![
+        block(0, &[1], vec![write("rcx", constant(2))]),
+        block(1, &[0x10, 0x20, 0x30], vec![dispatch("rcx")]),
+        block(0x10, &[], vec![write("rax", constant(1)), ret()]),
+        block(0x20, &[], vec![write("rax", constant(2)), ret()]),
+        block(0x30, &[], vec![write("rax", constant(3)), ret()]),
+    ]);
+    let mut table = evidence(&[0x10, 0x20, 0x10, 0x30]);
+    table.default_address = None;
+    let now = text(&run_profile(
+        &ir,
+        Some(pe_side(1, table.clone())),
+        current(),
+    ));
+    assert!(!now.contains("__jump_indirect"), "{now}");
+    assert!(now.contains("return 1;"), "{now}");
+    assert!(!now.contains("return 2;"), "{now}");
+    let before = text(&run_profile(
+        &ir,
+        Some(pe_side(1, table.clone())),
+        before_static_jump_targets(),
+    ));
+    assert!(before.contains("__jump_indirect"), "{before}");
+    // A row the table's recovery did not read is not folded.
+    table.entries.truncate(2);
+    let unread = text(&run_profile(&ir, Some(pe_side(1, table)), current()));
+    assert!(unread.contains("__jump_indirect"), "{unread}");
+}

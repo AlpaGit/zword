@@ -2790,6 +2790,10 @@ fn replay_v2_verified(
                         log.preserved_tags_match(profile.preserved_rules()),
                         "recorded callee answers hold preserved registers of another layer"
                     );
+                    ensure!(
+                        log.declared_starts_match(profile.has_static_jump_targets()),
+                        "recorded callee answers hold declared starts of another layer"
+                    );
                     log
                 }
                 Err(error) if callee_log::other_version(&bytes) => {
@@ -2978,6 +2982,10 @@ fn derive_document(
                         ensure!(
                             log.preserved_tags_match(profile.preserved_rules()),
                             "recorded callee answers hold preserved registers of another layer"
+                        );
+                        ensure!(
+                            log.declared_starts_match(profile.has_static_jump_targets()),
+                            "recorded callee answers hold declared starts of another layer"
                         );
                         log
                     }
@@ -4503,7 +4511,9 @@ fn sync_directory(_directory: &Path) -> Result<()> {
 ///                  previous one (the first from the function entry), name
 /// slot names       the same, for pointer slots
 /// starts           count; per start: address delta, what starts there
-///                  (0 a function, 1 a Go function, 2 a split-off fragment)
+///                  (0 a function, 1 a Go function, 2 a split-off fragment;
+///                  3, profile bit 54 only, no start of a name but one the
+///                  image's unwind table declares)
 /// objc selectors   as the names, for Objective-C selector-reference slots
 /// objc classes     as the names, for Objective-C class-reference slots
 /// address protos   count; per prototype: address delta, parameters,
@@ -4678,7 +4688,7 @@ mod callee_log {
         darwin_stack_checks: BTreeMap<u64, ()>,
         names: BTreeMap<u64, String>,
         slot_names: BTreeMap<u64, String>,
-        starts: BTreeMap<u64, Start>,
+        starts: BTreeMap<u64, StartAnswer>,
         objc_selectors: BTreeMap<u64, String>,
         objc_classes: BTreeMap<u64, String>,
         address_prototypes: BTreeMap<u64, Prototype>,
@@ -5830,15 +5840,26 @@ mod callee_log {
         push_varint(out, u64::from(prototype.row));
     }
 
-    fn start_code(start: Start) -> u8 {
+    /// What a log holds at an address of its starts section.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum StartAnswer {
+        /// The `CalleeSource::start` answer.
+        Start(Start),
+        /// No `CalleeSource::start` answer, and a start the image's unwind
+        /// table declares (`CalleeSource::declared_start`, profile bit 54).
+        Declared,
+    }
+
+    fn start_code(start: StartAnswer) -> u8 {
         match start {
-            Start::Function => 0,
-            Start::Go => 1,
-            Start::Fragment => 2,
+            StartAnswer::Start(Start::Function) => 0,
+            StartAnswer::Start(Start::Go) => 1,
+            StartAnswer::Start(Start::Fragment) => 2,
+            StartAnswer::Declared => 3,
         }
     }
 
-    fn push_starts(out: &mut Vec<u8>, starts: &BTreeMap<u64, Start>, base: u64) {
+    fn push_starts(out: &mut Vec<u8>, starts: &BTreeMap<u64, StartAnswer>, base: u64) {
         push_varint(out, starts.len() as u64);
         let mut previous = base;
         for (&address, &start) in starts {
@@ -5919,11 +5940,12 @@ mod callee_log {
             })
         }
 
-        fn start(&mut self) -> Result<Start> {
+        fn start(&mut self) -> Result<StartAnswer> {
             Ok(match self.byte()? {
-                0 => Start::Function,
-                1 => Start::Go,
-                2 => Start::Fragment,
+                0 => StartAnswer::Start(Start::Function),
+                1 => StartAnswer::Start(Start::Go),
+                2 => StartAnswer::Start(Start::Fragment),
+                3 => StartAnswer::Declared,
                 _ => bail!("callee answer has an invalid start kind"),
             })
         }
@@ -6054,6 +6076,18 @@ mod callee_log {
             })
         }
 
+        /// Whether a declared start (code 3) appears only in a log of a
+        /// profile that asks for it (bit 54).
+        pub(crate) fn declared_starts_match(&self, static_jump_targets: bool) -> bool {
+            static_jump_targets || !self.has_declared_starts()
+        }
+
+        fn has_declared_starts(&self) -> bool {
+            self.starts
+                .values()
+                .any(|start| *start == StartAnswer::Declared)
+        }
+
         pub(crate) fn is_empty(&self) -> bool {
             let Self {
                 darwin_stack_checks,
@@ -6140,9 +6174,11 @@ mod callee_log {
         }
 
         /// Whether the log holds a section added after version 10, which
-        /// only version 12 carries.
+        /// only version 12 carries; a declared start (start code 3) counts
+        /// as one, so that no earlier layout ever holds it.
         fn has_late_sections(&self) -> bool {
-            !self.extension.msvc_x64_helpers.is_empty()
+            self.has_declared_starts()
+                || !self.extension.msvc_x64_helpers.is_empty()
                 || !self.extension.pe32_thunks.is_empty()
                 || !self.extension.callee_preserved.is_empty()
                 || self.render.has_late_answers()
@@ -6439,6 +6475,10 @@ mod callee_log {
                 !late || log.has_late_sections(),
                 "callee answers declare version 12 without a late section"
             );
+            ensure!(
+                late || !log.has_declared_starts(),
+                "callee answers hold a declared start before version 12"
+            );
             Ok(log)
         }
     }
@@ -6513,7 +6553,14 @@ mod callee_log {
         /// The recorded answer alone: not derived from the recorded name,
         /// which the source that answered may have overridden.
         fn start(&self, address: u64) -> Option<Start> {
-            self.starts.get(&address).copied()
+            match self.starts.get(&address) {
+                Some(&StartAnswer::Start(start)) => Some(start),
+                Some(StartAnswer::Declared) | None => None,
+            }
+        }
+
+        fn declared_start(&self, address: u64) -> bool {
+            self.starts.get(&address) == Some(&StartAnswer::Declared)
         }
 
         fn objc_selector(&self, slot: u64) -> Option<String> {
@@ -7130,7 +7177,25 @@ mod callee_log {
         fn start(&self, address: u64) -> Option<Start> {
             let answer = self.inner.start(address);
             if let Some(start) = answer {
-                self.log.borrow_mut().starts.insert(address, start);
+                self.log
+                    .borrow_mut()
+                    .starts
+                    .insert(address, StartAnswer::Start(start));
+            }
+            answer
+        }
+
+        /// Asked only where `start` answered nothing
+        /// (`structure_tail::DeclaredStarts`), so the two never meet at
+        /// one address.
+        fn declared_start(&self, address: u64) -> bool {
+            let answer = self.inner.declared_start(address);
+            if answer {
+                self.log
+                    .borrow_mut()
+                    .starts
+                    .entry(address)
+                    .or_insert(StartAnswer::Declared);
             }
             answer
         }
@@ -10196,17 +10261,19 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_indirect_tail_targets(profile::with_strict_callee_proofs(
-                profile::with_callee_saved_table_bases(profile::with_callee_preserved_regs(
-                    profile::with_unread_unknown_bits(profile::with_strict_shown_arity(
-                        profile::with_shown_arity(profile::with_recorded_answers(
-                            profile::with_aapcs64_float_results(profile::with_mba_add(
-                                profile::with_use_types(profile::with_extended_abi_arity(
-                                    profile::with_var_storage(profile::with_merged_exits(
-                                        profile::with_sliced_strings(profile::with_callee_arity(
-                                            profile::with_field_types(profile::with_return_types(
-                                                profile::with_names(profile::with_cast_types(
-                                                    profile::with_array_types(probe)
+            profile::with_static_jump_targets(profile::with_indirect_tail_targets(
+                profile::with_strict_callee_proofs(profile::with_callee_saved_table_bases(
+                    profile::with_callee_preserved_regs(profile::with_unread_unknown_bits(
+                        profile::with_strict_shown_arity(profile::with_shown_arity(
+                            profile::with_recorded_answers(profile::with_aapcs64_float_results(
+                                profile::with_mba_add(profile::with_use_types(
+                                    profile::with_extended_abi_arity(profile::with_var_storage(
+                                        profile::with_merged_exits(profile::with_sliced_strings(
+                                            profile::with_callee_arity(profile::with_field_types(
+                                                profile::with_return_types(profile::with_names(
+                                                    profile::with_cast_types(
+                                                        profile::with_array_types(probe)
+                                                    )
                                                 ))
                                             ))
                                         ))
@@ -10752,6 +10819,40 @@ mod tests {
         }
         // The two starts give different functions.
         assert_ne!(derived[0], derived[1]);
+        Ok(())
+    }
+
+    /// A sweep asks the image whether its unwind table declares a start
+    /// (`CalleeSource::declared_start`, profile bit 54) through the source
+    /// that records its answers, and the log replays it: a stripped
+    /// dispatcher's jump to such a start is then a tail call in the sweep
+    /// and in a document derived from the store alike. Only a log of a
+    /// profile with bit 54 may hold one.
+    #[test]
+    fn a_declared_start_is_recorded_and_replayed() -> Result<()> {
+        use crate::decompile::calls::CalleeSource;
+
+        /// A stripped image: no names, one start its unwind table declares.
+        struct Unwind;
+
+        impl CalleeSource for Unwind {
+            fn declared_start(&self, address: u64) -> bool {
+                address == ENTRY + 0x40
+            }
+        }
+
+        let recording = Recording::new(&Unwind);
+        assert_eq!(recording.start(ENTRY + 0x40), None);
+        assert!(recording.declared_start(ENTRY + 0x40));
+        assert!(!recording.declared_start(ENTRY + 0x80));
+        let log = recording.into_log();
+        let decoded = CalleeLog::decode(&log.encode(ENTRY)?, ENTRY)?;
+        assert_eq!(decoded, log);
+        assert!(decoded.declared_start(ENTRY + 0x40));
+        assert!(!decoded.declared_start(ENTRY + 0x80));
+        assert_eq!(decoded.start(ENTRY + 0x40), None);
+        assert!(decoded.declared_starts_match(true));
+        assert!(!decoded.declared_starts_match(false));
         Ok(())
     }
 

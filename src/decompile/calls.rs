@@ -488,6 +488,14 @@ pub trait CalleeSource {
         false
     }
 
+    /// Whether the image's own function table (an ELF frame description
+    /// entry that is not a compiler-split part of another function) starts
+    /// a function at `address`, named or not: in a stripped image the only
+    /// evidence of most starts. Read by the static-jump-targets layer only.
+    fn declared_start(&self, _address: u64) -> bool {
+        false
+    }
+
     /// Candidate registers outside the convention's preserved set that the
     /// local, non-interposable callee at `address` is proved to hand back
     /// intact (`PassSet::CALLEE_PRESERVED_REGS`), encoded as a `u64` bitmask

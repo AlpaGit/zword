@@ -175,7 +175,22 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if !semantic.has_indirect_tail_targets() {
         return digest;
     }
-    indirect_tail_targets_digest(digest)
+    let digest = indirect_tail_targets_digest(digest);
+    if !semantic.has_static_jump_targets() {
+        return digest;
+    }
+    static_jump_targets_digest(digest)
+}
+
+/// The digest of a profile whose callee bodies resolve the jumps the
+/// image's static data decides (`PassSet::STATIC_JUMP_TARGETS`): the arity
+/// a callee's body proves may change, so an earlier recorded run is not
+/// read for it.
+fn static_jump_targets_digest(base: &'static str) -> &'static str {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(b"\0static-jump-targets/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
 /// The digest of a profile whose callee bodies read indirect jumps further
@@ -2062,6 +2077,12 @@ impl CalleeSource for CalleeNames {
                 NameSource::ImportStub | NameSource::ImportSlot
             )
         })
+    }
+
+    fn declared_start(&self, address: u64) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.declared_function_start(address))
     }
 
     fn callee_preserved(

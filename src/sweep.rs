@@ -1741,16 +1741,35 @@ fn strict_callee_proofs_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(strict_callee_proofs_semantic_key(key))
 }
 
-/// New plans read indirect jumps further as tail calls (profile bit 53) over
-/// the strict callee proofs: a jump at entry stack through a pointer read
-/// from what a call returned, and one whose target can only be constants at
-/// which the tables declare another function, leave the function. Their
-/// callee sources take the layer's digest. Plans made under an earlier key
-/// keep it and their bytes.
-fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+/// Plans made under the indirect-tail-targets layer (profile bit 53) over
+/// the strict callee proofs, Iteration 32. Their callee sources take the
+/// layer's digest. Such plans keep the key and their bytes.
+fn indirect_tail_targets_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = strict_callee_proofs_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_indirect_tail_targets(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The key of a v125 plan of [`indirect_tail_targets_semantic_key`]: with
+/// the v125 discovery marker.
+fn indirect_tail_targets_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(indirect_tail_targets_semantic_key(key))
+}
+
+/// New plans resolve the jumps the image's static data decides (profile bit
+/// 54) over the indirect tail targets: a fixed row of a recovered table is
+/// its value, a jump that then has one known target goes there, and a start
+/// the image's function table declares counts as a function. Their callee
+/// sources take the layer's digest. Plans made under an earlier key keep it
+/// and their bytes.
+fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = indirect_tail_targets_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_static_jump_targets(semantic);
     key.semantic_profile = semantic.id;
     key.callee_sources =
         Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
@@ -1776,6 +1795,8 @@ fn under_retired_rules(key: Option<&ProfileKey>) -> bool {
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let tail_targets = indirect_tail_targets_semantic_key(key.clone());
+    let tail_targets_marked = indirect_tail_targets_newest_key(key.clone());
     let strict_proofs = strict_callee_proofs_semantic_key(key.clone());
     let strict_proofs_marked = strict_callee_proofs_newest_key(key.clone());
     let bases = callee_saved_table_bases_semantic_key(key.clone());
@@ -1845,7 +1866,11 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let prior = with_aarch64_signed_add(explicit.clone());
     [
         (newest != latest).then_some(newest),
-        (latest != strict_proofs).then_some(latest),
+        (latest != tail_targets).then_some(latest),
+        // A v125 plan of the indirect-tail-targets layer made before the
+        // static jump targets: its key with the discovery marker.
+        (tail_targets_marked != tail_targets).then_some(tail_targets_marked),
+        (tail_targets != strict_proofs).then_some(tail_targets),
         // A v125 plan of the strict callee proofs layer made before the
         // indirect tail targets: its key with the discovery marker.
         (strict_proofs_marked != strict_proofs).then_some(strict_proofs_marked),
@@ -4382,6 +4407,8 @@ impl SweepRunner {
                         || *key == callee_saved_table_bases_newest_key(profile(&key.name))
                         || *key == strict_callee_proofs_semantic_key(profile(&key.name))
                         || *key == strict_callee_proofs_newest_key(profile(&key.name))
+                        || *key == indirect_tail_targets_semantic_key(profile(&key.name))
+                        || *key == indirect_tail_targets_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -6821,6 +6848,8 @@ mod tests {
                             || detached == super::callee_saved_table_bases_newest_key(key.clone())
                             || detached == super::strict_callee_proofs_semantic_key(key.clone())
                             || detached == super::strict_callee_proofs_newest_key(key.clone())
+                            || detached == super::indirect_tail_targets_semantic_key(key.clone())
+                            || detached == super::indirect_tail_targets_newest_key(key.clone())
                     );
                     continue;
                 }
@@ -9943,7 +9972,7 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[10..13],
+                keys[11..14],
                 [mba_add.clone(), use_types.clone(), extended.clone()]
             );
             let ids: Vec<_> = [&mba_add, &use_types, &extended]
@@ -9969,7 +9998,8 @@ mod tests {
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
             PE_AARCH64_SWEEP_PROFILE,
         ] {
-            let tail_targets = latest_semantic_key(profile(name));
+            let static_targets = latest_semantic_key(profile(name));
+            let tail_targets = indirect_tail_targets_semantic_key(profile(name));
             let strict_proofs = strict_callee_proofs_semantic_key(profile(name));
             let table_bases = callee_saved_table_bases_semantic_key(profile(name));
             let preserved = callee_preserved_regs_semantic_key(profile(name));
@@ -10003,8 +10033,9 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[..11],
+                keys[..12],
                 [
+                    static_targets.clone(),
                     tail_targets.clone(),
                     strict_proofs.clone(),
                     table_bases.clone(),
@@ -10019,6 +10050,7 @@ mod tests {
                 ]
             );
             let ids: std::collections::BTreeSet<_> = [
+                &static_targets,
                 &tail_targets,
                 &strict_proofs,
                 &table_bases,
@@ -10034,7 +10066,7 @@ mod tests {
             .into_iter()
             .map(|key| profile_id_for(DiscoveryLimits::default(), key).unwrap())
             .collect();
-            assert_eq!(ids.len(), 11);
+            assert_eq!(ids.len(), 12);
         }
     }
 
@@ -10077,9 +10109,48 @@ mod tests {
         }
     }
 
-    /// New plans read indirect tail targets (bit 53) over the strict callee
-    /// proofs, with a callee digest of their own; the plans of Iteration 31
+    /// New plans resolve static jump targets (bit 54) over the indirect tail
+    /// targets, with a callee digest of their own; the plans of Iteration 32
     /// stay findable and render under their own profile.
+    #[test]
+    fn new_plans_resolve_static_jump_targets_and_the_32_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_X64_ROW_BOUNDS_SWEEP_PROFILE,
+            ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = latest_semantic_key(profile(name));
+            let tail = indirect_tail_targets_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(tail.semantic_profile).unwrap();
+            assert!(semantic.has_static_jump_targets() && semantic.has_indirect_tail_targets());
+            assert!(!below.has_static_jump_targets() && below.has_indirect_tail_targets());
+            assert_eq!(
+                semantic_profiles::without_static_jump_targets(semantic),
+                below
+            );
+            assert_ne!(latest.callee_sources, tail.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&tail)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            let marked = indirect_tail_targets_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != tail {
+                listed.next(&marked);
+            }
+            listed.next(&tail);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &tail).unwrap()
+            );
+        }
+    }
+
+    /// The indirect tail targets (bit 53) over the strict callee proofs,
+    /// with a callee digest of their own; the plans of Iteration 31 stay
+    /// findable and render under their own profile.
     #[test]
     fn new_plans_read_indirect_tail_targets_and_the_31_keys_stay_findable() {
         for name in [
@@ -10088,7 +10159,7 @@ mod tests {
             ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
             PE_AARCH64_SWEEP_PROFILE,
         ] {
-            let latest = latest_semantic_key(profile(name));
+            let latest = indirect_tail_targets_semantic_key(profile(name));
             let strict = strict_callee_proofs_semantic_key(profile(name));
             let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
             let below = semantic_profiles::profile(strict.semantic_profile).unwrap();

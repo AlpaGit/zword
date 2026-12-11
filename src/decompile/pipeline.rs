@@ -882,6 +882,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_callee_saved_table_bases)
         .map(profile::with_strict_callee_proofs)
         .map(profile::with_indirect_tail_targets)
+        .map(profile::with_static_jump_targets)
     })
 }
 
@@ -1109,15 +1110,18 @@ fn call_shapes(
     objc_arc_calls: &std::collections::BTreeMap<u64, calls::ObjcArcRegister>,
     arc_contracts: bool,
     use_types: bool,
-    tail_targets: bool,
+    (tail_targets, static_targets): (bool, bool),
 ) {
     calls::prepare(function, side);
-    super::structure_tail::indirect_tail_calls(
-        function,
-        side,
-        use_types,
-        tail_targets.then_some(callees),
-    );
+    // The static-jump-targets layer also counts the starts the image's
+    // function table declares.
+    let declared = super::structure_tail::DeclaredStarts(callees);
+    let known: Option<&dyn CalleeSource> = match (tail_targets, static_targets) {
+        (true, true) => Some(&declared),
+        (true, false) => Some(callees),
+        (false, _) => None,
+    };
+    super::structure_tail::indirect_tail_calls(function, side, use_types, known);
     super::structure_tail::fragment_exits(function, side);
     calls::complete_tail_inputs(function);
     calls::keep_go_runtime_registers(function, callees);
@@ -1249,7 +1253,10 @@ fn native_with_scratch(
             &objc_arc_calls,
             profile.has_objc_arc_contracts(),
             profile.has_use_types(),
-            profile.has_indirect_tail_targets(),
+            (
+                profile.has_indirect_tail_targets(),
+                profile.has_static_jump_targets(),
+            ),
         );
         // A start left out whose jump is not in tail position is no tail
         // call: decompile its blocks as part of the function again. Putting
@@ -1337,7 +1344,10 @@ fn native_with_scratch(
                     &objc_arc_calls,
                     profile.has_objc_arc_contracts(),
                     profile.has_use_types(),
-                    profile.has_indirect_tail_targets(),
+                    (
+                        profile.has_indirect_tail_targets(),
+                        profile.has_static_jump_targets(),
+                    ),
                 );
                 discarded_work = earlier;
                 *side = trimmed_side;
@@ -1428,6 +1438,40 @@ fn native_with_scratch(
                         scratch,
                     )
                 });
+            // The static-jump-targets layer: a fixed row of a recovered table
+            // is its value, and a jump that then has one known target goes
+            // there; each change is simplified like the rest of the function.
+            if profile.has_static_jump_targets()
+                && let Some(stats) = simplify.as_mut()
+                && stats.limit.is_none()
+                && let Some(side) = side.as_ref()
+                && super::table_rows::fold_table_rows(&mut function, &side.jump_tables) > 0
+            {
+                let spent = discarded_work
+                    .saturating_add(build_stats.work)
+                    .saturating_add(stats.work);
+                let again = run_simplify(
+                    &ir,
+                    &mut function,
+                    options.work_budget.saturating_sub(spent),
+                    scratch,
+                );
+                stats.absorb(again);
+                if stats.limit.is_none()
+                    && super::table_rows::resolve_constant_jumps(&mut function) > 0
+                {
+                    let spent = discarded_work
+                        .saturating_add(build_stats.work)
+                        .saturating_add(stats.work);
+                    let again = run_simplify(
+                        &ir,
+                        &mut function,
+                        options.work_budget.saturating_sub(spent),
+                        scratch,
+                    );
+                    stats.absorb(again);
+                }
+            }
             let mut fallback = None;
             let mut emitted = None;
             let mut provenance = None;
@@ -1611,7 +1655,10 @@ fn native_with_scratch(
                             &objc_arc_calls,
                             profile.has_objc_arc_contracts(),
                             profile.has_use_types(),
-                            profile.has_indirect_tail_targets(),
+                            (
+                                profile.has_indirect_tail_targets(),
+                                profile.has_static_jump_targets(),
+                            ),
                         );
                         if only_assumed_calls_are_inexact(&ir, side.as_ref()) {
                             function

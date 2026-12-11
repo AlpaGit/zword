@@ -113,6 +113,7 @@ pub mod structure_tail;
 pub mod summary;
 pub mod switch;
 mod table_bases;
+mod table_rows;
 pub mod tailcall;
 pub mod tokens;
 #[cfg(test)]

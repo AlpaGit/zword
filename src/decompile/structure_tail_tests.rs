@@ -534,3 +534,48 @@ fn a_jump_to_one_of_several_declared_functions_is_a_tail_call() {
     let undeclared = run_under(&dispatcher(0x7000), current(), &Declared);
     assert!(undeclared.contains("__jump_indirect"), "{undeclared}");
 }
+
+/// In a stripped image the only evidence of the two implementations is the
+/// image's function table (`CalleeSource::declared_start`): the
+/// static-jump-targets layer (profile bit 54) counts such starts, the
+/// layer below does not.
+#[test]
+fn a_dispatcher_over_starts_only_the_function_table_declares_is_a_tail_call() {
+    use crate::decompile::calls::CalleeSource;
+    use crate::decompile::profile::{before_static_jump_targets, current};
+    struct Unnamed;
+    impl CalleeSource for Unnamed {
+        fn declared_start(&self, address: u64) -> bool {
+            matches!(address, 0x5000 | 0x6000)
+        }
+    }
+    let ir = function(vec![
+        block(
+            0,
+            &[2, 0x20],
+            vec![compare(read("rdi"), constant(0)), branch(0x20, Some("e"))],
+        ),
+        block(
+            2,
+            &[0x30],
+            vec![write("rax", constant(0x5000)), branch(0x30, None)],
+        ),
+        block(
+            0x20,
+            &[0x30],
+            vec![write("rax", constant(0x6000)), branch(0x30, None)],
+        ),
+        block(
+            0x30,
+            &[],
+            vec![
+                crate::decompile::ssa_build::tests::store(absolute(0x8000), read("rax")),
+                jump_to("rax"),
+            ],
+        ),
+    ]);
+    let now = run_under(&ir, current(), &Unnamed);
+    assert!(now.contains("/* tail call */"), "{now}");
+    let before = run_under(&ir, before_static_jump_targets(), &Unnamed);
+    assert!(before.contains("__jump_indirect"), "{before}");
+}

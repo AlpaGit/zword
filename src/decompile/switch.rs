@@ -138,7 +138,7 @@ fn admitted(function: &Function, guard: BlockId, dispatch: BlockId) -> Option<(V
 }
 
 /// The table bytes, by address, from the evidence.
-fn table_bytes(evidence: &JumpTableEvidence) -> Option<FastHashMap<u64, u8>> {
+pub(crate) fn table_bytes(evidence: &JumpTableEvidence) -> Option<FastHashMap<u64, u8>> {
     let mut bytes = FastHashMap::default();
     if let Some(remap) = &evidence.index_remap {
         if remap.bytes.len() != evidence.entries.len().checked_mul(2)?

@@ -657,6 +657,7 @@ fn analyze_image(
         let profile = decompile::profile::with_callee_saved_table_bases(profile);
         let profile = decompile::profile::with_strict_callee_proofs(profile);
         let profile = decompile::profile::with_indirect_tail_targets(profile);
+        let profile = decompile::profile::with_static_jump_targets(profile);
         let context = decompile::pipeline::Context::for_profile(profile);
         decompile::pipeline::run_with(&graph, &context, callees)
     };

@@ -495,7 +495,7 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
             profile::without_strict_shown_arity(profile::without_unread_unknown_bits(
                 profile::without_callee_preserved_regs(profile::without_callee_saved_table_bases(
                     profile::without_strict_callee_proofs(profile::without_indirect_tail_targets(
-                        elf,
+                        profile::without_static_jump_targets(elf),
                     )),
                 )),
             )),

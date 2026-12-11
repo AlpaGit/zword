@@ -327,6 +327,14 @@ impl PassSet {
     /// which the tables declare another function. Applied last, over
     /// `STRICT_CALLEE_PROOFS` (profile bit 53).
     pub const INDIRECT_TAIL_TARGETS: Self = Self(1 << 46);
+    /// Indirect jumps whose target the image's static data decides: a load
+    /// of a fixed row of a recovered jump table is that row's value, a jump
+    /// whose target then folds to one of its recorded targets goes there,
+    /// and a function start the image's function table declares (an ELF
+    /// frame description, a stripped image's only one) counts for
+    /// `INDIRECT_TAIL_TARGETS` as a named one does. Applied last, over
+    /// `INDIRECT_TAIL_TARGETS` (profile bit 54).
+    pub const STATIC_JUMP_TARGETS: Self = Self(1 << 47);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -716,6 +724,12 @@ impl SemanticProfile {
         self.passes.contains(PassSet::INDIRECT_TAIL_TARGETS)
     }
 
+    /// Whether this profile resolves jumps the image's static data decides
+    /// (`PassSet::STATIC_JUMP_TARGETS`): the twins at offset `1 << 54`.
+    pub(crate) const fn has_static_jump_targets(&self) -> bool {
+        self.passes.contains(PassSet::STATIC_JUMP_TARGETS)
+    }
+
     /// The callee log tags of preserved-register answers this profile
     /// records: 1 to 4 under bit 50, 5 to 10 under bit 51, 11 to 16 under
     /// bit 52, none below.
@@ -1024,6 +1038,11 @@ const STRICT_CALLEE_PROOFS_PROFILE_OFFSET: ProfileId = 1 << 52;
 /// every row, for every format, applied last, over the strict callee proofs
 /// layer (bit 53).
 const INDIRECT_TAIL_TARGETS_PROFILE_OFFSET: ProfileId = 1 << 53;
+/// The static-jump-targets layer (`PassSet::STATIC_JUMP_TARGETS`), from the
+/// sweep semantic key after the indirect-tail-targets key: a twin of every
+/// row, for every format, applied last, over the indirect-tail-targets
+/// layer (bit 54).
+const STATIC_JUMP_TARGETS_PROFILE_OFFSET: ProfileId = 1 << 54;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// (`1 << 46`, then `1 << 47`, ...) here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
@@ -1047,7 +1066,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | CALLEE_PRESERVED_REGS_PROFILE_OFFSET
     | CALLEE_SAVED_TABLE_BASES_PROFILE_OFFSET
     | STRICT_CALLEE_PROOFS_PROFILE_OFFSET
-    | INDIRECT_TAIL_TARGETS_PROFILE_OFFSET;
+    | INDIRECT_TAIL_TARGETS_PROFILE_OFFSET
+    | STATIC_JUMP_TARGETS_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1537,6 +1557,9 @@ fn lazy_twin_shared(
         if lazy & INDIRECT_TAIL_TARGETS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::INDIRECT_TAIL_TARGETS);
         }
+        if lazy & STATIC_JUMP_TARGETS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::STATIC_JUMP_TARGETS);
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -2023,6 +2046,19 @@ pub(crate) fn without_indirect_tail_targets(
     with_offsets(base, 0, INDIRECT_TAIL_TARGETS_PROFILE_OFFSET)
 }
 
+/// The static-jump-targets twin of a native profile; any other profile as
+/// it is.
+pub(crate) fn with_static_jump_targets(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, STATIC_JUMP_TARGETS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn without_static_jump_targets(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, STATIC_JUMP_TARGETS_PROFILE_OFFSET)
+}
+
 /// The Objective-C message twin of a selection for a Mach-O graph, the
 /// only format whose calls the annotation reads; any other graph keeps the
 /// selection, and so the bytes, of its earlier profile.
@@ -2505,6 +2541,12 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_static_jump_targets(before_static_jump_targets())
+}
+
+/// The dispatcher of `current()` before the static-jump-targets layer: the
+/// indirect-tail-targets twin of the one before (Iteration 32).
+pub(crate) fn before_static_jump_targets() -> &'static SemanticProfile {
     with_indirect_tail_targets(before_indirect_tail_targets())
 }
 
@@ -3635,7 +3677,7 @@ mod tests {
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
         // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 54)), None);
+        assert_eq!(profile(current.id | (1 << 55)), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -3658,6 +3700,7 @@ mod tests {
         assert_eq!(profile(1 << 51), None);
         assert_eq!(profile(1 << 52), None);
         assert_eq!(profile(1 << 53), None);
+        assert_eq!(profile(1 << 54), None);
     }
 
     #[test]
@@ -3945,9 +3988,26 @@ mod tests {
     }
 
     #[test]
+    fn the_static_jump_targets_layer_is_bit_54_over_indirect_tail_targets() {
+        let before = before_static_jump_targets();
+        let now = current();
+        assert_eq!(now, with_static_jump_targets(before));
+        assert_eq!(now.id, before.id | STATIC_JUMP_TARGETS_PROFILE_OFFSET);
+        assert_eq!(
+            now.passes,
+            before.passes.union(PassSet::STATIC_JUMP_TARGETS)
+        );
+        assert!(now.has_indirect_tail_targets() && now.has_static_jump_targets());
+        assert!(before.has_indirect_tail_targets() && !before.has_static_jump_targets());
+        assert_eq!(without_static_jump_targets(now), before);
+        assert_eq!(profile(now.id), Some(now));
+        assert_eq!(base_profile_id(now.id), base_profile_id(before.id));
+    }
+
+    #[test]
     fn the_indirect_tail_targets_layer_is_bit_53_over_strict_callee_proofs() {
         let before = before_indirect_tail_targets();
-        let now = current();
+        let now = before_static_jump_targets();
         assert_eq!(now, with_indirect_tail_targets(before));
         assert_eq!(now.id, before.id | INDIRECT_TAIL_TARGETS_PROFILE_OFFSET);
         assert_eq!(
@@ -4304,7 +4364,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b056);
         assert_eq!(
             current().id,
-            INDIRECT_TAIL_TARGETS_PROFILE_OFFSET
+            STATIC_JUMP_TARGETS_PROFILE_OFFSET
+                + INDIRECT_TAIL_TARGETS_PROFILE_OFFSET
                 + STRICT_CALLEE_PROOFS_PROFILE_OFFSET
                 + CALLEE_SAVED_TABLE_BASES_PROFILE_OFFSET
                 + CALLEE_PRESERVED_REGS_PROFILE_OFFSET
@@ -4819,6 +4880,7 @@ mod tests {
             CALLEE_SAVED_TABLE_BASES_PROFILE_OFFSET,
             STRICT_CALLEE_PROOFS_PROFILE_OFFSET,
             INDIRECT_TAIL_TARGETS_PROFILE_OFFSET,
+            STATIC_JUMP_TARGETS_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -4976,6 +5038,10 @@ mod tests {
                     twin.has_indirect_tail_targets(),
                     lazy & INDIRECT_TAIL_TARGETS_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_static_jump_targets(),
+                    lazy & STATIC_JUMP_TARGETS_PROFILE_OFFSET != 0
+                );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
@@ -5053,7 +5119,8 @@ mod tests {
         assert_eq!(before_callee_saved_table_bases().id, 0x7_ffff_ffff_b056);
         assert_eq!(before_strict_callee_proofs().id, 0xf_ffff_ffff_b056);
         assert_eq!(before_indirect_tail_targets().id, 0x1f_ffff_ffff_b056);
-        assert_eq!(current().id, 0x3f_ffff_ffff_b056);
+        assert_eq!(before_static_jump_targets().id, 0x3f_ffff_ffff_b056);
+        assert_eq!(current().id, 0x7f_ffff_ffff_b056);
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()
@@ -5162,8 +5229,12 @@ mod tests {
             before_strict_callee_proofs()
         );
         assert_eq!(
-            without_indirect_tail_targets(current()),
+            without_indirect_tail_targets(before_static_jump_targets()),
             before_indirect_tail_targets()
+        );
+        assert_eq!(
+            without_static_jump_targets(current()),
+            before_static_jump_targets()
         );
     }
 

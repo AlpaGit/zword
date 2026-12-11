@@ -294,6 +294,20 @@ fn tail_target(function: &Function, mut target: ValueId, known: Option<&dyn Call
     false
 }
 
+/// The callees of the static-jump-targets layer (profile bit 54) for
+/// `only_function_starts`: a start the image's function table declares
+/// (`CalleeSource::declared_start`) is a function even without a name. Only
+/// `start` is asked of it.
+pub(crate) struct DeclaredStarts<'a>(pub(crate) &'a dyn CalleeSource);
+
+impl CalleeSource for DeclaredStarts<'_> {
+    fn start(&self, address: u64) -> Option<Start> {
+        self.0
+            .start(address)
+            .or_else(|| self.0.declared_start(address).then_some(Start::Function))
+    }
+}
+
 /// Most values of a jump's target `only_function_starts` reads.
 const MAX_TARGET_VALUES: usize = 16;
 
