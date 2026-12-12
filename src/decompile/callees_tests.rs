@@ -91,6 +91,49 @@ fn managed_fixture() -> [u8; 0x1010] {
 }
 
 #[test]
+fn native_aot_terminal_transfer_preserves_wrapper_inputs() {
+    use crate::decompile::emit::tests::{side, text};
+    use crate::decompile::ssa_build::tests::{block, branch, function, read, write};
+    use crate::decompile::{pipeline, profile, ssa_build};
+
+    // The last jump can be in a shared stub. Its destination's signature
+    // does not declare the inputs of the entry leading into the stub.
+    let bytes: Arc<[u8]> = Arc::from(managed_fixture());
+    let image = Image::open_snapshot_bytes(Path::new("managed"), Arc::clone(&bytes)).unwrap();
+    let names = CalleeNames::build_with_tables(&image, Some(CalleeTables::Compact(&bytes)));
+    let render = |p| {
+        let ir = function(vec![
+            block(
+                0,
+                &[4],
+                vec![
+                    write("rdx", read("rsi")),
+                    write("rsi", read("rdi")),
+                    branch(4, None),
+                ],
+            ),
+            block(4, &[0x9000], vec![branch(0x9000, None)]),
+        ]);
+        let mut graph = side("elf", "x86_64");
+        graph.tail_jumps = vec![4];
+        let result = pipeline::native(
+            ir,
+            Some(graph),
+            p,
+            &ssa_build::BuildOptions::default(),
+            &names,
+        );
+        text(&result)
+    };
+    let before = render(profile::profile(0xffff_ffff_ffff_b4a1).unwrap());
+    assert!(
+        before.contains("rsi") && before.contains("sub_9000("),
+        "{before}"
+    );
+    assert_eq!(render(profile::current()), before);
+}
+
+#[test]
 fn native_aot_declaration_distinguishes_empty_from_unused() {
     use crate::decompile::emit::tests::{side, text};
     use crate::decompile::ssa_build::tests::{call, constant, instruction, straight_line, write};

@@ -227,7 +227,7 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
         hasher.update(b"\0frame-bounds/v1");
     }
     if semantic.has_native_aot_signatures() {
-        hasher.update(b"\0native-aot-signatures/v1");
+        hasher.update(b"\0native-aot-signatures/v2");
     }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }

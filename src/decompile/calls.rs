@@ -5006,7 +5006,7 @@ fn describe(
     shown_arity: ShownArity,
     declared_format: Option<&str>,
     valid_c: bool,
-    native_aot: bool,
+    native_aot: Option<&crate::ir::FunctionIr>,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -5312,12 +5312,25 @@ fn describe(
         .darwin_stack_check(function)
         .map(|_| "x9")
         .or_else(|| objc_arc.and_then(ObjcArcRegister::register));
-    let managed_empty = native_aot
+    // A terminal jump may be the last step of a shared forwarding
+    // stub. Its eventual destination cannot describe the call into the
+    // stub. Require the original direct call to name the same entry.
+    let managed_empty = !tail
         && prototype.is_none()
         && site.convention == Some(CallConvention::SysvAmd64)
-        && matches!((site.target, callee),
-            (Target::Direct { address }, Some(Callee::Address(entry)))
-                if address == entry && callees.native_aot_empty(entry));
+        && native_aot.is_some_and(|ir| {
+            let (Target::Direct { address }, Some(Callee::Address(entry))) = (site.target, callee)
+            else {
+                return false;
+            };
+            address == entry
+                && callees.native_aot_empty(entry)
+                && super::original_instruction(ir, function, instruction).is_some_and(|insn| {
+                    matches!(insn.effects.as_slice(), [crate::ir::Effect::AbiCall {
+                        target: crate::ir::ControlTarget::Direct { address: raw }, ..
+                    }] if *raw == entry)
+                })
+        });
     let (mut args, mut arity) = if managed_empty {
         // No register bank supplies arguments. In particular a live XMM
         // value cannot be a floating point argument of this declaration.
@@ -5980,7 +5993,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         ShownArity::Off,
         None,
         false,
-        false,
+        None,
     )
 }
 
@@ -6007,7 +6020,7 @@ pub(super) fn recover_with_objc_arc(
     shown_arity: ShownArity,
     declared_format: Option<&str>,
     valid_c: bool,
-    native_aot: bool,
+    native_aot: Option<&crate::ir::FunctionIr>,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();

@@ -1853,25 +1853,26 @@ fn native_with_scratch(
             let mut mixed_parameters = false;
             cancelled = cancelled || super::cancel::requested();
             let decompilation = if profile.passes.contains(PassSet::EMIT) && !cancelled {
-                let recover = |function: &hir::Function, side: Option<&GraphSideInfo>| {
-                    calls::recover_with_objc_arc(
-                        function,
-                        callees,
-                        &objc_arc_calls,
-                        profile.has_explicit_call_arguments(),
-                        profile.has_objc_arc_contracts(),
-                        profile.carries_registers_through_loads(),
-                        profile.dispatches_guard_targets(),
-                        profile.has_callee_arity(),
-                        profile.has_extended_abi_arity(),
-                        calls::ShownArity::of(profile),
-                        side.filter(|_| profile.has_use_types())
-                            .map(|side| side.format.as_str()),
-                        profile.has_valid_c(),
-                        profile.has_native_aot_signatures(),
-                    )
-                };
-                let finish_recovery = |_ir: &FunctionIr,
+                let recover =
+                    |ir: &FunctionIr, function: &hir::Function, side: Option<&GraphSideInfo>| {
+                        calls::recover_with_objc_arc(
+                            function,
+                            callees,
+                            &objc_arc_calls,
+                            profile.has_explicit_call_arguments(),
+                            profile.has_objc_arc_contracts(),
+                            profile.carries_registers_through_loads(),
+                            profile.dispatches_guard_targets(),
+                            profile.has_callee_arity(),
+                            profile.has_extended_abi_arity(),
+                            calls::ShownArity::of(profile),
+                            side.filter(|_| profile.has_use_types())
+                                .map(|side| side.format.as_str()),
+                            profile.has_valid_c(),
+                            profile.has_native_aot_signatures().then_some(ir),
+                        )
+                    };
+                let finish_recovery = |ir: &FunctionIr,
                                        function: &mut hir::Function,
                                        side: Option<&GraphSideInfo>,
                                        simplify: &mut Option<simplify::Stats>,
@@ -1888,7 +1889,7 @@ fn native_with_scratch(
                     // needed; most of those values are gone, and nothing from
                     // here on adds one.
                     function.values.shrink_to_fit();
-                    let mut table = recover(function, side);
+                    let mut table = recover(ir, function, side);
                     // The unread-unknown-bits layer: an unknown that only the
                     // part a narrow write kept and call arguments read, and
                     // that no reader the text shows demands, leaves the text;
@@ -1921,7 +1922,7 @@ fn native_with_scratch(
                                     mba_carry_add: profile.has_mba_carry_add(),
                                 },
                             );
-                            let recovered = recover(function, side);
+                            let recovered = recover(ir, function, side);
                             if again.limit.is_none()
                                 && super::condense_demand::same_calls(&table, &recovered)
                             {
