@@ -215,13 +215,17 @@ pub(crate) enum ShownArity {
     GoInputs,
     /// Also use complete Go integer spill and restore sequences.
     GoSpills,
+    /// A proved Go input is a read of the value reaching that register.
+    CallProofs,
 }
 
 impl ShownArity {
     /// The rules of `profile`.
     pub(crate) const fn of(profile: &super::profile::SemanticProfile) -> Self {
         if profile.has_argument_evidence() && profile.has_strict_shown_arity() {
-            if profile.has_go_spills() {
+            if profile.has_call_proofs() {
+                Self::CallProofs
+            } else if profile.has_go_spills() {
                 Self::GoSpills
             } else if profile.has_go_inputs() {
                 Self::GoInputs
@@ -244,7 +248,7 @@ impl ShownArity {
     const fn argument_evidence(self) -> bool {
         matches!(
             self,
-            Self::ArgumentEvidence | Self::GoInputs | Self::GoSpills
+            Self::ArgumentEvidence | Self::GoInputs | Self::GoSpills | Self::CallProofs
         )
     }
 
@@ -3391,6 +3395,65 @@ fn held(function: &Function, arg: &Arg) -> Held {
     result
 }
 
+/// ABIInternal preserves no argument registers. A proved read can consume
+/// a further result of the preceding Go call without an intervening move.
+/// Candidate registers alone never establish such a read.
+fn go_input_reaches(
+    function: &Function,
+    id: ValueId,
+    register: VarId,
+    callees: &dyn CalleeSource,
+) -> bool {
+    // Walk each reaching definition once, including loop entry edges.
+    // Bound both the work and the stack even for a very wide join.
+    let mut work = [id; 64];
+    let (mut next, mut end) = (0, 1);
+    let mut grounded = false;
+    let mut edges = 0;
+    while next < end {
+        let value = function.value(work[next]);
+        next += 1;
+        // Taint also follows every candidate operand of a call. Here we
+        // need only the definition. Emission checks its dependencies.
+        match &value.op {
+            Op::Unknown { .. } => return false,
+            Op::Phi { inputs, .. } => {
+                if inputs.is_empty() || inputs.len() > work.len() - edges {
+                    return false;
+                }
+                edges += inputs.len();
+                for &(_, input) in inputs {
+                    if !work[..end].contains(&input) {
+                        let Some(slot) = work.get_mut(end) else {
+                            return false;
+                        };
+                        *slot = input;
+                        end += 1;
+                    }
+                }
+                continue;
+            }
+            Op::CallResult {
+                call,
+                loc: RetLoc::Live(source),
+            } if *source == register => {
+                let Op::Call(producer) = &function.value(*call).op else {
+                    return false;
+                };
+                if producer.convention != Some(CallConvention::GoInternalAmd64)
+                    || !matches!(producer.target, Target::Direct { address }
+                        if callees.start(address) == Some(Start::Go))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        grounded = true;
+    }
+    grounded
+}
+
 /// Whether call recovery asks a callee source which argument registers a
 /// callee reads, for a call under `convention`: the C conventions, whose
 /// callees the image's own code implements.
@@ -4286,6 +4349,55 @@ fn arguments(
     if registers.is_empty() {
         return (Vec::new(), Source::Unknown);
     }
+    let go_words = if matches!(shown_arity, ShownArity::GoSpills | ShownArity::CallProofs)
+        && extended_abi_arity
+        && convention == CallConvention::GoInternalAmd64
+        && prototype.is_none()
+        && let Target::Direct { address } = site.target
+    {
+        callees
+            .go_spilled_inputs(address)
+            .filter(|n| (1..=9).contains(n))
+            .map(usize::from)
+    } else {
+        None
+    };
+    if shown_arity == ShownArity::CallProofs
+        && let Some(n) = go_words
+    {
+        // Check the prefix on the stack. Do not construct heuristic state
+        // for unused registers or allocate an argument list on failure.
+        let inputs = &mut [None; 9][..n];
+        for (slot, root) in inputs.iter_mut().zip(registers) {
+            let Some(var) = register(function, root) else {
+                break;
+            };
+            let Some(arg) = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))
+            else {
+                break;
+            };
+            if !go_input_reaches(function, arg.value, var, callees) {
+                break;
+            }
+            *slot = Some((var, arg.value));
+        }
+        if inputs.last().is_some_and(Option::is_some) {
+            // The recovered call owns the arguments after the SSA walk.
+            let mut args = Vec::with_capacity(inputs.len());
+            for &(var, value) in inputs.iter().flatten() {
+                args.push(RecoveredArg {
+                    place: ArgPlace::Register(var),
+                    value,
+                    confidence: Confidence::Medium,
+                    float: None,
+                });
+            }
+            return (args, Source::Summary);
+        }
+    }
     // One entry per argument register: the value before the call, absent
     // when an earlier call or an unmodeled instruction left it unknown on
     // some path.
@@ -4319,16 +4431,11 @@ fn arguments(
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
-    // The restart path saves the full input bank, including arguments
-    // forwarded unchanged. Never fill a hole with an unknown register.
-    if shown_arity == ShownArity::GoSpills
-        && extended_abi_arity
-        && convention == CallConvention::GoInternalAmd64
-        && prototype.is_none()
-        && let Target::Direct { address } = site.target
-        && let Some(n) = callees.go_spilled_inputs(address)
-        && n != 0
-        && let Some(inputs) = state.get(..usize::from(n))
+    // Keep the original spill proof for ordinary inputs even when the
+    // extra result walk ran out of budget. This state never admits an
+    // untouched further Go result. Do not mix the two partial proofs.
+    if let Some(n) = go_words
+        && let Some(inputs) = state.get(..n)
         && inputs.iter().all(Option::is_some)
     {
         // The recovered call owns these arguments beyond the SSA walk.
@@ -5114,8 +5221,10 @@ fn describe(
             site,
             name.as_deref(),
             callees,
-            matches!(shown_arity, ShownArity::GoInputs | ShownArity::GoSpills)
-                && prototype.is_none(),
+            matches!(
+                shown_arity,
+                ShownArity::GoInputs | ShownArity::GoSpills | ShownArity::CallProofs
+            ) && prototype.is_none(),
         )
     {
         (Vec::new(), Source::Summary)

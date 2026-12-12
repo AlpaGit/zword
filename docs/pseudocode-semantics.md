@@ -539,6 +539,14 @@ The recovered list counts physical words. A string, for example, can occupy two 
 
 Rows 236 to 288 retain the same gaps as rows 36 to 88. The digest adds `go-spills/v1`. Journal versions 24 and 25 store the register mask under tag 43. Earlier plans retain their own semantics.
 
+### Local calls and forwarded results
+
+Naming a PLT export leaves the evidence for other calls in the same graph intact. The query uses the original target address. A symbol name alone cannot bind a PLT stub to the definition in this image because another definition may answer at runtime.
+
+A proved Go amd64 input is a read of the value reaching that register. If a direct Go ABIInternal call last defined the register, the consumer can use its further result without a move. A candidate argument alone does not establish a read. At a join, every incoming path must supply a value. The list still counts machine words and remains marked as inferred. This does not establish the number or types of source results.
+
+Rows 336 to 388 preserve the previous gaps. The digest adds `call-proofs/v1`. Replaying an older plan uses its original argument rules and journal.
+
 ## 32-bit x86 calls (PE i386)
 
 From semantic profile 79 (sweep profile v120, IR schema 49; `src/x86_32_abi.rs`) a call in a PE i386 function is modeled only when evidence fixes how many bytes its callee removes from the stack; otherwise it stays `__opaque` with the reason (`32-bit call stack effect is not known: ...`). The evidence, in the order it is used:

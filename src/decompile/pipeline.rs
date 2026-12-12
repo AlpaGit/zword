@@ -581,7 +581,7 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
         };
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25).
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_profile(graph, callees, profile);
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
@@ -743,7 +743,7 @@ pub(crate) fn run_owned_with_signature_scratch(
         };
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25).
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(&graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_profile(&graph, callees, profile);
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
@@ -836,7 +836,7 @@ pub(crate) fn read_signature(
         }
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25), as in `run_owned_with`.
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(&graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_profile(&graph, callees, profile);
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
@@ -1130,6 +1130,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_argument_evidence)
         .map(profile::with_go_inputs)
         .map(profile::with_go_spills)
+        .map(profile::with_call_proofs)
     })
 }
 

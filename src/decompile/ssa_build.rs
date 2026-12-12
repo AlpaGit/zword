@@ -4587,7 +4587,7 @@ impl<'a> Builder<'a> {
                 .iter()
                 .take(usize::from(go_inputs))
             {
-                self.vars.intern_register(root, &mut self.budget)?;
+                self.vars.intern_register(root, &self.budget)?;
             }
         }
         self.resolve_late_reads()?;

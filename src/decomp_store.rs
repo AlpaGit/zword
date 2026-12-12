@@ -9687,6 +9687,62 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_plt_export_keeps_local_proofs_on_replay() -> Result<()> {
+        use crate::callee_effects::PreservedAbi;
+        use crate::decompile::callee_reads::CalleeArity;
+        use crate::decompile::calls::CalleeSource;
+        use crate::decompile::elf_plt_exports::{ElfPltExports, tests::listed_export};
+        use crate::ir::CallConvention;
+        struct Local;
+        impl CalleeSource for Local {
+            fn strict_shown_arity(&self, address: u64, _: CallConvention) -> Option<CalleeArity> {
+                matches!(address, 0x8000 | 0x1090).then_some(CalleeArity {
+                    reads: 1,
+                    exact: true,
+                    exact_extended: true,
+                })
+            }
+            fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+                (address == 0x9000).then_some(2)
+            }
+            fn local_plt_target(&self, address: u64) -> Option<u64> {
+                (address == 0x1070).then_some(0x9000)
+            }
+            fn callee_preserved(&self, address: u64, _: PreservedAbi, wanted: u64) -> u64 {
+                if address == 0x9000 { wanted & 0x60 } else { 0 }
+            }
+        }
+        let check = |source: &dyn CalleeSource| {
+            let names = ElfPltExports::for_graph(&listed_export(), source).unwrap();
+            let abi = CallConvention::SysvAmd64;
+            assert_eq!(
+                names.strict_shown_arity(0x8000, abi),
+                Local.strict_shown_arity(0x8000, abi)
+            );
+            // The local definition at 0x1090 has an exact mask. Its stub
+            // may dispatch elsewhere and must not inherit that mask.
+            assert_eq!(names.strict_shown_arity(0x1060, abi), None);
+            assert_eq!(names.go_spilled_inputs(0x9000), Some(2));
+            assert_eq!(names.local_plt_target(0x1070), Some(0x9000));
+            assert_eq!(
+                names.callee_preserved(0x9000, PreservedAbi::SysvAmd64, 0x30),
+                0x20
+            );
+            assert_eq!(names.name(0x1060).as_deref(), Some("release"));
+            assert_eq!(names.local_plt_target(0x1060), None);
+            assert_eq!(
+                names.callee_preserved(0x1060, PreservedAbi::SysvAmd64, 0x30),
+                0
+            );
+        };
+        let recording = Recording::new(&Local);
+        check(&recording);
+        let bytes = recording.into_log().encode_v2(ENTRY)?;
+        check(&CalleeLog::decode(&bytes, ENTRY)?);
+        Ok(())
+    }
+
+    #[test]
     fn go_spilled_inputs_survive_offline_replay() -> Result<()> {
         use crate::decompile::calls::CalleeSource;
         struct Evidence;
