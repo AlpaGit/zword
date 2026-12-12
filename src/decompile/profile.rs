@@ -392,6 +392,8 @@ impl PassSet {
     pub const STATIC_JUMP_TARGETS: Self = Self(1 << 54);
     /// Separate exhaustive switches from speculative rows and import ABI assumptions.
     pub const STRICT_TABLES: Self = Self(1 << 55);
+    /// Tail joins and exact ELF C++ exception declarations (profile bit 63).
+    pub const ARGUMENT_EVIDENCE: Self = Self(1 << 56);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -810,6 +812,10 @@ impl SemanticProfile {
         self.passes.contains(PassSet::STRICT_TABLES)
     }
 
+    pub(crate) const fn has_argument_evidence(&self) -> bool {
+        self.passes.contains(PassSet::ARGUMENT_EVIDENCE)
+    }
+
     /// The callee log tags of preserved-register answers this profile
     /// records: 1 to 4 under bit 57, 5 to 10 under bit 58, 11 to 16 under
     /// bit 59, none below.
@@ -1208,9 +1214,8 @@ const MBA_CARRY_ADD_PROFILE_OFFSET: ProfileId = 1 << 44;
 /// (bit 45).
 const LOADS_READ_ONCE_PROFILE_OFFSET: ProfileId = 1 << 45;
 const STRICT_TABLES_PROFILE_OFFSET: ProfileId = 1 << 62;
-/// The lazy offsets above the former `u32` id. A new layer adds its bit
-/// (`1 << 63`, with bits 39 to 45 reserved for 0.2.1) here
-/// and its pass in `lazy_twin`.
+const ARGUMENT_EVIDENCE_PROFILE_OFFSET: ProfileId = 1 << 63;
+/// The high word is full. Further layers need a new encoding.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
@@ -1241,7 +1246,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | UNOPTIMIZED_SWITCHES_PROFILE_OFFSET
     | MBA_CARRY_ADD_PROFILE_OFFSET
     | LOADS_READ_ONCE_PROFILE_OFFSET
-    | STRICT_TABLES_PROFILE_OFFSET;
+    | STRICT_TABLES_PROFILE_OFFSET
+    | ARGUMENT_EVIDENCE_PROFILE_OFFSET;
 /// The twin offsets whose rows are made on first use (`lazy_twin`) rather
 /// than stored in `TWINS`, which each of them would double. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1780,6 +1786,9 @@ fn lazy_twin_shared(
         if lazy & STRICT_TABLES_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::STRICT_TABLES);
         }
+        if lazy & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ARGUMENT_EVIDENCE);
+        }
         if lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::LOADS_READ_ONCE);
         }
@@ -1804,11 +1813,7 @@ fn with_offsets(
 /// passes decide which features a profile has.
 pub(crate) const fn base_profile_id(id: ProfileId) -> ProfileId {
     let base = id & !TWIN_OFFSETS;
-    if id <= (TWIN_OFFSETS | 0xfff) && is_twin_row(base) {
-        base
-    } else {
-        id
-    }
+    if is_twin_row(base) { base } else { id }
 }
 
 /// The id with only the call-site-evidence offset removed.
@@ -2916,6 +2921,21 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    with_argument_evidence(before_argument_evidence())
+}
+
+pub(crate) fn with_argument_evidence(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, ARGUMENT_EVIDENCE_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn without_argument_evidence(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, ARGUMENT_EVIDENCE_PROFILE_OFFSET)
+}
+
+pub(crate) fn before_argument_evidence() -> &'static SemanticProfile {
     with_strict_tables(before_strict_tables())
 }
 
@@ -4132,8 +4152,8 @@ mod tests {
         let text = serde_json::to_string(&probe.id).unwrap();
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
-        // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 63)), None);
+        // A layer without a base row is not a profile.
+        assert_eq!(profile(1 << 63), None);
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -4827,7 +4847,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            STRICT_TABLES_PROFILE_OFFSET
+            ARGUMENT_EVIDENCE_PROFILE_OFFSET
+                + STRICT_TABLES_PROFILE_OFFSET
                 + LOADS_READ_ONCE_PROFILE_OFFSET
                 + MBA_CARRY_ADD_PROFILE_OFFSET
                 + UNOPTIMIZED_SWITCHES_PROFILE_OFFSET
@@ -5350,9 +5371,10 @@ mod tests {
             assert_eq!(carry, with_mba_carry_add(switches));
             assert!(carry.has_mba_carry_add() && !switches.has_mba_carry_add());
             assert_eq!(profile(carry.id), Some(carry));
-            // And today's: the loads-read-once twin of that.
             let now = for_graph(current(), &graph);
-            assert_eq!(now, with_strict_tables(with_loads_read_once(carry)));
+            let tables = with_strict_tables(with_loads_read_once(carry));
+            assert_eq!(now, with_argument_evidence(tables));
+            assert!(now.has_argument_evidence() && !tables.has_argument_evidence());
             assert!(now.has_strict_tables() && !carry.has_strict_tables());
             assert!(now.has_loads_read_once() && !carry.has_loads_read_once());
             assert_eq!(profile(now.id), Some(now));
@@ -5411,6 +5433,7 @@ mod tests {
             MBA_CARRY_ADD_PROFILE_OFFSET,
             LOADS_READ_ONCE_PROFILE_OFFSET,
             STRICT_TABLES_PROFILE_OFFSET,
+            ARGUMENT_EVIDENCE_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -5629,6 +5652,10 @@ mod tests {
                     twin.has_strict_tables(),
                     lazy & STRICT_TABLES_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_argument_evidence(),
+                    lazy & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0
+                );
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
             }
@@ -5704,8 +5731,16 @@ mod tests {
         assert_eq!(before_static_jump_targets().id, 0x1fff_c07f_ffff_b055);
         assert_eq!(before_pair_results().id, 0x3fff_c07f_ffff_b055);
         assert_eq!(before_strict_tables().id, 0x3fff_ffff_ffff_b055);
-        assert_eq!(current().id, 0x7fff_ffff_ffff_b055);
-        assert_eq!(without_strict_tables(current()), before_strict_tables());
+        assert_eq!(before_argument_evidence().id, 0x7fff_ffff_ffff_b055);
+        assert_eq!(current().id, 0xffff_ffff_ffff_b055);
+        assert_eq!(
+            without_argument_evidence(current()),
+            before_argument_evidence()
+        );
+        assert_eq!(
+            without_strict_tables(before_argument_evidence()),
+            before_strict_tables()
+        );
         assert_eq!(
             without_readable_text(before_inferred_types()),
             before_readable_text()

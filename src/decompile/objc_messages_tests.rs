@@ -500,7 +500,9 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
                                     profile::without_unoptimized_switches(
                                         profile::without_mba_carry_add(
                                             profile::without_loads_read_once(
-                                                profile::without_strict_tables(elf),
+                                                profile::without_strict_tables(
+                                                    profile::without_argument_evidence(elf),
+                                                ),
                                             ),
                                         ),
                                     ),

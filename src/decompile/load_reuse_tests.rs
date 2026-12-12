@@ -66,7 +66,9 @@ fn texts(format: &str, instructions: &[&[u8]]) -> (String, String) {
         before.profile
     );
     assert_eq!(
-        profile::without_loads_read_once(profile::without_strict_tables(after.profile)),
+        profile::without_loads_read_once(profile::without_strict_tables(
+            profile::without_argument_evidence(after.profile)
+        )),
         before.profile
     );
     assert_eq!(after.decompilation.status, before.decompilation.status);

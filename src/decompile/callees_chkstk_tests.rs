@@ -410,7 +410,11 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
                                     profile::without_unoptimized_switches(
                                         profile::without_mba_carry_add(
                                             profile::without_loads_read_once(
-                                                profile::without_strict_tables(unverified.profile),
+                                                profile::without_strict_tables(
+                                                    profile::without_argument_evidence(
+                                                        unverified.profile,
+                                                    ),
+                                                ),
                                             ),
                                         ),
                                     ),
