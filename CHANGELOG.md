@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go register inputs (iteration 38).** For direct Go amd64 calls, a complete register save and restore around stack growth can establish the number of input words. Forwarding wrappers can pass these words unchanged. One source parameter may occupy several registers. New profile rows and journal versions keep earlier results reproducible.
+- **Blind comparison.** Against `522f701`, named calls with unknown arguments fell from 5,927 to 5,899 on 13 stripped images. Parameter counts gained 18 DWARF matches and lost one, reaching 40,332 of 73,988. Counting only Go inputs, esbuild gained three matches and lost none. Outside that set, Caddy gained 18 input matches, lost three and went from 1,607 to 979 unknown calls. Across all 17 binaries, strict complete results rose from 141,594 to 141,612 of 154,574 candidates, with zero failures.
+
 - **Go calls (iteration 37).** For a direct Go register call, a verified empty input area rules out nonempty arguments. Register results and hidden closure context can still exist. The new semantic rows and journal tags keep old plans readable. An indirect target can itself be an argument.
 - **Blind comparison.** Against `1b84aca`, named calls with unknown arguments fell from 6,156 to 5,927 on 13 stripped binaries. Four signatures gained a DWARF count match and two lost one, giving 40,315 of 73,988. Counting Go inputs separately from results, esbuild gained eight matches and lost none. Outside those 13 images, Caddy went from 4,051 unknown calls to 1,607. Strict complete results rose from 141,592 to 141,594 of 154,574 candidates on 17 binaries, with no failures.
 
