@@ -1143,6 +1143,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_flat_traces)
         .map(profile::with_frame_provenance)
         .map(profile::with_frame_bounds)
+        .map(profile::with_native_aot_signatures)
     })
 }
 
@@ -1867,6 +1868,7 @@ fn native_with_scratch(
                         side.filter(|_| profile.has_use_types())
                             .map(|side| side.format.as_str()),
                         profile.has_valid_c(),
+                        profile.has_native_aot_signatures(),
                     )
                 };
                 let finish_recovery = |_ir: &FunctionIr,
