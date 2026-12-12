@@ -210,13 +210,19 @@ pub(crate) enum ShownArity {
     Strict,
     /// Strict arity with tail register evidence and ELF declarations.
     ArgumentEvidence,
+    /// Also consult the Go function table for direct register calls.
+    GoInputs,
 }
 
 impl ShownArity {
     /// The rules of `profile`.
     pub(crate) const fn of(profile: &super::profile::SemanticProfile) -> Self {
         if profile.has_argument_evidence() && profile.has_strict_shown_arity() {
-            Self::ArgumentEvidence
+            if profile.has_go_inputs() {
+                Self::GoInputs
+            } else {
+                Self::ArgumentEvidence
+            }
         } else if profile.has_strict_shown_arity() {
             Self::Strict
         } else if profile.has_shown_arity() {
@@ -227,7 +233,11 @@ impl ShownArity {
     }
 
     const fn strict(self) -> bool {
-        matches!(self, Self::Strict | Self::ArgumentEvidence)
+        matches!(self, Self::Strict) || self.argument_evidence()
+    }
+
+    const fn argument_evidence(self) -> bool {
+        matches!(self, Self::ArgumentEvidence | Self::GoInputs)
     }
 
     /// Whether the shown-arity layer applies at all.
@@ -1218,6 +1228,19 @@ pub fn float_argument_registers(convention: CallConvention) -> &'static [&'stati
         CallConvention::GoInternalArm64 => super::abi::GO_INTERNAL_ARM64.fp_args,
         _ => &[],
     }
+}
+
+/// An indirect target may be a closure or an interface dispatch. Only a
+/// direct Go entry can supply the compiler's input area for this call.
+fn go_has_empty_inputs(site: &CallSite, callees: &dyn CalleeSource) -> bool {
+    let (Target::Direct { address }, Some(abi)) = (site.target, site.convention) else {
+        return false;
+    };
+    is_go_register_convention(abi)
+        && callees.start(address) == Some(Start::Go)
+        && callees
+            .strict_shown_arity(address, abi)
+            .is_some_and(|arity| arity.exact_extended && arity.reads == 0)
 }
 
 /// Whether a Go runtime stub takes zero user-level arguments (its hidden
@@ -4267,7 +4290,7 @@ fn arguments(
             // result into evidence for a longer argument list. Keep the
             // candidate available to prototypes and callee read masks.
             let held = if tail
-                && shown_arity == ShownArity::ArgumentEvidence
+                && shown_arity.argument_evidence()
                 && matches!(function.value(arg.value).op, Op::Phi { .. })
             {
                 held(
@@ -5005,7 +5028,7 @@ fn describe(
     // function the database has no row for, when the call is bound to it.
     let declared = match (declared_format, prototype, name.as_deref(), callee) {
         (Some("elf"), None, Some(name), Some(Callee::Address(address)))
-            if shown_arity == ShownArity::ArgumentEvidence
+            if shown_arity.argument_evidence()
                 && matches!(
                     site.convention,
                     Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
@@ -5048,7 +5071,12 @@ fn describe(
                 })
             });
         (argument.into_iter().collect(), Source::Summary)
-    } else if extended_abi_arity && is_go_zero_arg_runtime_stub(site, name.as_deref(), callees) {
+    } else if extended_abi_arity
+        && (is_go_zero_arg_runtime_stub(site, name.as_deref(), callees)
+            || (shown_arity == ShownArity::GoInputs
+                && prototype.is_none()
+                && go_has_empty_inputs(site, callees)))
+    {
         (Vec::new(), Source::Summary)
     } else {
         let resolved_address = match callee {

@@ -2131,7 +2131,7 @@ fn strict_tables_newest_key(key: ProfileKey) -> ProfileKey {
     )))
 }
 
-fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+fn argument_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = strict_tables_semantic_key(key);
     let semantic = semantic_profiles::with_argument_evidence(semantic_profile_of(Some(&key)));
     key.semantic_profile = semantic.id;
@@ -2141,15 +2141,34 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+fn argument_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(argument_semantic_key(key)))
+}
+
+fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = strict_tables_semantic_key(key);
+    let prior = semantic_profiles::with_argument_evidence(semantic_profile_of(Some(&key)));
+    let semantic = semantic_profiles::with_go_inputs(prior);
+    key.semantic_profile = semantic.id;
+    // Reuse the owned plan buffer for the new digest.
+    let digest = crate::decompile::callees::source_digest_for_profile(semantic.id);
+    digest.clone_into(key.callee_sources.get_or_insert_with(String::new));
+    key
+}
+
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     // An iterator must own the historic keys after the caller drops the request.
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let argument = argument_semantic_key(key.clone());
+    let argument_newest = argument_newest_key(key.clone());
     let previous = strict_tables_semantic_key(key.clone());
     let previous_newest = strict_tables_newest_key(key.clone());
     [
         (newest != latest).then_some(newest),
         Some(latest),
+        (argument_newest != argument).then_some(argument_newest),
+        Some(argument),
         (previous_newest != previous).then_some(previous_newest),
         Some(previous),
     ]
@@ -5033,6 +5052,8 @@ impl SweepRunner {
                         || *key == loads_read_once_newest_key(profile(&key.name))
                         || *key == strict_tables_semantic_key(profile(&key.name))
                         || *key == strict_tables_newest_key(profile(&key.name))
+                        || *key == argument_semantic_key(profile(&key.name))
+                        || *key == argument_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -7725,6 +7746,8 @@ mod tests {
                     assert!(super::semantic_profile_of(Some(&detached)).has_callee_types());
                     assert!(
                         detached == super::latest_semantic_key(key.clone())
+                            || detached == super::argument_semantic_key(key.clone())
+                            || detached == super::argument_newest_key(key.clone())
                             || detached == super::newest_key(key.clone())
                             || detached == super::loads_read_once_newest_key(key.clone())
                             || detached == super::strict_tables_semantic_key(key.clone())

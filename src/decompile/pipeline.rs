@@ -1127,6 +1127,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_loads_read_once)
         .map(profile::with_strict_tables)
         .map(profile::with_argument_evidence)
+        .map(profile::with_go_inputs)
     })
 }
 
