@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Input parameters (iteration 41).** Unresolved indirect tail jumps now use the same branch evidence for the argument summary and the rendered list. For Go amd64 on ELF, complete compiler traces can group register words into one input when the stack growth path or a verified forwarder proves the register order. Calls and IR still show individual words. Truncated traces, hidden dictionaries and stack results remain outside this rule. Older profiles and journals remain readable.
+- **Blind comparison.** Against `cda8fe1`, input-only DWARF matches rose from 4,289 to 5,247 of 8,571 in esbuild and from 30,021 to 39,269 of 72,009 in Caddy, with no losses. The historical comparison counts Go results too and excludes Caddy. It gained 193 matches and lost 292, leaving 40,229 of 73,988. Across 17 binaries, strict complete results stayed at 141,612 of 154,574 candidates. Named calls with unknown inputs stayed at 7,059 including trailing output bindings.
+
 - **Go amd64 forwarding wrappers (iteration 40).** The signature now follows the incoming receiver and integer registers when a straight tail jump preserves the other inputs, the destination proves the full register prefix and both Go entries have matching argument areas. Earlier profiles and journals remain readable.
 - **Blind comparison.** Against `8e128f6`, all 50 qualifying wrappers in esbuild and 1,010 in Caddy now show the expected register order. Counting only inputs, esbuild gained 12 DWARF matches with no losses. Caddy gained 509 and lost two. One source input can occupy several words. The historical comparison includes Go results and excludes Caddy. It lost four matches, leaving 40,328 of 73,988. Strict complete results stayed at 141,612 of 154,574 candidates on 17 images. Named calls with unknown inputs stayed at 7,059 when counting trailing output bindings.
 

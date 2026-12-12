@@ -547,6 +547,16 @@ A proved Go amd64 input is a read of the value reaching that register. If a dire
 
 Rows 336 to 388 preserve the previous gaps. The digest adds `call-proofs/v1`. Replaying an older plan uses its original argument rules and journal.
 
+### Indirect tail jumps and Go input groups
+
+For an indirect tail jump with no resolved target, the body summary and the printed argument list use the same rule for a join. An unchanged entry value on one path and a possible auxiliary call result on another do not establish a write. An actual argument write on a branch still counts. An unknown clobber remains unknown.
+
+On Go amd64 ELF, the function header can group several register words into one input. The compiler's argument trace (FUNCDATA slot 5) must delimit a flat aggregate, cover the whole input area in consecutive eight-byte pieces and agree with the register order. The order needs separate evidence from the stack growth path or a verified forwarding wrapper. In a wrapper, a direct tail jump can replace the receiver while leaving the other input words intact. Both functions must have matching argument areas and the target must save and restore the entire register prefix.
+
+The header uses an anonymous structure with register names as fields. For example, `go_arg2.rcx` designates one word of the second input. The field names describe machine locations. The source type is unknown. Call sites and the underlying argument summaries still list physical words. Truncation, hidden dictionaries, gaps, stack results and nested aggregates prevent this grouping.
+
+Rows 536 to 588 retain the previous gaps. The digest adds `input-proofs/v1`. Journal versions 28 and 29 record input boundaries under tag 45. Earlier profiles retain their original rules.
+
 ## 32-bit x86 calls (PE i386)
 
 From semantic profile 79 (sweep profile v120, IR schema 49; `src/x86_32_abi.rs`) a call in a PE i386 function is modeled only when evidence fixes how many bytes its callee removes from the stack; otherwise it stays `__opaque` with the reason (`32-bit call stack effect is not known: ...`). The evidence, in the order it is used:
