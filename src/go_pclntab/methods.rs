@@ -209,7 +209,7 @@ impl Trace<'_> {
 pub(crate) fn resolve(
     entries: &mut [GoFunction],
     pcln: &[u8],
-    trace: &[u8],
+    trace: &super::TraceData<'_>,
     base: u64,
     data: &[u8],
     text: u64,
@@ -332,7 +332,8 @@ mod tests {
                 input_groups: None,
                 stack_pair: None,
             }];
-            resolve(&mut rows, &pcln, args, 0, data, 0x1000, links);
+            let trace = super::super::TraceData::new(&rows, &pcln, args);
+            resolve(&mut rows, &pcln, &trace, 0, data, 0x1000, links);
             rows[0].stack_pair
         };
         assert_eq!(check(&data, &args, &[0; 8], "p.T.M"), Some(80));

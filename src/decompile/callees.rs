@@ -222,6 +222,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_frame_provenance() {
         hasher.update(b"\0frame-provenance/v1");
     }
+    if semantic.has_frame_bounds() {
+        hasher.update(b"\0frame-bounds/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 

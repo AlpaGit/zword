@@ -2228,6 +2228,14 @@ impl RecoveredCall {
     }
 }
 
+/// Copy the location with the call table. The descriptor proves a type
+/// even when an escaped address prevents replacing memory by a local.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StackAccess {
+    Objects(VarId),
+    Memory,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CallTable {
     pub calls: Vec<RecoveredCall>,
@@ -2242,7 +2250,7 @@ pub struct CallTable {
     pub definition_name: Option<String>,
     /// Physical arguments remain individually addressable in the IR.
     pub(crate) go_input_groups: Option<crate::go_pclntab::GoGroups>,
-    pub(crate) go_stack_pair: Option<(VarId, u8)>,
+    pub(crate) go_stack_pair: Option<(StackAccess, u8)>,
     /// Constants printed as the strings and data names they point at.
     pub constants: super::literals::Constants,
     by_value: FastHashMap<ValueId, u32>,

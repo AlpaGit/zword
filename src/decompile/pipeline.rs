@@ -1142,6 +1142,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_aligned_restarts)
         .map(profile::with_flat_traces)
         .map(profile::with_frame_provenance)
+        .map(profile::with_frame_bounds)
     })
 }
 
@@ -2476,14 +2477,10 @@ fn typed_text(
     } else if let Some(GoFrame::Stack(bytes)) = frame
         && unread.is_none()
         && forgotten.is_empty()
-        && let Some(sp) = summary::go_stack_pair(
-            function,
-            &mut summary,
-            bytes,
-            profile.has_frame_provenance().then_some((callees, &table)),
-        )
+        && let Some(access) =
+            summary::go_stack_pair(function, &mut summary, bytes, callees, &table, profile)
     {
-        table.go_stack_pair = Some((sp, bytes));
+        table.go_stack_pair = Some((access, bytes));
     } else if profile.has_input_proofs()
         && let Some(abi @ crate::ir::CallConvention::GoInternalAmd64) = convention
         && let Some(groups) = (if profile.has_flat_traces() {

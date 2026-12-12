@@ -255,6 +255,14 @@ mod tests {
         code[12] += 1;
         assert_eq!(stack_branch(0x1000, &code), None);
         code[12] -= 1;
+        code[22] += 1;
+        assert_eq!(stack_branch(0x1000, &code), None);
+        code[22] -= 1;
+        code[6..10].copy_from_slice(&3968i32.to_le_bytes());
+        assert_eq!(stack_branch(0x1000, &code), Some(0x1040));
+        code[6..10].copy_from_slice(&3960i32.to_le_bytes());
+        assert_eq!(stack_branch(0x1000, &code), None);
+        code[6..10].copy_from_slice(&3968i32.to_le_bytes());
         code[6] += 1;
         assert_eq!(stack_branch(0x1000, &code), None);
     }
@@ -279,6 +287,8 @@ mod tests {
         path[25] = 0x66;
         path[24] = 8;
         assert_eq!(target(&path), None);
+        path[24] = 16;
+        assert_eq!(target(&path), Some(0x1035));
         path[21] = 0x89;
         assert_eq!(target(&path), None);
     }

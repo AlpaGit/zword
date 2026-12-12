@@ -17,7 +17,7 @@ use crate::ir::CallConvention;
 use crate::ssa::Variable;
 
 use super::calls::{
-    CallTable, argument_registers, entry_stack_offset, float_argument_registers,
+    CallTable, StackAccess, argument_registers, entry_stack_offset, float_argument_registers,
     incoming_stack_base, stack_pointer,
 };
 use super::confidence::Confidence;
@@ -146,8 +146,10 @@ pub(super) fn go_stack_pair(
     function: &Function,
     summary: &mut FunctionSummary,
     bytes: u8,
-    provenance: Option<(&dyn super::calls::CalleeSource, &CallTable)>,
-) -> Option<VarId> {
+    callees: &dyn super::calls::CalleeSource,
+    calls: &CallTable,
+    profile: &super::profile::SemanticProfile,
+) -> Option<StackAccess> {
     let [receiver] = summary.params.as_slice() else {
         return None;
     };
@@ -205,9 +207,18 @@ pub(super) fn go_stack_pair(
     if index != 0 || loaded != full || written != full {
         return None;
     }
-    if let Some((callees, calls)) = provenance {
-        check_stack_uses(function, sp, width, callees, calls)?;
-    }
+    let access = if profile.has_frame_bounds() {
+        if check_stack_uses(function, sp, width, callees, None).is_some() {
+            StackAccess::Objects(sp)
+        } else {
+            StackAccess::Memory
+        }
+    } else {
+        if profile.has_frame_provenance() {
+            check_stack_uses(function, sp, width, callees, Some(calls))?;
+        }
+        StackAccess::Objects(sp)
+    };
     // The returned summary owns parameter names after this pass.
     summary.params.push(Param {
         place: ParamPlace::Stack { offset: 8 },
@@ -216,7 +227,7 @@ pub(super) fn go_stack_pair(
     });
     summary.return_register = None;
     summary.returns = Returns::Value;
-    Some(sp)
+    Some(access)
 }
 
 /// Check every path, including blocks outside the exit's dominators.
@@ -227,7 +238,7 @@ fn check_stack_uses(
     sp: VarId,
     width: i64,
     callees: &dyn super::calls::CalleeSource,
-    calls: &CallTable,
+    legacy_calls: Option<&CallTable>,
 ) -> Option<()> {
     use super::hir::{ArgLoc, Target};
     let offset = |id| entry_stack_offset(function, id, sp);
@@ -243,10 +254,10 @@ fn check_stack_uses(
                     if offset(*v).is_some() {
                         return None;
                     }
-                    // Track same-block vector copies into the outgoing
-                    // stack area. The source register can remain live
-                    // as a candidate long after the last copy.
-                    if let Op::Load { addr: from, .. } = function.value(*v).op
+                    // Only the historical renderer used an outgoing copy
+                    // to discount an otherwise live physical candidate.
+                    if legacy_calls.is_some()
+                        && let Op::Load { addr: from, .. } = function.value(*v).op
                         && function.value(*v).bits == 128
                         && let Some(src) = offset(from)
                         && (8..=8 + width - 16).contains(&src)
@@ -276,7 +287,9 @@ fn check_stack_uses(
                             return None;
                         }
                         let Target::Direct { address } = site.target else {
-                            let call = calls.of_value(id)?;
+                            // A gap can truncate the printed list before a
+                            // register still holding the original address.
+                            let call = legacy_calls?.of_value(id)?;
                             let local = copy_base?;
                             if offset(arg.value) != Some(8)
                                 || copied != (1u128 << width) - 1
