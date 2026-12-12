@@ -7723,6 +7723,13 @@ mod callee_log {
             Some(self.record_frame(address, self.inner.go_frame_with_padding(address)?))
         }
 
+        fn go_frame_with_aligned_restart(
+            &self,
+            address: u64,
+        ) -> Option<crate::go_pclntab::GoFrame> {
+            Some(self.record_frame(address, self.inner.go_frame_with_aligned_restart(address)?))
+        }
+
         fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
             let groups = self.inner.go_input_groups(address)?;
             self.log.borrow_mut().extension.callee_arities.insert(
@@ -9907,6 +9914,19 @@ mod tests {
         assert_eq!(replay.go_frame_with_padding(ENTRY), expected);
         assert_eq!(replay.go_frame_with_padding(ENTRY + 1), None);
         assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], ENTRY).is_err());
+        struct Restart;
+        impl CalleeSource for Restart {
+            fn go_frame_with_aligned_restart(&self, addr: u64) -> Option<GoFrame> {
+                (addr == ENTRY).then_some(GoFrame::Spills(5))
+            }
+        }
+        let recording = Recording::new(&Restart);
+        assert_eq!(recording.go_frame_with_padding(ENTRY), None);
+        let expected = Some(GoFrame::Spills(5));
+        assert_eq!(recording.go_frame_with_aligned_restart(ENTRY), expected);
+        let bytes = recording.into_log().encode_v2(ENTRY)?;
+        let replay = CalleeLog::decode(&bytes, ENTRY)?;
+        assert_eq!(replay.go_frame_with_aligned_restart(ENTRY), expected);
         Ok(())
     }
 

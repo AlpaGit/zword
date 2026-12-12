@@ -212,6 +212,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_padded_spills() {
         hasher.update(b"\0padded-spills/v1");
     }
+    if semantic.has_aligned_restarts() {
+        hasher.update(b"\0aligned-restarts/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2238,11 +2241,24 @@ impl CalleeSource for CalleeNames {
     }
 
     fn go_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
-        self.functions.get(&address)?.go_proof?.frame(false)
+        self.functions
+            .get(&address)?
+            .go_proof?
+            .frame(go_spills::Padding::Original)
     }
 
     fn go_frame_with_padding(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
-        self.functions.get(&address)?.go_proof?.frame(true)
+        self.functions
+            .get(&address)?
+            .go_proof?
+            .frame(go_spills::Padding::Call)
+    }
+
+    fn go_frame_with_aligned_restart(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.functions
+            .get(&address)?
+            .go_proof?
+            .frame(go_spills::Padding::CallAndJump)
     }
 
     fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
