@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go amd64 forwarding wrappers (iteration 40).** The signature now follows the incoming receiver and integer registers when a straight tail jump preserves the other inputs, the destination proves the full register prefix and both Go entries have matching argument areas. Earlier profiles and journals remain readable.
+- **Blind comparison.** Against `8e128f6`, all 50 qualifying wrappers in esbuild and 1,010 in Caddy now show the expected register order. Counting only inputs, esbuild gained 12 DWARF matches with no losses. Caddy gained 509 and lost two. One source input can occupy several words. The historical comparison includes Go results and excludes Caddy. It lost four matches, leaving 40,328 of 73,988. Strict complete results stayed at 141,612 of 154,574 candidates on 17 images. Named calls with unknown inputs stayed at 7,059 when counting trailing output bindings.
+
 - **Call arguments (iteration 39).** Naming ELF exports now preserves evidence about unrelated local calls and keeps interposable targets distinct. Direct Go amd64 calls can consume a further register result when the callee saves the complete input prefix and the reaching definitions support it, including at joins. Earlier profiles and journals remain readable.
 - **Blind comparison.** Against `f0d01dd`, 5,260 more calls agreed with the saved integer register count across esbuild and Caddy, with no losses. This counts machine words. Source parameter agreement stayed at 40,332 of 73,988 on 13 images, with 5,899 named calls still missing arguments by the historical measure. Across 17 binaries, 141,612 of 154,574 candidates were strictly complete, with zero failures. Counting unknown inputs even when followed by output bindings gives 7,059 named calls on both revisions.
 
