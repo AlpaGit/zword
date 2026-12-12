@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **NativeAOT calls (iteration 48).** On ELF x86-64, a direct call to a static, nongeneric method can use a parameterless void signature from the image's ReadyToRun stack trace map. Shared jump stubs and methods with unused parameters keep their previous treatment. A separate profile preserves earlier sweeps.
+- **Blind comparison.** From `1fc8506` to `6db45a4`, the NativeAOT image went from 3,707 to 1,182 unknown argument lists. The 2,525 resolved occurrences span 979 distinct instruction and destination pairs. Parameter count matches rose from 5,045 to 5,131 of 7,008 with no lost matches. Strict completion stayed at 141,612 of 154,574 candidates across 17 images.
+
 - **Go amd64 stack and trace recovery (iteration 47).** A stored one-register frame now reopens with its original profile. Argument traces stop at independently referenced data. Exact sharing remains valid. An uncertain stack address passed across a call keeps its memory reads and writes while the verified signature survives. A new profile separates these texts from previous sweeps.
 - **Blind comparison.** From `b30d0d1` to `a7546c1`, two Caddy bodies changed. Graphs, input counts and strict completion (141,612 of 154,574) were unchanged. The revised comparison separates Go results from inputs and uses source positions to verify duplicate debug entries. The earlier input reader still reports 6,048 of 8,571 matches on esbuild and 47,583 of 72,009 on Caddy.
 
