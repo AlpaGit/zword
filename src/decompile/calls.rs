@@ -552,6 +552,11 @@ pub trait CalleeSource {
         self.go_frame(address)
     }
 
+    /// Signature evidence including alignment before the jump back to entry.
+    fn go_frame_with_aligned_restart(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.go_frame_with_padding(address)
+    }
+
     fn go_input_groups(&self, _address: u64) -> Option<crate::go_pclntab::GoGroups> {
         None
     }

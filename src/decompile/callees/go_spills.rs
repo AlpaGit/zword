@@ -26,19 +26,29 @@ pub(super) enum Proof {
     Physical(u8),
     Displaced(u8),
     Padded(u8),
+    AlignedRestart(u8),
     Stack(u8),
 }
 
 impl Proof {
-    pub(super) fn frame(self, allow_padding: bool) -> Option<crate::go_pclntab::GoFrame> {
+    pub(super) fn frame(self, padding: Padding) -> Option<crate::go_pclntab::GoFrame> {
         use crate::go_pclntab::GoFrame;
         match self {
             Self::Displaced(n) => Some(GoFrame::Spills(n)),
-            Self::Padded(n) if allow_padding => Some(GoFrame::Spills(n)),
+            Self::Padded(n) if !matches!(padding, Padding::Original) => Some(GoFrame::Spills(n)),
+            Self::AlignedRestart(n) if matches!(padding, Padding::CallAndJump) => {
+                Some(GoFrame::Spills(n))
+            }
             Self::Stack(n) => Some(GoFrame::Stack(n)),
             _ => None,
         }
     }
+}
+
+pub(super) enum Padding {
+    Original,
+    Call,
+    CallAndJump,
 }
 
 pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Proof> {
@@ -56,15 +66,15 @@ pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Pr
         return None;
     }
     let split = stack_branch(f.address, code)?;
-    // Two five-byte moves per register, a call, a jump and up to five
-    // alignment bytes. Read only within this pclntab entry.
-    let mut buffer = [0; 10 * MOV.len() + 15];
+    // Both the call and jump may need up to five bytes of padding.
+    // Read only within this pclntab entry.
+    let mut buffer = [0; 10 * MOV.len() + 20];
     let len = usize::try_from(f.end.checked_sub(split)?)
         .ok()?
-        .min(10 * usize::from(count) + 15);
+        .min(10 * usize::from(count) + 20);
     let path = image.read_code_into(split, &mut buffer[..len]).ok()?;
     let (target, proof) = restart(f.address, split, path, count, displaced)?;
-    if matches!(proof, Proof::Padded(_)) && f.input_groups.is_none() {
+    if matches!(proof, Proof::Padded(_) | Proof::AlignedRestart(_)) && f.input_groups.is_none() {
         return None;
     }
     let index = table
@@ -117,6 +127,18 @@ fn stack_branch(entry: u64, code: &[u8]) -> Option<u64> {
     entry.checked_add((code.len() - after_cmp.len()) as u64 + len + displacement)
 }
 
+// The compiler inserts one NOP, never a sequence of arbitrary instructions.
+fn after_nop(bytes: &[u8]) -> &[u8] {
+    match bytes {
+        [0x90, tail @ ..]
+        | [0x66, 0x90, tail @ ..]
+        | [0x0f, 0x1f, 0, tail @ ..]
+        | [0x0f, 0x1f, 0x40, 0, tail @ ..]
+        | [0x0f, 0x1f, 0x44, 0, 0, tail @ ..] => tail,
+        _ => bytes,
+    }
+}
+
 fn restart(
     entry: u64,
     split: u64,
@@ -132,18 +154,14 @@ fn restart(
     // cmd/internal/obj/x86 pads a near call at a 32-byte boundary.
     // Match a single exact NOP. Keep the old 0..=2 byte cases distinct
     // because they already supply physical arguments to callers.
-    let (rest, padded) = match rest {
-        [0x90, tail @ ..] | [0x66, 0x90, tail @ ..] => (tail, false),
-        [0x0f, 0x1f, 0, tail @ ..]
-        | [0x0f, 0x1f, 0x40, 0, tail @ ..]
-        | [0x0f, 0x1f, 0x44, 0, 0, tail @ ..] => (tail, true),
-        _ => (rest, false),
-    };
+    let before = rest.len();
+    let rest = after_nop(rest);
+    let call_pad = before - rest.len();
     let [0xe8, a, b, c, d, loads @ ..] = rest else {
         return None;
     };
     let call = split.checked_add((path.len() - rest.len()) as u64)?;
-    let proof = if padded {
+    let proof = if call_pad > 2 {
         if !call.is_multiple_of(32) {
             return None;
         }
@@ -159,7 +177,22 @@ fn restart(
     for ((rex, mode), slot) in moves.iter().zip(1u8..) {
         rest = rest.strip_prefix(&[*rex, 0x8b, *mode, 0x24, slot * 8])?;
     }
+    let before = rest.len();
+    let rest = after_nop(rest);
+    let jump_pad = before - rest.len();
     let jump = next.checked_add((loads.len() - rest.len()) as u64)?;
+    let proof = if jump_pad == 0 {
+        proof
+    } else {
+        // A short branch cannot straddle the boundary from three bytes away.
+        if !jump.is_multiple_of(32)
+            || (jump_pad > 2 && rest.first() == Some(&0xeb))
+            || (call_pad != 0 && !call.is_multiple_of(32))
+        {
+            return None;
+        }
+        Proof::AlignedRestart(count)
+    };
     let back = match rest {
         [0xeb, d, ..] => jump
             .checked_add(2)?
@@ -177,7 +210,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn go_spills_accept_compiler_padding_only_before_the_growth_call() {
+    fn go_spills_restart_after_an_aligned_jump_pad() {
+        let mut path = [
+            0x48, 0x89, 0x44, 0x24, 8, 0x48, 0x89, 0x5c, 0x24, 16, 0xe8, 1, 0, 0, 0, 0x48, 0x8b,
+            0x44, 0x24, 8, 0x48, 0x8b, 0x5c, 0x24, 16, 0x66, 0x90, 0xeb, 0xbe, 0, 0, 0,
+        ];
+        let target = |bytes: &[u8]| restart(0x1000, 0x1025, bytes, 2, false).map(|p| p.0);
+        assert_eq!(target(&path[..29]), Some(0x1035));
+        path[27..].copy_from_slice(&[0xe9, 0xbb, 0xff, 0xff, 0xff]);
+        assert_eq!(target(&path), Some(0x1035));
+        assert_eq!(target(&path[..31]), None);
+        assert_eq!(restart(0x1001, 0x1026, &path, 2, true), None);
+        path[28] += 1;
+        assert_eq!(target(&path), None);
+        path[28] -= 1;
+        path[25] = 0x90;
+        assert_eq!(target(&path), None);
+        path[25] = 0x66;
+        path[24] = 8;
+        assert_eq!(target(&path), None);
+        path[21] = 0x89;
+        assert_eq!(target(&path), None);
+    }
+
+    #[test]
+    fn go_spills_separate_joint_alignment_from_call_only_evidence() {
+        let mut path = [
+            0x48, 0x89, 0x44, 0x24, 8, 0x48, 0x89, 0x5c, 0x24, 16, 0x48, 0x89, 0x4c, 0x24, 24,
+            0x48, 0x89, 0x7c, 0x24, 32, 0x48, 0x89, 0x74, 0x24, 40, 0x0f, 0x1f, 0x44, 0, 0, 0xe8,
+            1, 0, 0, 0, 0x48, 0x8b, 0x44, 0x24, 8, 0x48, 0x8b, 0x5c, 0x24, 16, 0x48, 0x8b, 0x4c,
+            0x24, 24, 0x48, 0x8b, 0x7c, 0x24, 32, 0x48, 0x8b, 0x74, 0x24, 40, 0x66, 0x90, 0xe9,
+            0x9b, 0xff, 0xff, 0xff,
+        ];
+        let (target, proof) = restart(0x1000, 0x1022, &path, 5, true).unwrap();
+        assert_eq!(target, 0x1046);
+        assert_eq!(proof.frame(Padding::Call), None);
+        assert_eq!(
+            proof.frame(Padding::CallAndJump),
+            Some(crate::go_pclntab::GoFrame::Spills(5))
+        );
+        // Same area, but the last input is never restored.
+        path[55..60].fill(0x90);
+        assert_eq!(restart(0x1000, 0x1022, &path, 5, true), None);
+    }
+
+    #[test]
+    fn go_spills_accept_compiler_padding_before_the_growth_call() {
         let mut path = [
             0x48, 0x89, 0x44, 0x24, 8, 0x48, 0x89, 0x5c, 0x24, 16, 0x0f, 0x1f, 0x40, 0x00, 0xe8, 1,
             0, 0, 0, 0x48, 0x8b, 0x44, 0x24, 8, 0x48, 0x8b, 0x5c, 0x24, 16, 0xeb, 0xcf,
@@ -187,10 +265,10 @@ mod tests {
             Some((0x1026, Proof::Padded(2)))
         );
         assert!(restart(0x1001, 0x1013, &path, 2, false).is_none());
-        assert_eq!(Proof::Padded(2).frame(false), None);
+        assert_eq!(Proof::Padded(2).frame(Padding::Original), None);
         assert_eq!(
-            Proof::Padded(2).frame(true),
-            Proof::Displaced(2).frame(false)
+            Proof::Padded(2).frame(Padding::Call),
+            Proof::Displaced(2).frame(Padding::Original)
         );
         path[11] = 0x10;
         assert!(restart(0x1000, 0x1012, &path, 2, true).is_none());
