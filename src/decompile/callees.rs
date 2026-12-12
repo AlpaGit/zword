@@ -216,6 +216,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_aligned_restarts() {
         hasher.update(b"\0aligned-restarts/v1");
     }
+    if semantic.has_flat_traces() {
+        hasher.update(b"\0flat-traces/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2262,8 +2265,35 @@ impl CalleeSource for CalleeNames {
             .frame(go_spills::Padding::CallAndJump)
     }
 
+    fn go_frame_with_flat_traces(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        match self.functions.get(&address)?.go_proof? {
+            go_spills::Proof::FlatTrace(n) => Some(crate::go_pclntab::GoFrame::Spills(n)),
+            proof => proof.frame(go_spills::Padding::CallAndJump),
+        }
+    }
+
     fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
-        self.functions.get(&address)?.go_input_groups
+        self.functions
+            .get(&address)?
+            .go_input_groups
+            .filter(|g| !g.restart_only())
+    }
+
+    fn go_flat_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        let entry = self.functions.get(&address)?;
+        let groups = entry.go_input_groups?;
+        if groups.restart_only() {
+            use go_spills::Proof;
+            let (Proof::Physical(n) | Proof::FlatTrace(n)) = entry.go_proof? else {
+                return None;
+            };
+            if usize::from(n) != groups.words() {
+                return None;
+            }
+            // Return the same boundary mask a cold journal read will supply.
+            return crate::go_pclntab::GoGroups::from_mask(u32::from(groups.mask()));
+        }
+        Some(groups)
     }
 
     fn local_plt_target(&self, address: u64) -> Option<u64> {

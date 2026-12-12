@@ -210,6 +210,14 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs?.go_input_groups(address)
     }
 
+    fn go_frame_with_flat_traces(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.proofs?.go_frame_with_flat_traces(address)
+    }
+
+    fn go_flat_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        self.proofs?.go_flat_groups(address)
+    }
+
     fn local_plt_target(&self, address: u64) -> Option<u64> {
         self.proofs?.local_plt_target(address)
     }

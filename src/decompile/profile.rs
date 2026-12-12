@@ -858,6 +858,10 @@ impl SemanticProfile {
         row_offset(self.id) >= ALIGNED_RESTART_ROWS
     }
 
+    pub(crate) const fn has_flat_traces(&self) -> bool {
+        row_offset(self.id) >= FLAT_TRACE_ROWS
+    }
+
     pub(crate) const fn has_input_proofs(&self) -> bool {
         self.passes.contains(PassSet::INPUT_PROOFS)
     }
@@ -1338,6 +1342,7 @@ const INPUT_PROOF_ROWS: ProfileId = 500;
 const GO_FRAME_ROWS: ProfileId = 600;
 const PADDED_SPILL_ROWS: ProfileId = 700;
 const ALIGNED_RESTART_ROWS: ProfileId = 800;
+const FLAT_TRACE_ROWS: ProfileId = 900;
 const _: () = assert!(LAST_TWIN_ROW < NATIVE_HIR_PROFILE + GO_INPUT_ROWS);
 
 const fn row_offset(id: ProfileId) -> ProfileId {
@@ -1345,7 +1350,7 @@ const fn row_offset(id: ProfileId) -> ProfileId {
     // Each generation preserves the original row numbers and holes.
     let offset = row / 100 * 100;
     if id & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0
-        && offset <= ALIGNED_RESTART_ROWS
+        && offset <= FLAT_TRACE_ROWS
         && row >= NATIVE_HIR_PROFILE + offset
         && row <= LAST_TWIN_ROW + offset
     {
@@ -3032,7 +3037,14 @@ pub fn current() -> &'static SemanticProfile {
             before_argument_evidence(),
         ))),
     ))));
-    with_aligned_restarts(with_padded_spills(frames))
+    with_flat_traces(with_aligned_restarts(with_padded_spills(frames)))
+}
+
+pub(crate) fn with_flat_traces(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    if !base.has_aligned_restarts() || base.has_flat_traces() {
+        return base;
+    }
+    twin_slot(base.id - ALIGNED_RESTART_ROWS + FLAT_TRACE_ROWS).unwrap_or(base)
 }
 
 pub(crate) fn with_aligned_restarts(base: &'static SemanticProfile) -> &'static SemanticProfile {
@@ -5018,7 +5030,7 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            ALIGNED_RESTART_ROWS
+            FLAT_TRACE_ROWS
                 + ARGUMENT_EVIDENCE_PROFILE_OFFSET
                 + STRICT_TABLES_PROFILE_OFFSET
                 + LOADS_READ_ONCE_PROFILE_OFFSET
@@ -5547,9 +5559,9 @@ mod tests {
             let tables = with_strict_tables(with_loads_read_once(carry));
             assert_eq!(
                 now,
-                with_aligned_restarts(with_padded_spills(with_go_frames(with_input_proofs(
-                    with_go_tail_inputs(with_call_proofs(with_go_spills(with_go_inputs(
-                        with_argument_evidence(tables)
+                with_flat_traces(with_aligned_restarts(with_padded_spills(with_go_frames(
+                    with_input_proofs(with_go_tail_inputs(with_call_proofs(with_go_spills(
+                        with_go_inputs(with_argument_evidence(tables))
                     ))))
                 ))))
             );
@@ -5580,6 +5592,10 @@ mod tests {
                 let frames = with_go_frames(inputs);
                 let padded = with_padded_spills(frames);
                 let aligned = with_aligned_restarts(padded);
+                let flat = with_flat_traces(aligned);
+                assert_eq!(profile(old + FLAT_TRACE_ROWS), Some(flat));
+                assert_eq!(base_profile_id(flat.id), row);
+                assert!(flat.has_flat_traces() && !aligned.has_flat_traces());
                 assert_eq!(profile(old + ALIGNED_RESTART_ROWS), Some(aligned));
                 assert_eq!(base_profile_id(aligned.id), row);
                 assert!(aligned.has_aligned_restarts() && !padded.has_aligned_restarts());
@@ -5618,6 +5634,7 @@ mod tests {
                 assert!(profile(old + GO_FRAME_ROWS).is_none());
                 assert!(profile(old + PADDED_SPILL_ROWS).is_none());
                 assert!(profile(old + ALIGNED_RESTART_ROWS).is_none());
+                assert!(profile(old + FLAT_TRACE_ROWS).is_none());
             }
         }
     }
@@ -5992,9 +6009,13 @@ mod tests {
         );
         assert_eq!(
             profile(0xffff_ffff_ffff_b311).map(with_aligned_restarts),
+            profile(0xffff_ffff_ffff_b375)
+        );
+        assert_eq!(
+            profile(0xffff_ffff_ffff_b375).map(with_flat_traces),
             Some(current())
         );
-        assert_eq!(current().id, 0xffff_ffff_ffff_b375);
+        assert_eq!(current().id, 0xffff_ffff_ffff_b3d9);
         assert_eq!(
             without_argument_evidence(current()),
             before_argument_evidence()

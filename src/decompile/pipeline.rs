@@ -1140,6 +1140,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_go_frames)
         .map(profile::with_padded_spills)
         .map(profile::with_aligned_restarts)
+        .map(profile::with_flat_traces)
     })
 }
 
@@ -2440,7 +2441,9 @@ fn typed_text(
     let frame = if profile.has_go_frames()
         && convention == Some(crate::ir::CallConvention::GoInternalAmd64)
     {
-        if profile.has_aligned_restarts() {
+        if profile.has_flat_traces() {
+            callees.go_frame_with_flat_traces(function.entry)
+        } else if profile.has_aligned_restarts() {
             callees.go_frame_with_aligned_restart(function.entry)
         } else if profile.has_padded_spills() {
             callees.go_frame_with_padding(function.entry)
@@ -2458,7 +2461,11 @@ fn typed_text(
         table.go_stack_pair = Some((sp, bytes));
     } else if profile.has_input_proofs()
         && let Some(abi @ crate::ir::CallConvention::GoInternalAmd64) = convention
-        && let Some(groups) = callees.go_input_groups(function.entry)
+        && let Some(groups) = (if profile.has_flat_traces() {
+            callees.go_flat_groups(function.entry)
+        } else {
+            callees.go_input_groups(function.entry)
+        })
         && groups.words() == summary.params.len()
         && summary
             .params
