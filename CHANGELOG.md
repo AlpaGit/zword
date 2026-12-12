@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go amd64 signatures (iteration 44).** Accept a single compiler NOP aligning the jump back to entry after stack growth. Every input register must return from its own slot. A separate trace must establish the parameter boundaries. Call operands, results and strict completion rules stay unchanged. Older profiles retain their original keys and interpretation.
+- **Blind comparison.** Against `70e6ac1`, input counts gained 223 matches in esbuild (5,938 of 8,571) and 1,683 in Caddy (44,612 of 72,009) with no losses. Reading the declaration directly adds one Caddy gain behind a floating-point comment. Debug types confirm 2,670 aggregate widths. The historical count includes results and excludes Caddy. It gained 44 and lost 66, leaving 40,137 of 73,988. Strict completion remained at 141,612 of 154,574 candidates on 17 images.
+
 - **Go amd64 signatures (iteration 43).** A single compiler NOP of three to five bytes can align the stack growth call to 32 bytes. Matching spills, reloads, a restart at the entry and a complete input trace now establish parameter boundaries across this padding. Earlier profiles keep their original interpretation. Physical call operands and strict completion rules are unchanged.
 - **Blind comparison.** Against `4ab22c9`, input counts gained 152 matches in esbuild (5,715 of 8,571) and 951 in Caddy (42,929 of 72,009) with no losses. The debug twins confirm 1,409 aggregate widths. The historical count includes Go results and excludes Caddy. It gained 23 and lost 56, leaving 40,159 of 73,988. Strict complete results stayed at 141,612 of 154,574 candidates. The 7,059 named occurrences with unknown inputs correspond to 4,808 distinct instruction and destination pairs across 17 images.
 
