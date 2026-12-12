@@ -7115,6 +7115,26 @@ mod callee_log {
     }
 
     impl<'a> Recording<'a> {
+        // Each profile asks just one frame question. Alignment changes
+        // the proof, while the recorded register count has the same domain.
+        fn record_frame(
+            &self,
+            address: u64,
+            frame: crate::go_pclntab::GoFrame,
+        ) -> crate::go_pclntab::GoFrame {
+            use crate::go_pclntab::GoFrame;
+            let (GoFrame::Spills(n) | GoFrame::Stack(n)) = frame;
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, GO_AMD64_FRAME),
+                CalleeArity {
+                    reads: u32::from(n),
+                    exact: true,
+                    exact_extended: true,
+                },
+            );
+            frame
+        }
+
         /// A recording that gives and keeps every answer.
         #[cfg(test)]
         pub(crate) fn new(inner: &'a dyn CalleeSource) -> Self {
@@ -7696,18 +7716,11 @@ mod callee_log {
         }
 
         fn go_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
-            use crate::go_pclntab::GoFrame;
-            let frame = self.inner.go_frame(address)?;
-            let (GoFrame::Spills(n) | GoFrame::Stack(n)) = frame;
-            self.log.borrow_mut().extension.callee_arities.insert(
-                (address, GO_AMD64_FRAME),
-                CalleeArity {
-                    reads: u32::from(n),
-                    exact: true,
-                    exact_extended: true,
-                },
-            );
-            Some(frame)
+            Some(self.record_frame(address, self.inner.go_frame(address)?))
+        }
+
+        fn go_frame_with_padding(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+            Some(self.record_frame(address, self.inner.go_frame_with_padding(address)?))
         }
 
         fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
@@ -9872,6 +9885,28 @@ mod tests {
         check(&recording);
         let bytes = recording.into_log().encode_v2(ENTRY)?;
         check(&CalleeLog::decode(&bytes, ENTRY)?);
+        Ok(())
+    }
+
+    #[test]
+    fn go_padded_frame_replays_the_new_answer_only_for_its_recording() -> Result<()> {
+        use crate::decompile::calls::CalleeSource;
+        use crate::go_pclntab::GoFrame;
+        struct Aligned;
+        impl CalleeSource for Aligned {
+            fn go_frame_with_padding(&self, addr: u64) -> Option<GoFrame> {
+                (addr == ENTRY).then_some(GoFrame::Spills(2))
+            }
+        }
+        assert_eq!(Aligned.go_frame(ENTRY), None);
+        let recording = Recording::new(&Aligned);
+        let expected = Some(GoFrame::Spills(2));
+        assert_eq!(recording.go_frame_with_padding(ENTRY), expected);
+        let bytes = recording.into_log().encode_v2(ENTRY)?;
+        let replay = CalleeLog::decode(&bytes, ENTRY)?;
+        assert_eq!(replay.go_frame_with_padding(ENTRY), expected);
+        assert_eq!(replay.go_frame_with_padding(ENTRY + 1), None);
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], ENTRY).is_err());
         Ok(())
     }
 

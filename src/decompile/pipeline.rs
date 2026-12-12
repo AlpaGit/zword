@@ -1137,6 +1137,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_go_tail_inputs)
         .map(profile::with_input_proofs)
         .map(profile::with_go_frames)
+        .map(profile::with_padded_spills)
     })
 }
 
@@ -2437,7 +2438,11 @@ fn typed_text(
     let frame = if profile.has_go_frames()
         && convention == Some(crate::ir::CallConvention::GoInternalAmd64)
     {
-        callees.go_frame(function.entry)
+        if profile.has_padded_spills() {
+            callees.go_frame_with_padding(function.entry)
+        } else {
+            callees.go_frame(function.entry)
+        }
     } else {
         None
     };
