@@ -2013,6 +2013,55 @@ fn unproven_go_call(next: u64) -> Effect {
     }
 }
 
+#[test]
+fn go_frame_returns_the_written_stack_value() {
+    use crate::decompile::{
+        pipeline, profile,
+        ssa_build::{
+            BuildOptions,
+            tests::{block, function},
+        },
+    };
+    use crate::go_pclntab::GoFrame;
+    struct Method;
+    impl CalleeSource for Method {
+        fn go_frame(&self, _: u64) -> Option<GoFrame> {
+            Some(GoFrame::Stack(80))
+        }
+    }
+    let render = |count, profile| {
+        let mut effects = vec![write("rax", load(based("rax", 16)))];
+        for offset in (8..=count).step_by(8) {
+            effects.push(store(based("rsp", 80 + offset), load(based("rsp", offset))));
+        }
+        effects.push(unproven_go_call(12));
+        effects.push(write("rax", constant(9)));
+        effects.push(Effect::Return { stack_pop_bytes: 0 });
+        text(&pipeline::native(
+            function(vec![block(0, &[], effects)]),
+            Some(side("elf", "x86_64")),
+            profile,
+            &BuildOptions::default(),
+            &Method,
+        ))
+    };
+    let body = render(80, profile::current());
+    assert!(
+        body.contains("go_stack_80_t sub_0(") && body.contains("go_stack_80_t stack_8)"),
+        "{body}"
+    );
+    assert!(body.contains("return stack_58;"), "{body}");
+    for fallback in [
+        render(72, profile::current()),
+        render(80, profile::profile(0xffff_ffff_ffff_b249).unwrap()),
+    ] {
+        assert!(
+            fallback.contains("return ") && !fallback.contains("go_stack_80_t"),
+            "{fallback}"
+        );
+    }
+}
+
 fn arm64(ir: FunctionIr, source: &dyn CalleeSource) -> crate::decompile::pipeline::Output {
     let options = crate::decompile::ssa_build::BuildOptions {
         call_results: true,

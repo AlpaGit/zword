@@ -26,6 +26,25 @@ pub(crate) struct Module<'a> {
 }
 
 impl Module<'_> {
+    /// Go added a word after gofunc when it moved funcdata into pclntab.
+    /// Bind both section mappings to this module's types and itablinks.
+    pub(crate) fn matches_itabs(&self, ro: &Range<u64>, links: &Range<u64>) -> bool {
+        let Some(record) = self.record.get(..51 * 8) else {
+            return false;
+        };
+        let at = if ro.contains(&word(record, 40, 8)) {
+            47
+        } else {
+            48
+        };
+        let count = word(record, at + 1, 8);
+        word(record, 37, 8) == ro.start
+            && word(record, 38, 8) == ro.end
+            && word(record, at, 8) == links.start
+            && count == word(record, at + 2, 8)
+            && count.checked_mul(8) == Some(links.end - links.start)
+    }
+
     /// Go 1.20+ amd64. New linkers put go.func.* after the function
     /// records. Older ones keep it within the read-only type data.
     pub(crate) fn func_data(&self, pcln: &Range<u64>, ro: &Range<u64>) -> Option<Range<u64>> {

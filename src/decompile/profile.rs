@@ -404,6 +404,7 @@ impl PassSet {
     pub const GO_TAIL_INPUTS: Self = Self(1 << 60);
     /// Use the same input evidence in signatures and at transfers.
     pub const INPUT_PROOFS: Self = Self(1 << 61);
+    pub const GO_FRAMES: Self = Self(1 << 62);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -837,6 +838,10 @@ impl SemanticProfile {
 
     pub(crate) const fn has_go_tail_inputs(&self) -> bool {
         self.passes.contains(PassSet::GO_TAIL_INPUTS)
+    }
+
+    pub(crate) const fn has_go_frames(&self) -> bool {
+        self.passes.contains(PassSet::GO_FRAMES)
     }
 
     pub(crate) const fn has_input_proofs(&self) -> bool {
@@ -1316,6 +1321,7 @@ const GO_SPILL_ROWS: ProfileId = 200;
 const CALL_PROOF_ROWS: ProfileId = 300;
 const GO_TAIL_ROWS: ProfileId = 400;
 const INPUT_PROOF_ROWS: ProfileId = 500;
+const GO_FRAME_ROWS: ProfileId = 600;
 const _: () = assert!(LAST_TWIN_ROW < NATIVE_HIR_PROFILE + GO_INPUT_ROWS);
 
 const fn row_offset(id: ProfileId) -> ProfileId {
@@ -1323,7 +1329,7 @@ const fn row_offset(id: ProfileId) -> ProfileId {
     // Each generation preserves the original row numbers and holes.
     let offset = row / 100 * 100;
     if id & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0
-        && offset <= INPUT_PROOF_ROWS
+        && offset <= GO_FRAME_ROWS
         && row >= NATIVE_HIR_PROFILE + offset
         && row <= LAST_TWIN_ROW + offset
     {
@@ -1853,6 +1859,9 @@ fn lazy_twin_shared(
         }
         if row_offset(id) >= INPUT_PROOF_ROWS {
             twin.passes = twin.passes.union(PassSet::INPUT_PROOFS);
+        }
+        if row_offset(id) >= GO_FRAME_ROWS {
+            twin.passes = twin.passes.union(PassSet::GO_FRAMES);
         }
         if lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::LOADS_READ_ONCE);
@@ -2999,9 +3008,18 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
-    with_input_proofs(with_go_tail_inputs(with_call_proofs(with_go_spills(
-        with_go_inputs(with_argument_evidence(before_argument_evidence())),
+    with_go_frames(with_input_proofs(with_go_tail_inputs(with_call_proofs(
+        with_go_spills(with_go_inputs(with_argument_evidence(
+            before_argument_evidence(),
+        ))),
     ))))
+}
+
+pub(crate) fn with_go_frames(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    if !base.has_input_proofs() || base.has_go_frames() {
+        return base;
+    }
+    twin_slot(base.id - INPUT_PROOF_ROWS + GO_FRAME_ROWS).unwrap_or(base)
 }
 
 pub(crate) fn with_input_proofs(base: &'static SemanticProfile) -> &'static SemanticProfile {
@@ -4966,7 +4984,7 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            INPUT_PROOF_ROWS
+            GO_FRAME_ROWS
                 + ARGUMENT_EVIDENCE_PROFILE_OFFSET
                 + STRICT_TABLES_PROFILE_OFFSET
                 + LOADS_READ_ONCE_PROFILE_OFFSET
@@ -5495,8 +5513,8 @@ mod tests {
             let tables = with_strict_tables(with_loads_read_once(carry));
             assert_eq!(
                 now,
-                with_input_proofs(with_go_tail_inputs(with_call_proofs(with_go_spills(
-                    with_go_inputs(with_argument_evidence(tables))
+                with_go_frames(with_input_proofs(with_go_tail_inputs(with_call_proofs(
+                    with_go_spills(with_go_inputs(with_argument_evidence(tables)))
                 ))))
             );
             assert!(now.has_argument_evidence() && !tables.has_argument_evidence());
@@ -5523,6 +5541,10 @@ mod tests {
                 let proofs = with_call_proofs(spills);
                 let tails = with_go_tail_inputs(proofs);
                 let inputs = with_input_proofs(tails);
+                let frames = with_go_frames(inputs);
+                assert_eq!(profile(old + GO_FRAME_ROWS), Some(frames));
+                assert_eq!(base_profile_id(frames.id), row);
+                assert!(frames.has_go_frames() && !inputs.has_go_frames());
                 assert_eq!(profile(old + INPUT_PROOF_ROWS), Some(inputs));
                 assert_eq!(base_profile_id(inputs.id), row);
                 assert!(inputs.has_input_proofs() && !tails.has_input_proofs());
@@ -5549,6 +5571,7 @@ mod tests {
                 assert!(profile(old + CALL_PROOF_ROWS).is_none());
                 assert!(profile(old + GO_TAIL_ROWS).is_none());
                 assert!(profile(old + INPUT_PROOF_ROWS).is_none());
+                assert!(profile(old + GO_FRAME_ROWS).is_none());
             }
         }
     }
@@ -5917,7 +5940,7 @@ mod tests {
             with_go_tail_inputs(with_call_proofs(with_go_spills(with_go_inputs(prior)))).id,
             0xffff_ffff_ffff_b1e5
         );
-        assert_eq!(current().id, 0xffff_ffff_ffff_b249);
+        assert_eq!(current().id, 0xffff_ffff_ffff_b2ad);
         assert_eq!(
             without_argument_evidence(current()),
             before_argument_evidence()

@@ -3220,6 +3220,24 @@ impl Printer<'_> {
     /// `*(type*)address` as a token of the load or store `id`.
     fn dereference(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
         let value = self.function.value(id);
+        if let Some((sp, bytes)) = self.calls.go_stack_pair
+            && let Some(at) = super::calls::entry_stack_offset(self.function, address, sp)
+            && (8..8 + 2 * i64::from(bytes)).contains(&at)
+        {
+            let start = if at < 8 + i64::from(bytes) {
+                8
+            } else {
+                8 + i64::from(bytes)
+            };
+            self.cite(line, address);
+            self.token(line, "*", TokenKind::Operator, value.origin, value.basis);
+            let _ = write!(
+                line.text,
+                "(uint{bits}_t*)(stack_{start:x}.bytes + {})",
+                at - start
+            );
+            return;
+        }
         if let Some((base, field)) = self.types.and_then(|types| types.field(address, bits))
             && !(self.array_types
                 && self.tree.var(base).is_none()
@@ -5456,6 +5474,10 @@ impl Printer<'_> {
                 } else {
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
                 }
+                if let Some((_, bytes)) = self.calls.go_stack_pair {
+                    let _ = write!(line.text, " stack_{:x};", bytes + 8);
+                    return;
+                }
                 if let Some(value) = emit::returned(function, values)
                     && let Some(lane) = emit::float_returned_lane(function, values)
                 {
@@ -5785,7 +5807,8 @@ impl Printer<'_> {
         else {
             return None;
         };
-        if emit::pac_lr_return_target(self.function, *target).is_some()
+        if self.calls.go_stack_pair.is_some()
+            || emit::pac_lr_return_target(self.function, *target).is_some()
             || emit::pair_returned(self.function, values).is_some()
         {
             return None;
@@ -7674,6 +7697,17 @@ impl Printer<'_> {
         } else {
             "uint64_t"
         };
+        // Build the spelling once for the declaration, input and result.
+        let stack_type = self.calls.go_stack_pair.map(|(_, bytes)| {
+            let name = format!("go_stack_{bytes}_t");
+            let mut def = Line::new(0);
+            let _ = write!(
+                def.text,
+                "typedef struct {{ uint8_t bytes[{bytes}]; }} {name};"
+            );
+            self.push(def);
+            name
+        });
         let typed_return = self.types.and_then(|types| types.return_type());
         // The use-types layer: a function whose every return gives one
         // structure pointer variable (or 0) returns that pointer type.
@@ -7687,6 +7721,7 @@ impl Printer<'_> {
                 .spelling(super::inferred_types::Decl::Struct(index))
         });
         let returns = match self.summary.returns {
+            _ if let Some(name) = &stack_type => name.as_str(),
             // The pair-results layer: a return shows the second integer
             // return register's value beside the first, the two halves of
             // a 16-byte result.
@@ -7843,6 +7878,10 @@ impl Printer<'_> {
                     "uint64_t"
                 } else if float {
                     "uint128_t"
+                } else if matches!(param.place, ParamPlace::Stack { .. })
+                    && let Some(name) = &stack_type
+                {
+                    name
                 } else {
                     typed.or(inferred.as_deref()).unwrap_or(scalar_type)
                 });
@@ -7876,6 +7915,16 @@ impl Printer<'_> {
         }
         line.text.push_str(") {");
         self.push(line);
+        if let (Some((_, bytes)), Some(name)) = (self.calls.go_stack_pair, stack_type) {
+            let mut result = Line::new(1);
+            let _ = write!(
+                result.text,
+                "{name} stack_{:x}; // input at entry rsp + 8, result at entry rsp + {:#x}",
+                bytes + 8,
+                bytes + 8
+            );
+            self.push(result);
+        }
         // Variables shared by several blocks are declared here once the
         // body is printed: `declarations`.
         self.header_end = self.lines.len();

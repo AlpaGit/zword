@@ -183,6 +183,7 @@ fn observed_libobjc_arc_imports_have_fixed_signatures_only_at_their_binding() {
         go_integer_inputs: None,
         go_area_words: None,
         go_input_groups: None,
+        go_frame: None,
     };
     names.functions.insert(
         0x1000,
@@ -323,6 +324,7 @@ fn darwin_runtime_declarations_require_exact_libsystem_imports() {
         go_integer_inputs: None,
         go_area_words: None,
         go_input_groups: None,
+        go_frame: None,
     };
     names
         .functions
@@ -709,6 +711,7 @@ fn vtable_names_label_calls_only() {
             go_integer_inputs: None,
             go_area_words: None,
             go_input_groups: None,
+            go_frame: None,
         },
     );
     // Not a table name: no start for tail calls, no symbol name.

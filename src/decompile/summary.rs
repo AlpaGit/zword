@@ -118,6 +118,82 @@ impl FunctionSummary {
     }
 }
 
+/// Only accept a single ordinary exit. Its dominators must read the
+/// complete input, and that exit itself must write the entire result.
+/// Go may overlap the last two vector copies of a non-vector-sized slot.
+pub(super) fn go_stack_pair(
+    function: &Function,
+    summary: &mut FunctionSummary,
+    bytes: u8,
+) -> Option<VarId> {
+    let [receiver] = summary.params.as_slice() else {
+        return None;
+    };
+    if receiver.name != "rax"
+        || receiver.confidence != Confidence::Medium
+        || summary.return_count != 1
+        || summary.tail_call_count != 0
+        || !(80..=120).contains(&bytes)
+        || !bytes.is_multiple_of(8)
+    {
+        return None;
+    }
+    let sp = register(function, "rsp")?;
+    let exit = function
+        .blocks
+        .iter()
+        .position(|b| matches!(b.term, Terminator::Return { target: None, .. }))?;
+    let mut index = exit;
+    let mut loaded = 0u128;
+    let mut written = 0u128;
+    let width = i64::from(bytes);
+    for _ in 0..function.blocks.len() {
+        let block = function.blocks.get(index)?;
+        for &id in &block.body {
+            let value = function.value(id);
+            let (addr, bits, store) = match value.op {
+                Op::Load { addr, .. } => (addr, value.bits, false),
+                Op::Store { addr, v, .. } => (addr, function.value(v).bits, true),
+                _ => continue,
+            };
+            let Some(at) = entry_stack_offset(function, addr, sp) else {
+                continue;
+            };
+            let end = at.checked_add(i64::from(bits.div_ceil(8)))?;
+            if end <= 8 || at >= 8 + 2 * width {
+                continue;
+            }
+            let start = if store { 8 + width } else { 8 };
+            if at < start || end > start + width || !matches!(bits, 64 | 128) {
+                return None;
+            }
+            let mask = ((1u128 << (bits / 8)) - 1) << (at - start);
+            if !store {
+                loaded |= mask;
+            } else if index == exit {
+                written |= mask;
+            }
+        }
+        if index == 0 {
+            break;
+        }
+        index = block.idom as usize;
+    }
+    let full = (1u128 << bytes) - 1;
+    if index != 0 || loaded != full || written != full {
+        return None;
+    }
+    // The returned summary owns parameter names after this pass.
+    summary.params.push(Param {
+        place: ParamPlace::Stack { offset: 8 },
+        name: "stack_8".to_owned(),
+        confidence: Confidence::Medium,
+    });
+    summary.return_register = None;
+    summary.returns = Returns::Value;
+    Some(sp)
+}
+
 fn register(function: &Function, root: &str) -> Option<VarId> {
     function
         .vars

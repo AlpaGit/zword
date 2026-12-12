@@ -2189,11 +2189,25 @@ fn go_tail_newest_key(key: ProfileKey) -> ProfileKey {
     with_macho_metadata_starts_discovery(with_stub_padding_discovery(go_tail_semantic_key(key)))
 }
 
+fn input_proof_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_input_proofs(semantic_profiles::with_go_tail_inputs(
+        call_proof_profile(prior),
+    ))
+}
+
+fn input_proof_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, input_proof_profile)
+}
+
+fn input_proof_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(input_proof_key(key)))
+}
+
 fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     go_semantic_key(key, |prior| {
-        semantic_profiles::with_input_proofs(semantic_profiles::with_go_tail_inputs(
-            call_proof_profile(prior),
-        ))
+        semantic_profiles::with_go_frames(input_proof_profile(prior))
     })
 }
 
@@ -2217,6 +2231,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     // An iterator must own the historic keys after the caller drops the request.
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let grouped = input_proof_key(key.clone());
+    let grouped_newest = input_proof_newest_key(key.clone());
     let tails = go_tail_semantic_key(key.clone());
     let tails_newest = go_tail_newest_key(key.clone());
     let proofs = call_proof_semantic_key(key.clone());
@@ -2232,6 +2248,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     [
         (newest != latest).then_some(newest),
         Some(latest),
+        (grouped_newest != grouped).then_some(grouped_newest),
+        Some(grouped),
         (tails_newest != tails).then_some(tails_newest),
         Some(tails),
         (proofs_newest != proofs).then_some(proofs_newest),
@@ -5134,6 +5152,8 @@ impl SweepRunner {
                         || *key == call_proof_semantic_key(profile(&key.name))
                         || *key == call_proof_newest_key(profile(&key.name))
                         || *key == go_tail_semantic_key(profile(&key.name))
+                        || *key == input_proof_key(profile(&key.name))
+                        || *key == input_proof_newest_key(profile(&key.name))
                         || *key == go_tail_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
@@ -7834,6 +7854,8 @@ mod tests {
                             || detached == super::call_proof_semantic_key(key.clone())
                             || detached == super::call_proof_newest_key(key.clone())
                             || detached == super::go_tail_semantic_key(key.clone())
+                            || detached == super::input_proof_key(key.clone())
+                            || detached == super::input_proof_newest_key(key.clone())
                             || detached == super::go_tail_newest_key(key.clone())
                             || detached == super::argument_semantic_key(key.clone())
                             || detached == super::argument_newest_key(key.clone())

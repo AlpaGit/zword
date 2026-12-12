@@ -7251,10 +7251,15 @@ fn elf_go_call_index<Header: object::read::elf::FileHeader<Endian = object::Litt
     let mut text_index = None;
     for (index, section) in sections.enumerate() {
         let name = sections.section_name(endian, section).ok();
-        if name == Some(b".rodata") && header.is_type_64() {
+        if matches!(name, Some(b".rodata" | b".itablink")) && header.is_type_64() {
             let flags = section.sh_flags(endian);
-            go.arg_rodata = Some(
-                if go.arg_rodata.is_some()
+            let slot = if name == Some(b".rodata") {
+                &mut go.arg_rodata
+            } else {
+                &mut go.itabs
+            };
+            *slot = Some(
+                if slot.is_some()
                     || flags.contains(elf::SHF_WRITE)
                     || flags.contains(elf::SHF_EXECINSTR)
                 {
@@ -7450,6 +7455,7 @@ impl GoSectionKind {
 
 #[derive(Default)]
 struct GoSections {
+    itabs: Option<Option<GoNamedSection>>,
     arg_rodata: Option<Option<GoNamedSection>>,
     text: Option<Option<GoNamedSection>>,
     table: Option<Option<GoNamedSection>>,
@@ -7534,6 +7540,7 @@ impl GoSections {
                     && text.vm.end <= ro.vm.start
             });
             let mut func_data = None;
+            let mut method_sections = None;
             if needs_text || ro.is_some() {
                 const MAX_MODULE_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
                 let module = self.module.or(self.legacy_module).flatten();
@@ -7561,6 +7568,19 @@ impl GoSections {
                                 || bytes.get(text_base) == Some(&module.text.start.to_le_bytes()))
                             && let Some(range) = module.func_data(&table.vm, &ro.vm)
                         {
+                            if let Some(links) = self.itabs.flatten()
+                                && links.file.end <= length
+                                && links.vm.end - links.vm.start <= 65536 * 8
+                                && ro.vm.end - ro.vm.start <= 32 * 1024 * 1024
+                                && module.matches_itabs(&ro.vm, &links.vm)
+                            {
+                                method_sections = Some((
+                                    ro.vm.start,
+                                    ro.file.clone(),
+                                    links.file,
+                                    module.text.start,
+                                ));
+                            }
                             func_data = if table.vm.contains(&range.start) {
                                 usize::try_from(range.start - table.vm.start)
                                     .ok()
@@ -7586,9 +7606,28 @@ impl GoSections {
                 };
             }
             let mut parsed = go_pclntab::parse(bytes, code, limit)?;
-            if let Some(data) = func_data {
+            if let Some(trace) = func_data {
+                let mut candidate = false;
                 for entry in &mut parsed.entries {
-                    entry.input_groups = entry.trace_inputs(bytes, data);
+                    entry.input_groups = entry.trace_inputs(bytes, trace);
+                    if !candidate && method_sections.is_some() {
+                        candidate = entry.stack_candidate(bytes, trace).is_some();
+                    }
+                }
+                if candidate
+                    && let Some((base, ro, links, text)) = method_sections
+                    && let Ok(itabs) = data.read_bytes_at(links.start, links.end - links.start)
+                    && let Ok(types) = data.read_go_table(ro.start, ro.end - ro.start)
+                {
+                    go_pclntab::methods::resolve(
+                        &mut parsed.entries,
+                        bytes,
+                        trace,
+                        base,
+                        types,
+                        text,
+                        itabs,
+                    );
                 }
             }
             let build_id_range = go_build_id_range(data, &text, &parsed);
