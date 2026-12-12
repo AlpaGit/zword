@@ -1879,13 +1879,7 @@ fn annotate_go_abi(graph: &mut FunctionGraph, index: &GoImageFunctions, isa: Ins
                         && previous.address.checked_add(4) == Some(record.address)
                 });
             let morestack_callee = callee
-                .filter(|function| {
-                    link_copied
-                        && matches!(
-                            function.name.as_deref(),
-                            Some("runtime.morestack" | "runtime.morestack_noctxt")
-                        )
-                })
+                .filter(|function| link_copied && function.is_stack_growth())
                 .and_then(row);
             // Assembly (`FuncFlagAsm`) with the runtime's own name.
             let assembly = |function: &&crate::go_pclntab::GoFunction, names: &[&str]| {

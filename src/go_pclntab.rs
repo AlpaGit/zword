@@ -66,6 +66,13 @@ pub(crate) struct GoFunction {
 }
 
 impl GoFunction {
+    pub(crate) fn is_stack_growth(&self) -> bool {
+        matches!(
+            self.name.as_deref(),
+            Some("runtime.morestack" | "runtime.morestack_noctxt")
+        )
+    }
+
     /// Go ABIInternal reserves a stack slot for every non-empty input,
     /// including register spills (cmd/compile/internal/abi.assignParam).
     /// Register results need no slot. Zero-sized source parameters and

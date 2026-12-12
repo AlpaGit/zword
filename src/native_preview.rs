@@ -668,6 +668,7 @@ fn analyze_image(
         let profile = decompile::profile::with_strict_tables(profile);
         let profile = decompile::profile::with_argument_evidence(profile);
         let profile = decompile::profile::with_go_inputs(profile);
+        let profile = decompile::profile::with_go_spills(profile);
         let context = decompile::pipeline::Context::for_profile(profile);
         decompile::pipeline::run_with(&graph, &context, callees)
     };

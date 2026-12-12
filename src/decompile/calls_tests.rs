@@ -2909,6 +2909,40 @@ fn callee_arity_layer_resolves_zero_arg_and_trims_spurious_writes() {
 }
 
 #[test]
+fn go_spilled_inputs_bound_scratch_writes_and_keep_forwarded_values() {
+    struct GoTable(u8);
+    impl CalleeSource for GoTable {
+        fn start(&self, _: u64) -> Option<Start> {
+            Some(Start::Go)
+        }
+        fn go_spilled_inputs(&self, _: u64) -> Option<u8> {
+            Some(self.0)
+        }
+    }
+    let recover = |count, scratch| {
+        // The pipeline consumes the synthetic instructions on each run.
+        let mut effects = Vec::with_capacity(4);
+        if scratch {
+            effects.extend([set("rax", 7), set("rbx", 19)]);
+        }
+        effects.extend([call(CallConvention::GoInternalAmd64, None), ret()]);
+        let out = crate::decompile::pipeline::native(
+            program(effects),
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &Default::default(),
+            &GoTable(count),
+        );
+        let c = &out.emitted.as_ref().unwrap().calls.calls[0];
+        (c.args.len(), c.arity)
+    };
+    assert_eq!(recover(1, true), (1, Source::Summary));
+    assert_eq!(recover(2, false), (2, Source::Summary));
+    assert_eq!(recover(0, true), (2, Source::Heuristic));
+    assert_eq!(recover(10, true), (2, Source::Heuristic));
+}
+
+#[test]
 fn go_empty_input_area_disambiguates_unknown_and_scratch_arguments() {
     use crate::decompile::callee_reads::CalleeArity;
     struct GoTable(bool);

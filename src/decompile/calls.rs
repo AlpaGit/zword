@@ -213,13 +213,17 @@ pub(crate) enum ShownArity {
     ArgumentEvidence,
     /// Also consult the Go function table for direct register calls.
     GoInputs,
+    /// Also use complete Go integer spill and restore sequences.
+    GoSpills,
 }
 
 impl ShownArity {
     /// The rules of `profile`.
     pub(crate) const fn of(profile: &super::profile::SemanticProfile) -> Self {
         if profile.has_argument_evidence() && profile.has_strict_shown_arity() {
-            if profile.has_go_inputs() {
+            if profile.has_go_spills() {
+                Self::GoSpills
+            } else if profile.has_go_inputs() {
                 Self::GoInputs
             } else {
                 Self::ArgumentEvidence
@@ -238,7 +242,10 @@ impl ShownArity {
     }
 
     const fn argument_evidence(self) -> bool {
-        matches!(self, Self::ArgumentEvidence | Self::GoInputs)
+        matches!(
+            self,
+            Self::ArgumentEvidence | Self::GoInputs | Self::GoSpills
+        )
     }
 
     /// Whether the shown-arity layer applies at all.
@@ -500,6 +507,12 @@ pub trait CalleeSource {
         convention: CallConvention,
     ) -> Option<super::callee_reads::CalleeArity> {
         self.shown_arity(address, convention)
+    }
+
+    /// Full-width integer input registers proved by the Go amd64 stack
+    /// growth path and its entire argument area, in ABIInternal order.
+    fn go_spilled_inputs(&self, _address: u64) -> Option<u8> {
+        None
     }
 
     fn local_plt_target(&self, _address: u64) -> Option<u64> {
@@ -4306,6 +4319,31 @@ fn arguments(
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
+    // The restart path saves the full input bank, including arguments
+    // forwarded unchanged. Never fill a hole with an unknown register.
+    if shown_arity == ShownArity::GoSpills
+        && extended_abi_arity
+        && convention == CallConvention::GoInternalAmd64
+        && prototype.is_none()
+        && let Target::Direct { address } = site.target
+        && let Some(n) = callees.go_spilled_inputs(address)
+        && n != 0
+        && let Some(inputs) = state.get(..usize::from(n))
+        && inputs.iter().all(Option::is_some)
+    {
+        // The recovered call owns these arguments beyond the SSA walk.
+        let mut args = Vec::with_capacity(inputs.len());
+        for &(arg, _) in inputs.iter().flatten() {
+            let ArgLoc::Register(var) = arg.loc;
+            args.push(RecoveredArg {
+                place: ArgPlace::Register(var),
+                value: arg.value,
+                confidence: Confidence::Medium,
+                float: None,
+            });
+        }
+        return (args, Source::Summary);
+    }
     let floats = float_arguments(
         function,
         site,
@@ -5076,7 +5114,8 @@ fn describe(
             site,
             name.as_deref(),
             callees,
-            shown_arity == ShownArity::GoInputs && prototype.is_none(),
+            matches!(shown_arity, ShownArity::GoInputs | ShownArity::GoSpills)
+                && prototype.is_none(),
         )
     {
         (Vec::new(), Source::Summary)

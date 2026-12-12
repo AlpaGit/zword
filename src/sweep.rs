@@ -2146,10 +2146,29 @@ fn argument_newest_key(key: ProfileKey) -> ProfileKey {
     with_macho_metadata_starts_discovery(with_stub_padding_discovery(argument_semantic_key(key)))
 }
 
+fn go_input_semantic_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, semantic_profiles::with_go_inputs)
+}
+
+fn go_input_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(go_input_semantic_key(key)))
+}
+
 fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, |prior| {
+        semantic_profiles::with_go_spills(semantic_profiles::with_go_inputs(prior))
+    })
+}
+
+fn go_semantic_key(
+    key: ProfileKey,
+    layer: fn(
+        &'static semantic_profiles::SemanticProfile,
+    ) -> &'static semantic_profiles::SemanticProfile,
+) -> ProfileKey {
     let mut key = strict_tables_semantic_key(key);
     let prior = semantic_profiles::with_argument_evidence(semantic_profile_of(Some(&key)));
-    let semantic = semantic_profiles::with_go_inputs(prior);
+    let semantic = layer(prior);
     key.semantic_profile = semantic.id;
     // Reuse the owned plan buffer for the new digest.
     let digest = crate::decompile::callees::source_digest_for_profile(semantic.id);
@@ -2161,6 +2180,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     // An iterator must own the historic keys after the caller drops the request.
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let inputs = go_input_semantic_key(key.clone());
+    let inputs_newest = go_input_newest_key(key.clone());
     let argument = argument_semantic_key(key.clone());
     let argument_newest = argument_newest_key(key.clone());
     let previous = strict_tables_semantic_key(key.clone());
@@ -2168,6 +2189,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     [
         (newest != latest).then_some(newest),
         Some(latest),
+        (inputs_newest != inputs).then_some(inputs_newest),
+        Some(inputs),
         (argument_newest != argument).then_some(argument_newest),
         Some(argument),
         (previous_newest != previous).then_some(previous_newest),
@@ -5059,6 +5082,8 @@ impl SweepRunner {
                         || *key == strict_tables_newest_key(profile(&key.name))
                         || *key == argument_semantic_key(profile(&key.name))
                         || *key == argument_newest_key(profile(&key.name))
+                        || *key == go_input_semantic_key(profile(&key.name))
+                        || *key == go_input_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -7751,6 +7776,8 @@ mod tests {
                     assert!(super::semantic_profile_of(Some(&detached)).has_callee_types());
                     assert!(
                         detached == super::latest_semantic_key(key.clone())
+                            || detached == super::go_input_semantic_key(key.clone())
+                            || detached == super::go_input_newest_key(key.clone())
                             || detached == super::argument_semantic_key(key.clone())
                             || detached == super::argument_newest_key(key.clone())
                             || detached == super::newest_key(key.clone())

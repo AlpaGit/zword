@@ -276,6 +276,7 @@ pub(super) fn build_with_float_sites(
         keeps_darwin_stack_check_x12,
         callee_overwrites_preserved,
         float_sites,
+        None,
         &mut scratch,
     )
 }
@@ -289,6 +290,7 @@ pub(super) fn build_with_float_sites_scratch(
     keeps_darwin_stack_check_x12: bool,
     callee_overwrites_preserved: &[(u64, Vec<String>)],
     float_sites: &FloatSites,
+    go_spills: Option<&dyn super::calls::CalleeSource>,
     scratch: &mut SsaScratch,
 ) -> Result<Build, BuildError> {
     if !supports_schema(ir.schema_version) {
@@ -309,7 +311,7 @@ pub(super) fn build_with_float_sites_scratch(
     );
     builder.float_sites = float_sites;
     let result = (|| {
-        builder.collect().map_err(stop_error)?;
+        builder.collect(go_spills).map_err(stop_error)?;
         builder.solve().map_err(BuildError::Limit)?;
         builder.place_phis(scratch).map_err(BuildError::Limit)?;
         builder.rename().map_err(stop_error)?;
@@ -4446,8 +4448,9 @@ impl<'a> Builder<'a> {
     }
 
     /// First pass over every reachable instruction.
-    fn collect(&mut self) -> Result<(), Stop> {
+    fn collect(&mut self, go_spills: Option<&dyn super::calls::CalleeSource>) -> Result<(), Stop> {
         self.budget.enter(Stage::Liveness);
+        let mut go_inputs = 0;
         for block in 0..self.cfg.nodes.len() {
             self.block_first.push(self.insns.len() as InsnIx);
             let node = &self.cfg.nodes[block];
@@ -4544,14 +4547,21 @@ impl<'a> Builder<'a> {
                     recorder.defs.clear();
                 }
                 if recorder.go_call
-                    && let Some(convention) =
+                    && let Some((convention, target)) =
                         instruction.effects.iter().find_map(|effect| match effect {
-                            Effect::AbiCall { convention, .. } if is_go_internal(*convention) => {
-                                Some(*convention)
-                            }
+                            Effect::AbiCall {
+                                convention, target, ..
+                            } if is_go_internal(*convention) => Some((*convention, target)),
                             _ => None,
                         })
                 {
+                    if convention == CallConvention::GoInternalAmd64
+                        && let ControlTarget::Direct { address } = target
+                        && let Some(n @ 1..=9) =
+                            go_spills.and_then(|source| source.go_spilled_inputs(*address))
+                    {
+                        go_inputs = go_inputs.max(n);
+                    }
                     self.go_calls.push((index, convention));
                 }
                 plan.uses = std::mem::take(&mut recorder.uses);
@@ -4570,6 +4580,16 @@ impl<'a> Builder<'a> {
             }
         }
         self.block_first.push(self.insns.len() as InsnIx);
+        // A forwarding wrapper need never mention its unchanged inputs.
+        // Intern the proved prefix once before resolving tracked reads.
+        if go_inputs != 0 {
+            for root in super::calls::argument_registers(CallConvention::GoInternalAmd64)
+                .iter()
+                .take(usize::from(go_inputs))
+            {
+                self.vars.intern_register(root, &mut self.budget)?;
+            }
+        }
         self.resolve_late_reads()?;
         self.block_sets()
     }
