@@ -178,7 +178,15 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if !semantic.has_static_jump_targets() {
         return digest;
     }
-    static_jump_targets_digest(digest)
+    let digest = static_jump_targets_digest(digest);
+    if !semantic.has_strict_tables() {
+        return digest;
+    }
+    // One digest per profile, retained by DIGESTS across all workers.
+    let mut hasher = Sha256::new();
+    hasher.update(digest.as_bytes());
+    hasher.update(b"\0strict-tables/v1");
+    Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
 /// The digest of a profile whose callee bodies resolve the jumps the

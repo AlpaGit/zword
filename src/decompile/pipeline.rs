@@ -260,12 +260,7 @@ impl GraphSideInfo {
                 side.terminal_noreturn_zero_args = terminal_noreturn_zero_args(graph, callees);
             }
             if profile.has_callee_saved_table_bases() {
-                super::table_bases::discharge(
-                    graph,
-                    &mut side.jump_tables,
-                    callees,
-                    profile.has_strict_callee_proofs(),
-                );
+                super::table_bases::discharge(graph, &mut side.jump_tables, callees, profile);
             }
             if profile.renders_pe_catch_continuations() && pe_catch::has_continuations(graph) {
                 // The continuations are rendered after the body
@@ -1038,6 +1033,7 @@ fn with_exception_continuations_scratch(
             total.abi_assumed_calls += part.abi_assumed_calls;
             total.prototype_calls += part.prototype_calls;
             total.documented_arc_signature_calls += part.documented_arc_signature_calls;
+            total.import_abi_table_bases += part.import_abi_table_bases;
             total.summary_calls += part.summary_calls;
             total.heuristic_arity_calls += part.heuristic_arity_calls;
             total.alias_assumptions += part.alias_assumptions;
@@ -1129,6 +1125,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_unoptimized_switches)
         .map(profile::with_mba_carry_add)
         .map(profile::with_loads_read_once)
+        .map(profile::with_strict_tables)
     })
 }
 
@@ -1292,6 +1289,7 @@ fn confidence(calls: &CallTable, stats: &EmitStats, hidden_saves: usize) -> Conf
     });
     ConfidenceSummary {
         abi_assumed_calls,
+        import_abi_table_bases: 0,
         prototype_calls: count(|call| call.arity == Source::Prototype),
         documented_arc_signature_calls: count(|call| {
             call.signature_evidence == Some(calls::SignatureEvidence::ObjcArcRuntimeContract)
@@ -2548,7 +2546,11 @@ fn typed_text(
                 DecompilationStatus::Unsupported => Status::Unsupported,
                 DecompilationStatus::Failed => Status::Failed,
             };
-            let assumed = confidence(&table, &result.stats, result.tree.hidden_saves.len());
+            let mut assumed = confidence(&table, &result.stats, result.tree.hidden_saves.len());
+            assumed.import_abi_table_bases = result.stats.import_abi_table_bases;
+            if assumed.import_abi_table_bases != 0 {
+                assumed.min = Confidence::Low;
+            }
             decompilation.confidence = Some(assumed.clone());
             provenance = with_provenance.then(|| {
                 Box::new(provenance::build(

@@ -729,7 +729,10 @@ fn case_labels_merge_runs_of_three_or_more_values() {
 
 /// The unguarded dispatch of the tests below: three rows, no guard, and
 /// the table's assumption.
-fn unguarded_dispatch(assumption: &str) -> Output {
+fn unguarded_dispatch(
+    assumption: &str,
+    profile: &'static super::super::profile::SemanticProfile,
+) -> Output {
     let dests: [u64; 3] = [0x10, 0x20, 0x20];
     let mut ev = evidence(&dests);
     ev.default_address = None;
@@ -750,13 +753,17 @@ fn unguarded_dispatch(assumption: &str) -> Output {
     );
     ir.blocks[1].successors.retain(|&s| s != 0x100);
     ir.blocks.retain(|b| b.start != 0x100);
-    run(&ir, Some(pe_side(3, ev)))
+    crate::decompile::emit::tests::run_profile(&ir, Some(pe_side(3, ev)), profile)
 }
 
 #[test]
-fn exhaustive_unguarded_jump_table_without_default_recovers_complete_switch() {
+fn only_historical_profiles_accept_an_assumed_extent_as_exhaustive() {
     use crate::decompile::DecompilationStatus;
-    let output = unguarded_dispatch("no guard bounds the selector");
+    use crate::decompile::profile;
+    let note = "no guard bounds the selector";
+    let current = unguarded_dispatch(note, profile::current());
+    assert_eq!(current.decompilation.status, DecompilationStatus::Partial);
+    let output = unguarded_dispatch(note, profile::before_strict_tables());
     let text = text(&output);
     assert!(text.contains("switch ("), "expected switch in:\n{text}");
     assert_eq!(
@@ -772,10 +779,13 @@ fn exhaustive_unguarded_jump_table_without_default_recovers_complete_switch() {
 #[test]
 fn an_unguarded_table_without_a_bound_on_its_rows_is_not_exhaustive() {
     use crate::decompile::DecompilationStatus;
-    let output = unguarded_dispatch(&format!(
-        "{}: they stop at the first destination inside an instruction",
-        crate::jump_table::UNBOUNDED_ROWS
-    ));
+    let output = unguarded_dispatch(
+        &format!(
+            "{}: they stop at the first destination inside an instruction",
+            crate::jump_table::UNBOUNDED_ROWS
+        ),
+        crate::decompile::profile::current(),
+    );
     assert_ne!(
         output.decompilation.status,
         DecompilationStatus::Complete,

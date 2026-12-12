@@ -37,6 +37,9 @@
 //! inside an instruction, or the most rows read) prove nothing about the
 //! table's end: its assumption then starts with [`UNBOUNDED_ROWS`], and its
 //! switch is not taken as exhaustive.
+//!
+//! With [`UnguardedRows::Strict`], a reference can point inside the table.
+//! It only limits speculative reads. No such stop proves the row count.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -148,8 +151,9 @@ pub(super) fn infer(
     }
     let table = table?;
     let elf = image.info.format == "elf";
-    let proved = matches!(rows_rule, UnguardedRows::Proved | UnguardedRows::Bounded) && elf;
-    let bounded = rows_rule == UnguardedRows::Bounded && elf;
+    let strict = rows_rule == UnguardedRows::Strict && elf;
+    let bounded = strict || (rows_rule == UnguardedRows::Bounded && elf);
+    let proved = bounded || (rows_rule == UnguardedRows::Proved && elf);
     // The rows a masked selector admits, when the setup's last write to it
     // is `and` with an immediate to its 32- or 64-bit register.
     let masked_rows = proved
@@ -159,10 +163,18 @@ pub(super) fn infer(
         })
         .flatten();
     let max_rows = masked_rows.unwrap_or(MAX_ROWS);
-    // Built once per function on the first candidate whose setup matches.
-    let others = lea_targets.get_or_insert_with(|| rip_relative_lea_targets(graph));
     let aligned = |address: &u64| (address - table).is_multiple_of(4);
-    let next_function_table = others.range((table + 1)..).copied().find(aligned);
+    // A masked selector needs every admitted row. Avoid building either
+    // index in that case. The nearest aligned reference caps each chunk.
+    let next_function_table = if strict && masked_rows.is_some() {
+        None
+    } else {
+        lea_targets
+            .get_or_insert_with(|| rip_relative_lea_targets(graph))
+            .range((std::ops::Bound::Excluded(table), std::ops::Bound::Unbounded))
+            .copied()
+            .find(aligned)
+    };
     // Under the bounded rules, rows no mask bounds also stop at the next
     // table any code of the image addresses.
     let next_image_table = (bounded && masked_rows.is_none())
@@ -217,10 +229,6 @@ pub(super) fn infer(
         table_file_offset.get_or_insert(offset);
         for (index, row) in bytes.as_chunks::<4>().0.iter().enumerate() {
             let entry_address = row_address + (index * 4) as u64;
-            if entry_address != table && others.contains(&entry_address) {
-                ends_at_bound = true;
-                break 'rows;
-            }
             let word = i32::from_le_bytes(*row);
             let target_address = table.checked_add_signed(i64::from(word))?;
             let outside = !extent.contains(&target_address);
@@ -254,6 +262,10 @@ pub(super) fn infer(
         Some(rows) if entries.len() == rows => Vec::new(),
         // Fewer rows than the mask admits: the selector may reach past them.
         Some(_) => return None,
+        None if strict => vec![format!(
+            "{UNBOUNDED_ROWS}: scanning within the extent {extent_source} declares and its \
+             cold parts is heuristic, including stops at interior lea references"
+        )],
         None if bounded && ends_at_bound => vec![format!(
             "no guard bounds the selector: rows are read while their destinations stay \
              inside the function extent {extent_source} declares or in a part of the \
@@ -1087,6 +1099,80 @@ mod tests {
         Ok(())
     }
 
+    fn interior_lea(masked: bool, name: &str) -> anyhow::Result<()> {
+        use crate::decompile::{DecompilationStatus, pipeline};
+        // Same offsets for both selectors. The second lea takes the address
+        // of row 3, which is also a valid index in this eight-way dispatch.
+        #[rustfmt::skip]
+        let mut code = [
+            0x89, 0xf8,                               // mov eax, edi
+            0x0f, 0x1f, 0x00,                         // nop or and eax, 7
+            0x48, 0x8d, 0x0d, 0xf4, 0x0f, 0x00, 0x00, // lea rcx, [0x402000]
+            0x4c, 0x8d, 0x05, 0xf9, 0x0f, 0x00, 0x00, // lea r8, [0x40200c]
+            0x48, 0x63, 0x04, 0x81,                   // movsxd rax, [rcx + rax*4]
+            0x48, 0x01, 0xc8, 0xff, 0xe0,             // add rax, rcx then jmp rax
+            0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3,
+            0xb8, 3, 0, 0, 0, 0xc3, 0xb8, 4, 0, 0, 0, 0xc3,
+            0xb8, 5, 0, 0, 0, 0xc3, 0xb8, 6, 0, 0, 0, 0xc3,
+            0xb8, 7, 0, 0, 0, 0xc3, 0xb8, 8, 0, 0, 0, 0xc3,
+        ];
+        if masked {
+            code[2..5].copy_from_slice(&[0x83, 0xe0, 7]);
+        }
+        let targets: [u64; 8] = std::array::from_fn(|i| 0x40_101c + i as u64 * 6);
+        let path = std::env::temp_dir().join(format!("zword-{name}-{}", std::process::id()));
+        std::fs::write(&path, build_elf(&code, &rows_to(&targets)))?;
+        let image = Image::open(&path);
+        std::fs::remove_file(path)?;
+        let graph = crate::analysis::analyze_function_with_profile(
+            &image?,
+            0x40_1000,
+            Limits {
+                max_instructions: 256,
+                max_blocks: 64,
+            },
+            crate::analysis::AnalysisProfile::Current,
+            None,
+        )?;
+        let output = pipeline::run(&graph, &pipeline::Context::current());
+        let table = graph
+            .blocks
+            .iter()
+            .filter_map(|b| b.instructions.last())
+            .find_map(|r| r.jump_table.as_deref())
+            .expect("table");
+        let doc = output.decompilation;
+        if masked {
+            assert!(table.entries.iter().map(|r| r.target_address).eq(targets));
+            assert!(table.assumptions.is_empty());
+            assert_eq!(
+                doc.status,
+                DecompilationStatus::Complete,
+                "{:?}",
+                doc.unknowns
+            );
+        } else {
+            assert_eq!(
+                doc.status,
+                DecompilationStatus::Partial,
+                "{:?}",
+                table.entries
+            );
+            assert!(table.assumptions[0].starts_with(super::UNBOUNDED_ROWS));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interior_lea_is_not_an_exhaustive_bound() -> anyhow::Result<()> {
+        interior_lea(false, "lea-only")
+    }
+
+    #[test]
+    fn interior_lea_cannot_truncate_a_masked_dispatch() -> anyhow::Result<()> {
+        interior_lea(true, "lea-masked")
+    }
+
     /// Rows past a table that lead to instruction starts of the function are
     /// not cases: v150 reads them up to a row inside an instruction, v151
     /// stops at the next table the image's code addresses, here one a `lea`
@@ -1121,7 +1207,7 @@ mod tests {
         };
         let (v150, _) = rows(AnalysisProfile::PreRowBounds, "next-table-v150")?;
         assert_eq!(v150, [0x40_1010, 0x40_1016, 0x40_101c, 0x40_1022]);
-        let (v151, assumptions) = rows(AnalysisProfile::Current, "next-table")?;
+        let (v151, assumptions) = rows(AnalysisProfile::PreStrictTables, "next-table")?;
         assert_eq!(v151, [0x40_1010, 0x40_1016, 0x40_101c]);
         assert!(
             assumptions[0].contains("up to the next table the image's code addresses"),
@@ -1162,10 +1248,19 @@ mod tests {
         };
         let v150 = table(&code, AnalysisProfile::PreRowBounds, "cold-v150")?.expect("v150 table");
         assert_eq!(v150.entries.len(), 2);
-        let v151 = table(&code, AnalysisProfile::Current, "cold")?.expect("v151 table");
+        let v151 = table(&code, AnalysisProfile::PreStrictTables, "cold")?.expect("v151 table");
         let targets: Vec<u64> = v151.entries.iter().map(|row| row.target_address).collect();
         assert_eq!(targets, [0x40_1018, 0x40_101e, 0x40_1040, 0x40_1024]);
         assert!(!v151.assumptions[0].starts_with(super::UNBOUNDED_ROWS));
+        let current = table(&code, AnalysisProfile::Current, "cold-current")?.expect("cold part");
+        assert!(
+            current
+                .entries
+                .iter()
+                .map(|row| row.target_address)
+                .eq(targets)
+        );
+        assert!(current.assumptions[0].starts_with(super::UNBOUNDED_ROWS));
         // Without the jump, nothing ties the code at 0x401040 to the
         // function: two rows, which no bound ends.
         code[2..8].copy_from_slice(&[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00]);

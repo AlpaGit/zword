@@ -128,6 +128,9 @@ pub(crate) enum UnguardedRows {
     /// an assumption starting with [`UNBOUNDED_ROWS`], under which its
     /// switch is not exhaustive.
     Bounded,
+    /// ELF v155. Only a fully read selector range proves completeness.
+    /// A code reference can stop a speculative scan, never a masked one.
+    Strict,
 }
 
 /// How the assumption of an unguarded table whose rows no bound ends
@@ -353,11 +356,24 @@ pub(crate) fn calls_reaching(
 pub(crate) fn proves_kept(
     format: &str,
     graph: &FunctionGraph,
-    tables: &[(u64, u16)],
-    kept: crate::fast_hash::FastHashMap<u64, u16>,
+    tables: &[(u64, u16, u64)],
+    kept: crate::fast_hash::FastHashMap<u64, CallPreservation>,
     guarded_entries: bool,
-) -> Vec<bool> {
+) -> Vec<TableBasis> {
     general::proves_kept(format, graph, tables, kept, guarded_entries)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CallPreservation {
+    Proven(u16),
+    Import,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableBasis {
+    Proven,
+    ImportAbi,
+    Unknown,
 }
 
 pub(crate) fn replays_guarded_setup(graph: &FunctionGraph, table: &Dispatch) -> bool {

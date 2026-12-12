@@ -181,8 +181,7 @@ const ELF_AARCH64_TRAP_NORETURN_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-aarch64-callee-effects-v3"
 );
 
-/// ELF x86-64 under `AnalysisProfile::Current` (sweep v151 and one-function
-/// commands): v150's graphs, an unguarded table's rows read under
+/// ELF x86-64 under `AnalysisProfile::PreElfClosure` (sweep v151): v150's graphs, an unguarded table's rows read under
 /// `jump_table::UnguardedRows::Bounded` (they stop at the next table the
 /// image's code addresses, a destination in a part of the function outside
 /// its extent is a case, and a table no bound ends is not exhaustive).
@@ -344,7 +343,12 @@ fn snapshot_exception_rows(root: &Path, binary_id: &str) -> Option<Option<u64>> 
         Some(crate::image::pe_x64_exception_directory_rows(&mut file))
     })
 }
-/// ELF x86-64 under `AnalysisProfile::Current` (one-function commands and
+const ELF_X64_STRICT_TABLES_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-x64-strict-tables-v1"
+);
+
+/// ELF x86-64 under `AnalysisProfile::PreStrictTables` (sweep v152 and
 /// sweep v137):
 /// the PLT export analyzer's rules, with the jump tables of unoptimized
 /// code recovered too (`jump_table::infer_all`). Sweep v132 arrives as
@@ -361,15 +365,17 @@ fn analyzer_version(
     architecture: &str,
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
-    // Only `Current` itself (one-function commands and sweep v137) recovers
-    // the jump tables of unoptimized ELF x86-64 code; sweep v132 arrives as
-    // `PreUnoptimizedDispatch`, which is `Current` without them, and keeps
-    // the PLT export analyzer's name.
-    if matches!(profile, AnalysisProfile::Current) && format == "elf" && architecture == "x86_64" {
-        return ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER;
+    if format == "elf" && architecture == "x86_64" {
+        match profile {
+            AnalysisProfile::Current => return ELF_X64_STRICT_TABLES_ANALYZER,
+            AnalysisProfile::PreStrictTables => return ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER,
+            _ => {}
+        }
     }
     let profile = match profile {
-        AnalysisProfile::PreUnoptimizedDispatch => AnalysisProfile::Current,
+        AnalysisProfile::PreUnoptimizedDispatch | AnalysisProfile::PreStrictTables => {
+            AnalysisProfile::Current
+        }
         profile => profile,
     };
     // Only `Current` itself reads an ARM32 ELF's declared Thumb-only core
@@ -3528,6 +3534,7 @@ fn current_manifest(
                     | PE_ANY_SIZE_DIRECTORY_ANALYZER
                     | ARM32_ELF_CORE_ANALYZER
                     | ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER
+                    | ELF_X64_STRICT_TABLES_ANALYZER
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
                     | PE_DISPATCH_REENTRY_ANALYZER
@@ -3540,7 +3547,7 @@ fn current_manifest(
                         &manifest.architecture,
                         manifest.arm_mode,
                     )
-                    || (matches!(profile, AnalysisProfile::Current)
+                    || (matches!(profile, AnalysisProfile::PreStrictTables)
                         && resolves_every_dispatch(manifest))
             },
         )
@@ -3671,6 +3678,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreElfClosure
             | AnalysisProfile::PreElfPltExports
             | AnalysisProfile::PreUnoptimizedDispatch
+            | AnalysisProfile::PreStrictTables
             | AnalysisProfile::PrePeAnySizeDirectory
             | AnalysisProfile::PeAnySizeDirectory
             | AnalysisProfile::Current,
@@ -5616,6 +5624,7 @@ mod derived {
                 // unoptimized-dispatch analyzer; a graph of sweep v132 keeps
                 // the PLT export analyzer's name (`PreUnoptimizedDispatch`).
                 | ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER
+                | ELF_X64_STRICT_TABLES_ANALYZER
                 | ELF_NORETURN_CLOSURE_ANALYZER
                 | ELF_PLT_EXPORTS_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
@@ -5634,6 +5643,7 @@ mod derived {
                     AnalysisProfile::PreTrapNoReturn,
                     AnalysisProfile::PreAarch64CalleeEffectsV2,
                     AnalysisProfile::PreAarch64CalleeEffects,
+                    AnalysisProfile::PreStrictTables,
                     AnalysisProfile::PreUnoptimizedDispatch,
                     AnalysisProfile::PreElfPltExports,
                     AnalysisProfile::PeAnySizeDirectory,
@@ -7004,7 +7014,7 @@ mod tests {
         // PLT export analyzer.
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "elf", "x86_64", None),
-            ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER
+            ELF_X64_STRICT_TABLES_ANALYZER
         );
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "elf", "aarch64", None),

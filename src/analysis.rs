@@ -1583,6 +1583,9 @@ pub(crate) enum AnalysisProfile {
     /// so its graphs keep the PLT export analyzer's name. Identical to `Current`
     /// for every other format and architecture.
     PreUnoptimizedDispatch,
+    /// ELF v137 and v152. Includes unoptimized dispatch, PLT exports,
+    /// noreturn closure and the speculative row rules in force at v152.
+    PreStrictTables,
     /// `Current` as sweep v124 saved it: a PE x64 exception directory is
     /// read under the limits of every reader up to then, which leave a
     /// directory of more than 65,536 rows unindexed (each function of the
@@ -1642,6 +1645,7 @@ impl AnalysisProfile {
                 | Self::PreElfClosure
                 | Self::PreElfPltExports
                 | Self::PreUnoptimizedDispatch
+                | Self::PreStrictTables
                 | Self::PrePeAnySizeDirectory
                 | Self::PeAnySizeDirectory
                 | Self::Current
@@ -1674,6 +1678,7 @@ impl AnalysisProfile {
             | Self::PreElfClosure
             | Self::PreElfPltExports
             | Self::PreUnoptimizedDispatch
+            | Self::PreStrictTables
             | Self::PrePeAnySizeDirectory
             | Self::PeAnySizeDirectory
             | Self::PrePeDispatchReentry => Self::Current,
@@ -2152,48 +2157,31 @@ fn analyze_whole_function(
     inferred_arm_mode: Option<ArmMode>,
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
-    // Only `Current` itself (one-function commands and sweep v137) recovers
-    // the jump tables of unoptimized ELF x86-64 code (`jump_table::infer_all`,
-    // analyzer `+reachable-disassembly-unoptimized-dispatch-v1`). Sweep v132 arrives
-    // as `PreUnoptimizedDispatch`, which is `Current` without them, earlier
-    // ELF x86-64 sweeps under older profiles, and callee reads as
-    // `PrePeUnwindInCode`, so their graphs keep the tables they were made
-    // with.
-    let unoptimized_dispatch = matches!(profile, AnalysisProfile::Current)
+    // Select before normalizing the shared decoder. These choices belong
+    // to the stored graph key, including for ELF profiles older than v137.
+    use AnalysisProfile as Policy;
+    let unguarded_rows = unguarded_rows_of(image, profile);
+    let unoptimized_dispatch = matches!(profile, Policy::Current | Policy::PreStrictTables)
         && image.info.format == "elf"
         && image.info.architecture == "x86_64";
-    let profile = match profile {
-        AnalysisProfile::PreUnoptimizedDispatch => AnalysisProfile::Current,
-        profile => profile,
-    };
-    // Only `Current` names the PLT stubs of the image's own exports
-    // (issue #25), for the images of [`settles_noreturn_closure`]. Sweeps
-    // v130 and v131 arrive as `PreElfPltExports` and keep every other rule
-    // of `Current`.
-    let plt_exports =
-        matches!(profile, AnalysisProfile::Current) && settles_noreturn_closure(image);
-    let profile = match profile {
-        AnalysisProfile::PreElfPltExports => AnalysisProfile::Current,
-        profile => profile,
-    };
-    // `Current` on ELF x86-64 (sweep v151, one-function commands) reads an
-    // unguarded table's rows under the bounded rules; v150 plans arrive as
-    // `PreRowBounds`, with the proved rules, and v148 plans as
-    // `PreRustTables`, with the extent rule.
-    let before_closure = matches!(
+    let plt_exports = matches!(
         profile,
-        AnalysisProfile::PreElfClosure
-            | AnalysisProfile::PreRowBounds
-            | AnalysisProfile::PreRustTables
-    );
-    let profile = if matches!(profile, AnalysisProfile::PreElfClosure) {
-        AnalysisProfile::Current
-    } else {
-        profile
-    };
-    let unguarded_rows = unguarded_rows_of(image, profile);
+        Policy::Current | Policy::PreStrictTables | Policy::PreUnoptimizedDispatch
+    ) && settles_noreturn_closure(image);
+    let noreturn_closure = matches!(
+        profile,
+        Policy::Current
+            | Policy::PreStrictTables
+            | Policy::PreUnoptimizedDispatch
+            | Policy::PreElfPltExports
+    ) && settles_noreturn_closure(image);
     let profile = match profile {
-        AnalysisProfile::PreRustTables | AnalysisProfile::PreRowBounds => AnalysisProfile::Current,
+        Policy::PreRustTables
+        | Policy::PreRowBounds
+        | Policy::PreElfClosure
+        | Policy::PreElfPltExports
+        | Policy::PreUnoptimizedDispatch
+        | Policy::PreStrictTables => Policy::Current,
         profile => profile,
     };
     // One-function commands analyze a PE i386 function as sweeps v120 and
@@ -2271,15 +2259,6 @@ fn analyze_whole_function(
     // Sweeps v112 to v123 arrive as `PrePeUnwindInCode` and keep every
     // other rule of `Current`.
     let unwind_in_code = profile.pe_unwind_rule(image);
-    // Only `Current` settles calls that do not return over the direct-call
-    // graph and ends a path where a call's fallthrough leaves the function
-    // (issue #24), and only for the images of [`settles_noreturn_closure`].
-    // Sweeps before v130 and v131 arrive as `PreXbeKernelImports` and keep
-    // the bounded proof; so do the PE x64 profiles of sweeps v124 and v129,
-    // which no ELF input plans.
-    let noreturn_closure = !before_closure
-        && matches!(profile, AnalysisProfile::Current)
-        && settles_noreturn_closure(image);
     // Only `Current` itself (one-function commands, sweep v134 for ARM32
     // ELF) reads the Thumb-only core a linked ARM ELF declares in its own
     // metadata. ARM32 ELF sweeps v70 and earlier arrive under older
@@ -2510,16 +2489,18 @@ pub(crate) fn analyze_for_callee_summary(
     Ok(graph)
 }
 
-/// How `profile` reads the rows of an unguarded table of `image`: on ELF
-/// x86-64, `Current` (sweep v151) under the bounded rules, `PreRowBounds`
-/// (v150) under the proved ones, every earlier profile under the extent.
+/// The row policy is fixed before reducing a profile to its decoder.
 fn unguarded_rows_of(image: &Image, profile: AnalysisProfile) -> crate::jump_table::UnguardedRows {
     use crate::jump_table::UnguardedRows;
     if image.info.format != "elf" || image.info.architecture != "x86_64" {
         return UnguardedRows::Extent;
     }
     match profile {
-        AnalysisProfile::Current => UnguardedRows::Bounded,
+        AnalysisProfile::Current => UnguardedRows::Strict,
+        AnalysisProfile::PreStrictTables
+        | AnalysisProfile::PreUnoptimizedDispatch
+        | AnalysisProfile::PreElfPltExports
+        | AnalysisProfile::PreElfClosure => UnguardedRows::Bounded,
         AnalysisProfile::PreRowBounds => UnguardedRows::Proved,
         _ => UnguardedRows::Extent,
     }
@@ -2541,10 +2522,9 @@ pub(crate) fn analyze_for_preserved_summary(
     frozen: AnalysisProfile,
 ) -> Result<FunctionGraph> {
     let unguarded_rows = unguarded_rows_of(image, frozen);
-    let profile = match frozen {
-        AnalysisProfile::PreRustTables | AnalysisProfile::PreRowBounds => AnalysisProfile::Current,
-        profile => profile,
-    };
+    // Preserved tags use neither closure, PLT export annotation nor
+    // unoptimized dispatch. Pin their refinement and trap rules too.
+    let profile = frozen.decoding();
     let Some(isa) = InstructionSet::for_image(image) else {
         bail!(
             "instruction analysis does not support {} images for {}",
@@ -2561,12 +2541,12 @@ pub(crate) fn analyze_for_preserved_summary(
         .enables_go_calls_for(&image.info.format, &image.info.architecture)
         .then(|| image.go_call_index())
         .flatten();
-    let rules = noreturn_rules(
-        profile,
-        &image.info.format,
-        &image.info.architecture,
-        || go.is_some(),
-    );
+    let rules = if image.info.format == "elf" && image.info.architecture == "x86_64" && go.is_none()
+    {
+        NoReturnRules::TrapAfterCall
+    } else {
+        NoReturnRules::Archived
+    };
     let aarch64_tail_jumps = image.info.format == "elf" && isa == InstructionSet::Aarch64;
     let mut scratch = AnalysisScratch::default();
     let initial = traverse_for_refinement_scratch(
@@ -4732,7 +4712,9 @@ fn shorter_unguarded(
     let table = table?;
     if !matches!(
         unguarded_rows,
-        crate::jump_table::UnguardedRows::Proved | crate::jump_table::UnguardedRows::Bounded
+        crate::jump_table::UnguardedRows::Proved
+            | crate::jump_table::UnguardedRows::Bounded
+            | crate::jump_table::UnguardedRows::Strict
     ) || table.evidence.default_address.is_some()
     {
         return None;

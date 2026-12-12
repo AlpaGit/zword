@@ -1085,6 +1085,90 @@ fn table_base_kept_across_call(callee: &[u8]) -> Vec<u8> {
     minimal_elf64(62, &code)
 }
 
+struct TableImport;
+impl CalleeSource for TableImport {
+    fn is_import_stub(&self, address: u64) -> bool {
+        address == 0x1100
+    }
+}
+
+#[test]
+fn import_table_base_requires_the_base_to_cross_the_import() {
+    for mixed in [true, false] {
+        let mut bytes = table_base_kept_across_call(&[0xc3]);
+        if mixed {
+            // Insert a call to the import before a second, unproved local
+            // call. Keep the table aligned and its relative entries intact.
+            bytes.copy_within(0x10c..0x190, 0x114);
+            bytes[0x208] = 0xc3; // return from the second call at 0x1108
+            bytes[0x10c..0x114].copy_from_slice(&[0xe8, 0xef, 0, 0, 0, 0x90, 0x90, 0x90]);
+            bytes[0x108] += 8;
+        } else {
+            // Move the lea after the call. Only the selector now crosses it.
+            bytes[0x105..0x111]
+                .copy_from_slice(&[0xe8, 0xf6, 0, 0, 0, 0x4c, 0x8d, 0x25, 0x6f, 0, 0, 0]);
+        }
+        let (path, image) = temp_image("table_import_order", &bytes);
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x1000,
+            Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+        )
+        .unwrap();
+        drop(image);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let doc =
+            pipeline::run_with(&graph, &pipeline::Context::current(), &TableImport).decompilation;
+        assert_eq!(doc.status, crate::decompile::DecompilationStatus::Partial);
+        assert_eq!(
+            doc.confidence.unwrap().import_abi_table_bases,
+            u32::from(mixed),
+            "mixed={mixed}, {graph:#?}"
+        );
+    }
+}
+
+#[test]
+fn import_table_base_is_visible_and_remains_partial() {
+    let (path, image) = temp_image("table_import", &table_base_kept_across_call(&[0xc3]));
+    let graph = crate::analysis::analyze_function(
+        &image,
+        0x1000,
+        Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        },
+    )
+    .unwrap();
+    drop(image);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let recording = crate::decomp_store::Recording::new(&TableImport);
+    let output = pipeline::run_with(&graph, &pipeline::Context::current(), &recording);
+    let log = recording.into_log();
+    let bytes = log.encode_v2(graph.entry).unwrap();
+    let decoded = crate::decomp_store::CalleeLog::decode(&bytes, graph.entry).unwrap();
+    assert!(decoded.imports_match(true) && !decoded.imports_match(false));
+    let replay = pipeline::run_with(&graph, &pipeline::Context::current(), &decoded);
+    assert_eq!(output.decompilation.text(), replay.decompilation.text());
+    assert_eq!(
+        output.decompilation.confidence,
+        replay.decompilation.confidence
+    );
+    assert_eq!(output.decompilation.status, replay.decompilation.status);
+    let doc = output.decompilation;
+    assert_eq!(doc.status, crate::decompile::DecompilationStatus::Partial);
+    assert!(doc.text().contains("import ABI"), "{}", doc.text());
+    assert_eq!(doc.confidence.unwrap().import_abi_table_bases, 1);
+    assert!(
+        doc.unknowns
+            .iter()
+            .any(|issue| issue.address == Some(0x101d) && issue.reason.contains("import ABI"))
+    );
+}
+
 #[test]
 fn table_base_kept_in_r12_across_a_proved_callee_is_a_complete_switch_under_bit_51() {
     const UNPROVED_TABLE: &str = "indirect jump may continue outside its inferred destinations";
@@ -1160,6 +1244,7 @@ fn table_base_kept_in_r12_across_a_proved_callee_is_a_complete_switch_under_bit_
         crate::decompile::DecompilationStatus::Partial
     );
     assert!(unproved(&before), "{:?}", before.unknowns);
+    assert_eq!(after.confidence.as_ref().unwrap().import_abi_table_bases, 0);
     assert_eq!(
         after.status,
         crate::decompile::DecompilationStatus::Complete,
