@@ -5967,7 +5967,11 @@ mod tests {
             with_go_tail_inputs(with_call_proofs(with_go_spills(with_go_inputs(prior)))).id,
             0xffff_ffff_ffff_b1e5
         );
-        assert_eq!(current().id, 0xffff_ffff_ffff_b2ad);
+        assert_eq!(
+            profile(0xffff_ffff_ffff_b2ad).map(with_padded_spills),
+            Some(current())
+        );
+        assert_eq!(current().id, 0xffff_ffff_ffff_b311);
         assert_eq!(
             without_argument_evidence(current()),
             before_argument_evidence()
