@@ -1815,11 +1815,7 @@ fn with_offsets(
 /// passes decide which features a profile has.
 pub(crate) const fn base_profile_id(id: ProfileId) -> ProfileId {
     let base = id & !TWIN_OFFSETS;
-    if id <= (TWIN_OFFSETS | 0xfff) && is_twin_row(base) {
-        base
-    } else {
-        id
-    }
+    if is_twin_row(base) { base } else { id }
 }
 
 /// The id with only the call-site-evidence offset removed.
@@ -2935,7 +2931,9 @@ pub(crate) fn with_argument_evidence(base: &'static SemanticProfile) -> &'static
 }
 
 #[cfg(test)]
-pub(crate) fn without_argument_evidence(base: &'static SemanticProfile) -> &'static SemanticProfile {
+pub(crate) fn without_argument_evidence(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
     with_offsets(base, 0, ARGUMENT_EVIDENCE_PROFILE_OFFSET)
 }
 

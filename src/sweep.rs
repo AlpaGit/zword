@@ -11495,7 +11495,7 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[19..22],
+                keys[20..23],
                 [mba_add.clone(), use_types.clone(), extended.clone()]
             );
             let ids: Vec<_> = [&mba_add, &use_types, &extended]
@@ -11556,7 +11556,7 @@ mod tests {
                 .filter(|key| key.discovery.is_none())
                 .collect();
             assert_eq!(
-                keys[8..20],
+                keys[9..21],
                 [
                     static_targets.clone(),
                     tail_targets.clone(),
