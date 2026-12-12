@@ -67,6 +67,9 @@ pub struct GraphSideInfo {
     /// lists: they are entered under Go's register convention.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub go_tail_targets: Vec<u64>,
+    /// Derived afresh from the IR and the recorded answers for both entries.
+    #[serde(skip)]
+    pub(crate) go_forwarder: bool,
     /// Direct callees and the registers outside the convention's preserved
     /// set each hands back unchanged, read from the callee's code by the
     /// analysis (see `crate::callee_effects`).
@@ -203,6 +206,7 @@ impl GraphSideInfo {
                 .collect(),
             tail_targets: Vec::new(),
             go_tail_targets: Vec::new(),
+            go_forwarder: false,
             darwin_stack_checks: Default::default(),
             terminal_noreturn_zero_args: Vec::new(),
             kept_across_calls: graph
@@ -1130,6 +1134,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_go_inputs)
         .map(profile::with_go_spills)
         .map(profile::with_call_proofs)
+        .map(profile::with_go_tail_inputs)
     })
 }
 
@@ -1459,6 +1464,8 @@ fn native_with_scratch(
             }
             side.tail_targets = starts;
             side.go_tail_targets = go_tail_targets(&ir, side, callees);
+            side.go_forwarder =
+                profile.has_go_tail_inputs() && super::tailcall::go_forwarder(&ir, side, callees);
         }
         calls::assume_go_register_abi(&mut ir, side.as_ref());
         if let Some(side) = side.as_ref() {
@@ -1635,6 +1642,8 @@ fn native_with_scratch(
                 trimmed_side.tail_targets =
                     super::tailcall::trim_except(&mut again, callees, &kept);
                 trimmed_side.go_tail_targets = go_tail_targets(&again, &trimmed_side, callees);
+                trimmed_side.go_forwarder = profile.has_go_tail_inputs()
+                    && super::tailcall::go_forwarder(&again, &trimmed_side, callees);
                 calls::assume_go_register_abi(&mut again, Some(&trimmed_side));
                 calls::assume_aapcs32_vfp(&mut again, Some(&trimmed_side));
                 crate::callee_effects::keep_across_calls(
