@@ -4117,7 +4117,13 @@ impl Printer<'_> {
             self.stats.named_calls += 1;
         }
         let args = call.displayed_arguments();
-        if !args.is_empty() {
+        let bounds = match call.signature_evidence {
+            Some(super::calls::SignatureEvidence::GoPanicBounds { encoded }) => {
+                crate::go_pclntab::bounds::decode(encoded)
+            }
+            _ => None,
+        };
+        if bounds.is_some() || !args.is_empty() {
             self.stats.calls_with_arguments += 1;
         }
         let function = self.function;
@@ -4237,7 +4243,35 @@ impl Printer<'_> {
                 || (call.arity == Source::Heuristic
                     && args.is_empty()
                     && !(self.valid_c && call.inferred_arity)));
-        for (index, arg) in args.iter().enumerate() {
+        // PCDATA literals have no SSA register. Both operands are integers,
+        // including a register value that happens to equal a string address.
+        let ordinary = if let Some(pair) = bounds {
+            use crate::go_pclntab::bounds::Operand;
+            let mut registers = args.iter();
+            for (position, operand) in pair.into_iter().enumerate() {
+                if position != 0 {
+                    line.text.push_str(", ");
+                }
+                match operand {
+                    Operand::Constant(value) => self.token(
+                        line,
+                        &literal(u128::from(value)),
+                        TokenKind::Literal,
+                        site_origin,
+                        Basis::Derived,
+                    ),
+                    Operand::Register(_) => {
+                        if let Some(arg) = registers.next() {
+                            self.operand(line, arg.value, TERNARY + 1);
+                        }
+                    }
+                }
+            }
+            &[][..]
+        } else {
+            args
+        };
+        for (index, arg) in ordinary.iter().enumerate() {
             if index > 0 {
                 line.text.push_str(", ");
             }
@@ -4370,7 +4404,7 @@ impl Printer<'_> {
         let has_arguments = !args.is_empty() || unknown_arguments;
         // Under the valid-C layer an unknown list is a comment: what
         // follows it needs no comma unless an argument is shown.
-        let listed = !args.is_empty() || (unknown_arguments && !self.valid_c);
+        let listed = bounds.is_some() || !args.is_empty() || (unknown_arguments && !self.valid_c);
         // The return register is no argument of the convention: it is
         // shown under its name, after the arguments.
         if let Some(carried) = carried {
@@ -4409,7 +4443,9 @@ impl Printer<'_> {
             None,
             call.assumption,
         );
-        if self.valid_c {
+        if bounds.is_some() {
+            line.text.push_str(" /* implicit bounds */");
+        } else if self.valid_c {
             // An empty list says nothing more than the header's count of
             // calls with inferred arguments.
             if self.explicit_call_arguments

@@ -169,6 +169,10 @@ pub enum SignatureEvidence {
     DocumentedDeclaration,
     /// Direct entry and static, parameterless void declaration in a NativeAOT stack trace map.
     NativeAotSignature,
+    /// Two implicit operands selected by Go 1.26 PCDATA. Only the register
+    /// operands have SSA values in args. The encoding includes literal
+    /// operands, the error code and signedness.
+    GoPanicBounds { encoded: u16 },
 }
 
 /// What a callee is known by.
@@ -446,6 +450,11 @@ pub trait CalleeSource {
     /// Separate from library prototypes so older profiles never query it.
     fn native_aot_empty(&self, _address: u64) -> bool {
         false
+    }
+
+    /// Go 1.26 amd64 PCDATA at a direct panicBounds call, keyed by call PC.
+    fn go_panic_bounds(&self, _pc: u64, _target: u64) -> Option<u16> {
+        None
     }
 
     /// A documented void result of an exactly bound runtime import. The
@@ -4987,6 +4996,58 @@ fn arguments(
     (args, source)
 }
 
+fn panic_inputs(
+    function: &Function,
+    site: &CallSite,
+    insn: &crate::ir::InstructionIr,
+    callees: &dyn CalleeSource,
+) -> Option<(u16, Vec<RecoveredArg>)> {
+    use crate::go_pclntab::bounds::{Operand, decode};
+    let Target::Direct { address } = site.target else {
+        return None;
+    };
+    let [
+        crate::ir::Effect::AbiCall {
+            target: crate::ir::ControlTarget::Direct { address: raw },
+            convention: CallConvention::GoInternalAmd64,
+            ..
+        },
+    ] = insn.effects.as_slice()
+    else {
+        return None;
+    };
+    if insn.size != 5 || *raw != address {
+        return None;
+    }
+    let encoded = callees.go_panic_bounds(insn.address, address)?;
+    let mut inputs = [None; 2];
+    let mut n = 0;
+    for operand in decode(encoded)? {
+        let Operand::Register(root) = operand else {
+            continue;
+        };
+        let var = register(function, root)?;
+        let arg = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))?;
+        if !go_input_reaches(function, arg.value, var, callees) {
+            return None;
+        }
+        inputs[n] = Some(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value: arg.value,
+            confidence: Confidence::Medium,
+            float: None,
+        });
+        n += 1;
+    }
+    // The recovered call owns the register operands after the SSA walk.
+    let mut args = Vec::with_capacity(n);
+    args.extend(inputs.into_iter().flatten());
+    Some((encoded, args))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn describe(
     function: &Function,
@@ -5006,7 +5067,8 @@ fn describe(
     shown_arity: ShownArity,
     declared_format: Option<&str>,
     valid_c: bool,
-    native_aot: Option<&crate::ir::FunctionIr>,
+    call_ir: Option<&crate::ir::FunctionIr>,
+    go_bounds: bool,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -5318,7 +5380,7 @@ fn describe(
     let managed_empty = !tail
         && prototype.is_none()
         && site.convention == Some(CallConvention::SysvAmd64)
-        && native_aot.is_some_and(|ir| {
+        && call_ir.is_some_and(|ir| {
             let (Target::Direct { address }, Some(Callee::Address(entry))) = (site.target, callee)
             else {
                 return false;
@@ -5331,7 +5393,22 @@ fn describe(
                     }] if *raw == entry)
                 })
         });
-    let (mut args, mut arity) = if managed_empty {
+    let bounds = if go_bounds
+        && !tail
+        && prototype.is_none()
+        && site.convention == Some(CallConvention::GoInternalAmd64)
+        && name.as_deref() == Some("runtime_panicBounds")
+    {
+        call_ir
+            .and_then(|ir| super::original_instruction(ir, function, instruction))
+            .and_then(|insn| panic_inputs(function, site, insn, callees))
+    } else {
+        None
+    };
+    let bounds_code = bounds.as_ref().map(|(encoded, _)| *encoded);
+    let (mut args, mut arity) = if let Some((_, inputs)) = bounds {
+        (inputs, Source::Summary)
+    } else if managed_empty {
         // No register bank supplies arguments. In particular a live XMM
         // value cannot be a floating point argument of this declaration.
         (Vec::new(), Source::Prototype)
@@ -5406,6 +5483,7 @@ fn describe(
     // (A 32-bit x86 call's count from its callee's stack cleanup is that
     // callee's own evidence, as before the layer.)
     let mut inferred_arity = valid_c
+        && bounds_code.is_none()
         && contract_arg.is_none()
         && objc_arc.is_none()
         && !matches!(site.convention, Some(CallConvention::I386(_)))
@@ -5522,7 +5600,12 @@ fn describe(
         arity = Source::Summary;
         inferred_arity = false;
     }
-    let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
+    let (arg_strings, arg_symbols) = if bounds_code.is_some() {
+        // No address annotations for integer bounds.
+        (Vec::new(), Vec::new())
+    } else {
+        constant_arguments(&args, function, callees, &selector)
+    };
     let float_duplicated = variadic_float_duplicates(function, site, &args);
     let float_withheld = ambiguous_floats(function, site, &args) & !float_duplicated;
     RecoveredCall {
@@ -5538,7 +5621,9 @@ fn describe(
         args,
         arity,
         inferred_arity,
-        signature_evidence: if managed_empty {
+        signature_evidence: if let Some(encoded) = bounds_code {
+            Some(SignatureEvidence::GoPanicBounds { encoded })
+        } else if managed_empty {
             Some(SignatureEvidence::NativeAotSignature)
         } else {
             prototype.and_then(|prototype| match (arc_contracts, prototype.row) {
@@ -5994,6 +6079,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         None,
         false,
         None,
+        false,
     )
 }
 
@@ -6020,7 +6106,8 @@ pub(super) fn recover_with_objc_arc(
     shown_arity: ShownArity,
     declared_format: Option<&str>,
     valid_c: bool,
-    native_aot: Option<&crate::ir::FunctionIr>,
+    call_ir: Option<&crate::ir::FunctionIr>,
+    go_bounds: bool,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -6095,7 +6182,8 @@ pub(super) fn recover_with_objc_arc(
             shown_arity,
             declared_format,
             valid_c,
-            native_aot,
+            call_ir,
+            go_bounds,
         );
         let index = table.calls.len() as u32;
         match value {

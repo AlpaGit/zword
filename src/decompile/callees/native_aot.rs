@@ -88,8 +88,10 @@ pub(super) fn entries(layout: &Layout, source: &mut Source) -> Option<Vec<u64>> 
         .ok()?;
     let blob = |kind| {
         let mut rows = dir
-            .chunks_exact(24)
-            .filter(|r| elf.endian.u32(r, 0) == kind);
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .filter(|&r| elf.endian.u32(r, 0) == kind);
         let row = rows.next()?;
         let start = elf.endian.u64(row, 8);
         let end = elf.endian.u64(row, 16);

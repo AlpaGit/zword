@@ -9421,6 +9421,7 @@ mod tests {
         let mut index = GoImageFunctions {
             table_file_offset: 0x200,
             table: GoTable {
+                bounds: None,
                 layout: GoPclnLayout::Go120,
                 entries: vec![
                     entry(caller, 0x40, "main.caller"),
@@ -10064,6 +10065,7 @@ mod tests {
         let index = GoImageFunctions {
             table_file_offset: 0x10000,
             table: GoTable {
+                bounds: None,
                 layout: GoPclnLayout::Go120,
                 entries: vec![
                     row(0x1000, "main.caller", 0),

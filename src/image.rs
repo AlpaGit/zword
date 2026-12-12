@@ -7617,18 +7617,19 @@ impl GoSections {
                                 || section.vm.start >= other.vm.end)
                     })
             });
+            // The inline release is at most 64 bytes after a 33-byte header.
+            let release = build_info
+                .as_ref()
+                .filter(|_| pointer_bytes == 8)
+                .and_then(|section| {
+                    let size = (section.file.end - section.file.start).min(97);
+                    data.read_bytes_at(section.file.start, size).ok()
+                });
+            if let Some(info) = release {
+                parsed.bounds = go_pclntab::bounds::index(&parsed, bytes, info);
+            }
             if let Some(trace) = func_data {
-                // The inline release is at most 64 bytes after a 33-byte header.
-                let wrapper =
-                    build_info
-                        .as_ref()
-                        .filter(|_| pointer_bytes == 8)
-                        .and_then(|section| {
-                            let size = (section.file.end - section.file.start).min(97);
-                            go_pclntab::wrapper_id(
-                                data.read_bytes_at(section.file.start, size).ok()?,
-                            )
-                        });
+                let wrapper = release.and_then(go_pclntab::wrapper_id);
                 if let Some(data_bounds) = parsed.resolve_traces(bytes, trace, wrapper)
                     && let Some((base, ro, links, text)) = method_sections
                     && parsed.entries.iter().any(|entry| {

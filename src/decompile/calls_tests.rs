@@ -1996,6 +1996,57 @@ fn random_programs_keep_their_trace_as_a_microsoft_x64_image() {
     assert!(compared >= 1_000, "{compared}");
 }
 
+#[test]
+fn go_bounds_operands_follow_the_call_pc() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+    struct Runtime(u16);
+    impl CalleeSource for Runtime {
+        fn name(&self, address: u64) -> Option<String> {
+            // The caller owns the name after the lookup.
+            (address == 0x9000).then(|| "runtime.panicBounds".to_owned())
+        }
+        fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
+            (pc == 0x1002 && target == 0x9000).then_some(self.0)
+        }
+    }
+    let render = |code, profile, convention| {
+        // Each run consumes the IR. RAX is live but unrelated to the check.
+        let mut transfer = instruction(0x1002, LiftStatus::Partial, vec![call(convention, None)]);
+        transfer.size = 5;
+        transfer.bytes = "e8f97f0000".into();
+        let ir = straight_line(vec![
+            instruction(0x1000, LiftStatus::Exact, vec![set("rax", 9)]),
+            instruction(0x1001, LiftStatus::Exact, vec![set("rcx", 3)]),
+            transfer,
+            instruction(0x1007, LiftStatus::Exact, vec![ret()]),
+        ]);
+        text(&pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            profile,
+            &BuildOptions::default(),
+            &Runtime(code),
+        ))
+    };
+    let go = CallConvention::GoInternalAmd64;
+    let now = profile::current();
+    // BoundsIndex, constant 5 and register CX. No prefix inference.
+    let code = (5 * 4 + 2 + 128) * 9;
+    let current = render(code, now, go);
+    assert!(current.contains("runtime_panicBounds(5, 3)"), "{current}");
+    for (fields, expected) in [(0, "(0, 0)"), (13 + 128, "(3, 1)"), (3 + 8, "(3, 9)")] {
+        let text = render(fields * 9 + 3, now, go);
+        assert!(
+            text.contains(expected) && text.contains("implicit bounds"),
+            "{text}"
+        );
+    }
+    let previous = profile::profile(0xffff_ffff_ffff_b505).unwrap();
+    assert_eq!(render(u16::MAX, now, go), render(code, previous, go));
+    let sysv = CallConvention::SysvAmd64;
+    assert_eq!(render(code, now, sysv), render(code, previous, sysv));
+}
+
 /// `bl 0x9000` from Go code whose callee the runtime tables do not prove:
 /// the lifter's `GoUnresolved`, with the caller's table evidence.
 fn unproven_go_call(next: u64) -> Effect {

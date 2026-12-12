@@ -874,6 +874,10 @@ impl SemanticProfile {
         row_offset(self.id) >= NATIVE_AOT_ROWS
     }
 
+    pub(crate) const fn has_go_bounds(&self) -> bool {
+        row_offset(self.id) >= GO_BOUNDS_ROWS
+    }
+
     pub(crate) const fn has_input_proofs(&self) -> bool {
         self.passes.contains(PassSet::INPUT_PROOFS)
     }
@@ -1358,6 +1362,7 @@ const FLAT_TRACE_ROWS: ProfileId = 900;
 const FRAME_PROVENANCE_ROWS: ProfileId = 1000;
 const FRAME_BOUNDS_ROWS: ProfileId = 1100;
 const NATIVE_AOT_ROWS: ProfileId = 1200;
+const GO_BOUNDS_ROWS: ProfileId = 1300;
 const _: () = assert!(LAST_TWIN_ROW < NATIVE_HIR_PROFILE + GO_INPUT_ROWS);
 
 const fn row_offset(id: ProfileId) -> ProfileId {
@@ -1365,7 +1370,7 @@ const fn row_offset(id: ProfileId) -> ProfileId {
     // Each generation preserves the original row numbers and holes.
     let offset = row / 100 * 100;
     if id & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0
-        && offset <= NATIVE_AOT_ROWS
+        && offset <= GO_BOUNDS_ROWS
         && row >= NATIVE_HIR_PROFILE + offset
         && row <= LAST_TWIN_ROW + offset
     {
@@ -3052,9 +3057,18 @@ pub fn current() -> &'static SemanticProfile {
             before_argument_evidence(),
         ))),
     ))));
-    with_native_aot_signatures(with_frame_bounds(with_frame_provenance(with_flat_traces(
-        with_aligned_restarts(with_padded_spills(frames)),
-    ))))
+    with_go_bounds(with_native_aot_signatures(with_frame_bounds(
+        with_frame_provenance(with_flat_traces(with_aligned_restarts(with_padded_spills(
+            frames,
+        )))),
+    )))
+}
+
+pub(crate) fn with_go_bounds(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    if !base.has_native_aot_signatures() || base.has_go_bounds() {
+        return base;
+    }
+    twin_slot(base.id - NATIVE_AOT_ROWS + GO_BOUNDS_ROWS).unwrap_or(base)
 }
 
 pub(crate) fn with_native_aot_signatures(
@@ -5070,7 +5084,7 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            NATIVE_AOT_ROWS
+            GO_BOUNDS_ROWS
                 + ARGUMENT_EVIDENCE_PROFILE_OFFSET
                 + STRICT_TABLES_PROFILE_OFFSET
                 + LOADS_READ_ONCE_PROFILE_OFFSET
@@ -5599,12 +5613,14 @@ mod tests {
             let tables = with_strict_tables(with_loads_read_once(carry));
             assert_eq!(
                 now,
-                with_native_aot_signatures(with_frame_bounds(with_frame_provenance(
-                    with_flat_traces(with_aligned_restarts(with_padded_spills(with_go_frames(
-                        with_input_proofs(with_go_tail_inputs(with_call_proofs(with_go_spills(
-                            with_go_inputs(with_argument_evidence(tables))
+                with_go_bounds(with_native_aot_signatures(with_frame_bounds(
+                    with_frame_provenance(with_flat_traces(with_aligned_restarts(
+                        with_padded_spills(with_go_frames(with_input_proofs(with_go_tail_inputs(
+                            with_call_proofs(with_go_spills(with_go_inputs(
+                                with_argument_evidence(tables)
+                            )))
                         ))))
-                    ))))
+                    )))
                 )))
             );
             assert!(now.has_argument_evidence() && !tables.has_argument_evidence());
@@ -5638,6 +5654,9 @@ mod tests {
                 let checked = with_frame_provenance(flat);
                 let bounded = with_frame_bounds(checked);
                 let managed = with_native_aot_signatures(bounded);
+                let panic = with_go_bounds(managed);
+                assert_eq!(profile(old + GO_BOUNDS_ROWS), Some(panic));
+                assert!(panic.has_go_bounds() && !managed.has_go_bounds());
                 assert_eq!(profile(old + NATIVE_AOT_ROWS), Some(managed));
                 assert_eq!(base_profile_id(managed.id), row);
                 assert!(
@@ -5694,6 +5713,7 @@ mod tests {
                 assert!(profile(old + FRAME_PROVENANCE_ROWS).is_none());
                 assert!(profile(old + FRAME_BOUNDS_ROWS).is_none());
                 assert!(profile(old + NATIVE_AOT_ROWS).is_none());
+                assert!(profile(old + GO_BOUNDS_ROWS).is_none());
             }
         }
     }
@@ -6084,9 +6104,13 @@ mod tests {
         );
         assert_eq!(
             profile(0xffff_ffff_ffff_b4a1).map(with_native_aot_signatures),
+            profile(0xffff_ffff_ffff_b505)
+        );
+        assert_eq!(
+            profile(0xffff_ffff_ffff_b505).map(with_go_bounds),
             Some(current())
         );
-        assert_eq!(current().id, 0xffff_ffff_ffff_b505);
+        assert_eq!(current().id, 0xffff_ffff_ffff_b569);
         assert_eq!(
             without_argument_evidence(current()),
             before_argument_evidence()

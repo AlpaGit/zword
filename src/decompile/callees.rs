@@ -229,6 +229,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_native_aot_signatures() {
         hasher.update(b"\0native-aot-signatures/v2");
     }
+    if semantic.has_go_bounds() {
+        hasher.update(b"\0go-panic-bounds/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -838,6 +841,7 @@ pub struct CalleeNames {
     functions: HashMap<u64, Entry>,
     // Sorted exceptions only. Normal images need no additional per-name storage.
     bounded_frames: Vec<(u64, Option<crate::go_pclntab::GoFrame>)>,
+    go_bounds: Option<Arc<crate::go_pclntab::bounds::Index>>,
     native_aot_empty: Vec<u64>,
     slots: HashMap<u64, Entry>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
@@ -1965,6 +1969,10 @@ impl std::fmt::Debug for DyldView {
 impl CalleeSource for CalleeNames {
     fn native_aot_empty(&self, address: u64) -> bool {
         self.native_aot_empty.binary_search(&address).is_ok()
+    }
+
+    fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
+        self.go_bounds.as_ref()?.lookup(pc, target)
     }
 
     fn arm32_vfp_arguments(&self) -> bool {
@@ -4586,12 +4594,17 @@ impl Builder {
             .collect();
         // Grow only for ambiguous traces, in strictly increasing table order.
         let mut bounded_frames = Vec::new();
+        let mut go_bounds = None;
         // Keep the count in each existing name entry instead of a second
         // address index. Reject ABI0 aliases and conflicting names.
         if let Some(go) = image.go_call_index()
             && go.table.layout == crate::go_pclntab::GoPclnLayout::Go120
         {
             let amd64 = image.info.architecture == "x86_64";
+            if amd64 {
+                // Shared by sweep workers after the image lookup ends.
+                go_bounds = go.table.bounds.as_ref().map(Arc::clone);
+            }
             for function in &go.table.entries {
                 use go_spills::Proof;
                 let groups = function.input_groups.or(function.legacy_groups);
@@ -4674,6 +4687,7 @@ impl Builder {
             arm32_vfp_arguments: image.arm32_vfp_arguments(),
             functions,
             bounded_frames,
+            go_bounds,
             native_aot_empty: self.native_aot_empty,
             slots,
             objc_arc_registers: self.objc_arc_registers,

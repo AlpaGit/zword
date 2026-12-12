@@ -679,6 +679,7 @@ fn analyze_image(
         let profile = decompile::profile::with_frame_provenance(profile);
         let profile = decompile::profile::with_frame_bounds(profile);
         let profile = decompile::profile::with_native_aot_signatures(profile);
+        let profile = decompile::profile::with_go_bounds(profile);
         let context = decompile::pipeline::Context::for_profile(profile);
         decompile::pipeline::run_with(&graph, &context, callees)
     };
