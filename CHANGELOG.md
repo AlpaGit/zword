@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go amd64 signatures (iteration 46).** A stack address saved to memory now prevents grouping the input and result, including after a reload. A leaf can use the Go register convention when the restart, trace and live inputs agree. Large frames need two guard branches to the same spill. Older keys and journal formats remain readable. An arity analysis that runs out of work no longer suppresses an independent register read.
+- **Blind comparison.** From `1305297` to `5ef2026`, input counts gained 18 matches in esbuild (6,048 of 8,571) and 592 in Caddy (47,583 of 72,009) without losses. All 611 changed signatures agree with the debug input locations. Counting Go results too gives one gain and two losses on 13 images (40,110 of 73,988). Caddy separately gained 491 and lost 18 (14,726 of 72,009). Strict completion stayed at 141,612 of 154,574 candidates.
+
 - **Go amd64 signatures (iteration 45).** A one-word aggregate can accompany wider inputs. Generated wrappers also qualify when the Go release identifies the wrapper ID. Both require a complete stack restart, an independent compiler trace and the same register order in the header. The new profile preserves earlier sweep keys and journals.
 - **Blind comparison.** From `3c2821b` to `9435bbb`, input counts gained 92 matches in esbuild (6,030 of 8,571) and 2,379 in Caddy (46,991 of 72,009) without losses. Debug types confirm 3,306 aggregate widths. The historical comparison includes Go results. It gained 18 matches and lost 44 on 13 images (40,111 of 73,988). Caddy separately gained 496 and lost 913 (14,253 of 72,009). Strict completion, graphs and call operands stayed unchanged.
 
