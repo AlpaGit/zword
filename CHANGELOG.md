@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Call arguments (iteration 39).** Naming ELF exports now preserves evidence about unrelated local calls and keeps interposable targets distinct. Direct Go amd64 calls can consume a further register result when the callee saves the complete input prefix and the reaching definitions support it, including at joins. Earlier profiles and journals remain readable.
+- **Blind comparison.** Against `f0d01dd`, 5,260 more calls agreed with the saved integer register count across esbuild and Caddy, with no losses. This counts machine words. Source parameter agreement stayed at 40,332 of 73,988 on 13 images, with 5,899 named calls still missing arguments by the historical measure. Across 17 binaries, 141,612 of 154,574 candidates were strictly complete, with zero failures. Counting unknown inputs even when followed by output bindings gives 7,059 named calls on both revisions.
+
 - **Go register inputs (iteration 38).** For direct Go amd64 calls, a complete register save and restore around stack growth can establish the number of input words. Forwarding wrappers can pass these words unchanged. One source parameter may occupy several registers. New profile rows and journal versions keep earlier results reproducible.
 - **Blind comparison.** Against `522f701`, named calls with unknown arguments fell from 5,927 to 5,899 on 13 stripped images. Parameter counts gained 18 DWARF matches and lost one, reaching 40,332 of 73,988. Counting only Go inputs, esbuild gained three matches and lost none. Outside that set, Caddy gained 18 input matches, lost three and went from 1,607 to 979 unknown calls. Across all 17 binaries, strict complete results rose from 141,594 to 141,612 of 154,574 candidates, with zero failures.
 
