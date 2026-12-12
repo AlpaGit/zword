@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **NativeAOT register returns (iteration 50).** Direct calls to static, nongeneric methods with empty parameter lists can now use a resolved class or integer result to exclude a hidden return buffer. The image must supply the declaration. Older profiles retain their original treatment of these calls.
+- **Blind comparison.** From `002a598` to `6fce212`, unknown argument lists in the NativeAOT image fell from 1,182 to 1,052 across 1,039 and 915 distinct instruction and destination pairs respectively. All 286 additional call proofs agreed with the parameter counts of the debug twin. Strict completion stayed at 8,751 of 9,044 functions.
+
 - **Go 1.26 amd64 bounds checks (iteration 49).** Direct calls to the assembly bounds handler can now show the two implicit operands when the call site's PC data and reaching values support them. A separate profile keeps earlier sweeps readable.
 - **Blind comparison.** From `075296a` to `c7b0163`, Caddy went from 992 to 399 unknown argument lists. Input count matches rose from 47,589 to 47,806 of 72,078 functions, with 219 gains and two losses. Strict completion rose from 70,552 to 70,562 of 72,166 candidates.
 
