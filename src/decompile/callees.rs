@@ -2175,8 +2175,8 @@ impl CalleeSource for CalleeNames {
             convention,
             crate::ir::CallConvention::GoInternalAmd64 | crate::ir::CallConvention::GoInternalArm64
         ) {
-            // Only the Go input layer asks this question. The existing
-            // convention-specific log stores the empty register mask.
+            // Only the Go input layer asks this question. Its log keeps
+            // the empty mask distinct from ordinary register reads.
             return self.functions.get(&address)?.go_empty_inputs.then_some(
                 super::callee_reads::CalleeArity {
                     reads: 0,
