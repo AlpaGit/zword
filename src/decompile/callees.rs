@@ -210,6 +210,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_go_frames() {
         hasher.update(b"\0go-frames/v1");
     }
+    if semantic.has_padded_spills() {
+        hasher.update(b"\0padded-spills/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -803,10 +806,9 @@ struct Entry {
     raw: Box<str>,
     library: Option<Box<str>>,
     source: NameSource,
-    go_integer_inputs: Option<u8>,
+    go_proof: Option<go_spills::Proof>,
     go_area_words: Option<u8>,
     go_input_groups: Option<crate::go_pclntab::GoGroups>,
-    go_frame: Option<crate::go_pclntab::GoFrame>,
 }
 
 /// The names of one image's call targets.
@@ -1711,10 +1713,9 @@ impl CalleeNames {
                     // Match the prototype lookup used by durable Mach-O stubs.
                     library: None,
                     source: NameSource::ImportStub,
-                    go_integer_inputs: None,
+                    go_proof: None,
                     go_area_words: None,
                     go_input_groups: None,
-                    go_frame: None,
                 });
                 inserted.push(address);
             }
@@ -2200,13 +2201,12 @@ impl CalleeSource for CalleeNames {
         ) {
             // Only the Go input layer asks this question. Its log keeps
             // the empty mask distinct from ordinary register reads.
-            return (self.functions.get(&address)?.go_integer_inputs == Some(0)).then_some(
-                super::callee_reads::CalleeArity {
+            return (self.functions.get(&address)?.go_proof == Some(go_spills::Proof::Physical(0)))
+                .then_some(super::callee_reads::CalleeArity {
                     reads: 0,
                     exact: true,
                     exact_extended: true,
-                },
-            );
+                });
         }
         self.reads
             .as_ref()?
@@ -2228,10 +2228,10 @@ impl CalleeSource for CalleeNames {
     }
 
     fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
-        self.functions
-            .get(&address)?
-            .go_integer_inputs
-            .filter(|&n| n != 0)
+        match self.functions.get(&address)?.go_proof? {
+            go_spills::Proof::Physical(n) if n != 0 => Some(n),
+            _ => None,
+        }
     }
 
     fn go_area_words(&self, address: u64) -> Option<u8> {
@@ -2239,7 +2239,11 @@ impl CalleeSource for CalleeNames {
     }
 
     fn go_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
-        self.functions.get(&address)?.go_frame
+        self.functions.get(&address)?.go_proof?.frame(false)
+    }
+
+    fn go_frame_with_padding(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.functions.get(&address)?.go_proof?.frame(true)
     }
 
     fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
@@ -4478,10 +4482,9 @@ impl Builder {
             raw: raw.into_boxed_str(),
             library: library.map(String::into_boxed_str),
             source,
-            go_integer_inputs: None,
+            go_proof: None,
             go_area_words: None,
             go_input_groups: None,
-            go_frame: None,
         };
         let mut functions: HashMap<u64, Entry> = self
             .candidates
@@ -4495,17 +4498,14 @@ impl Builder {
         {
             let amd64 = image.info.architecture == "x86_64";
             for function in &go.table.entries {
-                use crate::go_pclntab::GoFrame;
-                let (count, frame) = if function.empty_input_area() {
-                    (Some(0), None)
+                use go_spills::Proof;
+                let proof = if function.empty_input_area() {
+                    Some(Proof::Physical(0))
                 } else if amd64 {
-                    match go_spills::count(image, &go.table, function) {
-                        Some((n, false)) => (Some(n), None),
-                        Some((n, true)) => (None, Some(GoFrame::Spills(n))),
-                        None => (None, function.stack_pair.map(GoFrame::Stack)),
-                    }
+                    go_spills::count(image, &go.table, function)
+                        .or_else(|| function.stack_pair.map(Proof::Stack))
                 } else {
-                    (None, None)
+                    None
                 };
                 let area = if amd64 && function.flag == 0 && function.func_id == 0 {
                     function
@@ -4515,16 +4515,15 @@ impl Builder {
                 } else {
                     None
                 };
-                if (count.is_some() || area.is_some() || frame.is_some())
+                if (proof.is_some() || area.is_some())
                     && let Some(entry) = functions.get_mut(&function.address)
                     && entry.source == NameSource::GoRuntime
                     && function.name.as_deref() == Some(&*entry.raw)
                     && !entry.raw.ends_with(".abi0")
                 {
-                    entry.go_integer_inputs = count;
+                    entry.go_proof = proof;
                     entry.go_area_words = area;
                     entry.go_input_groups = function.input_groups;
-                    entry.go_frame = frame;
                 }
             }
         }
@@ -4843,10 +4842,9 @@ pub(crate) fn prime_macho_arc_stub_for_tests(
             raw: symbol.into(),
             library: Some("/usr/lib/libobjc.A.dylib".into()),
             source: NameSource::ImportStub,
-            go_integer_inputs: None,
+            go_proof: None,
             go_area_words: None,
             go_input_groups: None,
-            go_frame: None,
         },
     );
     names.objc_arc_registers.insert(address, contract);
@@ -4943,10 +4941,9 @@ fn elf_local_plt_targets_map_unique_local_symbols_and_skip_ambiguous_or_external
         raw: name.to_owned().into_boxed_str(),
         library: None,
         source,
-        go_integer_inputs: None,
+        go_proof: None,
         go_area_words: None,
         go_input_groups: None,
-        go_frame: None,
     };
     let functions = HashMap::from([
         (0x1010, entry("helper_zero", NameSource::ImportStub)),

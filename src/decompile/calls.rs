@@ -546,6 +546,12 @@ pub trait CalleeSource {
         None
     }
 
+    /// Signature evidence including aligned stack-growth calls. Historical
+    /// sources and journal replay already hold the profile-specific answer.
+    fn go_frame_with_padding(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.go_frame(address)
+    }
+
     fn go_input_groups(&self, _address: u64) -> Option<crate::go_pclntab::GoGroups> {
         None
     }

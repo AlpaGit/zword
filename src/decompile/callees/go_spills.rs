@@ -20,7 +20,28 @@ const MOV: [(u8, u8); 9] = [
     (0x4c, 0x5c),
 ];
 
-pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<(u8, bool)> {
+/// Mutually exclusive evidence, copied out of a borrowed name entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Proof {
+    Physical(u8),
+    Displaced(u8),
+    Padded(u8),
+    Stack(u8),
+}
+
+impl Proof {
+    pub(super) fn frame(self, allow_padding: bool) -> Option<crate::go_pclntab::GoFrame> {
+        use crate::go_pclntab::GoFrame;
+        match self {
+            Self::Displaced(n) => Some(GoFrame::Spills(n)),
+            Self::Padded(n) if allow_padding => Some(GoFrame::Spills(n)),
+            Self::Stack(n) => Some(GoFrame::Stack(n)),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Proof> {
     let size = u8::try_from(f.args_size?).ok()?;
     if f.flag != 0 || f.func_id != 0 || size == 0 || size > 72 || !size.is_multiple_of(8) {
         return None;
@@ -35,20 +56,23 @@ pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<(u
         return None;
     }
     let split = stack_branch(f.address, code)?;
-    // Two five-byte moves per register, a call, a jump and up to two
+    // Two five-byte moves per register, a call, a jump and up to five
     // alignment bytes. Read only within this pclntab entry.
-    let mut buffer = [0; 10 * MOV.len() + 12];
+    let mut buffer = [0; 10 * MOV.len() + 15];
     let len = usize::try_from(f.end.checked_sub(split)?)
         .ok()?
-        .min(10 * usize::from(count) + 12);
+        .min(10 * usize::from(count) + 15);
     let path = image.read_code_into(split, &mut buffer[..len]).ok()?;
-    let target = restart(f.address, split, path, count)?;
+    let (target, proof) = restart(f.address, split, path, count, displaced)?;
+    if matches!(proof, Proof::Padded(_)) && f.input_groups.is_none() {
+        return None;
+    }
     let index = table
         .entries
         .binary_search_by_key(&target, |entry| entry.address)
         .ok()?;
     let helper = &table.entries[index];
-    (helper.flag & 4 != 0 && helper.is_stack_growth()).then_some((count, displaced))
+    (helper.flag & 4 != 0 && helper.is_stack_growth()).then_some(proof)
 }
 
 fn stack_branch(entry: u64, code: &[u8]) -> Option<u64> {
@@ -93,22 +117,45 @@ fn stack_branch(entry: u64, code: &[u8]) -> Option<u64> {
     entry.checked_add((code.len() - after_cmp.len()) as u64 + len + displacement)
 }
 
-fn restart(entry: u64, split: u64, path: &[u8], count: u8) -> Option<u64> {
+fn restart(
+    entry: u64,
+    split: u64,
+    path: &[u8],
+    count: u8,
+    displaced: bool,
+) -> Option<(u64, Proof)> {
     let moves = MOV.get(..usize::from(count))?;
     let mut rest = path;
     for ((rex, mode), slot) in moves.iter().zip(1u8..) {
         rest = rest.strip_prefix(&[*rex, 0x89, *mode, 0x24, slot * 8])?;
     }
-    let [0xe8, a, b, c, d, loads @ ..] = rest
-        .strip_prefix(&[0x66, 0x90])
-        .or_else(|| rest.strip_prefix(&[0x90]))
-        .unwrap_or(rest)
-    else {
+    // cmd/internal/obj/x86 pads a near call at a 32-byte boundary.
+    // Match a single exact NOP. Keep the old 0..=2 byte cases distinct
+    // because they already supply physical arguments to callers.
+    let (rest, padded) = match rest {
+        [0x90, tail @ ..] | [0x66, 0x90, tail @ ..] => (tail, false),
+        [0x0f, 0x1f, 0, tail @ ..]
+        | [0x0f, 0x1f, 0x40, 0, tail @ ..]
+        | [0x0f, 0x1f, 0x44, 0, 0, tail @ ..] => (tail, true),
+        _ => (rest, false),
+    };
+    let [0xe8, a, b, c, d, loads @ ..] = rest else {
         return None;
     };
-    let next = split.checked_add((path.len() - loads.len()) as u64)?;
+    let call = split.checked_add((path.len() - rest.len()) as u64)?;
+    let proof = if padded {
+        if !call.is_multiple_of(32) {
+            return None;
+        }
+        Proof::Padded(count)
+    } else if displaced {
+        Proof::Displaced(count)
+    } else {
+        Proof::Physical(count)
+    };
+    let next = call.checked_add(5)?;
     let target = next.checked_add_signed(i64::from(i32::from_le_bytes([*a, *b, *c, *d])))?;
-    rest = loads;
+    let mut rest = loads;
     for ((rex, mode), slot) in moves.iter().zip(1u8..) {
         rest = rest.strip_prefix(&[*rex, 0x8b, *mode, 0x24, slot * 8])?;
     }
@@ -122,12 +169,35 @@ fn restart(entry: u64, split: u64, path: &[u8], count: u8) -> Option<u64> {
             .checked_add_signed(i64::from(i32::from_le_bytes([*a, *b, *c, *d])))?,
         _ => return None,
     };
-    (back == entry).then_some(target)
+    (back == entry).then_some((target, proof))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_spills_accept_compiler_padding_only_before_the_growth_call() {
+        let mut path = [
+            0x48, 0x89, 0x44, 0x24, 8, 0x48, 0x89, 0x5c, 0x24, 16, 0x0f, 0x1f, 0x40, 0x00, 0xe8, 1,
+            0, 0, 0, 0x48, 0x8b, 0x44, 0x24, 8, 0x48, 0x8b, 0x5c, 0x24, 16, 0xeb, 0xcf,
+        ];
+        assert_eq!(
+            restart(0x1000, 0x1012, &path, 2, false),
+            Some((0x1026, Proof::Padded(2)))
+        );
+        assert!(restart(0x1001, 0x1013, &path, 2, false).is_none());
+        assert_eq!(Proof::Padded(2).frame(false), None);
+        assert_eq!(
+            Proof::Padded(2).frame(true),
+            Proof::Displaced(2).frame(false)
+        );
+        path[11] = 0x10;
+        assert!(restart(0x1000, 0x1012, &path, 2, true).is_none());
+        path[11] = 0x1f;
+        path[28] = 8;
+        assert!(restart(0x1000, 0x1012, &path, 2, false).is_none());
+    }
 
     #[test]
     fn go_frame_displaced_guard_branches_from_the_end_of_the_compare() {
@@ -154,11 +224,18 @@ mod tests {
             0x48, 0x89, 0x44, 0x24, 8, 0x48, 0x89, 0x5c, 0x24, 16, 0xe8, 1, 0, 0, 0, 0x48, 0x8b,
             0x44, 0x24, 8, 0x48, 0x8b, 0x5c, 0x24, 16, 0xeb, 0xc5,
         ];
-        assert_eq!(restart(start, split, &path, 2), Some(0x1030));
-        assert_eq!(restart(start, split, &path, 3), None);
-        assert_eq!(restart(start, split, &path[..26], 2), None);
-        assert_eq!(restart(start + 1, split, &path, 2), None);
+        assert_eq!(
+            restart(start, split, &path, 2, false),
+            Some((0x1030, Proof::Physical(2)))
+        );
+        assert_eq!(
+            restart(start, split, &path, 2, true),
+            Some((0x1030, Proof::Displaced(2)))
+        );
+        assert_eq!(restart(start, split, &path, 3, false), None);
+        assert_eq!(restart(start, split, &path[..26], 2, false), None);
+        assert_eq!(restart(start + 1, split, &path, 2, false), None);
         path[24] = 8;
-        assert_eq!(restart(start, split, &path, 2), None);
+        assert_eq!(restart(start, split, &path, 2, false), None);
     }
 }
