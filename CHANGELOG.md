@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go amd64 signatures (iteration 45).** A one-word aggregate can accompany wider inputs. Generated wrappers also qualify when the Go release identifies the wrapper ID. Both require a complete stack restart, an independent compiler trace and the same register order in the header. The new profile preserves earlier sweep keys and journals.
+- **Blind comparison.** From `3c2821b` to `9435bbb`, input counts gained 92 matches in esbuild (6,030 of 8,571) and 2,379 in Caddy (46,991 of 72,009) without losses. Debug types confirm 3,306 aggregate widths. The historical comparison includes Go results. It gained 18 matches and lost 44 on 13 images (40,111 of 73,988). Caddy separately gained 496 and lost 913 (14,253 of 72,009). Strict completion, graphs and call operands stayed unchanged.
+
 - **Go amd64 signatures (iteration 44).** Accept a single compiler NOP aligning the jump back to entry after stack growth. Every input register must return from its own slot. A separate trace must establish the parameter boundaries. Call operands, results and strict completion rules stay unchanged. Older profiles retain their original keys and interpretation.
 - **Blind comparison.** Against `70e6ac1`, input counts gained 223 matches in esbuild (5,938 of 8,571) and 1,683 in Caddy (44,612 of 72,009) with no losses. Reading the declaration directly adds one Caddy gain behind a floating-point comment. Debug types confirm 2,670 aggregate widths. The historical count includes results and excludes Caddy. It gained 44 and lost 66, leaving 40,137 of 73,988. Strict completion remained at 141,612 of 154,574 candidates on 17 images.
 
