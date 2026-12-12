@@ -232,6 +232,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_go_bounds() {
         hasher.update(b"\0go-panic-bounds/v1");
     }
+    if semantic.has_register_returns() {
+        hasher.update(b"\0native-aot-register-returns/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -842,7 +845,7 @@ pub struct CalleeNames {
     // Sorted exceptions only. Normal images need no additional per-name storage.
     bounded_frames: Vec<(u64, Option<crate::go_pclntab::GoFrame>)>,
     go_bounds: Option<Arc<crate::go_pclntab::bounds::Index>>,
-    native_aot_empty: Vec<u64>,
+    native_aot_empty: native_aot::Entries,
     slots: HashMap<u64, Entry>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
@@ -1616,7 +1619,7 @@ impl CalleeNames {
 
     fn build_with_tables(image: &Image, tables: Option<CalleeTables<'_>>) -> Self {
         let mut builder = Builder {
-            native_aot_empty: Vec::new(),
+            native_aot_empty: native_aot::Entries::default(),
             format: image.info.format.clone(),
             candidates: Vec::new(),
             slots: Vec::new(),
@@ -1968,7 +1971,11 @@ impl std::fmt::Debug for DyldView {
 
 impl CalleeSource for CalleeNames {
     fn native_aot_empty(&self, address: u64) -> bool {
-        self.native_aot_empty.binary_search(&address).is_ok()
+        self.native_aot_empty.void(address)
+    }
+
+    fn native_aot_no_inputs(&self, address: u64) -> bool {
+        self.native_aot_empty.no_inputs(address)
     }
 
     fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
@@ -3217,7 +3224,7 @@ fn verified_objc_arc_stub(image: &Image, address: u64, raw: &str) -> Option<Objc
 }
 
 struct Builder {
-    native_aot_empty: Vec<u64>,
+    native_aot_empty: native_aot::Entries,
     format: String,
     /// (address, source, raw name, library) of every function name found.
     candidates: Vec<(u64, NameSource, String, Option<String>)>,

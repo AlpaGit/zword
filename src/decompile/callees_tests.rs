@@ -189,6 +189,30 @@ fn native_aot_declaration_distinguishes_empty_from_unused() {
     );
     let empty = render(hidden, profile::current(), false).2;
     assert!(empty.contains("sub_9000()"), "{empty}");
+    // A reference type deriving from System.Object returns in a register.
+    // A value type with the same name can require a hidden return buffer.
+    let mut reference = elf;
+    reference[0x320..0x326].copy_from_slice(&[2, 0xd3, 1, 2, 96, 82]);
+    reference[0x328] = 0;
+    reference[0x329..0x32e].copy_from_slice(b"\x08Item");
+    reference[0x380..0x385].copy_from_slice(&[2, 0, 96, 0x29, 2]);
+    reference[0x38a..0x391].copy_from_slice(b"\x0cObject");
+    let prior = profile::profile(0xffff_ffff_ffff_b569).unwrap();
+    assert_eq!(render(reference, prior, true), old);
+    assert_eq!(render(reference, profile::current(), false).2, empty);
+    assert_eq!(render(reference, profile::current(), true).2, rendered);
+    let mut value = reference;
+    value[0x38a..0x394].copy_from_slice(b"\x12ValueType");
+    assert_eq!(render(value, profile::current(), true), old);
+    value[0x329..0x32f].copy_from_slice(b"\x0aInt32");
+    assert_eq!(render(value, profile::current(), true).2, rendered);
+    value[0x335] = b'X';
+    assert_eq!(render(value, profile::current(), true), old);
+    for (at, byte) in [(0x350, 0), (0x381, 2), (0x375, 2), (0x374, 2), (0x370, 64)] {
+        let mut bad = reference;
+        bad[at] = byte;
+        assert_eq!(render(bad, profile::current(), true), old, "at {at:x}");
+    }
     for (at, byte) in [
         (0x40a, 240),
         (0x370, 64),

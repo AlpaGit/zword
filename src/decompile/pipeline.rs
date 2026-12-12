@@ -1145,6 +1145,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_frame_bounds)
         .map(profile::with_native_aot_signatures)
         .map(profile::with_go_bounds)
+        .map(profile::with_register_returns)
     })
 }
 
@@ -1871,7 +1872,7 @@ fn native_with_scratch(
                                 .map(|side| side.format.as_str()),
                             profile.has_valid_c(),
                             profile.has_native_aot_signatures().then_some(ir),
-                            profile.has_go_bounds(),
+                            Some(profile),
                         )
                     };
                 let finish_recovery = |ir: &FunctionIr,
