@@ -174,6 +174,10 @@ pub(crate) struct GoFunction {
     pub arg_liveness: Option<GoArgLiveness>,
     pub input_groups: Option<GoGroups>,
     pub stack_pair: Option<u8>,
+    // Older plans consumed slot 5 without an independent end bound.
+    // Keep distinct evidence so a pending row can finish on its original layer.
+    pub legacy_groups: Option<GoGroups>,
+    pub legacy_stack_pair: Option<u8>,
 }
 
 /// Temporary index of distinct FUNCDATA starts. A repeated reference
@@ -181,7 +185,7 @@ pub(crate) struct GoFunction {
 /// that suffix, but cannot supply a missing terminator to its neighbor.
 pub(crate) struct TraceData<'a> {
     bytes: &'a [u8],
-    starts: Vec<u64>,
+    starts: Option<Vec<u64>>,
 }
 
 impl<'a> TraceData<'a> {
@@ -199,7 +203,17 @@ impl<'a> TraceData<'a> {
                 }
             }
         }
-        Self { bytes, starts }
+        Self {
+            bytes,
+            starts: Some(starts),
+        }
+    }
+
+    pub(crate) fn legacy(&self) -> Self {
+        Self {
+            bytes: self.bytes,
+            starts: None,
+        }
     }
 
     fn record(&self, at: usize) -> Option<&'a [u8]> {
@@ -207,9 +221,9 @@ impl<'a> TraceData<'a> {
         // At most ten components, each with a two-byte offset/size
         // and up to two pairs of delimiters, plus limit and end markers.
         let next = at + 1;
-        let words = self.starts.get(next / 64..)?;
+        let words = self.starts.as_ref()?.get(next / 64..)?;
         let shift = next % 64;
-        let mut bits = words.first().copied().unwrap_or(0) >> shift;
+        let mut bits = *words.first()? >> shift;
         if shift != 0
             && let Some(&high) = words.get(1)
         {
@@ -226,10 +240,18 @@ impl GoTable {
         bytes: &'a [u8],
         wrapper: Option<u8>,
     ) -> Option<TraceData<'a>> {
-        if self.truncated || self.layout != GoPclnLayout::Go120 || bytes.len() > MAX_TABLE_BYTES {
+        if self.layout != GoPclnLayout::Go120 || bytes.len() > MAX_TABLE_BYTES {
             return None;
         }
-        let data = TraceData::new(&self.entries, pcln, bytes);
+        let data = if self.truncated {
+            // No known interval on a partial table. An empty index allocates nothing.
+            TraceData {
+                bytes,
+                starts: Some(Vec::new()),
+            }
+        } else {
+            TraceData::new(&self.entries, pcln, bytes)
+        };
         for entry in &mut self.entries {
             entry.input_groups = entry.trace_inputs(pcln, &data, wrapper);
         }
@@ -240,12 +262,13 @@ impl GoTable {
 impl GoFunction {
     /// For an already verified Go 1.20+ _func, FUNCDATA slot 5 is
     /// relative to moduledata.gofunc. Missing offsets are all ones.
-    pub(crate) fn trace_inputs(
-        &self,
+    fn trace_inputs(
+        &mut self,
         pcln: &[u8],
         data: &TraceData<'_>,
         wrapper: Option<u8>,
     ) -> Option<GoGroups> {
+        self.legacy_groups = None;
         if self.flag != 0
             || (self.func_id != 0 && Some(self.func_id) != wrapper)
             || self.name.as_ref()?.contains('[')
@@ -255,12 +278,25 @@ impl GoFunction {
         let size = self
             .args_size
             .filter(|s| (16..=72).contains(s) && s.is_multiple_of(8))?;
-        let groups = GoGroups::parse(self.trace_record(pcln, data)?, size)?;
-        Some(if self.func_id == 0 {
-            groups
+        let record = self.trace_record(pcln, data);
+        // Parsing stops at the first end marker or after 37 bytes. Only
+        // an earlier boundary could change a historical answer.
+        let bounded = record.is_some_and(|r| r.len() >= 37 || r.contains(&0xff));
+        let bytes = if bounded {
+            record?
         } else {
-            groups.requiring_restart()
-        })
+            self.trace_record(pcln, &data.legacy())?
+        };
+        let mut groups = GoGroups::parse(bytes, size)?;
+        if self.func_id != 0 {
+            groups = groups.requiring_restart();
+        }
+        if bounded {
+            Some(groups)
+        } else {
+            self.legacy_groups = Some(groups);
+            None
+        }
     }
 
     fn func_data<'a>(&self, pcln: &'a [u8]) -> Option<&'a [[u8; 4]]> {
@@ -279,6 +315,19 @@ impl GoFunction {
     }
 
     fn trace_record<'a>(&self, pcln: &[u8], data: &TraceData<'a>) -> Option<&'a [u8]> {
+        if data.starts.is_none() {
+            // Rows through frame provenance required only the first six slots.
+            let at = usize::try_from(self.args_size_offset)
+                .ok()?
+                .checked_sub(FUNC_ARGS_OFFSET)?;
+            let record = pcln.get(at..)?;
+            if *record.get(43)? <= 5 {
+                return None;
+            }
+            let slot = (u64::from(u32_at(record, 28)) + 5) * 4 + 44;
+            let offset = u32_at(record.get(usize::try_from(slot).ok()?..)?.get(..4)?, 0);
+            return data.bytes.get(offset as usize..);
+        }
         data.record(u32::from_le_bytes(*self.func_data(pcln)?.get(5)?) as usize)
     }
 
@@ -546,6 +595,8 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
                 defer_return,
                 input_groups: None,
                 stack_pair: None,
+                legacy_groups: None,
+                legacy_stack_pair: None,
                 arg_liveness: arg_liveness(
                     fixed,
                     &table[record + fixed_bytes..record_end],
@@ -724,6 +775,10 @@ mod tests {
             if next == 0 {
                 assert_eq!(table.entries[1].input_groups.map(GoGroups::mask), expected);
             }
+            assert_eq!(
+                table.entries[0].legacy_groups.map(GoGroups::mask),
+                (next == 10).then_some(5)
+            );
         }
         Ok(())
     }

@@ -306,7 +306,12 @@ fn check_stack_uses(
                         {
                             continue;
                         }
-                        let n = match callees.go_frame_with_provenance(address) {
+                        let frame = if legacy_calls.is_some() {
+                            callees.go_frame_with_provenance(address)
+                        } else {
+                            callees.go_bounded_frame(address)
+                        };
+                        let n = match frame {
                             Some(crate::go_pclntab::GoFrame::Spills(n)) => n,
                             _ => callees.go_spilled_inputs(address)?,
                         };

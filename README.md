@@ -30,7 +30,7 @@ Use Rust 1.98.1 or later. To update a source build, run `git pull --ff-only` and
 
 ## Benchmarks
 
-Zword 0.2.1-alpagit (`a7546c1`) and Ghidra 12.2 ran on the same 8-core Linux VM with the same stripped public binaries. Each pair lists Zword first. Ghidra ran on December 8, 2026. Zword ran under shared load, so timing ratios are indicative.
+Zword 0.2.1-alpagit (`a7546c1`) and Ghidra 12.2 ran on the same 8-core Linux VM with the same stripped public binaries. Each pair lists Zword first. Ghidra ran on December 8, 2026. Zword ran under shared load before a compatibility fix for unfinished sweeps, so timing ratios are indicative.
 
 | Binary | Target | MiB | Seconds | Speedup | Peak MiB | Functions found | Complete / OK | Call graph | Params | Calls resolved (sample) | Zword unknown (full) | Modeled |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

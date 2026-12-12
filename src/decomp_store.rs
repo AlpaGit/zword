@@ -7785,6 +7785,14 @@ mod callee_log {
             Some(self.record_groups(address, self.inner.go_flat_groups(address)?))
         }
 
+        fn go_bounded_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+            Some(self.record_groups(address, self.inner.go_bounded_groups(address)?))
+        }
+
+        fn go_bounded_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+            Some(self.record_frame(address, self.inner.go_bounded_frame(address)?))
+        }
+
         fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
             let answer = self.inner.closed_argument_reads(address, convention);
             if let Some(mask) = answer {

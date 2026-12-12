@@ -575,6 +575,15 @@ pub trait CalleeSource {
         self.go_input_groups(address)
     }
 
+    // Recorded answers already reflect the selected trace bounds.
+    fn go_bounded_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        self.go_flat_groups(address)
+    }
+
+    fn go_bounded_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.go_frame_with_provenance(address)
+    }
+
     fn local_plt_target(&self, _address: u64) -> Option<u64> {
         None
     }
