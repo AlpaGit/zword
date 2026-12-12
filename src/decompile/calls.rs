@@ -560,6 +560,16 @@ pub trait CalleeSource {
         None
     }
 
+    /// Only the current signature layer requests the expanded evidence.
+    /// Replay stores the selected answers under the existing frame and group tags.
+    fn go_frame_with_flat_traces(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.go_frame_with_aligned_restart(address)
+    }
+
+    fn go_flat_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        self.go_input_groups(address)
+    }
+
     fn local_plt_target(&self, _address: u64) -> Option<u64> {
         None
     }

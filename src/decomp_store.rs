@@ -7115,6 +7115,22 @@ mod callee_log {
     }
 
     impl<'a> Recording<'a> {
+        fn record_groups(
+            &self,
+            address: u64,
+            groups: crate::go_pclntab::GoGroups,
+        ) -> crate::go_pclntab::GoGroups {
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, GO_AMD64_GROUPS),
+                CalleeArity {
+                    reads: u32::from(groups.mask()),
+                    exact: true,
+                    exact_extended: true,
+                },
+            );
+            groups
+        }
+
         // Each profile asks just one frame question. Alignment changes
         // the proof, while the recorded register count has the same domain.
         fn record_frame(
@@ -7730,17 +7746,16 @@ mod callee_log {
             Some(self.record_frame(address, self.inner.go_frame_with_aligned_restart(address)?))
         }
 
+        fn go_frame_with_flat_traces(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+            Some(self.record_frame(address, self.inner.go_frame_with_flat_traces(address)?))
+        }
+
         fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
-            let groups = self.inner.go_input_groups(address)?;
-            self.log.borrow_mut().extension.callee_arities.insert(
-                (address, GO_AMD64_GROUPS),
-                CalleeArity {
-                    reads: u32::from(groups.mask()),
-                    exact: true,
-                    exact_extended: true,
-                },
-            );
-            Some(groups)
+            Some(self.record_groups(address, self.inner.go_input_groups(address)?))
+        }
+
+        fn go_flat_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+            Some(self.record_groups(address, self.inner.go_flat_groups(address)?))
         }
 
         fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {

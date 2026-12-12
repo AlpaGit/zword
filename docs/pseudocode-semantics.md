@@ -557,6 +557,8 @@ The header uses an anonymous structure with register names as fields. For exampl
 
 Rows 536 to 588 retain the previous gaps. The digest adds `input-proofs/v1`. Journal versions 28 and 29 record input boundaries under tag 45. Earlier profiles retain their original rules.
 
+An aggregate containing just one word keeps its register name. It can sit next to a wider group when the stack growth path saves and restores every word in order. The same check applies to compiler wrappers identified by the inline Go release and its matching function ID (Go 1.24 and 1.26). A wrapper ID alone gives no argument count. These additional groups affect the header and field references only. Calls still use individual words.
+
 ### Go amd64 frames and stack results
 
 The register grouping rule also recognizes a stack guard that compares a displaced stack pointer in R12. It still requires a matching save, restore and restart, a complete input trace and agreement with the physical parameters. This affects the function header and its field references. The IR and calls retain their original register lists.

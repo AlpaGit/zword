@@ -46,6 +46,13 @@ impl GoFrame {
 pub struct GoGroups(std::num::NonZeroU16);
 
 impl GoGroups {
+    // Local to the image index. Journals store only the selected boundaries.
+    const RESTART_ONLY: u16 = 1 << 15;
+
+    pub(crate) fn restart_only(self) -> bool {
+        self.0.get() & Self::RESTART_ONLY != 0
+    }
+
     pub(crate) fn from_mask(mask: u32) -> Option<Self> {
         if mask > 0x1ff || mask & (mask + 1) == 0 {
             return None;
@@ -54,7 +61,7 @@ impl GoGroups {
     }
 
     pub(crate) fn mask(self) -> u16 {
-        self.0.get()
+        self.0.get() & !Self::RESTART_ONLY
     }
 
     pub(crate) fn words(self) -> usize {
@@ -77,10 +84,15 @@ impl GoGroups {
         (!(first && last)).then_some((NAMES[ordinal], first, last))
     }
 
+    fn requiring_restart(self) -> Self {
+        Self(self.0 | Self::RESTART_ONLY)
+    }
+
     // cmd/compile EmitArgInfo writes only inputs. Accept complete flat
     // aggregates of consecutive full words. An omitted dictionary, stack
     // result, padding or truncation invalidates the register mapping.
     fn parse(bytes: &[u8], size: u32) -> Option<Self> {
+        let mut single = false;
         let mut bytes = bytes.iter().take(37);
         let mut offset = 0u8;
         let mut ends = 0;
@@ -88,10 +100,22 @@ impl GoGroups {
         loop {
             match *bytes.next()? {
                 0xff if start.is_none() && u32::from(offset) == size => {
-                    return Self::from_mask(ends);
+                    let groups = Self::from_mask(ends)?;
+                    return Some(if single {
+                        groups.requiring_restart()
+                    } else {
+                        groups
+                    });
                 }
                 0xfe if start.is_none() => start = Some(offset),
-                0xfd if offset >= start.take()? + 16 => ends |= 1 << (offset / 8 - 1),
+                0xfd => {
+                    let begin = start.take()?;
+                    if begin == offset {
+                        return None;
+                    }
+                    single |= offset - begin == 8;
+                    ends |= 1 << (offset / 8 - 1);
+                }
                 at if at == offset && offset < 72 && *bytes.next()? == 8 => {
                     if start.is_none() {
                         ends |= 1 << (offset / 8);
@@ -154,14 +178,27 @@ pub(crate) struct GoFunction {
 impl GoFunction {
     /// For an already verified Go 1.20+ _func, FUNCDATA slot 5 is
     /// relative to moduledata.gofunc. Missing offsets are all ones.
-    pub(crate) fn trace_inputs(&self, pcln: &[u8], data: &[u8]) -> Option<GoGroups> {
-        if self.flag != 0 || self.func_id != 0 || self.name.as_ref()?.contains('[') {
+    pub(crate) fn trace_inputs(
+        &self,
+        pcln: &[u8],
+        data: &[u8],
+        wrapper: Option<u8>,
+    ) -> Option<GoGroups> {
+        if self.flag != 0
+            || (self.func_id != 0 && Some(self.func_id) != wrapper)
+            || self.name.as_ref()?.contains('[')
+        {
             return None;
         }
         let size = self
             .args_size
             .filter(|s| (16..=72).contains(s) && s.is_multiple_of(8))?;
-        GoGroups::parse(self.trace_record(pcln, data)?, size)
+        let groups = GoGroups::parse(self.trace_record(pcln, data)?, size)?;
+        Some(if self.func_id == 0 {
+            groups
+        } else {
+            groups.requiring_restart()
+        })
     }
 
     fn trace_record<'a>(&self, pcln: &[u8], data: &'a [u8]) -> Option<&'a [u8]> {
@@ -239,8 +276,22 @@ pub(crate) struct GoArgLiveness {
 /// Read the release version from an aligned Go build info blob. Go 1.18 and
 /// later use the inline format and record the assembly flag in `_func`.
 pub(crate) fn i386_stack_abi_version(build_info: &[u8]) -> Option<&str> {
+    inline_release(build_info, 4).map(|(version, _)| version)
+}
+
+/// internal/abi/symtab.go shifted FuncIDWrapper when runCleanups was added.
+/// Only accept layouts verified against their own compiler sources.
+pub(crate) fn wrapper_id(build_info: &[u8]) -> Option<u8> {
+    match inline_release(build_info, 8)?.1 {
+        24 => Some(22),
+        26 => Some(23),
+        _ => None,
+    }
+}
+
+fn inline_release(build_info: &[u8], pointer_size: u8) -> Option<(&str, u32)> {
     let header = build_info.get(..32)?;
-    if !header.starts_with(b"\xff Go buildinf:\x04\x02") {
+    if !header.starts_with(b"\xff Go buildinf:") || header[14..16] != [pointer_size, 2] {
         return None;
     }
     // A canonical unsigned varint for a length of at most 64 uses one byte.
@@ -250,13 +301,14 @@ pub(crate) fn i386_stack_abi_version(build_info: &[u8]) -> Option<&str> {
     }
     let version = std::str::from_utf8(build_info.get(33..33 + length)?).ok()?;
     let mut parts = version.strip_prefix("go1.")?.split('.');
-    if release_number(parts.next()?)? < 18 {
+    let minor = release_number(parts.next()?)?;
+    if minor < 18 {
         return None;
     }
     if let Some(patch) = parts.next() {
         release_number(patch)?;
     }
-    parts.next().is_none().then_some(version)
+    parts.next().is_none().then_some((version, minor))
 }
 
 fn release_number(value: &str) -> Option<u32> {
@@ -553,6 +605,58 @@ fn read_name(names: &[u8], offset: u32) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn go_trace_keeps_single_word_between_pairs() {
+        let trace = [
+            0xfe, 0, 8, 8, 8, 0xfd, 0xfe, 16, 8, 0xfd, 0xfe, 24, 8, 32, 8, 0xfd, 0xff,
+        ];
+        let groups = GoGroups::parse(&trace, 40).unwrap();
+        assert!(groups.restart_only());
+        assert_eq!(groups.mask(), 0b10110);
+        assert_eq!(groups.field(2), None);
+        assert_eq!(groups.field(3), Some(("go_arg3", true, false)));
+        assert_eq!(GoGroups::parse(&trace[..16], 40), None);
+        assert_eq!(
+            GoGroups::parse(&[0xfe, 0xfd, 0xfe, 0, 8, 8, 8, 0xfd, 0xff], 16),
+            None
+        );
+        assert_eq!(GoGroups::parse(&[0xfe, 0, 8, 0xfd, 8, 8, 0xff], 16), None);
+    }
+
+    #[test]
+    fn go_trace_filters_special_entries_by_compiler_release() -> Result<()> {
+        let (mut bytes, second) = fixture(GoPclnLayout::Go120, 0, 8);
+        bytes.extend_from_slice(&[0; 24]);
+        bytes[second + 43] = 6;
+        put32(&mut bytes, second + 8, 16);
+        let mut table = parse(&bytes, 0x1000..0x1030, 2)?;
+        let f = &mut table.entries[1];
+        let pair = [0xfe, 0, 8, 8, 8, 0xfd, 0xff];
+        for (version, id, other) in [(b"go1.24.4", 22, 23), (b"go1.26.0", 23, 22)] {
+            let mut info = [0; 41];
+            info[..16].copy_from_slice(b"\xff Go buildinf:\x08\x02");
+            info[32] = 8;
+            info[33..].copy_from_slice(version);
+            f.func_id = id;
+            let groups = f.trace_inputs(&bytes, &pair, wrapper_id(&info)).unwrap();
+            assert!(groups.restart_only());
+            assert_eq!(groups.mask(), 2);
+            for bad in [10, other] {
+                f.func_id = bad;
+                assert_eq!(f.trace_inputs(&bytes, &pair, wrapper_id(&info)), None);
+            }
+            f.func_id = id;
+            assert_eq!(f.trace_inputs(&bytes, &pair, wrapper_id(&info[..40])), None);
+            f.flag = 4;
+            assert_eq!(f.trace_inputs(&bytes, &pair, wrapper_id(&info)), None);
+            f.flag = 0;
+        }
+        // Replace the fixture's owned name in place.
+        f.name.as_mut().unwrap().push_str("[T]");
+        assert_eq!(f.trace_inputs(&bytes, &pair, Some(23)), None);
+        Ok(())
+    }
+
     #[test]
     fn go_trace_delimits_inputs_independently_of_their_width() {
         use super::GoGroups;

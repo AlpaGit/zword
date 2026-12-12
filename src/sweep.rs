@@ -2231,9 +2231,23 @@ fn padded_spill_newest_key(key: ProfileKey) -> ProfileKey {
     with_macho_metadata_starts_discovery(with_stub_padding_discovery(padded_spill_key(key)))
 }
 
+fn aligned_restart_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_aligned_restarts(padded_spill_profile(prior))
+}
+
+fn aligned_restart_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, aligned_restart_profile)
+}
+
+fn aligned_restart_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(aligned_restart_key(key)))
+}
+
 fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     go_semantic_key(key, |prior| {
-        semantic_profiles::with_aligned_restarts(padded_spill_profile(prior))
+        semantic_profiles::with_flat_traces(aligned_restart_profile(prior))
     })
 }
 
@@ -2257,6 +2271,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     // An iterator must own the historic keys after the caller drops the request.
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let aligned = aligned_restart_key(key.clone());
+    let aligned_newest = aligned_restart_newest_key(key.clone());
     let padded = padded_spill_key(key.clone());
     let padded_newest = padded_spill_newest_key(key.clone());
     let frames = go_frame_key(key.clone());
@@ -2278,6 +2294,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     [
         (newest != latest).then_some(newest),
         Some(latest),
+        (aligned_newest != aligned).then_some(aligned_newest),
+        Some(aligned),
         (padded_newest != padded).then_some(padded_newest),
         Some(padded),
         (frames_newest != frames).then_some(frames_newest),
@@ -5192,6 +5210,8 @@ impl SweepRunner {
                         || *key == go_frame_newest_key(profile(&key.name))
                         || *key == padded_spill_key(profile(&key.name))
                         || *key == padded_spill_newest_key(profile(&key.name))
+                        || *key == aligned_restart_key(profile(&key.name))
+                        || *key == aligned_restart_newest_key(profile(&key.name))
                         || *key == go_tail_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
@@ -7898,6 +7918,8 @@ mod tests {
                             || detached == super::go_frame_newest_key(key.clone())
                             || detached == super::padded_spill_key(key.clone())
                             || detached == super::padded_spill_newest_key(key.clone())
+                            || detached == super::aligned_restart_key(key.clone())
+                            || detached == super::aligned_restart_newest_key(key.clone())
                             || detached == super::go_tail_newest_key(key.clone())
                             || detached == super::argument_semantic_key(key.clone())
                             || detached == super::argument_newest_key(key.clone())

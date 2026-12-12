@@ -26,6 +26,7 @@ pub(super) enum Proof {
     Displaced(u8),
     Padded(u8),
     AlignedRestart(u8),
+    FlatTrace(u8),
     Stack(u8),
 }
 
@@ -52,7 +53,13 @@ pub(super) enum Padding {
 
 pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Proof> {
     let size = u8::try_from(f.args_size?).ok()?;
-    if f.flag != 0 || f.func_id != 0 || size == 0 || size > 72 || !size.is_multiple_of(8) {
+    let restricted = f.input_groups.is_some_and(|g| g.restart_only());
+    if f.flag != 0
+        || (f.func_id != 0 && !restricted)
+        || size == 0
+        || size > 72
+        || !size.is_multiple_of(8)
+    {
         return None;
     }
     let count = size / 8;
@@ -81,7 +88,15 @@ pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Pr
         .binary_search_by_key(&target, |entry| entry.address)
         .ok()?;
     let helper = &table.entries[index];
-    (helper.flag & 4 != 0 && helper.is_stack_growth()).then_some(proof)
+    if helper.flag & 4 == 0 || !helper.is_stack_growth() {
+        return None;
+    }
+    // Keep an ordinary physical spill visible to callers on every layer.
+    // A wrapper or newly recognized displaced path is signature evidence only.
+    if restricted && (f.func_id != 0 || !matches!(proof, Proof::Physical(_))) {
+        return Some(Proof::FlatTrace(count));
+    }
+    Some(proof)
 }
 
 fn stack_branch(entry: u64, code: &[u8]) -> Option<u64> {

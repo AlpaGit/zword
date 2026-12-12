@@ -7606,10 +7606,31 @@ impl GoSections {
                 };
             }
             let mut parsed = go_pclntab::parse(bytes, code, limit)?;
+            let build_info = self.build_info.flatten().filter(|section| {
+                section.vm.start.is_multiple_of(16)
+                    && section.file.end <= length
+                    && [&text, &table].into_iter().all(|other| {
+                        (section.file.end <= other.file.start
+                            || section.file.start >= other.file.end)
+                            && (section.vm.end <= other.vm.start
+                                || section.vm.start >= other.vm.end)
+                    })
+            });
             if let Some(trace) = func_data {
+                // The inline release is at most 64 bytes after a 33-byte header.
+                let wrapper =
+                    build_info
+                        .as_ref()
+                        .filter(|_| pointer_bytes == 8)
+                        .and_then(|section| {
+                            let size = (section.file.end - section.file.start).min(97);
+                            go_pclntab::wrapper_id(
+                                data.read_bytes_at(section.file.start, size).ok()?,
+                            )
+                        });
                 let mut candidate = false;
                 for entry in &mut parsed.entries {
-                    entry.input_groups = entry.trace_inputs(bytes, trace);
+                    entry.input_groups = entry.trace_inputs(bytes, trace, wrapper);
                     if !candidate && method_sections.is_some() {
                         candidate = entry.stack_candidate(bytes, trace).is_some();
                     }
@@ -7631,20 +7652,8 @@ impl GoSections {
                 }
             }
             let build_id_range = go_build_id_range(data, &text, &parsed);
-            let stack_abi_version = self
-                .build_info
-                .flatten()
-                .filter(|section| {
-                    pointer_bytes == 4
-                        && section.vm.start.is_multiple_of(16)
-                        && section.file.end <= length
-                        && [&text, &table].into_iter().all(|other| {
-                            (section.file.end <= other.file.start
-                                || section.file.start >= other.file.end)
-                                && (section.vm.end <= other.vm.start
-                                    || section.vm.start >= other.vm.end)
-                        })
-                })
+            let stack_abi_version = build_info
+                .filter(|_| pointer_bytes == 4)
                 .and_then(|section| {
                     const MAX_BUILD_INFO_BYTES: u64 = 64 * 1024;
                     let size = (section.file.end - section.file.start).min(MAX_BUILD_INFO_BYTES);
