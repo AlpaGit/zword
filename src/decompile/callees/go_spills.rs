@@ -20,14 +20,20 @@ const MOV: [(u8, u8); 9] = [
     (0x4c, 0x5c),
 ];
 
-pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<u8> {
+pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<(u8, bool)> {
     let size = u8::try_from(f.args_size?).ok()?;
     if f.flag != 0 || f.func_id != 0 || size == 0 || size > 72 || !size.is_multiple_of(8) {
         return None;
     }
     let count = size / 8;
-    let mut prefix = [0; 10];
+    let mut prefix = [0; 18];
     let code = image.read_code_into(f.address, &mut prefix).ok()?;
+    // Displaced guards only inform grouping in the new signature layer.
+    // Do not change physical call arguments or historical answers.
+    let displaced = code.first() == Some(&0x4c);
+    if displaced && f.input_groups.is_none() {
+        return None;
+    }
     let split = stack_branch(f.address, code)?;
     // Two five-byte moves per register, a call, a jump and up to two
     // alignment bytes. Read only within this pclntab entry.
@@ -42,21 +48,49 @@ pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<u8
         .binary_search_by_key(&target, |entry| entry.address)
         .ok()?;
     let helper = &table.entries[index];
-    (helper.flag & 4 != 0 && helper.is_stack_growth()).then_some(count)
+    (helper.flag & 4 != 0 && helper.is_stack_growth()).then_some((count, displaced))
 }
 
 fn stack_branch(entry: u64, code: &[u8]) -> Option<u64> {
-    // CMPQ SP, g.stackguard0(R14) followed by a forward JBE.
-    let (len, displacement) = match code.strip_prefix(&[0x49, 0x3b, 0x66, 0x10])? {
-        [0x76, d, ..] if *d < 128 => (6, u64::from(*d)),
-        [0x0f, 0x86, a, b, c, d, ..] => (
-            10,
-            u64::try_from(i32::from_le_bytes([*a, *b, *c, *d])).ok()?,
-        ),
+    // Medium frames compare SP minus the excess over StackSmall in R12.
+    // The JBE displacement is relative to the end of the entire prefix.
+    let after_cmp = match code {
+        [0x49, 0x3b, 0x66, 0x10, rest @ ..] => rest,
+        [0x4c, 0x8d, 0x64, 0x24, d, 0x4d, 0x3b, 0x66, 0x10, rest @ ..]
+            if *d >= 128 && d.is_multiple_of(8) =>
+        {
+            rest
+        }
+        [
+            0x4c,
+            0x8d,
+            0xa4,
+            0x24,
+            a,
+            b,
+            c,
+            d,
+            0x4d,
+            0x3b,
+            0x66,
+            0x10,
+            rest @ ..,
+        ] if a.is_multiple_of(8)
+            && (-3968..-128).contains(&i32::from_le_bytes([*a, *b, *c, *d])) =>
+        {
+            rest
+        }
+        _ => return None,
+    };
+    let (len, displacement) = match after_cmp {
+        [0x76, d, ..] if *d < 128 => (2, u64::from(*d)),
+        [0x0f, 0x86, a, b, c, d, ..] => {
+            (6, u64::try_from(i32::from_le_bytes([*a, *b, *c, *d])).ok()?)
+        }
         _ => return None,
     };
     (displacement > 0).then_some(())?;
-    entry.checked_add(len + displacement)
+    entry.checked_add((code.len() - after_cmp.len()) as u64 + len + displacement)
 }
 
 fn restart(entry: u64, split: u64, path: &[u8], count: u8) -> Option<u64> {
@@ -94,6 +128,23 @@ fn restart(entry: u64, split: u64, path: &[u8], count: u8) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_frame_displaced_guard_branches_from_the_end_of_the_compare() {
+        let guard = [
+            0x4c, 0x8d, 0x64, 0x24, 0xc8, 0x4d, 0x3b, 0x66, 0x10, 0x76, 0x15,
+        ];
+        assert_eq!(stack_branch(0x1000, &guard), Some(0x1020));
+        assert_eq!(stack_branch(0x1000, &guard[..10]), None);
+        let wide = [
+            0x4c, 0x8d, 0xa4, 0x24, 0x58, 0xff, 0xff, 0xff, 0x4d, 0x3b, 0x66, 0x10, 0x0f, 0x86,
+            0x20, 1, 0, 0,
+        ];
+        assert_eq!(stack_branch(0x1000, &wide), Some(0x1132));
+        let mut wrong = guard;
+        wrong[4] = 8;
+        assert_eq!(stack_branch(0x1000, &wrong), None);
+    }
 
     #[test]
     fn only_a_matching_round_trip_to_the_entry_accounts_for_every_word() {

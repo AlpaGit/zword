@@ -1137,6 +1137,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_call_proofs)
         .map(profile::with_go_tail_inputs)
         .map(profile::with_input_proofs)
+        .map(profile::with_go_frames)
     })
 }
 
@@ -2433,7 +2434,21 @@ fn typed_text(
         profile.has_extended_abi_arity(),
         profile.has_use_types(),
     );
-    if profile.has_input_proofs()
+    use crate::go_pclntab::GoFrame;
+    let frame = if profile.has_go_frames()
+        && convention == Some(crate::ir::CallConvention::GoInternalAmd64)
+    {
+        callees.go_frame(function.entry)
+    } else {
+        None
+    };
+    if let Some(GoFrame::Stack(bytes)) = frame
+        && unread.is_none()
+        && forgotten.is_empty()
+        && let Some(sp) = summary::go_stack_pair(function, &mut summary, bytes)
+    {
+        table.go_stack_pair = Some((sp, bytes));
+    } else if profile.has_input_proofs()
         && let Some(abi @ crate::ir::CallConvention::GoInternalAmd64) = convention
         && let Some(groups) = callees.go_input_groups(function.entry)
         && groups.words() == summary.params.len()
@@ -2445,6 +2460,7 @@ fn typed_text(
                 .iter()
                 .copied())
         && (side.is_some_and(|s| s.go_forwarder)
+            || matches!(frame, Some(GoFrame::Spills(n)) if usize::from(n) == groups.words())
             || callees.go_spilled_inputs(function.entry).map(usize::from) == Some(groups.words()))
     {
         // The slow path or the proved forwarder pins the physical

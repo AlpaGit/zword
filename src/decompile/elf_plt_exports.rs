@@ -194,6 +194,10 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs?.go_area_words(address)
     }
 
+    fn go_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.proofs?.go_frame(address)
+    }
+
     fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
         self.proofs?.go_input_groups(address)
     }

@@ -9,6 +9,8 @@ use std::ops::Range;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod methods;
+
 pub(crate) const MAX_TABLE_BYTES: usize = 128 * 1024 * 1024;
 const HEADER_PREFIX_BYTES: usize = 8;
 const ROW_BYTES: usize = 8;
@@ -19,6 +21,26 @@ const MAX_NAME_BYTES: usize = 512;
 const MAX_TOTAL_NAME_BYTES: usize = 16 * 1024 * 1024;
 const FUNC_ARGS_OFFSET: usize = 8;
 const FUNC_DEFER_RETURN_OFFSET: usize = 12;
+
+/// Additional evidence about the Go amd64 input area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoFrame {
+    /// Full integer prefix saved under a displaced stack guard.
+    Spills(u8),
+    /// One register receiver and equal typed input and output slots.
+    Stack(u8),
+}
+
+impl GoFrame {
+    // Disjoint domains: a count of registers, or a stack byte width.
+    pub(crate) fn decode(value: u32) -> Option<Self> {
+        match u8::try_from(value).ok()? {
+            n @ 2..=9 => Some(Self::Spills(n)),
+            n @ 80..=120 if n.is_multiple_of(8) => Some(Self::Stack(n)),
+            _ => None,
+        }
+    }
+}
 
 /// Ends of top-level Go inputs, one bit per full-width integer word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +149,7 @@ pub(crate) struct GoFunction {
     pub defer_return: Option<GoDeferReturn>,
     pub arg_liveness: Option<GoArgLiveness>,
     pub input_groups: Option<GoGroups>,
+    pub stack_pair: Option<u8>,
 }
 
 impl GoFunction {
@@ -139,6 +162,10 @@ impl GoFunction {
         let size = self
             .args_size
             .filter(|s| (16..=72).contains(s) && s.is_multiple_of(8))?;
+        GoGroups::parse(self.trace_record(pcln, data)?, size)
+    }
+
+    fn trace_record<'a>(&self, pcln: &[u8], data: &'a [u8]) -> Option<&'a [u8]> {
         let record = pcln.get(
             usize::try_from(self.args_size_offset)
                 .ok()?
@@ -150,7 +177,26 @@ impl GoFunction {
         }
         let slot = (u64::from(u32_at(fixed, 28)) + 5) * 4 + 44;
         let offset = u32_at(record.get(usize::try_from(slot).ok()?..)?.get(..4)?, 0);
-        GoGroups::parse(data.get(usize::try_from(offset).ok()?..)?, size)
+        data.get(usize::try_from(offset).ok()?..)
+    }
+
+    pub(crate) fn stack_candidate<'a>(
+        &self,
+        pcln: &[u8],
+        data: &'a [u8],
+    ) -> Option<(u8, &'a [u8])> {
+        let area = u8::try_from(self.args_size?).ok()?;
+        if !(168..=248).contains(&area)
+            || area % 16 != 8
+            || self.flag != 0
+            || self.name.as_ref()?.contains('[')
+        {
+            return None;
+        }
+        let args = self
+            .trace_record(pcln, data)?
+            .strip_prefix(&[area - 8, 8, 0xfe])?;
+        Some(((area - 8) / 2, args))
     }
 
     pub(crate) fn is_stack_growth(&self) -> bool {
@@ -382,6 +428,7 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
                 args_size_offset: (record_offset + FUNC_ARGS_OFFSET) as u64,
                 defer_return,
                 input_groups: None,
+                stack_pair: None,
                 arg_liveness: arg_liveness(
                     fixed,
                     &table[record + fixed_bytes..record_end],

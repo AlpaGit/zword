@@ -9414,6 +9414,7 @@ mod tests {
             defer_return: None,
             arg_liveness: None,
             input_groups: None,
+            stack_pair: None,
         };
         let mut index = GoImageFunctions {
             table_file_offset: 0x200,
@@ -10054,6 +10055,7 @@ mod tests {
             defer_return: None,
             arg_liveness: None,
             input_groups: None,
+            stack_pair: None,
         };
         let index = GoImageFunctions {
             table_file_offset: 0x10000,

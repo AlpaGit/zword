@@ -557,6 +557,16 @@ The header uses an anonymous structure with register names as fields. For exampl
 
 Rows 536 to 588 retain the previous gaps. The digest adds `input-proofs/v1`. Journal versions 28 and 29 record input boundaries under tag 45. Earlier profiles retain their original rules.
 
+### Go amd64 frames and stack results
+
+The register grouping rule also recognizes a stack guard that compares a displaced stack pointer in R12. It still requires a matching save, restore and restart, a complete input trace and agreement with the physical parameters. This affects the function header and its field references. The IR and calls retain their original register lists.
+
+On ELF, an interface method can take a receiver in RAX, a struct on the stack and return the same struct type on the stack. Zword checks the module's type range and interface table links, the concrete method's interface entry, the method name and the exact identity of the input and result descriptors. It accepts a direct function receiver or an indirect slice or struct wrapper. The supported structs occupy 80 to 120 bytes in multiples of eight and need more than nine integer components. The receiver's spill follows both slots. The compiler trace must agree through its component limit and include the expected closing markers. Missing bytes, generic dictionaries and conflicting bindings prevent recovery.
+
+The single ordinary return must write every byte of the result. Blocks that dominate that return must read the entire input. The displayed `go_stack_N_t` describes storage in bytes, without claiming a source type name. Stack names use hexadecimal offsets from the entry stack pointer. The return statement reads the written slot. This does not change call-site assumptions, raw register effects or the criteria for completeness.
+
+Rows 636 to 688 preserve the previous gaps and add `go-frames/v1` to the digest. Journal versions 30 and 31 store the displaced guard's register count or the verified stack width under tag 46. Earlier journals retain their original interpretation.
+
 ## 32-bit x86 calls (PE i386)
 
 From semantic profile 79 (sweep profile v120, IR schema 49; `src/x86_32_abi.rs`) a call in a PE i386 function is modeled only when evidence fixes how many bytes its callee removes from the stack; otherwise it stays `__opaque` with the reason (`32-bit call stack effect is not known: ...`). The evidence, in the order it is used:

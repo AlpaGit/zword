@@ -542,6 +542,10 @@ pub trait CalleeSource {
         None
     }
 
+    fn go_frame(&self, _address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        None
+    }
+
     fn go_input_groups(&self, _address: u64) -> Option<crate::go_pclntab::GoGroups> {
         None
     }
@@ -2213,6 +2217,7 @@ pub struct CallTable {
     pub definition_name: Option<String>,
     /// Physical arguments remain individually addressable in the IR.
     pub(crate) go_input_groups: Option<crate::go_pclntab::GoGroups>,
+    pub(crate) go_stack_pair: Option<(VarId, u8)>,
     /// Constants printed as the strings and data names they point at.
     pub constants: super::literals::Constants,
     by_value: FastHashMap<ValueId, u32>,

@@ -5112,6 +5112,7 @@ mod tests {
                                 defer_return: None,
                                 arg_liveness: None,
                                 input_groups: None,
+                                stack_pair: None,
                             })
                             .collect(),
                         total: 3,
