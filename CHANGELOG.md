@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go amd64 stack and trace recovery (iteration 47).** A stored one-register frame now reopens with its original profile. Argument traces stop at independently referenced data. Exact sharing remains valid. An uncertain stack address passed across a call keeps its memory reads and writes while the verified signature survives. A new profile separates these texts from previous sweeps.
+- **Blind comparison.** From `b30d0d1` to `a7546c1`, two Caddy bodies changed. Graphs, input counts and strict completion (141,612 of 154,574) were unchanged. The revised comparison separates Go results from inputs and uses source positions to verify duplicate debug entries. The earlier input reader still reports 6,048 of 8,571 matches on esbuild and 47,583 of 72,009 on Caddy.
+
 - **Go amd64 signatures (iteration 46).** A stack address saved to memory now prevents grouping the input and result, including after a reload. A leaf can use the Go register convention when the restart, trace and live inputs agree. Large frames need two guard branches to the same spill. Older keys and journal formats remain readable. An arity analysis that runs out of work no longer suppresses an independent register read.
 - **Blind comparison.** From `1305297` to `5ef2026`, input counts gained 18 matches in esbuild (6,048 of 8,571) and 592 in Caddy (47,583 of 72,009) without losses. All 611 changed signatures agree with the debug input locations. Counting Go results too gives one gain and two losses on 13 images (40,110 of 73,988). Caddy separately gained 491 and lost 18 (14,726 of 72,009). Strict completion stayed at 141,612 of 154,574 candidates.
 
