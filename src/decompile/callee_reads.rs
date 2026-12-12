@@ -2813,14 +2813,8 @@ impl StoredReads {
         if let Some(known) = self.bodies.get(entry, &key) {
             return known;
         }
-        // If `analyze_arity` already attempted this entry and failed to
-        // decode/build it, skip re-analyzing the same unanalyzable body.
-        if let Some(None) = self
-            .arities
-            .get(entry, &(entry, key.1, TailInputs::BranchWrites))
-        {
-            return None;
-        }
+        // Arity uses a different IR schema. A failed build there says
+        // nothing about the work needed to build this read set.
         let image = self.image()?;
         let found = analyze(image, entry, convention).map(Arc::new);
         if image.capture_failure().is_some() || super::cancel::requested() {

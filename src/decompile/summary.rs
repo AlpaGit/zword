@@ -118,6 +118,26 @@ impl FunctionSummary {
     }
 }
 
+/// The trace gives boundaries and the restart identifies physical
+/// registers. Require the body itself to use exactly those entry words.
+fn go_register_prefix(function: &Function, used: &[bool], words: usize) -> bool {
+    let abi = CallConvention::GoInternalAmd64;
+    let mut mask = 0u16;
+    for (value, &used) in function.values.iter().zip(used) {
+        if used
+            && let Op::LiveIn(var) = value.op
+            && let Variable::Register { root } = &function.vars[usize::from(var)].variable
+        {
+            if let Some(index) = argument_registers(abi).iter().position(|&r| r == root) {
+                mask |= 1 << index;
+            } else if float_argument_registers(abi).contains(&root.as_str()) {
+                return false;
+            }
+        }
+    }
+    mask == (1 << words) - 1
+}
+
 /// Only accept a single ordinary exit. Its dominators must read the
 /// complete input, and that exit itself must write the entire result.
 /// Go may overlap the last two vector copies of a non-vector-sized slot.
@@ -125,6 +145,7 @@ pub(super) fn go_stack_pair(
     function: &Function,
     summary: &mut FunctionSummary,
     bytes: u8,
+    provenance: Option<(&dyn super::calls::CalleeSource, &CallTable)>,
 ) -> Option<VarId> {
     let [receiver] = summary.params.as_slice() else {
         return None;
@@ -183,6 +204,9 @@ pub(super) fn go_stack_pair(
     if index != 0 || loaded != full || written != full {
         return None;
     }
+    if let Some((callees, calls)) = provenance {
+        check_stack_uses(function, sp, width, callees, calls)?;
+    }
     // The returned summary owns parameter names after this pass.
     summary.params.push(Param {
         place: ParamPlace::Stack { offset: 8 },
@@ -192,6 +216,130 @@ pub(super) fn go_stack_pair(
     summary.return_register = None;
     summary.returns = Returns::Value;
     Some(sp)
+}
+
+/// Check every path, including blocks outside the exit's dominators.
+/// Copies in SSA share a value. Refuse an address as soon as its use
+/// would hide its origin, before a reload or merge can lose the offset.
+fn check_stack_uses(
+    function: &Function,
+    sp: VarId,
+    width: i64,
+    callees: &dyn super::calls::CalleeSource,
+    calls: &CallTable,
+) -> Option<()> {
+    use super::hir::{ArgLoc, Target};
+    let offset = |id| entry_stack_offset(function, id, sp);
+    let abi = CallConvention::GoInternalAmd64;
+    for block in &function.blocks {
+        let mut copied = 0u128;
+        let mut copy_base = None;
+        for &id in block.phis.iter().chain(&block.body) {
+            let value = function.value(id);
+            let (addr, bits, start) = match &value.op {
+                Op::Load { addr, .. } => (*addr, value.bits, 8),
+                Op::Store { addr, v, .. } => {
+                    if offset(*v).is_some() {
+                        return None;
+                    }
+                    // Track same-block vector copies into the outgoing
+                    // stack area. The source register can remain live
+                    // as a candidate long after the last copy.
+                    if let Op::Load { addr: from, .. } = function.value(*v).op
+                        && function.value(*v).bits == 128
+                        && let Some(src) = offset(from)
+                        && (8..=8 + width - 16).contains(&src)
+                        && let Some(dest) = offset(*addr)
+                        && dest <= -16
+                    {
+                        let base = dest.checked_sub(src - 8)?;
+                        if base > -width || *copy_base.get_or_insert(base) != base {
+                            return None;
+                        }
+                        copied |= 0xffff << (src - 8);
+                    }
+                    (*addr, function.value(*v).bits, 8 + width)
+                }
+                Op::Call(site) => {
+                    if let Target::Indirect { value } = site.target
+                        && offset(value).is_some()
+                    {
+                        return None;
+                    }
+                    for arg in &site.args {
+                        let ArgLoc::Register(var) = arg.loc;
+                        if var == sp || offset(arg.value).is_none_or(|at| at < 0) {
+                            continue;
+                        }
+                        if site.convention != Some(abi) {
+                            return None;
+                        }
+                        let Target::Direct { address } = site.target else {
+                            let call = calls.of_value(id)?;
+                            let local = copy_base?;
+                            if offset(arg.value) != Some(8)
+                                || copied != (1u128 << width) - 1
+                                || !call.args.iter().any(|a| offset(a.value) == Some(local))
+                                || call.args.iter().any(|a| a.value == arg.value)
+                            {
+                                return None;
+                            }
+                            continue;
+                        };
+                        if callees
+                            .strict_shown_arity(address, abi)
+                            .is_some_and(|a| a.exact_extended && a.reads == 0)
+                        {
+                            continue;
+                        }
+                        let n = match callees.go_frame_with_provenance(address) {
+                            Some(crate::go_pclntab::GoFrame::Spills(n)) => n,
+                            _ => callees.go_spilled_inputs(address)?,
+                        };
+                        if !argument_registers(abi)
+                            .get(usize::from(n)..)?
+                            .iter()
+                            .any(|r| function.var_is(var, r))
+                        {
+                            return None;
+                        }
+                    }
+                    copied = 0;
+                    copy_base = None;
+                    continue;
+                }
+                Op::Cmp { .. } | Op::Flags { .. } => continue,
+                Op::Bin(..) if value.bits == 64 && offset(id).is_some() => continue,
+                Op::OpaqueEffect { memory: true, .. } => return None,
+                op => {
+                    let mut escapes = false;
+                    op.for_each_operand(|v| escapes |= offset(v).is_some());
+                    if escapes {
+                        return None;
+                    }
+                    continue;
+                }
+            };
+            if let Some(at) = offset(addr) {
+                let end = at.checked_add(i64::from(bits.div_ceil(8)))?;
+                if end > 8 && at < 8 + 2 * width && (at < start || end > start + width) {
+                    return None;
+                }
+            }
+        }
+        match &block.term {
+            Terminator::Return { values, .. } => {
+                for &(loc, v) in values {
+                    if loc != RetLoc::Preserved(sp) && offset(v).is_some_and(|at| at >= 0) {
+                        return None;
+                    }
+                }
+            }
+            Terminator::IndirectJump { .. } | Terminator::Unrecovered { .. } => return None,
+            _ => {}
+        }
+    }
+    Some(())
 }
 
 fn register(function: &Function, root: &str) -> Option<VarId> {
@@ -400,7 +548,15 @@ pub fn summarize(
     convention: Option<CallConvention>,
     float_parameters: bool,
 ) -> FunctionSummary {
-    summarize_with_go_floats(function, calls, convention, float_parameters, false, false)
+    summarize_with_go_floats(
+        function,
+        calls,
+        convention,
+        float_parameters,
+        false,
+        false,
+        None,
+    )
 }
 
 /// As [`summarize`], and when `go_float_parameters` is set
@@ -416,8 +572,14 @@ pub(super) fn summarize_with_go_floats(
     float_parameters: bool,
     go_float_parameters: bool,
     printed_stack_reads: bool,
+    restart_words: Option<usize>,
 ) -> FunctionSummary {
     let used = real_uses(function, calls);
+    let convention = if restart_words.is_some_and(|n| go_register_prefix(function, &used, n)) {
+        Some(CallConvention::GoInternalAmd64)
+    } else {
+        convention
+    };
     let live_in = |var: VarId| {
         function
             .values

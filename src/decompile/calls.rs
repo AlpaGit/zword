@@ -566,6 +566,10 @@ pub trait CalleeSource {
         self.go_frame_with_aligned_restart(address)
     }
 
+    fn go_frame_with_provenance(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.go_frame_with_flat_traces(address)
+    }
+
     fn go_flat_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
         self.go_input_groups(address)
     }

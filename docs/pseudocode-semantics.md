@@ -571,6 +571,10 @@ On ELF, an interface method can take a receiver in RAX, a struct on the stack an
 
 The single ordinary return must write every byte of the result. Blocks that dominate that return must read the entire input. The displayed `go_stack_N_t` describes storage in bytes, without claiming a source type name. Stack names use hexadecimal offsets from the entry stack pointer. The return statement reads the written slot. This does not change call-site assumptions, raw register effects or the criteria for completeness.
 
+The frame check also examines paths outside those dominators. Saving a stack address in memory loses its provenance on reload and prevents grouping. Moving the bytes of a complete input to a local copy is different from saving its address. A register left over from the copy can be a candidate at a later call without being an argument.
+
+For large frames, both the subtraction underflow and the guard comparison must branch to the same verified restart. When ordinary calls supply no Go convention, replacing the System V default requires a complete restart, an independent argument trace and reads of exactly that integer register prefix. Rows 1036 to 1088 keep the previous gaps and add `frame-provenance/v1` to the digest. The journal still records the selected frame and grouping under the existing tags.
+
 Rows 636 to 688 preserve the previous gaps and add `go-frames/v1` to the digest. Journal versions 30 and 31 store the displaced guard's register count or the verified stack width under tag 46. Earlier journals retain their original interpretation.
 
 ## 32-bit x86 calls (PE i386)

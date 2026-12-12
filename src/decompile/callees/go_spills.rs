@@ -27,6 +27,7 @@ pub(super) enum Proof {
     Padded(u8),
     AlignedRestart(u8),
     FlatTrace(u8),
+    Prefix(u8),
     Stack(u8),
 }
 
@@ -63,11 +64,12 @@ pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Pr
         return None;
     }
     let count = size / 8;
-    let mut prefix = [0; 18];
+    let mut prefix = [0; 26];
     let code = image.read_code_into(f.address, &mut prefix).ok()?;
     // Displaced guards only inform grouping in the new signature layer.
     // Do not change physical call arguments or historical answers.
-    let displaced = code.first() == Some(&0x4c);
+    let large = code.starts_with(&[0x49, 0x89, 0xe4]);
+    let displaced = large || code.first() == Some(&0x4c);
     if displaced && f.input_groups.is_none() {
         return None;
     }
@@ -80,9 +82,6 @@ pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Pr
         .min(10 * usize::from(count) + 20);
     let path = image.read_code_into(split, &mut buffer[..len]).ok()?;
     let (target, proof) = restart(f.address, split, path, count, displaced)?;
-    if matches!(proof, Proof::Padded(_) | Proof::AlignedRestart(_)) && f.input_groups.is_none() {
-        return None;
-    }
     let index = table
         .entries
         .binary_search_by_key(&target, |entry| entry.address)
@@ -90,6 +89,14 @@ pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Pr
     let helper = &table.entries[index];
     if helper.flag & 4 == 0 || !helper.is_stack_growth() {
         return None;
+    }
+    // The restart can bound a callee's register inputs even if its
+    // parameters are all scalars. Keep this out of historic call lists.
+    if large
+        || (matches!(proof, Proof::Padded(_) | Proof::AlignedRestart(_))
+            && f.input_groups.is_none())
+    {
+        return Some(Proof::Prefix(count));
     }
     // Keep an ordinary physical spill visible to callers on every layer.
     // A wrapper or newly recognized displaced path is signature evidence only.
@@ -100,6 +107,20 @@ pub(super) fn count(image: &Image, table: &GoTable, f: &GoFunction) -> Option<Pr
 }
 
 fn stack_branch(entry: u64, code: &[u8]) -> Option<u64> {
+    // Large frames subtract the excess from a copy of SP. Both the
+    // borrow and the guard comparison must lead to the same spill.
+    if let [0x49, 0x89, 0xe4, 0x49, 0x81, 0xec, rest @ ..] = code {
+        let (excess, rest) = rest.split_first_chunk::<4>()?;
+        let (borrow, rest) = rest.strip_prefix(&[0x0f, 0x82])?.split_first_chunk::<4>()?;
+        let rest = rest.strip_prefix(&[0x4d, 0x3b, 0x66, 0x10, 0x0f, 0x86])?;
+        let excess = i32::from_le_bytes(*excess);
+        let borrow = i32::from_le_bytes(*borrow);
+        let guard = i32::from_le_bytes(*rest.first_chunk()?);
+        if excess < 3968 || excess % 8 != 0 || guard <= 0 || guard.checked_add(10)? != borrow {
+            return None;
+        }
+        return entry.checked_add(26 + u64::try_from(guard).ok()?);
+    }
     // Medium frames compare SP minus the excess over StackSmall in R12.
     // The JBE displacement is relative to the end of the entire prefix.
     let after_cmp = match code {
@@ -222,6 +243,20 @@ fn restart(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_large_frame_checks_both_edges_of_the_guard() {
+        let mut code = [
+            0x49, 0x89, 0xe4, 0x49, 0x81, 0xec, 0x30, 0x10, 0, 0, 0x0f, 0x82, 0x30, 0, 0, 0, 0x4d,
+            0x3b, 0x66, 0x10, 0x0f, 0x86, 0x26, 0, 0, 0,
+        ];
+        assert_eq!(stack_branch(0x1000, &code), Some(0x1040));
+        code[12] += 1;
+        assert_eq!(stack_branch(0x1000, &code), None);
+        code[12] -= 1;
+        code[6] += 1;
+        assert_eq!(stack_branch(0x1000, &code), None);
+    }
 
     #[test]
     fn go_spills_restart_after_an_aligned_jump_pad() {
