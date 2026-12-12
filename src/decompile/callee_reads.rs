@@ -2816,7 +2816,10 @@ impl StoredReads {
         }
         // If `analyze_arity` already attempted this entry and failed to
         // decode/build it, skip re-analyzing the same unanalyzable body.
-        if let Some(None) = self.arities.get(entry, &(entry, key.1, TailInputs::Legacy)) {
+        if let Some(None) = self
+            .arities
+            .get(entry, &(entry, key.1, TailInputs::BranchWrites))
+        {
             return None;
         }
         let image = self.image()?;
@@ -3075,11 +3078,16 @@ impl StoredReads {
         if let Some(known) = self.resolved_arities.get(target, &key) {
             return known;
         }
+        // The physical read mask and exactness never consult shown_*.
+        // Reuse the current body when both queries reach the same callee.
+        // Archived shown queries still have a separate cache key.
         let found = resolve_arity_arc(target, |address| {
             let resolved = callees.local_plt_target(address).unwrap_or(address);
             prototype_integer_arity(callees, resolved, convention)
                 .map(Arc::new)
-                .or_else(|| self.arity_body(resolved, convention, callees, TailInputs::Legacy))
+                .or_else(|| {
+                    self.arity_body(resolved, convention, callees, TailInputs::BranchWrites)
+                })
         });
         let tainted = self
             .image
