@@ -2271,9 +2271,23 @@ fn frame_provenance_newest_key(key: ProfileKey) -> ProfileKey {
     with_macho_metadata_starts_discovery(with_stub_padding_discovery(frame_provenance_key(key)))
 }
 
+fn frame_bounds_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_frame_bounds(frame_provenance_profile(prior))
+}
+
+fn frame_bounds_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, frame_bounds_profile)
+}
+
+fn frame_bounds_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(frame_bounds_key(key)))
+}
+
 fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     go_semantic_key(key, |prior| {
-        semantic_profiles::with_frame_bounds(frame_provenance_profile(prior))
+        semantic_profiles::with_native_aot_signatures(frame_bounds_profile(prior))
     })
 }
 
@@ -2297,6 +2311,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     // An iterator must own the historic keys after the caller drops the request.
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let bounds = frame_bounds_key(key.clone());
+    let bounds_newest = frame_bounds_newest_key(key.clone());
     let provenance = frame_provenance_key(key.clone());
     let provenance_newest = frame_provenance_newest_key(key.clone());
     let flat = flat_trace_key(key.clone());
@@ -2324,6 +2340,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     [
         (newest != latest).then_some(newest),
         Some(latest),
+        (bounds_newest != bounds).then_some(bounds_newest),
+        Some(bounds),
         (provenance_newest != provenance).then_some(provenance_newest),
         Some(provenance),
         (flat_newest != flat).then_some(flat_newest),
@@ -5250,6 +5268,8 @@ impl SweepRunner {
                         || *key == flat_trace_newest_key(profile(&key.name))
                         || *key == frame_provenance_key(profile(&key.name))
                         || *key == frame_provenance_newest_key(profile(&key.name))
+                        || *key == frame_bounds_key(profile(&key.name))
+                        || *key == frame_bounds_newest_key(profile(&key.name))
                         || *key == go_tail_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
@@ -7962,6 +7982,8 @@ mod tests {
                             || detached == super::flat_trace_newest_key(key.clone())
                             || detached == super::frame_provenance_key(key.clone())
                             || detached == super::frame_provenance_newest_key(key.clone())
+                            || detached == super::frame_bounds_key(key.clone())
+                            || detached == super::frame_bounds_newest_key(key.clone())
                             || detached == super::go_tail_newest_key(key.clone())
                             || detached == super::argument_semantic_key(key.clone())
                             || detached == super::argument_newest_key(key.clone())
@@ -12619,6 +12641,8 @@ mod tests {
             listed.next(&newest);
             listed.next(&latest);
             for historic in [
+                frame_bounds_newest_key,
+                frame_bounds_key,
                 frame_provenance_newest_key,
                 frame_provenance_key,
                 flat_trace_newest_key,

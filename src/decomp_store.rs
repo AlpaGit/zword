@@ -4548,6 +4548,13 @@ fn sync_directory(_directory: &Path) -> Result<()> {
 ///                  argument registers it reads
 /// ```
 mod callee_log {
+    // The address prototype table can already represent this exact count.
+    // Reserve a row so replay answers only the profile-specific question.
+    const NATIVE_AOT_EMPTY: Prototype = Prototype {
+        parameters: 0,
+        variadic: false,
+        row: u32::MAX - 7,
+    };
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -6927,9 +6934,17 @@ mod callee_log {
                     .import_prototypes
                     .get(&(library.to_owned(), name.map(str::to_owned), ordinal))
                     .copied(),
-                Callee::Address(address) => self.address_prototypes.get(&address).copied(),
+                Callee::Address(address) => self
+                    .address_prototypes
+                    .get(&address)
+                    .copied()
+                    .filter(|p| *p != NATIVE_AOT_EMPTY),
                 Callee::Slot(slot) => self.slot_prototypes.get(&slot).copied(),
             }
+        }
+
+        fn native_aot_empty(&self, address: u64) -> bool {
+            self.address_prototypes.get(&address) == Some(&NATIVE_AOT_EMPTY)
         }
 
         fn argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
@@ -7647,6 +7662,18 @@ mod callee_log {
                     .insert(slot, class.clone());
             }
             answer
+        }
+
+        fn native_aot_empty(&self, address: u64) -> bool {
+            if !self.inner.native_aot_empty(address) {
+                return false;
+            }
+            // Only queried when there is no library prototype at this address.
+            self.log
+                .borrow_mut()
+                .address_prototypes
+                .insert(address, NATIVE_AOT_EMPTY);
+            true
         }
 
         fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {

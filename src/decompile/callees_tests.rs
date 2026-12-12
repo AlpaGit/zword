@@ -1,5 +1,215 @@
 use super::*;
 
+// Two load segments, with file offsets distinct from virtual addresses.
+fn managed_fixture() -> [u8; 0x1010] {
+    let mut elf = [0; 0x1010];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    for (at, word) in [
+        (16, 0x003e_0002_u32),
+        (20, 1),
+        (24, 0x9000),
+        (32, 64),
+        (40, 0x500),
+        (52, 0x0038_0040),
+        (56, 0x0040_0002),
+        (60, 0x0001_0005),
+        (64, 1),
+        (68, 4),
+        (80, 0x8000),
+        (96, 0x1000),
+        (104, 0x1000),
+        (120, 1),
+        (124, 5),
+        (128, 0x1000),
+        (136, 0x9000),
+        (152, 16),
+        (160, 16),
+    ] {
+        elf[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let names = b"\0.shstrtab\0__modules\0__managedcode\0.rodata\0";
+    elf[0x100..0x100 + names.len()].copy_from_slice(names);
+    for (at, name, kind, flags, offset, len) in [
+        (0x540, 1_u32, 3, 0, 0x100, 43),
+        (0x580, 11, 1, 2, 0x180, 8),
+        (0x5c0, 21, 1, 6, 0x1000, 16),
+        (0x600, 35, 1, 2, 0x300, 0x120),
+    ] {
+        for (i, value) in [
+            (0, name),
+            (4, kind),
+            (8, flags),
+            (16, 0x8000 + offset),
+            (24, offset),
+            (32, len),
+        ] {
+            elf[at + i..at + i + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    for (at, value) in [
+        (0x180, 0x8200_u32),
+        (0x200, 0x0052_5452),
+        (0x204, 16),
+        (0x20c, 0x0118_0002),
+        (0x210, 313),
+        (0x214, 1),
+        (0x218, 0x8300),
+        (0x220, 0x83a0),
+        (0x228, 327),
+        (0x22c, 1),
+        (0x230, 0x8400),
+        (0x238, 0x8415),
+        (0x300, 0xdead_dffd),
+        (0x400, 2),
+    ] {
+        elf[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    // TypeReference T in a namespace, and TypeDefinition System.Void
+    // in the root namespace's System child in System.Private.CoreLib.
+    elf[0x308..0x30b].copy_from_slice(&[0xc1, 0x28, 24]);
+    elf[0x30c..0x30e].copy_from_slice(b"\x02T");
+    elf[0x310..0x312].copy_from_slice(b"\x02F");
+    elf[0x314..0x317].copy_from_slice(&[0xe5, 0x30, 0]);
+    elf[0x318..0x31a].copy_from_slice(&[0, 24]);
+    elf[0x320..0x324].copy_from_slice(&[2, 0, 96, 80]);
+    elf[0x328..0x32d].copy_from_slice(b"\x08Void");
+    elf[0x330..0x333].copy_from_slice(&[0xbd, 0x80, 104]);
+    elf[0x334..0x33b].copy_from_slice(b"\x0cSystem");
+    elf[0x340..0x343].copy_from_slice(&[0xe1, 0x90, 0]);
+    elf[0x348..0x34a].copy_from_slice(&[0, 160]);
+    elf[0x350..0x367].copy_from_slice(b"\x2cSystem.Private.CoreLib");
+    // Equal machine bodies. Only the second declaration takes an input.
+    elf[0x370..0x376].copy_from_slice(&[0, 0, 0xe9, 0x40, 0, 0]);
+    elf[0x378..0x380].copy_from_slice(&[0, 0, 0xe9, 0x40, 2, 0xe9, 0x40, 0]);
+    elf[0x404..0x40b].copy_from_slice(&[7, 8, 0, 0, 0x7a, 32, 224]);
+    elf[0x40b..0x40f].copy_from_slice(&0xbf5_i32.to_le_bytes());
+    elf[0x40f..0x411].copy_from_slice(&[4, 240]);
+    elf[0x411..0x415].copy_from_slice(&0xbf7_i32.to_le_bytes());
+    elf[0x1000] = 0xc3;
+    elf[0x1008] = 0xc3;
+    elf
+}
+
+#[test]
+fn native_aot_terminal_transfer_preserves_wrapper_inputs() {
+    use crate::decompile::emit::tests::{side, text};
+    use crate::decompile::ssa_build::tests::{block, branch, function, read, write};
+    use crate::decompile::{pipeline, profile, ssa_build};
+
+    // The last jump can be in a shared stub. Its destination's signature
+    // does not declare the inputs of the entry leading into the stub.
+    let bytes: Arc<[u8]> = Arc::from(managed_fixture());
+    let image = Image::open_snapshot_bytes(Path::new("managed"), Arc::clone(&bytes)).unwrap();
+    let names = CalleeNames::build_with_tables(&image, Some(CalleeTables::Compact(&bytes)));
+    let render = |p| {
+        let ir = function(vec![
+            block(
+                0,
+                &[4],
+                vec![
+                    write("rdx", read("rsi")),
+                    write("rsi", read("rdi")),
+                    branch(4, None),
+                ],
+            ),
+            block(4, &[0x9000], vec![branch(0x9000, None)]),
+        ]);
+        let mut graph = side("elf", "x86_64");
+        graph.tail_jumps = vec![4];
+        let result = pipeline::native(
+            ir,
+            Some(graph),
+            p,
+            &ssa_build::BuildOptions::default(),
+            &names,
+        );
+        text(&result)
+    };
+    let before = render(profile::profile(0xffff_ffff_ffff_b4a1).unwrap());
+    assert!(
+        before.contains("rsi") && before.contains("sub_9000("),
+        "{before}"
+    );
+    assert_eq!(render(profile::current()), before);
+}
+
+#[test]
+fn native_aot_declaration_distinguishes_empty_from_unused() {
+    use crate::decompile::emit::tests::{side, text};
+    use crate::decompile::ssa_build::tests::{call, constant, instruction, straight_line, write};
+    use crate::decompile::{pipeline, profile, ssa_build};
+    use crate::ir::{CallConvention, Effect, LiftStatus};
+    let render = |elf: [u8; 0x1010], p, set_register| {
+        // Image and section reader share one immutable synthetic snapshot.
+        let bytes: Arc<[u8]> = Arc::from(elf);
+        let image = Image::open_snapshot_bytes(Path::new("managed"), Arc::clone(&bytes)).unwrap();
+        let names = CalleeNames::build_with_tables(&image, Some(CalleeTables::Compact(&bytes)));
+        // Each rendering consumes a separate IR with or without a live value.
+        let first = if set_register {
+            vec![write("rdi", constant(9))]
+        } else {
+            Vec::new()
+        };
+        let ir = straight_line(vec![
+            instruction(0x1000, LiftStatus::Exact, first),
+            instruction(
+                0x1001,
+                LiftStatus::Partial,
+                vec![call(CallConvention::SysvAmd64, None)],
+            ),
+            instruction(
+                0x1006,
+                LiftStatus::Exact,
+                vec![Effect::Return { stack_pop_bytes: 0 }],
+            ),
+        ]);
+        let output = pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            p,
+            &ssa_build::BuildOptions::default(),
+            &names,
+        );
+        let call = &output.emitted.as_ref().unwrap().calls.calls[0];
+        (call.arity, call.args.len(), text(&output))
+    };
+    let elf = managed_fixture();
+    let (arity, count, rendered) = render(elf, profile::current(), true);
+    assert_eq!((arity, count), (calls::Source::Prototype, 0), "{rendered}");
+    assert!(rendered.contains("sub_9000()"), "{rendered}");
+    let historic = profile::profile(0xffff_ffff_ffff_b4a1).unwrap();
+    let old = render(elf, historic, true);
+    assert_eq!((old.0, old.1), (calls::Source::Heuristic, 1));
+    let mut hidden = elf;
+    hidden[0x404] |= 16;
+    let unknown = render(hidden, historic, false).2;
+    assert!(
+        unknown.contains("sub_9000(/* unknown arguments */)"),
+        "{unknown}"
+    );
+    let empty = render(hidden, profile::current(), false).2;
+    assert!(empty.contains("sub_9000()"), "{empty}");
+    for (at, byte) in [
+        (0x40a, 240),
+        (0x370, 64),
+        (0x371, 2),
+        (0x375, 2),
+        (0x329, b'X'),
+        (0x238, 0x14),
+        (0x411, 0xef),
+        (0x405, 0),
+        (0x408, 0x7c),
+        (0x404, 15),
+        (0x404, 39),
+        (0x204, 17),
+        (0x238, 0x20),
+    ] {
+        let mut bad = elf;
+        bad[at] = byte;
+        assert_eq!(render(bad, profile::current(), true), old, "at {at:x}");
+    }
+}
+
 #[test]
 fn printed_names_are_c_identifiers() {
     assert_eq!(c_identifier("CreateFileW"), "CreateFileW");

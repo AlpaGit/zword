@@ -53,6 +53,7 @@ use super::darwin_stack_check;
 use super::protos::{self, Family};
 
 mod go_spills;
+mod native_aot;
 
 /// Names the name sources and their rules. A change to either is a new
 /// version, and a new digest. v4 was taken by three separate batch 5
@@ -223,6 +224,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     }
     if semantic.has_frame_bounds() {
         hasher.update(b"\0frame-bounds/v1");
+    }
+    if semantic.has_native_aot_signatures() {
+        hasher.update(b"\0native-aot-signatures/v2");
     }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
@@ -833,6 +837,7 @@ pub struct CalleeNames {
     functions: HashMap<u64, Entry>,
     // Sorted exceptions only. Normal images need no additional per-name storage.
     bounded_frames: Vec<(u64, Option<crate::go_pclntab::GoFrame>)>,
+    native_aot_empty: Vec<u64>,
     slots: HashMap<u64, Entry>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
@@ -1606,6 +1611,7 @@ impl CalleeNames {
 
     fn build_with_tables(image: &Image, tables: Option<CalleeTables<'_>>) -> Self {
         let mut builder = Builder {
+            native_aot_empty: Vec::new(),
             format: image.info.format.clone(),
             candidates: Vec::new(),
             slots: Vec::new(),
@@ -1956,6 +1962,10 @@ impl std::fmt::Debug for DyldView {
 }
 
 impl CalleeSource for CalleeNames {
+    fn native_aot_empty(&self, address: u64) -> bool {
+        self.native_aot_empty.binary_search(&address).is_ok()
+    }
+
     fn arm32_vfp_arguments(&self) -> bool {
         self.arm32_vfp_arguments
     }
@@ -3198,6 +3208,7 @@ fn verified_objc_arc_stub(image: &Image, address: u64, raw: &str) -> Option<Objc
 }
 
 struct Builder {
+    native_aot_empty: Vec<u64>,
     format: String,
     /// (address, source, raw name, library) of every function name found.
     candidates: Vec<(u64, NameSource, String, Option<String>)>,
@@ -3272,6 +3283,10 @@ impl Builder {
         let Ok(Some(layout)) = crate::nav_format::parse(&mut source) else {
             return StringSections::default();
         };
+        // Reuse the section table and the verified source already open for strings.
+        if self.format == "elf" {
+            self.native_aot_empty = native_aot::entries(&layout, &mut source).unwrap_or_default();
+        }
         let format = self.format.clone();
         let wanted = |name: &str| match format.as_str() {
             "macho" if log => name == "__oslogstring",
@@ -4658,6 +4673,7 @@ impl Builder {
             arm32_vfp_arguments: image.arm32_vfp_arguments(),
             functions,
             bounded_frames,
+            native_aot_empty: self.native_aot_empty,
             slots,
             objc_arc_registers: self.objc_arc_registers,
             darwin_stack_checks: self.darwin_stack_checks,

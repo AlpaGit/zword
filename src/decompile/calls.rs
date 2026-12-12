@@ -166,6 +166,8 @@ pub enum SignatureEvidence {
     /// has no row for (`library_types::declared`), for a call bound to
     /// that library: the use-types layer only.
     DocumentedDeclaration,
+    /// Direct entry and static, parameterless void declaration in a NativeAOT stack trace map.
+    NativeAotSignature,
 }
 
 /// What a callee is known by.
@@ -437,6 +439,12 @@ pub trait CalleeSource {
 
     fn prototype(&self, _callee: &Callee<'_>) -> Option<Prototype> {
         None
+    }
+
+    /// A static void method with no parameters or generic context.
+    /// Separate from library prototypes so older profiles never query it.
+    fn native_aot_empty(&self, _address: u64) -> bool {
+        false
     }
 
     /// A documented void result of an exactly bound runtime import. The
@@ -4996,6 +5004,7 @@ fn describe(
     shown_arity: ShownArity,
     declared_format: Option<&str>,
     valid_c: bool,
+    native_aot: Option<&crate::ir::FunctionIr>,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -5301,7 +5310,30 @@ fn describe(
         .darwin_stack_check(function)
         .map(|_| "x9")
         .or_else(|| objc_arc.and_then(ObjcArcRegister::register));
-    let (mut args, mut arity) = if contract_arg.is_some() || objc_arc.is_some() {
+    // A terminal jump may be the last step of a shared forwarding
+    // stub. Its eventual destination cannot describe the call into the
+    // stub. Require the original direct call to name the same entry.
+    let managed_empty = !tail
+        && prototype.is_none()
+        && site.convention == Some(CallConvention::SysvAmd64)
+        && native_aot.is_some_and(|ir| {
+            let (Target::Direct { address }, Some(Callee::Address(entry))) = (site.target, callee)
+            else {
+                return false;
+            };
+            address == entry
+                && callees.native_aot_empty(entry)
+                && super::original_instruction(ir, function, instruction).is_some_and(|insn| {
+                    matches!(insn.effects.as_slice(), [crate::ir::Effect::AbiCall {
+                        target: crate::ir::ControlTarget::Direct { address: raw }, ..
+                    }] if *raw == entry)
+                })
+        });
+    let (mut args, mut arity) = if managed_empty {
+        // No register bank supplies arguments. In particular a live XMM
+        // value cannot be a floating point argument of this declaration.
+        (Vec::new(), Source::Prototype)
+    } else if contract_arg.is_some() || objc_arc.is_some() {
         let argument = contract_arg
             .and_then(|root| register(function, root))
             .and_then(|var| {
@@ -5504,14 +5536,22 @@ fn describe(
         args,
         arity,
         inferred_arity,
-        signature_evidence: prototype.and_then(|prototype| match (arc_contracts, prototype.row) {
-            (true, row) if row == u32::MAX - 1 => Some(SignatureEvidence::ObjcArcRuntimeContract),
-            (true, row) if row == u32::MAX - 2 => Some(SignatureEvidence::DarwinRuntimeDeclaration),
-            (_, DECLARED_ROW) if declared.is_some() => {
-                Some(SignatureEvidence::DocumentedDeclaration)
-            }
-            _ => None,
-        }),
+        signature_evidence: if managed_empty {
+            Some(SignatureEvidence::NativeAotSignature)
+        } else {
+            prototype.and_then(|prototype| match (arc_contracts, prototype.row) {
+                (true, row) if row == u32::MAX - 1 => {
+                    Some(SignatureEvidence::ObjcArcRuntimeContract)
+                }
+                (true, row) if row == u32::MAX - 2 => {
+                    Some(SignatureEvidence::DarwinRuntimeDeclaration)
+                }
+                (_, DECLARED_ROW) if declared.is_some() => {
+                    Some(SignatureEvidence::DocumentedDeclaration)
+                }
+                _ => None,
+            })
+        },
         incomplete_arguments,
         hide_arguments,
         show_objc_receiver,
@@ -5951,6 +5991,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         ShownArity::Off,
         None,
         false,
+        None,
     )
 }
 
@@ -5977,6 +6018,7 @@ pub(super) fn recover_with_objc_arc(
     shown_arity: ShownArity,
     declared_format: Option<&str>,
     valid_c: bool,
+    native_aot: Option<&crate::ir::FunctionIr>,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -6051,6 +6093,7 @@ pub(super) fn recover_with_objc_arc(
             shown_arity,
             declared_format,
             valid_c,
+            native_aot,
         );
         let index = table.calls.len() as u32;
         match value {
