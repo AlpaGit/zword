@@ -396,6 +396,8 @@ impl PassSet {
     pub const STRICT_TABLES: Self = Self(1 << 55);
     /// Tail joins and exact ELF C++ exception declarations (profile bit 63).
     pub const ARGUMENT_EVIDENCE: Self = Self(1 << 56);
+    /// Direct Go ABIInternal calls with an empty input area.
+    pub const GO_INPUTS: Self = Self(1 << 57);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -418,12 +420,9 @@ impl PassSet {
 /// sweep id digests), the semantic cache file name (`{id}`) and the stale
 /// artifact message. `serde_json` writes a `u64` and a `u32` of the same
 /// value as the same digits, so manifests, sweep ids, cache names and pins
-/// written before the change load and replay byte for byte. Later layers
-/// take bits 32 and up (`NEXT_LAYER_OFFSETS`), one per layer, the same
-/// way as the lazy offsets below them: 32 more layers before the next
-/// change of scheme. This was chosen over freezing `u32` ids and moving new
-/// profiles to a layer list or version number because it keeps one lookup
-/// (`profile`), one twin rule and one persisted form for every profile.
+/// written before the change load and replay byte for byte. After bit 63
+/// the low twelve bits still designate a row. New generations use disjoint
+/// row ranges without changing the meaning of any existing id.
 pub type ProfileId = u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -816,6 +815,10 @@ impl SemanticProfile {
 
     pub(crate) const fn has_argument_evidence(&self) -> bool {
         self.passes.contains(PassSet::ARGUMENT_EVIDENCE)
+    }
+
+    pub(crate) const fn has_go_inputs(&self) -> bool {
+        self.passes.contains(PassSet::GO_INPUTS)
     }
 
     /// The callee log tags of preserved-register answers this profile
@@ -1217,7 +1220,7 @@ const MBA_CARRY_ADD_PROFILE_OFFSET: ProfileId = 1 << 44;
 const LOADS_READ_ONCE_PROFILE_OFFSET: ProfileId = 1 << 45;
 const STRICT_TABLES_PROFILE_OFFSET: ProfileId = 1 << 62;
 const ARGUMENT_EVIDENCE_PROFILE_OFFSET: ProfileId = 1 << 63;
-/// The high word is full. Further layers need a new encoding.
+/// The high word is full. See `GO_INPUT_ROWS` for the next generation.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
@@ -1284,6 +1287,22 @@ const TABLE_OFFSETS: ProfileId = CALL_SITE_PROFILE_OFFSET
 const TWIN_COMBINATIONS: usize = (TABLE_OFFSETS >> 12) as usize + 1;
 /// The highest native row with twins.
 const LAST_TWIN_ROW: ProfileId = X86_AVX512_X87_PROFILE;
+/// Rows 136 to 188 mirror 36 to 88, including their holes. Only profiles
+/// with the preceding argument layer can select them. No extra static table.
+const GO_INPUT_ROWS: ProfileId = 100;
+const _: () = assert!(LAST_TWIN_ROW < NATIVE_HIR_PROFILE + GO_INPUT_ROWS);
+
+const fn row_offset(id: ProfileId) -> ProfileId {
+    let row = id & !TWIN_OFFSETS;
+    if id & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0
+        && row >= NATIVE_HIR_PROFILE + GO_INPUT_ROWS
+        && row <= LAST_TWIN_ROW + GO_INPUT_ROWS
+    {
+        GO_INPUT_ROWS
+    } else {
+        0
+    }
+}
 /// Native rows with twins: 36 to `LAST_TWIN_ROW`, without the unassigned
 /// ids.
 const TWIN_ROWS: usize = (LAST_TWIN_ROW - NATIVE_HIR_PROFILE + 1) as usize;
@@ -1603,7 +1622,7 @@ static TWINS: [[SemanticProfile; TWIN_ROWS]; TWIN_COMBINATIONS] = {
 
 fn twin_slot(id: ProfileId) -> Option<&'static SemanticProfile> {
     if id & LAZY_OFFSETS != 0 {
-        return twin_slot(id & !LAZY_OFFSETS).map(|row| lazy_twin(row, id & LAZY_OFFSETS));
+        return twin_slot((id & !LAZY_OFFSETS) - row_offset(id)).map(|row| lazy_twin(row, id));
     }
     let base = id & !TABLE_OFFSETS;
     let flags = id & TABLE_OFFSETS;
@@ -1621,12 +1640,12 @@ fn twin_slot(id: ProfileId) -> Option<&'static SemanticProfile> {
 /// nonzero subset of `LAZY_OFFSETS`): the row with each offset's pass. Made
 /// once per id and kept for the process, so at most one per table row and
 /// combination.
-fn lazy_twin(row: &'static SemanticProfile, lazy: ProfileId) -> &'static SemanticProfile {
+fn lazy_twin(row: &'static SemanticProfile, id: ProfileId) -> &'static SemanticProfile {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static MADE: OnceLock<Mutex<HashMap<ProfileId, &'static SemanticProfile>>> = OnceLock::new();
-    debug_assert!(lazy != 0 && lazy & !LAZY_OFFSETS == 0 && row.id & LAZY_OFFSETS == 0);
-    let id = row.id | lazy;
+    let lazy = id & LAZY_OFFSETS;
+    debug_assert!(lazy != 0 && row.id + row_offset(id) == id & !LAZY_OFFSETS);
     // A function asks for some twenty twins as its profile is put together:
     // each thread remembers the ones it was given, and takes the lock only
     // for one it has not seen. The twin is the same reference either way.
@@ -1791,6 +1810,9 @@ fn lazy_twin_shared(
         if lazy & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::ARGUMENT_EVIDENCE);
         }
+        if row_offset(id) == GO_INPUT_ROWS {
+            twin.passes = twin.passes.union(PassSet::GO_INPUTS);
+        }
         if lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::LOADS_READ_ONCE);
         }
@@ -1808,13 +1830,26 @@ fn with_offsets(
     if twin_slot(profile_.id).is_none() {
         return profile_;
     }
-    twin_slot((profile_.id | add) & !remove).unwrap_or(profile_)
+    let mut id = (profile_.id | add) & !remove;
+    if remove & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0 {
+        id -= row_offset(profile_.id);
+    }
+    twin_slot(id).unwrap_or(profile_)
+}
+
+/// Restore the same generation after dispatch selected a different row.
+fn restore_layers(
+    base: &'static SemanticProfile,
+    requested: &SemanticProfile,
+    layers: ProfileId,
+) -> &'static SemanticProfile {
+    twin_slot((base.id | layers) + row_offset(requested.id)).unwrap_or(base)
 }
 
 /// The id with every twin offset removed: the native row whose lift and
 /// passes decide which features a profile has.
 pub(crate) const fn base_profile_id(id: ProfileId) -> ProfileId {
-    let base = id & !TWIN_OFFSETS;
+    let base = (id & !TWIN_OFFSETS) - row_offset(id);
     if is_twin_row(base) { base } else { id }
 }
 
@@ -2923,7 +2958,14 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
-    with_argument_evidence(before_argument_evidence())
+    with_go_inputs(with_argument_evidence(before_argument_evidence()))
+}
+
+pub(crate) fn with_go_inputs(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    if !base.has_argument_evidence() || base.has_go_inputs() {
+        return base;
+    }
+    twin_slot(base.id + GO_INPUT_ROWS).unwrap_or(base)
 }
 
 pub(crate) fn with_argument_evidence(base: &'static SemanticProfile) -> &'static SemanticProfile {
@@ -3522,7 +3564,11 @@ pub(crate) fn for_graph_with_callees(
     let layers = requested.id & PLAIN_LAYER_OFFSETS;
     let below = with_offsets(requested, 0, layers);
     if below.id != requested.id {
-        return with_offsets(for_graph_with_callees(below, graph, callees), layers, 0);
+        return restore_layers(
+            for_graph_with_callees(below, graph, callees),
+            requested,
+            layers,
+        );
     }
     if requested.renders_objc_messages() {
         let base = for_graph_with_callees(without_objc_messages(requested), graph, callees);
@@ -3749,7 +3795,7 @@ pub(crate) fn ordinary_with_layers(profile_: &'static SemanticProfile) -> &'stat
             None => return profile_,
         }
     };
-    with_offsets(ordinary, profile_.id & TWIN_OFFSETS, 0)
+    restore_layers(ordinary, profile_, profile_.id & TWIN_OFFSETS)
 }
 
 pub(crate) fn graph_has_macho_cleanup(graph: &crate::analysis::FunctionGraph) -> bool {
@@ -3837,7 +3883,7 @@ pub(crate) fn for_graph(
     let layers = requested.id & PLAIN_LAYER_OFFSETS;
     let below = with_offsets(requested, 0, layers);
     if below.id != requested.id {
-        return with_offsets(for_graph(below, graph), layers, 0);
+        return restore_layers(for_graph(below, graph), requested, layers);
     }
     if requested.renders_objc_messages() {
         let base = for_graph(without_objc_messages(requested), graph);
@@ -4849,7 +4895,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            ARGUMENT_EVIDENCE_PROFILE_OFFSET
+            GO_INPUT_ROWS
+                + ARGUMENT_EVIDENCE_PROFILE_OFFSET
                 + STRICT_TABLES_PROFILE_OFFSET
                 + LOADS_READ_ONCE_PROFILE_OFFSET
                 + MBA_CARRY_ADD_PROFILE_OFFSET
@@ -5375,7 +5422,7 @@ mod tests {
             assert_eq!(profile(carry.id), Some(carry));
             let now = for_graph(current(), &graph);
             let tables = with_strict_tables(with_loads_read_once(carry));
-            assert_eq!(now, with_argument_evidence(tables));
+            assert_eq!(now, with_go_inputs(with_argument_evidence(tables)));
             assert!(now.has_argument_evidence() && !tables.has_argument_evidence());
             assert!(now.has_strict_tables() && !carry.has_strict_tables());
             assert!(now.has_loads_read_once() && !carry.has_loads_read_once());
@@ -5734,7 +5781,10 @@ mod tests {
         assert_eq!(before_pair_results().id, 0x3fff_c07f_ffff_b055);
         assert_eq!(before_strict_tables().id, 0x3fff_ffff_ffff_b055);
         assert_eq!(before_argument_evidence().id, 0x7fff_ffff_ffff_b055);
-        assert_eq!(current().id, 0xffff_ffff_ffff_b055);
+        let prior = with_argument_evidence(before_argument_evidence());
+        assert_eq!(prior.id, 0xffff_ffff_ffff_b055);
+        assert_eq!(profile(prior.id), Some(prior));
+        assert_eq!(current().id, 0xffff_ffff_ffff_b0b9);
         assert_eq!(
             without_argument_evidence(current()),
             before_argument_evidence()

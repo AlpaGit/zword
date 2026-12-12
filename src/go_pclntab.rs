@@ -65,6 +65,21 @@ pub(crate) struct GoFunction {
     pub arg_liveness: Option<GoArgLiveness>,
 }
 
+impl GoFunction {
+    /// Go ABIInternal reserves a stack slot for every non-empty input,
+    /// including register spills (cmd/compile/internal/abi.assignParam).
+    /// Register results need no slot. Zero-sized source parameters and
+    /// the hidden closure context do not occupy argument registers.
+    pub(crate) fn empty_input_area(&self) -> bool {
+        self.args_size == Some(0)
+            && self.flag == 0
+            && self.arg_liveness.is_none()
+            // Special runtime entries can use private conventions. The
+            // compiler's panicwrap helper is declared func panicwrap().
+            && (self.func_id == 0 || self.name.as_deref() == Some("runtime.panicwrap"))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GoDeferReturn {
     /// Byte offset of the original four-byte field relative to the pclntab.
@@ -516,6 +531,24 @@ mod tests {
                 assert_eq!(function.args_size, expected);
                 assert_eq!(function.args_size_offset, second as u64 + 8);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_go_inputs_require_consistent_compiler_metadata() -> Result<()> {
+        let (mut bytes, second) = fixture(GoPclnLayout::Go120, 0, 8);
+        for (size, id, flag, empty) in [
+            (0, 0, 0, true),
+            (8, 0, 0, false),
+            (u32::MAX, 0, 0, false),
+            (0, 0, 4, false),
+            (0, 13, 0, false),
+        ] {
+            put32(&mut bytes, second + FUNC_ARGS_OFFSET, size);
+            bytes[second + 40..second + 42].copy_from_slice(&[id, flag]);
+            let table = parse(&bytes, 0x1000..0x1030, 2)?;
+            assert_eq!(table.entries[1].empty_input_area(), empty);
         }
         Ok(())
     }

@@ -190,6 +190,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_argument_evidence() {
         hasher.update(b"\0argument-evidence/v1");
     }
+    if semantic.has_go_inputs() {
+        hasher.update(b"\0go-inputs/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -783,6 +786,7 @@ struct Entry {
     raw: Box<str>,
     library: Option<Box<str>>,
     source: NameSource,
+    go_empty_inputs: bool,
 }
 
 /// The names of one image's call targets.
@@ -1687,6 +1691,7 @@ impl CalleeNames {
                     // Match the prototype lookup used by durable Mach-O stubs.
                     library: None,
                     source: NameSource::ImportStub,
+                    go_empty_inputs: false,
                 });
                 inserted.push(address);
             }
@@ -2166,6 +2171,20 @@ impl CalleeSource for CalleeNames {
         address: u64,
         convention: crate::ir::CallConvention,
     ) -> Option<super::callee_reads::CalleeArity> {
+        if matches!(
+            convention,
+            crate::ir::CallConvention::GoInternalAmd64 | crate::ir::CallConvention::GoInternalArm64
+        ) {
+            // Only the Go input layer asks this question. The existing
+            // convention-specific log stores the empty register mask.
+            return self.functions.get(&address)?.go_empty_inputs.then_some(
+                super::callee_reads::CalleeArity {
+                    reads: 0,
+                    exact: true,
+                    exact_extended: true,
+                },
+            );
+        }
         self.reads
             .as_ref()?
             .shown_arity(address, convention, self, true)
@@ -4403,12 +4422,29 @@ impl Builder {
             raw: raw.into_boxed_str(),
             library: library.map(String::into_boxed_str),
             source,
+            go_empty_inputs: false,
         };
-        let functions: HashMap<u64, Entry> = self
+        let mut functions: HashMap<u64, Entry> = self
             .candidates
             .into_iter()
             .map(|(address, source, raw, library)| (address, entry(raw, library, source)))
             .collect();
+        // Keep one bit in each existing name entry instead of a second
+        // address index. Reject ABI0 aliases and conflicting names.
+        if let Some(go) = image.go_call_index()
+            && go.table.layout == crate::go_pclntab::GoPclnLayout::Go120
+        {
+            for function in &go.table.entries {
+                if function.empty_input_area()
+                    && let Some(entry) = functions.get_mut(&function.address)
+                    && entry.source == NameSource::GoRuntime
+                    && function.name.as_deref() == Some(&*entry.raw)
+                    && !entry.raw.ends_with(".abi0")
+                {
+                    entry.go_empty_inputs = true;
+                }
+            }
+        }
         // A PLT entry reaches the function of its name in this image only
         // when no module loaded before the image can interpose the name: an
         // executable is searched first, while a shared library's
@@ -4724,6 +4760,7 @@ pub(crate) fn prime_macho_arc_stub_for_tests(
             raw: symbol.into(),
             library: Some("/usr/lib/libobjc.A.dylib".into()),
             source: NameSource::ImportStub,
+            go_empty_inputs: false,
         },
     );
     names.objc_arc_registers.insert(address, contract);
@@ -4820,6 +4857,7 @@ fn elf_local_plt_targets_map_unique_local_symbols_and_skip_ambiguous_or_external
         raw: name.to_owned().into_boxed_str(),
         library: None,
         source,
+        go_empty_inputs: false,
     };
     let functions = HashMap::from([
         (0x1010, entry("helper_zero", NameSource::ImportStub)),

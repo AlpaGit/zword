@@ -2909,6 +2909,93 @@ fn callee_arity_layer_resolves_zero_arg_and_trims_spurious_writes() {
 }
 
 #[test]
+fn go_empty_input_area_disambiguates_unknown_and_scratch_arguments() {
+    use crate::decompile::callee_reads::CalleeArity;
+    struct GoTable(bool);
+    impl CalleeSource for GoTable {
+        fn start(&self, _: u64) -> Option<Start> {
+            Some(Start::Go)
+        }
+        fn strict_shown_arity(&self, _: u64, abi: CallConvention) -> Option<CalleeArity> {
+            (self.0 && is_go_register_convention(abi)).then_some(CalleeArity {
+                reads: 0,
+                exact: true,
+                exact_extended: true,
+            })
+        }
+    }
+    for (abi, arch, reg) in [
+        (CallConvention::GoInternalAmd64, "x86_64", "rax"),
+        (CallConvention::GoInternalArm64, "aarch64", "x0"),
+    ] {
+        let recover = |proof, scratch| {
+            // Each run consumes its own instruction sequence.
+            let mut effects = Vec::with_capacity(3);
+            if scratch {
+                effects.push(set(reg, 17));
+            }
+            effects.extend([call(abi, None), ret()]);
+            let out = crate::decompile::pipeline::native(
+                program(effects),
+                Some(side("elf", arch)),
+                crate::decompile::profile::current(),
+                &Default::default(),
+                &GoTable(proof),
+            );
+            let c = &out.emitted.as_ref().unwrap().calls.calls[0];
+            (c.args.len(), c.arity)
+        };
+        assert_eq!(recover(false, true), (1, Source::Heuristic));
+        assert_eq!(recover(true, true), (0, Source::Summary));
+        assert_eq!(recover(true, false), (0, Source::Summary));
+    }
+}
+
+#[test]
+fn an_indirect_target_can_itself_be_a_callback_argument() {
+    struct Callback(u8);
+    impl CalleeSource for Callback {
+        fn slot_name(&self, slot: u64) -> Option<String> {
+            // The test source returns an owned import name.
+            (slot == 0x4000).then(|| "callback".to_owned())
+        }
+
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            matches!(callee, Callee::Slot(0x4000)).then_some(Prototype {
+                parameters: self.0,
+                variadic: false,
+                row: 0,
+            })
+        }
+    }
+    let recover = |source: &dyn CalleeSource| {
+        // The same instructions implement f(x) and f(x, f).
+        let out = crate::decompile::pipeline::native(
+            program(vec![
+                set("rdi", 3),
+                write("rsi", load(absolute(0x4000))),
+                Effect::AbiCall {
+                    target: ControlTarget::Indirect { value: read("rsi") },
+                    convention: CallConvention::SysvAmd64,
+                    link_address: None,
+                    go_evidence: None,
+                },
+                ret(),
+            ]),
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &Default::default(),
+            source,
+        );
+        let c = &out.emitted.as_ref().unwrap().calls.calls[0];
+        (c.args.len(), c.arity)
+    };
+    assert_eq!(recover(&Callback(1)), (1, Source::Prototype));
+    assert_eq!(recover(&Callback(2)), (2, Source::Prototype));
+    assert_eq!(recover(&NoCallees), (2, Source::Heuristic));
+}
+
+#[test]
 fn extended_abi_arity_recovers_go_floats_runtime_stubs_and_noreturn_callees() {
     use crate::decompile::callee_reads::CalleeArity;
     use crate::decompile::ssa_build::tests::{add, call, constant, read};
