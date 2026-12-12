@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go amd64 signatures (iteration 42).** Five methods in Caddy now show a receiver, a stack input and a stack result. The interface and concrete method records, type layout, compiler trace and byte accesses must agree. Medium stack frames can also supply register order for complete traces. Calls and IR keep their physical operands. Previous journals remain readable.
+- **Blind comparison.** Against `3ce96f8`, input counts matched DWARF in 5,563 of 8,571 esbuild functions and 41,978 of 72,009 Caddy functions. That adds 316 and 2,709 matches with no losses. The historical count includes Go results and excludes Caddy. It gained 55 and lost 92, leaving 40,192 of 73,988. Strict complete results stayed at 141,612 of 154,574 candidates on 17 binaries. Named calls with unknown inputs stayed at 7,059 including trailing output bindings.
+
 - **Input parameters (iteration 41).** Unresolved indirect tail jumps now use the same branch evidence for the argument summary and the rendered list. For Go amd64 on ELF, complete compiler traces can group register words into one input when the stack growth path or a verified forwarder proves the register order. Calls and IR still show individual words. Truncated traces, hidden dictionaries and stack results remain outside this rule. Older profiles and journals remain readable.
 - **Blind comparison.** Against `cda8fe1`, input-only DWARF matches rose from 4,289 to 5,247 of 8,571 in esbuild and from 30,021 to 39,269 of 72,009 in Caddy, with no losses. The historical comparison counts Go results too and excludes Caddy. It gained 193 matches and lost 292, leaving 40,229 of 73,988. Across 17 binaries, strict complete results stayed at 141,612 of 154,574 candidates. Named calls with unknown inputs stayed at 7,059 including trailing output bindings.
 
