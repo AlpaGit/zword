@@ -5431,6 +5431,26 @@ mod tests {
         assert_eq!(profile(CONSTANT_LITERALS_PROFILE_OFFSET | 0x20), None);
     }
 
+    #[test]
+    fn go_input_rows_round_trip_without_aliasing_prior_layers() {
+        for row in NATIVE_HIR_PROFILE..=LAST_TWIN_ROW {
+            let old = row | LAZY_OFFSETS;
+            let new = old + GO_INPUT_ROWS;
+            if let Some(prior) = profile(old) {
+                let next = with_go_inputs(prior);
+                assert_eq!(profile(new), Some(next));
+                assert_eq!(base_profile_id(next.id), row);
+                assert!(next.has_go_inputs() && !prior.has_go_inputs());
+                assert_eq!(
+                    ordinary_with_layers(next),
+                    with_go_inputs(ordinary_with_layers(prior))
+                );
+            } else {
+                assert!(profile(new).is_none());
+            }
+        }
+    }
+
     /// The lazy twins (Objective-C messages, constant literals, ...) each
     /// have their own id bit above the table's, compose in any order, keep
     /// every table row's id and bytes when absent, and are found by id.

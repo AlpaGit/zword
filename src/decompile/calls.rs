@@ -1230,25 +1230,13 @@ pub fn float_argument_registers(convention: CallConvention) -> &'static [&'stati
     }
 }
 
-/// An indirect target may be a closure or an interface dispatch. Only a
-/// direct Go entry can supply the compiler's input area for this call.
-fn go_has_empty_inputs(site: &CallSite, callees: &dyn CalleeSource) -> bool {
-    let (Target::Direct { address }, Some(abi)) = (site.target, site.convention) else {
-        return false;
-    };
-    is_go_register_convention(abi)
-        && callees.start(address) == Some(Start::Go)
-        && callees
-            .strict_shown_arity(address, abi)
-            .is_some_and(|arity| arity.exact_extended && arity.reads == 0)
-}
-
-/// Whether a Go runtime stub takes zero user-level arguments (its hidden
-/// runtime inputs are goroutine, stack pointer, or closure context registers).
-fn is_go_zero_arg_runtime_stub(
+/// A runtime stub with a private convention or a direct Go entry with
+/// no ABI inputs. Closure context and results occupy separate roles.
+fn go_has_empty_inputs(
     site: &CallSite,
     name: Option<&str>,
     callees: &dyn CalleeSource,
+    table_inputs: bool,
 ) -> bool {
     if matches!(
         site.convention,
@@ -1266,6 +1254,16 @@ fn is_go_zero_arg_runtime_stub(
     };
     if callees.start(address) != Some(Start::Go) {
         return false;
+    }
+    if table_inputs
+        && let Some(abi) = site
+            .convention
+            .filter(|&abi| is_go_register_convention(abi))
+        && callees
+            .strict_shown_arity(address, abi)
+            .is_some_and(|arity| arity.exact_extended && arity.reads == 0)
+    {
+        return true;
     }
     let raw = callees.name(address);
     let candidate = raw.as_deref().or(name);
@@ -5072,10 +5070,12 @@ fn describe(
             });
         (argument.into_iter().collect(), Source::Summary)
     } else if extended_abi_arity
-        && (is_go_zero_arg_runtime_stub(site, name.as_deref(), callees)
-            || (shown_arity == ShownArity::GoInputs
-                && prototype.is_none()
-                && go_has_empty_inputs(site, callees)))
+        && go_has_empty_inputs(
+            site,
+            name.as_deref(),
+            callees,
+            shown_arity == ShownArity::GoInputs && prototype.is_none(),
+        )
     {
         (Vec::new(), Source::Summary)
     } else {

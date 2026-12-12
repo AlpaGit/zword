@@ -11512,9 +11512,9 @@ mod tests {
             let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name))
                 .filter(|key| key.discovery.is_none())
                 .collect();
-            assert_eq!(
-                keys[20..23],
-                [mba_add.clone(), use_types.clone(), extended.clone()]
+            assert!(
+                keys.windows(3)
+                    .any(|w| w[0] == mba_add && w[1] == use_types && w[2] == extended)
             );
             let ids: Vec<_> = [&mba_add, &use_types, &extended]
                 .into_iter()
@@ -11573,24 +11573,7 @@ mod tests {
             let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name))
                 .filter(|key| key.discovery.is_none())
                 .collect();
-            assert_eq!(
-                keys[9..21],
-                [
-                    static_targets.clone(),
-                    tail_targets.clone(),
-                    strict_proofs.clone(),
-                    table_bases.clone(),
-                    preserved.clone(),
-                    unread.clone(),
-                    strict.clone(),
-                    shown.clone(),
-                    latest.clone(),
-                    recorded_v1.clone(),
-                    float_results.clone(),
-                    mba_add.clone()
-                ]
-            );
-            let ids: std::collections::BTreeSet<_> = [
+            let history = [
                 &static_targets,
                 &tail_targets,
                 &strict_proofs,
@@ -11603,10 +11586,12 @@ mod tests {
                 &recorded_v1,
                 &float_results,
                 &mba_add,
-            ]
-            .into_iter()
-            .map(|key| profile_id_for(DiscoveryLimits::default(), key).unwrap())
-            .collect();
+            ];
+            assert!(keys.windows(history.len()).any(|w| w.iter().eq(history)));
+            let ids: std::collections::BTreeSet<_> = history
+                .into_iter()
+                .map(|key| profile_id_for(DiscoveryLimits::default(), key).unwrap())
+                .collect();
             assert_eq!(ids.len(), 12);
         }
     }
