@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go 1.26 amd64 bounds checks (iteration 49).** Direct calls to the assembly bounds handler can now show the two implicit operands when the call site's PC data and reaching values support them. A separate profile keeps earlier sweeps readable.
+- **Blind comparison.** From `075296a` to `c7b0163`, Caddy went from 992 to 399 unknown argument lists. Input count matches rose from 47,589 to 47,806 of 72,078 functions, with 219 gains and two losses. Strict completion rose from 70,552 to 70,562 of 72,166 candidates.
+
 - **NativeAOT calls (iteration 48).** On ELF x86-64, a direct call to a static, nongeneric method can use a parameterless void signature from the image's ReadyToRun stack trace map. Shared jump stubs and methods with unused parameters keep their previous treatment. A separate profile preserves earlier sweeps.
 - **Blind comparison.** From `1fc8506` to `6db45a4`, the NativeAOT image went from 3,707 to 1,182 unknown argument lists. The 2,525 resolved occurrences span 979 distinct instruction and destination pairs. Parameter count matches rose from 5,045 to 5,131 of 7,008 with no lost matches. Strict completion stayed at 141,612 of 154,574 candidates across 17 images.
 
