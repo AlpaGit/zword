@@ -182,8 +182,7 @@ const ELF_AARCH64_TRAP_NORETURN_ANALYZER: &str = concat!(
     "+reachable-disassembly-elf-aarch64-callee-effects-v3"
 );
 
-/// ELF x86-64 under `AnalysisProfile::Current` (sweep v151 and one-function
-/// commands): v150's graphs, an unguarded table's rows read under
+/// ELF x86-64 under `AnalysisProfile::PreElfClosure` (sweep v151): v150's graphs, an unguarded table's rows read under
 /// `jump_table::UnguardedRows::Bounded` (they stop at the next table the
 /// image's code addresses, a destination in a part of the function outside
 /// its extent is a case, and a table no bound ends is not exhaustive).

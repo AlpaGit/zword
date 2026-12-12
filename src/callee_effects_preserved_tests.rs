@@ -1099,10 +1099,11 @@ fn import_table_base_requires_the_base_to_cross_the_import() {
         let mut bytes = table_base_kept_across_call(&[0xc3]);
         if mixed {
             // Insert a call to the import before a second, unproved local
-            // call. All cases and the table move together by five bytes.
-            bytes.copy_within(0x10c..0x210, 0x111);
-            bytes[0x10c..0x111].copy_from_slice(&[0xe8, 0xef, 0, 0, 0]);
-            bytes[0x108] += 5;
+            // call. Keep the table aligned and its relative entries intact.
+            bytes.copy_within(0x10c..0x190, 0x114);
+            bytes[0x208] = 0xc3; // return from the second call at 0x1108
+            bytes[0x10c..0x114].copy_from_slice(&[0xe8, 0xef, 0, 0, 0, 0x90, 0x90, 0x90]);
+            bytes[0x108] += 8;
         } else {
             // Move the lea after the call. Only the selector now crosses it.
             bytes[0x105..0x111]
@@ -1125,7 +1126,8 @@ fn import_table_base_requires_the_base_to_cross_the_import() {
         assert_eq!(doc.status, crate::decompile::DecompilationStatus::Partial);
         assert_eq!(
             doc.confidence.unwrap().import_abi_table_bases,
-            u32::from(mixed)
+            u32::from(mixed),
+            "mixed={mixed}, {graph:#?}"
         );
     }
 }

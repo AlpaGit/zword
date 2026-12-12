@@ -1919,7 +1919,8 @@ fn static_jump_targets_semantic_key(key: ProfileKey) -> ProfileKey {
 /// (`analysis::NoReturnRules::TrapAfterCallV1`), or the callee
 /// preserved-registers layer of bit 57 alone, which proved a register kept
 /// from the lowest block of a callee (`PreservedRules::LowestBlock`). Such
-/// a plan stays readable, its rows and artifacts as they were written, but
+/// a plan, or one that could treat a speculative row count as exhaustive,
+/// stays readable, its rows and artifacts as they were written, but
 /// is never resumed: finishing it would add rows under those rules. A new
 /// plan starts under the current ones.
 fn under_retired_rules(key: Option<&ProfileKey>) -> bool {
@@ -1934,6 +1935,8 @@ fn under_retired_rules(key: Option<&ProfileKey>) -> bool {
                         | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
                         | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
                         | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
+                        | ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE
+                        | ELF_X64_PLT_EXPORTS_SWEEP_PROFILE
                         | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
                         | ELF_X64_AVX512_X87_SWEEP_PROFILE
                         | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
@@ -6994,7 +6997,7 @@ fn read_plan_record(root: &Path, path: &Path) -> Result<Vec<u8>> {
     read_opened_record(file, MAX_MANIFEST_BYTES)
 }
 
-/// A plan of sweep v132 for an ELF x86-64 input under the key v132 was the
+/// A completed sweep v132 for an ELF x86-64 input under the key v132 was the
 /// default with (the unoptimized-switches key and the v125 discovery
 /// marker), as a store made before v137 holds it.
 #[cfg(test)]
@@ -7004,14 +7007,26 @@ pub(crate) fn prepare_v132_sweep(
     limits: DiscoveryLimits,
 ) -> Result<SweepProgress> {
     let snapshot = open_snapshot(root, binary_id)?;
-    prepare_sweep_profile(
+    let prepared = prepare_sweep_profile(
         root,
         binary_id,
         limits,
         unoptimized_switches_newest_key(profile(ELF_X64_PLT_EXPORTS_SWEEP_PROFILE)),
         Some(&snapshot),
         || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
-    )
+    )?;
+    // Produce a historical fixture using its frozen rules. A normal open
+    // must decline to append to it, even when it still has pending rows.
+    let mut producer = SweepRunner::open(root, binary_id, &prepared.sweep_id)?;
+    assert!(!producer.writable);
+    producer.writable = true;
+    loop {
+        let progress =
+            producer.run(8, || ImageSource::resolve_in_store(root, &snapshot)?.open())?;
+        if progress.pending == 0 {
+            return Ok(progress);
+        }
+    }
 }
 
 /// Open a plan with every candidate and unexplored range in memory, as an
@@ -9437,7 +9452,7 @@ mod tests {
         Ok(())
     }
 
-    /// New ELF x86-64 plans select v137: v132's key under its own name, over
+    /// New ELF x86-64 plans select v155 under a new key over
     /// `AnalysisProfile::Current` graphs, which also recover the jump tables
     /// of unoptimized code, as one-function commands do. A v132 plan, made
     /// under the key v132 was the default with (the unoptimized-switches key
@@ -9486,7 +9501,7 @@ mod tests {
         let mut rows = Vec::new();
         for (id, current) in [(&default.sweep_id, true), (&earlier.sweep_id, false)] {
             let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, id)?;
-            assert!(runner.writable);
+            assert_eq!(runner.writable, current);
             assert!(if current {
                 matches!(runner.context.analysis_profile, AnalysisProfile::Current)
             } else {
@@ -9496,10 +9511,12 @@ mod tests {
                 )
             });
             drop(runner);
-            assert_eq!(
-                run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
-                0
-            );
+            let attempt = run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8);
+            if current {
+                assert_eq!(attempt?.pending, 0);
+            } else {
+                assert!(attempt.is_err());
+            }
             rows.push(
                 read_sweep_page(&fixture.root, &fixture.binary_id, id, 0, 8)?
                     .entries

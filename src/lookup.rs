@@ -1785,11 +1785,6 @@ mod tests {
             ..DiscoveryLimits::default()
         };
         let prepared = sweep::prepare_v132_sweep(root, binary_id, limits).unwrap();
-        while sweep::run_sweep_slice(root, binary_id, &prepared.sweep_id, 8)
-            .unwrap()
-            .pending
-            > 0
-        {}
         prepared.sweep_id
     }
 
