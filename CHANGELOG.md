@@ -2,6 +2,10 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go amd64 signatures (iteration 43).** A single compiler NOP of three to five bytes can align the stack growth call to 32 bytes. Matching spills, reloads, a restart at the entry and a complete input trace now establish parameter boundaries across this padding. Earlier profiles keep their original interpretation. Physical call operands and strict completion rules are unchanged.
+- **Blind comparison.** Against `4ab22c9`, input counts gained 152 matches in esbuild (5,715 of 8,571) and 951 in Caddy (42,929 of 72,009) with no losses. The debug twins confirm 1,409 aggregate widths. The historical count includes Go results and excludes Caddy. It gained 23 and lost 56, leaving 40,159 of 73,988. Strict complete results stayed at 141,612 of 154,574 candidates. The 7,059 named occurrences with unknown inputs correspond to 4,808 distinct instruction and destination pairs across 17 images.
+
+
 - **Go amd64 signatures (iteration 42).** Five methods in Caddy now show a receiver, a stack input and a stack result. The interface and concrete method records, type layout, compiler trace and byte accesses must agree. Medium stack frames can also supply register order for complete traces. Calls and IR keep their physical operands. Previous journals remain readable.
 - **Blind comparison.** Against `3ce96f8`, input counts matched DWARF in 5,563 of 8,571 esbuild functions and 41,978 of 72,009 Caddy functions. That adds 316 and 2,709 matches with no losses. The historical count includes Go results and excludes Caddy. It gained 55 and lost 92, leaving 40,192 of 73,988. Strict complete results stayed at 141,612 of 154,574 candidates on 17 binaries. Named calls with unknown inputs stayed at 7,059 including trailing output bindings.
 
