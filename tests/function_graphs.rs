@@ -678,7 +678,8 @@ fn gcc_dispatch_forms_are_recovered_only_when_the_index_is_bounded() -> Result<(
         assert!(
             evidence.assumptions.iter().any(|assumption| {
                 assumption.starts_with("no guard bounds the selector")
-                    && assumption.contains("function extent the ELF function table declares")
+                    && assumption.contains("extent the ELF function table declares")
+                    && assumption.contains("heuristic")
             }),
             "{form:?}: {:?}",
             evidence.assumptions
@@ -1122,7 +1123,8 @@ fn general_dispatch_forms_are_recovered_with_their_evidence() -> Result<()> {
         assert!(
             evidence.assumptions.iter().any(|assumption| {
                 assumption.starts_with("no guard bounds the selector")
-                    && assumption.contains("function extent the ELF function table declares")
+                    && assumption.contains("extent the ELF function table declares")
+                    && assumption.contains("heuristic")
             }),
             "{:?}",
             evidence.assumptions
