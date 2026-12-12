@@ -8,6 +8,7 @@ use std::ops::Range;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod bounds;
 pub(crate) mod methods;
 
 pub(crate) const MAX_TABLE_BYTES: usize = 128 * 1024 * 1024;
@@ -145,6 +146,8 @@ impl GoPclnLayout {
 }
 
 pub(crate) struct GoTable {
+    // The pinned image and concurrent call recovery share one sparse index.
+    pub bounds: Option<std::sync::Arc<bounds::Index>>,
     pub layout: GoPclnLayout,
     pub entries: Vec<GoFunction>,
     pub total: usize,
@@ -607,6 +610,7 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
         }
     }
     Ok(GoTable {
+        bounds: None,
         layout,
         entries,
         total,
@@ -721,6 +725,50 @@ fn read_name(names: &[u8], offset: u32) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn go_bounds_require_the_right_release_target_and_whole_stream() {
+        let (mut bytes, second) = fixture(GoPclnLayout::Go120, 0, 8);
+        // Make room for a longer name and a five-slot PCDATA array.
+        bytes.resize(second + 44 + 56, 0);
+        bytes.copy_within(second..second + 44, second + 56);
+        bytes.copy_within(FUNCTAB..second, FUNCTAB + 32);
+        let table = FUNCTAB + 32;
+        bytes[6] = 1;
+        bytes[78..98].copy_from_slice(b"runtime.panicBounds\0");
+        for at in [40, 48, 56] {
+            put32(&mut bytes, at, 104);
+        }
+        put32(&mut bytes, 64, 128);
+        put32(&mut bytes, table + 12, 96);
+        put32(&mut bytes, table + 24 + 28, 5);
+        put32(&mut bytes, table + 24 + 60, 1);
+        bytes[table + 96 + 41] = 4;
+        // No value for two bytes, then five bytes with two embedded zeros.
+        bytes[105..110].copy_from_slice(&[0, 2, 2, 5, 0]);
+        let mut info = [0; 41];
+        info[..16].copy_from_slice(b"\xff Go buildinf:\x08\x02");
+        info[32..].copy_from_slice(b"\x08go1.26.0");
+        let lookup = |bytes: &[u8], info: &[u8], pc, dest| {
+            let parsed = parse(bytes, 0x1000..0x1030, 2).unwrap();
+            bounds::index(&parsed, bytes, info)?.lookup(pc, dest)
+        };
+        assert_eq!(lookup(&bytes, &info, 0x1002, 0x1010), Some(0));
+        assert_eq!(lookup(&bytes, &info, 0x1003, 0x1010), None);
+        assert_eq!(lookup(&bytes, &info, 0x1002, 0x1011), None);
+        // An unreadable caller name does not obscure the assembly entry.
+        bytes[72] = 0xff;
+        assert_eq!(lookup(&bytes, &info, 0x1002, 0x1010), Some(0));
+        bytes[72] = b'a';
+        put32(&mut bytes, table + 24 + 4, 6);
+        assert_eq!(lookup(&bytes, &info, 0x1002, 0x1010), None);
+        put32(&mut bytes, table + 24 + 4, 0);
+        info[38] = b'5';
+        assert_eq!(lookup(&bytes, &info, 0x1002, 0x1010), None);
+        info[38] = b'6';
+        put32(&mut bytes, table + 96 + 16, 5);
+        assert_eq!(lookup(&bytes, &info, 0x1002, 0x1010), None);
+    }
+
     #[test]
     fn go_trace_keeps_single_word_between_pairs() {
         let trace = [

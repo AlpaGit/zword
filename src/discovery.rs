@@ -5095,6 +5095,7 @@ mod tests {
                     build_id_range: None,
                     stack_abi_version: None,
                     table: GoTable {
+                        bounds: None,
                         layout: GoPclnLayout::Go120,
                         entries: (0..3)
                             .map(|row| GoFunction {

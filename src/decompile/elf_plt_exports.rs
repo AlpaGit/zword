@@ -229,6 +229,10 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs?.go_bounded_frame(address)
     }
 
+    fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
+        self.proofs?.go_panic_bounds(pc, target)
+    }
+
     fn local_plt_target(&self, address: u64) -> Option<u64> {
         self.proofs?.local_plt_target(address)
     }
