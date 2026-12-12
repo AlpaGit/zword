@@ -2,6 +2,10 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Switch bounds and import evidence (iteration 35).** An aligned `lea` pointing to row 3 used to let a three-row prefix of an eight-way switch appear complete. A proven mask now requires all eight rows, even past that reference. A speculative end leaves a partial switch. Cold destinations reached by the function remain cases. ELF x86-64 uses graph `strict-tables-v1` and sweep v155. Semantic bit 62 separates the new text and logged import evidence. Old plans that could certify speculative bounds remain readable. Start a new sweep for those plans.
+- **Import assumptions.** The text and `confidence.import_abi_table_bases` count dispatches whose base survives a call only by assuming the import ABI. A proven local save and restore can discharge a register assumption. An import cannot. The Redis run exposed 45 such dispatches in 39 partial functions. The old register-assumption count also included selectors and unproved local calls.
+- **Coverage cost.** On 17 stripped public binaries, strict completion fell from 143,011 to 141,592 of 154,574 candidates against `18d2d9e`, with no failed rows. The decreases were Zword (1,253), ripgrep (137), Redis (13), SQLite (6), zstd PE (4), SQLite PE (3), zstd (2) and tar (1). The 13-binary comparison still had 6,187 unknown-argument calls and 40,139 parameter-count matches in 73,988 DWARF comparisons. The README compares the stricter results with Ghidra 12.2.
+
 - **0.2.1-alpagit.** Merged upstream 0.2.1 and kept its analysis identifiers. Native sweeps combine both sets of proofs and report uncertain results as partial. On System V, an unused floating-point return at a control-flow join no longer creates a spurious parameter. Use a fresh store for this version.
 
 This repository is a fork of [sai2fast/zword](https://github.com/sai2fast/zword) taken at commit `13399e6` under the Apache License 2.0. Modified source files carry a header notice on line 1. Detailed changes landed on top of `13399e6`:
