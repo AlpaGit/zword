@@ -519,6 +519,12 @@ pub trait CalleeSource {
         None
     }
 
+    /// Word-aligned input and output area of an ordinary Go amd64 entry.
+    /// This alone proves neither argument count nor register assignment.
+    fn go_area_words(&self, _address: u64) -> Option<u8> {
+        None
+    }
+
     fn local_plt_target(&self, _address: u64) -> Option<u64> {
         None
     }
@@ -749,7 +755,8 @@ pub fn go_register_convention(architecture: &str) -> Option<CallConvention> {
 
 /// The convention a function's own interface is summarised under: Go's
 /// register convention for a function the Go runtime tables list as the
-/// caller of one of its calls, and the image's convention otherwise.
+/// caller of one of its calls or a verified forwarding wrapper, and
+/// the image's convention otherwise.
 pub fn function_convention(
     ir: &FunctionIr,
     side: Option<&GraphSideInfo>,
@@ -763,18 +770,19 @@ pub fn function_convention(
     {
         return Some(CallConvention::MipsO32);
     }
-    let go = ir
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instructions)
-        .flat_map(|instruction| &instruction.effects)
-        .any(|effect| {
-            matches!(effect, Effect::AbiCall {
+    let go = side.go_forwarder
+        || ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .flat_map(|instruction| &instruction.effects)
+            .any(|effect| {
+                matches!(effect, Effect::AbiCall {
                 convention: CallConvention::GoInternalAmd64 | CallConvention::GoInternalArm64,
                 go_evidence: Some(evidence),
                 ..
             } if evidence.caller_entry == ir.entry)
-        });
+            });
     match go {
         true => go_register_convention(&side.architecture),
         false

@@ -182,6 +182,10 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs?.go_spilled_inputs(address)
     }
 
+    fn go_area_words(&self, address: u64) -> Option<u8> {
+        self.proofs?.go_area_words(address)
+    }
+
     fn local_plt_target(&self, address: u64) -> Option<u64> {
         self.proofs?.local_plt_target(address)
     }

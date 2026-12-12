@@ -2164,11 +2164,25 @@ fn go_spill_newest_key(key: ProfileKey) -> ProfileKey {
     with_macho_metadata_starts_discovery(with_stub_padding_discovery(go_spill_semantic_key(key)))
 }
 
+fn call_proof_semantic_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, call_proof_profile)
+}
+
+fn call_proof_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(call_proof_semantic_key(key)))
+}
+
+fn call_proof_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_call_proofs(semantic_profiles::with_go_spills(
+        semantic_profiles::with_go_inputs(prior),
+    ))
+}
+
 fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     go_semantic_key(key, |prior| {
-        semantic_profiles::with_call_proofs(semantic_profiles::with_go_spills(
-            semantic_profiles::with_go_inputs(prior),
-        ))
+        semantic_profiles::with_go_tail_inputs(call_proof_profile(prior))
     })
 }
 
@@ -2192,6 +2206,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     // An iterator must own the historic keys after the caller drops the request.
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let proofs = call_proof_semantic_key(key.clone());
+    let proofs_newest = call_proof_newest_key(key.clone());
     let spills = go_spill_semantic_key(key.clone());
     let spills_newest = go_spill_newest_key(key.clone());
     let inputs = go_input_semantic_key(key.clone());
@@ -2203,6 +2219,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     [
         (newest != latest).then_some(newest),
         Some(latest),
+        (proofs_newest != proofs).then_some(proofs_newest),
+        Some(proofs),
         (spills_newest != spills).then_some(spills_newest),
         Some(spills),
         (inputs_newest != inputs).then_some(inputs_newest),
@@ -5102,6 +5120,8 @@ impl SweepRunner {
                         || *key == go_input_newest_key(profile(&key.name))
                         || *key == go_spill_semantic_key(profile(&key.name))
                         || *key == go_spill_newest_key(profile(&key.name))
+                        || *key == call_proof_semantic_key(profile(&key.name))
+                        || *key == call_proof_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -7798,6 +7818,8 @@ mod tests {
                             || detached == super::go_input_newest_key(key.clone())
                             || detached == super::go_spill_semantic_key(key.clone())
                             || detached == super::go_spill_newest_key(key.clone())
+                            || detached == super::call_proof_semantic_key(key.clone())
+                            || detached == super::call_proof_newest_key(key.clone())
                             || detached == super::argument_semantic_key(key.clone())
                             || detached == super::argument_newest_key(key.clone())
                             || detached == super::newest_key(key.clone())

@@ -201,6 +201,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_call_proofs() {
         hasher.update(b"\0call-proofs/v1");
     }
+    if semantic.has_go_tail_inputs() {
+        hasher.update(b"\0go-tail-inputs/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -795,6 +798,7 @@ struct Entry {
     library: Option<Box<str>>,
     source: NameSource,
     go_integer_inputs: Option<u8>,
+    go_area_words: Option<u8>,
 }
 
 /// The names of one image's call targets.
@@ -1700,6 +1704,7 @@ impl CalleeNames {
                     library: None,
                     source: NameSource::ImportStub,
                     go_integer_inputs: None,
+                    go_area_words: None,
                 });
                 inserted.push(address);
             }
@@ -2203,6 +2208,10 @@ impl CalleeSource for CalleeNames {
             .get(&address)?
             .go_integer_inputs
             .filter(|&n| n != 0)
+    }
+
+    fn go_area_words(&self, address: u64) -> Option<u8> {
+        self.functions.get(&address)?.go_area_words
     }
 
     fn local_plt_target(&self, address: u64) -> Option<u64> {
@@ -4438,6 +4447,7 @@ impl Builder {
             library: library.map(String::into_boxed_str),
             source,
             go_integer_inputs: None,
+            go_area_words: None,
         };
         let mut functions: HashMap<u64, Entry> = self
             .candidates
@@ -4458,13 +4468,22 @@ impl Builder {
                 } else {
                     None
                 };
-                if count.is_some()
+                let area = if amd64 && function.flag == 0 && function.func_id == 0 {
+                    function
+                        .args_size
+                        .filter(|n| (8..=72).contains(n) && n.is_multiple_of(8))
+                        .and_then(|n| u8::try_from(n / 8).ok())
+                } else {
+                    None
+                };
+                if (count.is_some() || area.is_some())
                     && let Some(entry) = functions.get_mut(&function.address)
                     && entry.source == NameSource::GoRuntime
                     && function.name.as_deref() == Some(&*entry.raw)
                     && !entry.raw.ends_with(".abi0")
                 {
                     entry.go_integer_inputs = count;
+                    entry.go_area_words = area;
                 }
             }
         }
@@ -4784,6 +4803,7 @@ pub(crate) fn prime_macho_arc_stub_for_tests(
             library: Some("/usr/lib/libobjc.A.dylib".into()),
             source: NameSource::ImportStub,
             go_integer_inputs: None,
+            go_area_words: None,
         },
     );
     names.objc_arc_registers.insert(address, contract);
@@ -4881,6 +4901,7 @@ fn elf_local_plt_targets_map_unique_local_symbols_and_skip_ambiguous_or_external
         library: None,
         source,
         go_integer_inputs: None,
+        go_area_words: None,
     };
     let functions = HashMap::from([
         (0x1010, entry("helper_zero", NameSource::ImportStub)),
