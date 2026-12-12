@@ -219,6 +219,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_flat_traces() {
         hasher.update(b"\0flat-traces/v1");
     }
+    if semantic.has_frame_provenance() {
+        hasher.update(b"\0frame-provenance/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2268,6 +2271,15 @@ impl CalleeSource for CalleeNames {
     fn go_frame_with_flat_traces(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
         match self.functions.get(&address)?.go_proof? {
             go_spills::Proof::FlatTrace(n) => Some(crate::go_pclntab::GoFrame::Spills(n)),
+            proof => proof.frame(go_spills::Padding::CallAndJump),
+        }
+    }
+
+    fn go_frame_with_provenance(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        match self.functions.get(&address)?.go_proof? {
+            go_spills::Proof::Prefix(n) | go_spills::Proof::FlatTrace(n) => {
+                Some(crate::go_pclntab::GoFrame::Spills(n))
+            }
             proof => proof.frame(go_spills::Padding::CallAndJump),
         }
     }

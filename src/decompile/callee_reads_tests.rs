@@ -292,14 +292,8 @@ fn one_answer_looks_at_a_bounded_number_of_bodies() {
     assert_eq!(asked.get(), 64);
 }
 
-#[test]
-fn a_body_read_while_the_capture_failed_is_not_remembered() {
-    use sha2::{Digest, Sha256};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    // An x86-64 ELF whose one segment maps `mov rax, rdi; ret` at 0x1000
-    // (read, execute): under System V the function reads its first argument.
-    let code = [0x48_u8, 0x89, 0xf8, 0xc3];
+fn single_segment_elf(code: &[u8]) -> Vec<u8> {
+    // The snapshot owns both headers and code in one contiguous buffer.
     let mut bytes = vec![0_u8; 0x100 + code.len()];
     bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     bytes[16..18].copy_from_slice(&2_u16.to_le_bytes());
@@ -314,7 +308,47 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
     bytes[80..88].copy_from_slice(&0x1000_u64.to_le_bytes());
     bytes[96..104].copy_from_slice(&(code.len() as u64).to_le_bytes());
     bytes[104..112].copy_from_slice(&(code.len() as u64).to_le_bytes());
-    bytes[0x100..].copy_from_slice(&code);
+    bytes[0x100..].copy_from_slice(code);
+    bytes
+}
+
+#[test]
+fn an_independent_read_survives_an_arity_budget_miss() {
+    let abi = CallConvention::SysvAmd64;
+    for arity_first in [true, false] {
+        let bytes = single_segment_elf(&[0x48, 0x8b, 0x07, 0xc3]);
+        let image =
+            Image::open_snapshot_bytes(std::path::Path::new("order.elf"), bytes.into()).unwrap();
+        let reader = StoredReads::with_image(image);
+        // Model a failed build of the SIMD profile without changing
+        // either production budget or relying on a particular work cost.
+        let miss = || {
+            reader.arities.insert(
+                0x1000,
+                (0x1000, convention_key(abi), TailInputs::BranchWrites),
+                None,
+            )
+        };
+        if arity_first {
+            miss();
+        }
+        assert_eq!(reader.argument_reads(0x1000, abi), Some(1));
+        if !arity_first {
+            miss();
+        }
+        assert_eq!(
+            reader.callee_arity(0x1000, abi, &super::super::calls::NoCallees),
+            None
+        );
+        assert_eq!(reader.argument_reads(0x1000, abi), Some(1));
+    }
+}
+
+#[test]
+fn a_body_read_while_the_capture_failed_is_not_remembered() {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let bytes = single_segment_elf(&[0x48, 0x89, 0xf8, 0xc3]);
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "zword-callee-reads-{}-{}.elf",

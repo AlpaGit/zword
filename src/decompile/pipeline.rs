@@ -1141,6 +1141,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_padded_spills)
         .map(profile::with_aligned_restarts)
         .map(profile::with_flat_traces)
+        .map(profile::with_frame_provenance)
     })
 }
 
@@ -2428,7 +2429,22 @@ fn typed_text(
     if let Some(plan) = pair_plan {
         super::pair_results::unsettle(function, plan);
     }
+    use crate::go_pclntab::GoFrame;
+    use crate::ir::CallConvention::{GoInternalAmd64, SysvAmd64};
     let convention = calls::function_convention(ir, side);
+    // A restart is not an ordinary call. In a leaf the image default
+    // can therefore be the only convention available from calls.
+    let leaf_groups = if profile.has_frame_provenance()
+        && convention == Some(SysvAmd64)
+        && let Some(groups) = callees.go_flat_groups(function.entry)
+        && (matches!(callees.go_frame_with_provenance(function.entry),
+            Some(GoFrame::Spills(n)) if usize::from(n) == groups.words())
+            || callees.go_spilled_inputs(function.entry).map(usize::from) == Some(groups.words()))
+    {
+        Some(groups)
+    } else {
+        None
+    };
     let mut summary = summary::summarize_with_go_floats(
         function,
         &table,
@@ -2436,12 +2452,12 @@ fn typed_text(
         profile.renders_float_parameters() || side.is_some_and(|side| side.arm32_vfp_arguments),
         profile.has_extended_abi_arity(),
         profile.has_use_types(),
+        leaf_groups.map(|g| g.words()),
     );
-    use crate::go_pclntab::GoFrame;
-    let frame = if profile.has_go_frames()
-        && convention == Some(crate::ir::CallConvention::GoInternalAmd64)
-    {
-        if profile.has_flat_traces() {
+    let frame = if profile.has_go_frames() && convention == Some(GoInternalAmd64) {
+        if profile.has_frame_provenance() {
+            callees.go_frame_with_provenance(function.entry)
+        } else if profile.has_flat_traces() {
             callees.go_frame_with_flat_traces(function.entry)
         } else if profile.has_aligned_restarts() {
             callees.go_frame_with_aligned_restart(function.entry)
@@ -2453,10 +2469,19 @@ fn typed_text(
     } else {
         None
     };
-    if let Some(GoFrame::Stack(bytes)) = frame
+    if let Some(groups) = leaf_groups
+        && summary.convention == Some(GoInternalAmd64)
+    {
+        table.go_input_groups = Some(groups);
+    } else if let Some(GoFrame::Stack(bytes)) = frame
         && unread.is_none()
         && forgotten.is_empty()
-        && let Some(sp) = summary::go_stack_pair(function, &mut summary, bytes)
+        && let Some(sp) = summary::go_stack_pair(
+            function,
+            &mut summary,
+            bytes,
+            profile.has_frame_provenance().then_some((callees, &table)),
+        )
     {
         table.go_stack_pair = Some((sp, bytes));
     } else if profile.has_input_proofs()

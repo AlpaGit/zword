@@ -7751,6 +7751,10 @@ mod callee_log {
             Some(self.record_frame(address, self.inner.go_frame_with_flat_traces(address)?))
         }
 
+        fn go_frame_with_provenance(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+            Some(self.record_frame(address, self.inner.go_frame_with_provenance(address)?))
+        }
+
         fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
             Some(self.record_groups(address, self.inner.go_input_groups(address)?))
         }

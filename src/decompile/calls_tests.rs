@@ -2030,11 +2030,13 @@ fn go_frame_returns_the_written_stack_value() {
             Some(GoFrame::Stack(80))
         }
     }
-    let render = |count, profile| {
+    let render = |count, profile, extra: Vec<Effect>| {
+        // The builder owns one straight-line program per alias scenario.
         let mut effects = vec![write("rax", load(based("rax", 16)))];
         for offset in (8..=count).step_by(8) {
             effects.push(store(based("rsp", 80 + offset), load(based("rsp", offset))));
         }
+        effects.extend(extra);
         effects.push(unproven_go_call(12));
         effects.push(write("rax", constant(9)));
         effects.push(Effect::Return { stack_pop_bytes: 0 });
@@ -2046,18 +2048,80 @@ fn go_frame_returns_the_written_stack_value() {
             &Method,
         ))
     };
-    let body = render(80, profile::current());
+    let body = render(80, profile::current(), Vec::new());
     assert!(
         body.contains("go_stack_80_t sub_0(") && body.contains("go_stack_80_t stack_8)"),
         "{body}"
     );
     assert!(body.contains("return stack_58;"), "{body}");
     for fallback in [
-        render(72, profile::current()),
-        render(80, profile::profile(0xffff_ffff_ffff_b249).unwrap()),
+        render(72, profile::current(), Vec::new()),
+        render(
+            80,
+            profile::profile(0xffff_ffff_ffff_b249).unwrap(),
+            Vec::new(),
+        ),
     ] {
         assert!(
             fallback.contains("return ") && !fallback.contains("go_stack_80_t"),
+            "{fallback}"
+        );
+    }
+
+    // Both versions consume a fresh sequence. Reloading a saved pointer
+    // hides the address of a store straddling the input and result.
+    let escape = || {
+        vec![
+            write("r10", add(read("rsp"), constant(84))),
+            store(absolute(0x7000), read("r10")),
+            write("r10", load(absolute(0x7000))),
+            store(based("r10", 0), constant(3)),
+        ]
+    };
+    let previous = profile::profile(0xffff_ffff_ffff_b3d9).unwrap();
+    assert!(render(80, previous, escape()).contains("return stack_58;"));
+    let escaped = render(80, profile::current(), escape());
+    assert!(escaped.contains("return 9;"), "{escaped}");
+}
+
+#[test]
+fn go_restart_and_trace_identify_inputs_without_a_go_call() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+    use crate::go_pclntab::{GoFrame, GoGroups};
+    struct Evidence(u8);
+    impl CalleeSource for Evidence {
+        fn go_frame(&self, _: u64) -> Option<GoFrame> {
+            Some(GoFrame::Spills(self.0))
+        }
+        fn go_input_groups(&self, _: u64) -> Option<GoGroups> {
+            GoGroups::from_mask(0b110)
+        }
+    }
+    let render = |count, p| {
+        // Each rendering consumes its IR. All three words are read independently.
+        text(&pipeline::native(
+            program(vec![
+                store(based("rcx", 0), read("rax")),
+                store(based("rcx", 8), read("rbx")),
+                Effect::Return { stack_pop_bytes: 0 },
+            ]),
+            Some(side("elf", "x86_64")),
+            p,
+            &BuildOptions::default(),
+            &Evidence(count),
+        ))
+    };
+    let grouped = render(3, profile::current());
+    assert!(
+        grouped.contains("go_arg1.rax") && grouped.contains("go_arg1.rbx"),
+        "{grouped}"
+    );
+    for fallback in [
+        render(2, profile::current()),
+        render(3, profile::profile(0xffff_ffff_ffff_b3d9).unwrap()),
+    ] {
+        assert!(
+            fallback.contains("rdi, ") && fallback.contains("rsi, "),
             "{fallback}"
         );
     }
