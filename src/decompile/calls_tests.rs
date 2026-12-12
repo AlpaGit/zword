@@ -2908,6 +2908,183 @@ fn callee_arity_layer_resolves_zero_arg_and_trims_spurious_writes() {
 }
 
 #[test]
+fn unrelated_plt_export_keeps_the_local_call_arguments() {
+    use crate::decompile::callee_reads::CalleeArity;
+    use crate::decompile::elf_plt_exports::{ElfPltExports, tests::listed_export};
+    use crate::decompile::profile;
+
+    struct Local;
+    impl CalleeSource for Local {
+        fn strict_shown_arity(&self, address: u64, _: CallConvention) -> Option<CalleeArity> {
+            (address == 0x9000).then_some(CalleeArity {
+                reads: 1,
+                exact: true,
+                exact_extended: true,
+            })
+        }
+    }
+    let recover = |source: &dyn CalleeSource| {
+        // The pipeline consumes the four instructions each time.
+        let ir = program(vec![
+            set("rdi", 1),
+            set("rsi", 2),
+            call(CallConvention::SysvAmd64, None),
+            ret(),
+        ]);
+        let out = crate::decompile::pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            profile::current(),
+            &Default::default(),
+            source,
+        );
+        let call = &out.emitted.as_ref().unwrap().calls.calls[0];
+        (call.args.len(), call.arity)
+    };
+    let plain = recover(&Local);
+    assert_eq!(plain, (1, Source::Summary));
+    let wrapped = ElfPltExports::for_graph(&listed_export(), &Local).unwrap();
+    assert_eq!(recover(&wrapped), plain);
+}
+
+#[test]
+fn go_spilled_inputs_consume_a_result_only_when_every_path_supplies_it() {
+    use crate::decompile::ssa_build::{
+        BuildOptions,
+        tests::{block, branch, compare, function},
+    };
+    struct TwoWords;
+    impl CalleeSource for TwoWords {
+        fn start(&self, address: u64) -> Option<Start> {
+            (address == 0x9000).then_some(Start::Go)
+        }
+        fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+            (address == 0x9000).then_some(2)
+        }
+    }
+    let invoke = || call(CallConvention::GoInternalAmd64, None);
+    let recover = |ir| {
+        crate::decompile::pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &BuildOptions {
+                call_results: true,
+                ..Default::default()
+            },
+            &TwoWords,
+        )
+    };
+    // Two calls to the same entry. Only the second takes a result in BX.
+    let out = recover(program(vec![
+        set("rax", 7),
+        set("rbx", 9),
+        invoke(),
+        invoke(),
+        ret(),
+    ]));
+    let calls = &out.emitted.as_ref().unwrap().calls.calls;
+    let printed = text(&out);
+    assert_eq!(calls[1].arity, Source::Summary, "{printed}");
+    assert_eq!(calls[1].args.len(), 2);
+    assert_ne!(calls[0].args[1].value, calls[1].args[1].value);
+    assert!(printed.contains("&rbx="), "{printed}");
+
+    // Each run consumes a fresh diamond. An opaque clobber on one edge
+    // makes the value at the join unsuitable for a full argument list.
+    for (effect, known) in [
+        (set("rbx", 17), true),
+        (bounded_opaque(&["rbx"], false, false), false),
+    ] {
+        let out = recover(function(vec![
+            block(
+                0,
+                &[0x10, 3],
+                vec![
+                    invoke(),
+                    compare(read("rax"), constant(5)),
+                    branch(0x10, Some("b")),
+                ],
+            ),
+            block(3, &[0x20], vec![effect, branch(0x20, None)]),
+            block(0x10, &[0x20], vec![branch(0x20, None)]),
+            block(0x20, &[], vec![invoke(), ret()]),
+        ]));
+        let calls = &out.emitted.as_ref().unwrap().calls.calls;
+        assert_eq!(calls.len(), 2, "{}", text(&out));
+        let call = &calls[1];
+        assert_eq!(call.target, Some(0x9000));
+        assert_eq!(call.arity == Source::Summary, known, "{}", text(&out));
+    }
+
+    // The loop carries either the previous word or a new constant. The
+    // back edge supplies no new value and cannot hide the entry edge.
+    let out = recover(function(vec![
+        block(0, &[0x10], vec![invoke(), branch(0x10, None)]),
+        block(
+            0x10,
+            &[0x20, 0x12],
+            vec![compare(read("rax"), constant(5)), branch(0x20, Some("b"))],
+        ),
+        block(0x12, &[0x20], vec![set("rbx", 17), branch(0x20, None)]),
+        block(
+            0x20,
+            &[0x10, 0x22],
+            vec![compare(read("rcx"), constant(3)), branch(0x10, Some("b"))],
+        ),
+        block(0x22, &[], vec![invoke(), ret()]),
+    ]));
+    let call = &out.emitted.as_ref().unwrap().calls.calls[1];
+    assert_eq!(call.arity, Source::Summary, "{}", text(&out));
+}
+
+#[test]
+fn go_input_proof_survives_a_large_join_of_ordinary_writes() {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+    struct OneWord;
+    impl CalleeSource for OneWord {
+        fn go_spilled_inputs(&self, _: u64) -> Option<u8> {
+            Some(1)
+        }
+    }
+    // A chain of conditional assignments, followed by a scratch write.
+    // Build the CFG once. Each join has a constant and the previous join.
+    let mut blocks = Vec::with_capacity(70);
+    blocks.push(block(0, &[4], vec![set("rax", 7), branch(4, None)]));
+    for i in 1..=34 {
+        let at = i * 4;
+        blocks.push(block(
+            at,
+            &[at + 4, at + 2],
+            vec![compare(read("rcx"), constant(i)), branch(at + 4, Some("e"))],
+        ));
+        blocks.push(block(
+            at + 2,
+            &[at + 4],
+            vec![set("rax", at), branch(at + 4, None)],
+        ));
+    }
+    blocks.push(block(
+        140,
+        &[],
+        vec![
+            set("rbx", 19),
+            call(CallConvention::GoInternalAmd64, None),
+            ret(),
+        ],
+    ));
+    let out = crate::decompile::pipeline::native(
+        function(blocks),
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &Default::default(),
+        &OneWord,
+    );
+    let call = &out.emitted.as_ref().unwrap().calls.calls[0];
+    assert_eq!((call.arity, call.args.len()), (Source::Summary, 1));
+}
+
+#[test]
 fn go_spilled_inputs_bound_scratch_writes_and_keep_forwarded_values() {
     struct GoTable(u8);
     impl CalleeSource for GoTable {

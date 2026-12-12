@@ -398,6 +398,8 @@ impl PassSet {
     pub const GO_INPUTS: Self = Self(1 << 57);
     /// Full integer register banks proved by Go stack growth spills.
     pub const GO_SPILLS: Self = Self(1 << 58);
+    /// Keep call-site evidence across target and argument selection.
+    pub const CALL_PROOFS: Self = Self(1 << 59);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -823,6 +825,10 @@ impl SemanticProfile {
 
     pub(crate) const fn has_go_spills(&self) -> bool {
         self.passes.contains(PassSet::GO_SPILLS)
+    }
+
+    pub(crate) const fn has_call_proofs(&self) -> bool {
+        self.passes.contains(PassSet::CALL_PROOFS)
     }
 
     /// The callee log tags of preserved-register answers this profile
@@ -1295,16 +1301,15 @@ const LAST_TWIN_ROW: ProfileId = X86_AVX512_X87_PROFILE;
 /// with the preceding argument layer can select them. No extra static table.
 const GO_INPUT_ROWS: ProfileId = 100;
 const GO_SPILL_ROWS: ProfileId = 200;
+const CALL_PROOF_ROWS: ProfileId = 300;
 const _: () = assert!(LAST_TWIN_ROW < NATIVE_HIR_PROFILE + GO_INPUT_ROWS);
 
 const fn row_offset(id: ProfileId) -> ProfileId {
     let row = id & !TWIN_OFFSETS;
-    let offset = if row >= GO_SPILL_ROWS {
-        GO_SPILL_ROWS
-    } else {
-        GO_INPUT_ROWS
-    };
+    // Each generation preserves the original row numbers and holes.
+    let offset = row / 100 * 100;
     if id & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0
+        && offset <= CALL_PROOF_ROWS
         && row >= NATIVE_HIR_PROFILE + offset
         && row <= LAST_TWIN_ROW + offset
     {
@@ -1823,8 +1828,11 @@ fn lazy_twin_shared(
         if row_offset(id) >= GO_INPUT_ROWS {
             twin.passes = twin.passes.union(PassSet::GO_INPUTS);
         }
-        if row_offset(id) == GO_SPILL_ROWS {
+        if row_offset(id) >= GO_SPILL_ROWS {
             twin.passes = twin.passes.union(PassSet::GO_SPILLS);
+        }
+        if row_offset(id) >= CALL_PROOF_ROWS {
+            twin.passes = twin.passes.union(PassSet::CALL_PROOFS);
         }
         if lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::LOADS_READ_ONCE);
@@ -2971,9 +2979,16 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
-    with_go_spills(with_go_inputs(with_argument_evidence(
+    with_call_proofs(with_go_spills(with_go_inputs(with_argument_evidence(
         before_argument_evidence(),
-    )))
+    ))))
+}
+
+pub(crate) fn with_call_proofs(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    if !base.has_go_spills() || base.has_call_proofs() {
+        return base;
+    }
+    twin_slot(base.id - GO_SPILL_ROWS + CALL_PROOF_ROWS).unwrap_or(base)
 }
 
 pub(crate) fn with_go_spills(base: &'static SemanticProfile) -> &'static SemanticProfile {
@@ -4917,7 +4932,7 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            GO_SPILL_ROWS
+            CALL_PROOF_ROWS
                 + ARGUMENT_EVIDENCE_PROFILE_OFFSET
                 + STRICT_TABLES_PROFILE_OFFSET
                 + LOADS_READ_ONCE_PROFILE_OFFSET
@@ -5446,7 +5461,9 @@ mod tests {
             let tables = with_strict_tables(with_loads_read_once(carry));
             assert_eq!(
                 now,
-                with_go_spills(with_go_inputs(with_argument_evidence(tables)))
+                with_call_proofs(with_go_spills(with_go_inputs(with_argument_evidence(
+                    tables
+                ))))
             );
             assert!(now.has_argument_evidence() && !tables.has_argument_evidence());
             assert!(now.has_strict_tables() && !carry.has_strict_tables());
@@ -5469,6 +5486,10 @@ mod tests {
                 assert_eq!(base_profile_id(next.id), row);
                 assert!(next.has_go_inputs() && !prior.has_go_inputs());
                 let spills = with_go_spills(next);
+                let proofs = with_call_proofs(spills);
+                assert_eq!(profile(old + CALL_PROOF_ROWS), Some(proofs));
+                assert_eq!(base_profile_id(proofs.id), row);
+                assert!(proofs.has_call_proofs() && !spills.has_call_proofs());
                 assert_eq!(profile(old + GO_SPILL_ROWS), Some(spills));
                 assert_eq!(base_profile_id(spills.id), row);
                 assert!(spills.has_go_spills() && spills.has_go_inputs() && !next.has_go_spills());
@@ -5483,6 +5504,7 @@ mod tests {
             } else {
                 assert!(profile(new).is_none());
                 assert!(profile(old + GO_SPILL_ROWS).is_none());
+                assert!(profile(old + CALL_PROOF_ROWS).is_none());
             }
         }
     }
@@ -5839,7 +5861,11 @@ mod tests {
         assert_eq!(prior.id, 0xffff_ffff_ffff_b055);
         assert_eq!(profile(prior.id), Some(prior));
         assert_eq!(with_go_inputs(prior).id, 0xffff_ffff_ffff_b0b9);
-        assert_eq!(current().id, 0xffff_ffff_ffff_b11d);
+        assert_eq!(
+            with_go_spills(with_go_inputs(prior)).id,
+            0xffff_ffff_ffff_b11d
+        );
+        assert_eq!(current().id, 0xffff_ffff_ffff_b181);
         assert_eq!(
             without_argument_evidence(current()),
             before_argument_evidence()

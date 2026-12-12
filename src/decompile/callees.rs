@@ -197,6 +197,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_go_spills() {
         hasher.update(b"\0go-spills/v1");
     }
+    if semantic.has_call_proofs() {
+        hasher.update(b"\0call-proofs/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
