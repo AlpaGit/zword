@@ -2116,9 +2116,25 @@ fn loads_read_once_newest_key(key: ProfileKey) -> ProfileKey {
     )))
 }
 
-fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+fn strict_tables_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = loads_read_once_semantic_key(key);
     let semantic = semantic_profiles::with_strict_tables(semantic_profile_of(Some(&key)));
+    key.semantic_profile = semantic.id;
+    // The plan owns the digest beyond the borrowed profile lookup.
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+fn strict_tables_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(strict_tables_semantic_key(
+        key,
+    )))
+}
+
+fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = strict_tables_semantic_key(key);
+    let semantic = semantic_profiles::with_argument_evidence(semantic_profile_of(Some(&key)));
     key.semantic_profile = semantic.id;
     // The plan owns the digest beyond the borrowed profile lookup.
     key.callee_sources =
@@ -2130,10 +2146,17 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     // An iterator must own the historic keys after the caller drops the request.
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
-    [(newest != latest).then_some(newest), Some(latest)]
-        .into_iter()
-        .flatten()
-        .chain(loads_read_once_and_older_keys(key))
+    let previous = strict_tables_semantic_key(key.clone());
+    let previous_newest = strict_tables_newest_key(key.clone());
+    [
+        (newest != latest).then_some(newest),
+        Some(latest),
+        (previous_newest != previous).then_some(previous_newest),
+        Some(previous),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(loads_read_once_and_older_keys(key))
 }
 
 fn loads_read_once_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
@@ -5013,6 +5036,8 @@ impl SweepRunner {
  || *key == static_jump_targets_semantic_key(profile(&key.name)) || *key == static_jump_targets_newest_key(profile(&key.name))
                         || *key == loads_read_once_semantic_key(profile(&key.name))
                         || *key == loads_read_once_newest_key(profile(&key.name))
+                        || *key == strict_tables_semantic_key(profile(&key.name))
+                        || *key == strict_tables_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -7707,6 +7732,8 @@ mod tests {
                         detached == super::latest_semantic_key(key.clone())
                             || detached == super::newest_key(key.clone())
                             || detached == super::loads_read_once_newest_key(key.clone())
+                            || detached == super::strict_tables_semantic_key(key.clone())
+                            || detached == super::strict_tables_newest_key(key.clone())
                             || detached == super::loads_read_once_semantic_key(key.clone())
                             || detached == super::static_jump_targets_semantic_key(key.clone())
                             || detached == super::static_jump_targets_newest_key(key.clone())

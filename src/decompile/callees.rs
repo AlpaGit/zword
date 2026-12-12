@@ -187,6 +187,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     let mut hasher = Sha256::new();
     hasher.update(digest.as_bytes());
     hasher.update(b"\0strict-tables/v1");
+    if semantic.has_argument_evidence() {
+        hasher.update(b"\0argument-evidence/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -1972,6 +1975,16 @@ impl CalleeSource for CalleeNames {
         match entry.source {
             NameSource::VtableSlot => Some("vtable_slot".to_owned()),
             NameSource::EntryArgument => Some("entry_argument".to_owned()),
+            // Only a verbatim import can select an ELF declaration. The
+            // display name alone loses punctuation and symbol versions.
+            NameSource::ImportStub
+                if self.format == "elf"
+                    && entry.raw == entry.name
+                    && !self.local_plt_targets.contains_key(&address) =>
+            {
+                // The answer must outlive the source for recorded replay.
+                Some("elf_import".to_owned())
+            }
             NameSource::Identified => Some(format!(
                 "libid:{}",
                 self.identified.get(&address).copied().unwrap_or("unknown")

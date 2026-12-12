@@ -209,18 +209,26 @@ pub(crate) enum ShownArity {
     /// entry value is not narrowed, and callee arity is asked with the
     /// strict proofs (`CalleeSource::strict_shown_arity`).
     Strict,
+    /// Strict arity with tail register evidence and ELF declarations.
+    ArgumentEvidence,
 }
 
 impl ShownArity {
     /// The rules of `profile`.
     pub(crate) const fn of(profile: &super::profile::SemanticProfile) -> Self {
-        if profile.has_strict_shown_arity() {
+        if profile.has_argument_evidence() && profile.has_strict_shown_arity() {
+            Self::ArgumentEvidence
+        } else if profile.has_strict_shown_arity() {
             Self::Strict
         } else if profile.has_shown_arity() {
             Self::On
         } else {
             Self::Off
         }
+    }
+
+    const fn strict(self) -> bool {
+        matches!(self, Self::Strict | Self::ArgumentEvidence)
     }
 
     /// Whether the shown-arity layer applies at all.
@@ -365,7 +373,7 @@ pub trait CalleeSource {
     /// What an inferred name of the function at `address`
     /// ([`inferred_name`](Self::inferred_name)) rests on: `vtable_slot`,
     /// `entry_argument`, or `libid:<rule>` for a routine identified from
-    /// its code.
+    /// its code. An ELF stub with an exact external name gives `elf_import`.
     fn name_evidence(&self, _address: u64) -> Option<String> {
         None
     }
@@ -3610,7 +3618,7 @@ fn shown_narrow(
     let value = if shown_arity.on() {
         let narrowed =
             super::callee_reads::narrowed_over_entry(function, usize::from(var), arg.value);
-        let keeps_entry = shown_arity == ShownArity::Strict
+        let keeps_entry = shown_arity.strict()
             && narrowed != arg.value
             && declared.is_some_and(|bits| {
                 bits.is_none_or(|bits| bits > u32::from(function.value(narrowed).bits))
@@ -4255,7 +4263,25 @@ fn arguments(
                 .args
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
-            let held = held(function, arg);
+            // A tail jump has no recorded write flag. Its synthetic
+            // flag treats a join as a write, unlike an ordinary call.
+            // Look through the join without turning an untouched extra
+            // result into evidence for a longer argument list. Keep the
+            // candidate available to prototypes and callee read masks.
+            let held = if tail
+                && shown_arity == ShownArity::ArgumentEvidence
+                && matches!(function.value(arg.value).op, Op::Phi { .. })
+            {
+                held(
+                    function,
+                    &Arg {
+                        written: false,
+                        ..*arg
+                    },
+                )
+            } else {
+                held(function, arg)
+            };
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
@@ -4309,15 +4335,14 @@ fn arguments(
             Target::Indirect { .. } => resolved_address,
         }
         && reads_are_asked(convention)
-        && let Some(arity) = if shown_arity == ShownArity::Strict
-            && super::callee_reads::has_shown_arity(convention)
-        {
-            callees.strict_shown_arity(address, convention)
-        } else if shown_arity.on() && super::callee_reads::has_shown_arity(convention) {
-            callees.shown_arity(address, convention)
-        } else {
-            callees.callee_arity(address, convention)
-        }
+        && let Some(arity) =
+            if shown_arity.strict() && super::callee_reads::has_shown_arity(convention) {
+                callees.strict_shown_arity(address, convention)
+            } else if shown_arity.on() && super::callee_reads::has_shown_arity(convention) {
+                callees.shown_arity(address, convention)
+            } else {
+                callees.callee_arity(address, convention)
+            }
     {
         callee_arity_checked = true;
         let is_exact = if extended_abi_arity {
@@ -4981,6 +5006,18 @@ fn describe(
     // The use-types layer: a documented declaration of a system library
     // function the database has no row for, when the call is bound to it.
     let declared = match (declared_format, prototype, name.as_deref(), callee) {
+        (Some("elf"), None, Some(name), Some(Callee::Address(address)))
+            if shown_arity == ShownArity::ArgumentEvidence
+                && matches!(
+                    site.convention,
+                    Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
+                ) =>
+        {
+            super::library_types::declared::row("elf", name).filter(|_| {
+                callees.is_import_stub(address)
+                    && callees.name_evidence(address).as_deref() == Some("elf_import")
+            })
+        }
         (Some(format), None, Some(name), Some(callee)) => {
             declared_row(format, name, callee, callees)
         }

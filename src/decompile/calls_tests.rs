@@ -753,6 +753,101 @@ fn a_tail_call_to_an_unknown_callee_forwards_the_function_own_parameters() {
 }
 
 #[test]
+fn a_join_of_entry_and_a_possible_second_result_does_not_add_tail_arguments() {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+    // Either jump straight to the exit or call a helper first. Nothing
+    // sets RDX for the tail jump unless the caller explicitly moves RSI.
+    let recover = |moved: bool, source: &dyn CalleeSource| {
+        let mut exit = vec![set("rdi", 7), set("rsi", 9)];
+        if moved {
+            exit.push(write("rdx", read("rsi")));
+        }
+        let mut info = side("elf", "x86_64");
+        info.tail_jumps = vec![0x20 + exit.len() as u64];
+        exit.push(branch(0xa000, None));
+        let ir = function(vec![
+            block(
+                0,
+                &[2, 0x20],
+                vec![compare(read("rdi"), constant(0)), branch(0x20, Some("e"))],
+            ),
+            block(2, &[0x20], vec![call(CallConvention::SysvAmd64, None)]),
+            block(0x20, &[0xa000], exit),
+        ]);
+        let output = crate::decompile::pipeline::native(
+            ir,
+            Some(info),
+            crate::decompile::profile::current(),
+            &crate::decompile::ssa_build::BuildOptions {
+                call_results: true,
+                ..Default::default()
+            },
+            source,
+        );
+        let tail = output
+            .emitted
+            .as_ref()
+            .unwrap()
+            .calls
+            .calls
+            .iter()
+            .find(|c| c.tail)
+            .unwrap();
+        (tail.args.len(), tail.arity, text(&output))
+    };
+    let (n, arity, printed) = recover(false, &NoCallees);
+    assert_eq!((n, arity), (2, Source::Heuristic), "{printed}");
+    assert_eq!(recover(true, &NoCallees).0, 3);
+}
+
+#[test]
+fn elf_exception_helpers_take_the_arguments_of_their_declarations() {
+    struct Runtime(bool);
+    impl CalleeSource for Runtime {
+        fn name(&self, _: u64) -> Option<String> {
+            Some("_ZSt17__throw_bad_allocv".to_owned())
+        }
+        fn is_import_stub(&self, _: u64) -> bool {
+            true
+        }
+        fn name_evidence(&self, _: u64) -> Option<String> {
+            self.0.then(|| "elf_import".to_owned())
+        }
+    }
+    let recover = |exact| {
+        crate::decompile::pipeline::native(
+            program(vec![
+                set("rdi", 9),
+                call(CallConvention::SysvAmd64, None),
+                ret(),
+            ]),
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &crate::decompile::ssa_build::BuildOptions {
+                call_results: true,
+                ..Default::default()
+            },
+            &Runtime(exact),
+        )
+    };
+    let output = recover(true);
+    let call = &output.emitted.as_ref().unwrap().calls.calls[0];
+    assert_eq!(
+        (call.args.len(), call.arity),
+        (0, Source::Prototype),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(
+        call.signature_evidence,
+        Some(SignatureEvidence::DocumentedDeclaration)
+    );
+    let lookalike = recover(false);
+    let call = &lookalike.emitted.as_ref().unwrap().calls.calls[0];
+    assert_eq!((call.args.len(), call.arity), (1, Source::Heuristic));
+}
+
+#[test]
 fn a_tail_jump_after_a_join_passes_the_joined_arguments() {
     use crate::decompile::ssa_build::tests::{block, branch, compare, function};
     // python3.12 0x6f9400: `test rsi, rsi; je cold; L: mov edx, 9;
