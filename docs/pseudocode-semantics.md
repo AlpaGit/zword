@@ -521,7 +521,15 @@ At a tail jump, a register can hold its entry value on one path and a possible e
 
 On ELF System V AMD64 and AAPCS64, an external import stub with an exact name in the C++ exception helper table uses that declaration when the prototype database has no entry. For example, `_ZSt17__throw_bad_allocv` takes no arguments. A local target or a name made to match by identifier cleanup cannot select the row. The import evidence is recorded for replay.
 
-New plans use the callee digest suffix `argument-evidence/v1`. Existing plans retain their argument rules and can still be read under their original keys. This layer changes neither function discovery nor the criteria for a complete result.
+This layer uses the callee digest suffix `argument-evidence/v1`. Existing plans retain their argument rules and can still be read under their original keys. This layer changes neither function discovery nor the criteria for a complete result.
+
+### Go calls with an empty input area
+
+On amd64 and arm64, Go's internal ABI reserves space for every nonempty input, including a spill slot for each register argument. A direct call to a compiler entry with a zero-byte `_func.args` field can therefore show an empty argument list even when the caller used argument registers as temporaries. The summary remains inferred. Register results, a hidden closure context and zero-sized source parameters can coexist with that empty list.
+
+This rule requires the Go 1.20 table layout, matching entry and name, clear function flags and no conflicting argument liveness. It excludes ABI0 aliases and special runtime entries except the declared zero-input helper `runtime.panicwrap`. A nonzero size alone cannot determine a count. An indirect target can itself be an argument.
+
+The low twelve bits still select a row. With the preceding argument layer present, rows 136 to 188 mirror native rows 36 to 88, including their gaps. The new digest adds `go-inputs/v1`. Journal versions 22 and 23 use arity tags 41 and 42 for Go input evidence so independent body queries cannot replace it. Previously saved plans keep their keys and rendering rules.
 
 ## 32-bit x86 calls (PE i386)
 

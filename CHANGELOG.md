@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go calls (iteration 37).** For a direct Go register call, a verified empty input area rules out nonempty arguments. Register results and hidden closure context can still exist. The new semantic rows and journal tags keep old plans readable. An indirect target can itself be an argument.
+- **Blind comparison.** Against `1b84aca`, named calls with unknown arguments fell from 6,156 to 5,927 on 13 stripped binaries. Four signatures gained a DWARF count match and two lost one, giving 40,315 of 73,988. Counting Go inputs separately from results, esbuild gained eight matches and lost none. Outside those 13 images, Caddy went from 4,051 unknown calls to 1,607. Strict complete results rose from 141,592 to 141,594 of 154,574 candidates on 17 binaries, with no failures.
+
 - **Argument recovery (iteration 36).** A join of an incoming register and a possible extra call result no longer adds tail arguments by itself. Inferred calls stay marked as such. Exact ELF imports of 15 C++ exception helpers now use documented zero-argument signatures. Semantic bit 63 and the `argument-evidence/v1` digest separate new text from earlier plans.
 - **Blind comparison.** Against `80b5e02`, 175 more signatures matched the DWARF parameter count and one lost a match, for 40,313 of 73,988 on 13 stripped binaries. Calls with unknown arguments fell from 6,187 to 6,156. All 17 binaries retained 141,592 strict complete results out of 154,574 candidates, with no failures.
 
