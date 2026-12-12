@@ -20,6 +20,69 @@ const MAX_TOTAL_NAME_BYTES: usize = 16 * 1024 * 1024;
 const FUNC_ARGS_OFFSET: usize = 8;
 const FUNC_DEFER_RETURN_OFFSET: usize = 12;
 
+/// Ends of top-level Go inputs, one bit per full-width integer word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoGroups(std::num::NonZeroU16);
+
+impl GoGroups {
+    pub(crate) fn from_mask(mask: u32) -> Option<Self> {
+        if mask > 0x1ff || mask & (mask + 1) == 0 {
+            return None;
+        }
+        std::num::NonZeroU16::new(u16::try_from(mask).ok()?).map(Self)
+    }
+
+    pub(crate) fn mask(self) -> u16 {
+        self.0.get()
+    }
+
+    pub(crate) fn words(self) -> usize {
+        (u16::BITS - self.mask().leading_zeros()) as usize
+    }
+
+    /// Name and boundaries of a multiword parameter containing this word.
+    pub(crate) fn field(self, index: usize) -> Option<(&'static str, bool, bool)> {
+        const NAMES: [&str; 9] = [
+            "go_arg1", "go_arg2", "go_arg3", "go_arg4", "go_arg5", "go_arg6", "go_arg7", "go_arg8",
+            "go_arg9",
+        ];
+        if index >= self.words() {
+            return None;
+        }
+        let bit = 1u16 << index;
+        let first = index == 0 || self.mask() & (bit >> 1) != 0;
+        let last = self.mask() & bit != 0;
+        let ordinal = (self.mask() & (bit - 1)).count_ones() as usize;
+        (!(first && last)).then_some((NAMES[ordinal], first, last))
+    }
+
+    // cmd/compile EmitArgInfo writes only inputs. Accept complete flat
+    // aggregates of consecutive full words. An omitted dictionary, stack
+    // result, padding or truncation invalidates the register mapping.
+    fn parse(bytes: &[u8], size: u32) -> Option<Self> {
+        let mut bytes = bytes.iter().take(37);
+        let mut offset = 0u8;
+        let mut ends = 0;
+        let mut start = None;
+        loop {
+            match *bytes.next()? {
+                0xff if start.is_none() && u32::from(offset) == size => {
+                    return Self::from_mask(ends);
+                }
+                0xfe if start.is_none() => start = Some(offset),
+                0xfd if offset >= start.take()? + 16 => ends |= 1 << (offset / 8 - 1),
+                at if at == offset && offset < 72 && *bytes.next()? == 8 => {
+                    if start.is_none() {
+                        ends |= 1 << (offset / 8);
+                    }
+                    offset += 8;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoPclnLayout {
@@ -63,9 +126,33 @@ pub(crate) struct GoFunction {
     /// A nonzero Go 1.20+ field. The consumer must verify the call and owner.
     pub defer_return: Option<GoDeferReturn>,
     pub arg_liveness: Option<GoArgLiveness>,
+    pub input_groups: Option<GoGroups>,
 }
 
 impl GoFunction {
+    /// For an already verified Go 1.20+ _func, FUNCDATA slot 5 is
+    /// relative to moduledata.gofunc. Missing offsets are all ones.
+    pub(crate) fn trace_inputs(&self, pcln: &[u8], data: &[u8]) -> Option<GoGroups> {
+        if self.flag != 0 || self.func_id != 0 || self.name.as_ref()?.contains('[') {
+            return None;
+        }
+        let size = self
+            .args_size
+            .filter(|s| (16..=72).contains(s) && s.is_multiple_of(8))?;
+        let record = pcln.get(
+            usize::try_from(self.args_size_offset)
+                .ok()?
+                .checked_sub(FUNC_ARGS_OFFSET)?..,
+        )?;
+        let fixed = record.get(..44)?;
+        if fixed[43] <= 5 {
+            return None;
+        }
+        let slot = (u64::from(u32_at(fixed, 28)) + 5) * 4 + 44;
+        let offset = u32_at(record.get(usize::try_from(slot).ok()?..)?.get(..4)?, 0);
+        GoGroups::parse(data.get(usize::try_from(offset).ok()?..)?, size)
+    }
+
     pub(crate) fn is_stack_growth(&self) -> bool {
         matches!(
             self.name.as_deref(),
@@ -294,6 +381,7 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
                 args_size: u32::try_from(u32_at(fixed, FUNC_ARGS_OFFSET) as i32).ok(),
                 args_size_offset: (record_offset + FUNC_ARGS_OFFSET) as u64,
                 defer_return,
+                input_groups: None,
                 arg_liveness: arg_liveness(
                     fixed,
                     &table[record + fixed_bytes..record_end],
@@ -419,6 +507,37 @@ fn read_name(names: &[u8], offset: u32) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn go_trace_delimits_inputs_independently_of_their_width() {
+        use super::GoGroups;
+        let pair = [0, 8, 0xfe, 8, 8, 16, 8, 0xfd, 24, 8, 0xff];
+        let separate = [0, 8, 8, 8, 16, 8, 24, 8, 0xff];
+        assert_eq!(GoGroups::parse(&pair, 32).unwrap().mask(), 0b1101);
+        assert_eq!(GoGroups::parse(&separate, 32), None);
+        for size in [24, 40] {
+            assert_eq!(GoGroups::parse(&pair, size), None);
+        }
+        for (index, bad) in [
+            (0, 8),
+            (2, 0xfd),
+            (3, 16),
+            (4, 4),
+            (5, 0xfc),
+            (7, 0xfe),
+            (10, 0xfb),
+        ] {
+            let mut damaged = pair;
+            damaged[index] = bad;
+            assert_eq!(GoGroups::parse(&damaged, 32), None);
+        }
+        // A hidden dictionary precedes the printed entries. A stack
+        // input and output can also precede the register spill slots.
+        assert_eq!(GoGroups::parse(&[0xfe, 8, 8, 16, 8, 0xfd, 0xff], 24), None);
+        assert_eq!(
+            GoGroups::parse(&[192, 8, 0xfe, 0, 8, 8, 8, 0xfc, 0xfd, 0xff], 200),
+            None
+        );
+    }
     use super::*;
 
     const FUNCTAB: usize = 96;

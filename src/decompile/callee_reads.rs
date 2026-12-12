@@ -35,7 +35,7 @@ use crate::image::{Image, OwnedSnapshot};
 use crate::ir::{BinaryOp, CallConvention, Effect, lift_function_for_schema};
 use crate::ssa::Variable;
 
-use super::calls::{Callee, CalleeSource, argument_registers, stack_pointer};
+use super::calls::{Callee, CalleeSource, TailInputs, argument_registers, stack_pointer};
 use super::hir::{ArgLoc, CallSite, Function, IssueKind, Op, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::pair_results::{A64Callers, SecondResult};
@@ -1094,7 +1094,14 @@ fn analyze_arity_with(
     convention: CallConvention,
     resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
 ) -> Option<BodyArity> {
-    analyze_arity_with_callees(image, entry, convention, resolve_slot_proto, None)
+    analyze_arity_with_callees(
+        image,
+        entry,
+        convention,
+        resolve_slot_proto,
+        None,
+        TailInputs::BranchWrites,
+    )
 }
 
 fn analyze_arity_with_callees(
@@ -1103,6 +1110,7 @@ fn analyze_arity_with_callees(
     convention: CallConvention,
     resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
     callees: Option<&dyn CalleeSource>,
+    tails: TailInputs,
 ) -> Option<BodyArity> {
     let graph = crate::analysis::analyze_function_with_profile(
         image,
@@ -1132,10 +1140,6 @@ fn analyze_arity_with_callees(
                     || warning.starts_with("unresolved indirect call at ")
                     || warning.starts_with("unresolved indirect branch at ")
             }));
-    let graph_has_noreturn_or_trap = graph.warnings.iter().any(|warning| {
-        warning.starts_with(crate::analysis::NORETURN_WARNING_PREFIX)
-            || warning.starts_with("interrupt or exception at ")
-    });
     // Pin the analysis IR schema to X86_SIMD_PROFILE (schema <= 50) rather than
     // `current()` so future IR schema bumps cannot drift archived profiles.
     let pinned = super::profile::profile(super::profile::X86_SIMD_PROFILE)?;
@@ -1154,13 +1158,15 @@ fn analyze_arity_with_callees(
             .local_plt_slot_target(slot)
             .or_else(|| image.elf_relro_code_slots().get(&slot).copied())
     };
+    // Keep clobbers unknown here. Promoting possible results throughout
+    // the body would change unrelated read and forwarding proofs.
     Some(body_arity_full(
         &build.function,
         convention,
         &tail_jumps,
         graph_complete,
         graph_complete_extended,
-        graph_has_noreturn_or_trap,
+        tails,
         &resolve_slot,
         resolve_slot_proto,
         callees,
@@ -1562,7 +1568,7 @@ fn body_arity_with_slots(
     tail_jumps: &[u64],
     graph_complete: bool,
     graph_complete_extended: bool,
-    graph_has_noreturn_or_trap: bool,
+    _graph_has_noreturn_or_trap: bool,
     resolve_slot: &dyn Fn(u64) -> Option<u64>,
     resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
 ) -> BodyArity {
@@ -1572,7 +1578,7 @@ fn body_arity_with_slots(
         tail_jumps,
         graph_complete,
         graph_complete_extended,
-        graph_has_noreturn_or_trap,
+        TailInputs::BranchWrites,
         resolve_slot,
         resolve_slot_proto,
         None,
@@ -1586,7 +1592,7 @@ fn body_arity_full(
     tail_jumps: &[u64],
     graph_complete: bool,
     graph_complete_extended: bool,
-    _graph_has_noreturn_or_trap: bool,
+    tails: TailInputs,
     resolve_slot: &dyn Fn(u64) -> Option<u64>,
     resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
     callees: Option<&dyn CalleeSource>,
@@ -1842,14 +1848,20 @@ fn body_arity_full(
                                             super::calls::call_instructions(function)
                                         });
                                         match super::calls::shown_arguments(
-                                            function, site, calls_at,
+                                            function,
+                                            site,
+                                            calls_at,
+                                            TailInputs::Legacy,
                                         ) {
                                             Some(shown) => {
                                                 let super::calls::EntryBeyond {
                                                     first_unshown,
                                                     held: held_beyond,
                                                 } = super::calls::entry_held_beyond(
-                                                    function, site, &shown,
+                                                    function,
+                                                    site,
+                                                    &shown,
+                                                    TailInputs::Legacy,
                                                 );
                                                 shown_entry_open |= held_beyond
                                                     || unnamed
@@ -1960,7 +1972,7 @@ fn body_arity_full(
                     let calls_at =
                         calls_at.get_or_insert_with(|| super::calls::call_instructions(function));
                     match super::calls::shown_tail_arguments(
-                        function, *target, values, convention, calls_at,
+                        function, *target, values, convention, calls_at, tails,
                     ) {
                         Some((
                             shown,
@@ -2676,6 +2688,7 @@ const fn convention_key(convention: CallConvention) -> u8 {
 }
 
 type BodyKey = (u64, u8);
+type ArityKey = (u64, u8, TailInputs);
 
 /// The argument registers the functions of one stored binary read, opened
 /// lazily from the store and remembered for the process.
@@ -2686,15 +2699,15 @@ pub struct StoredReads {
     image: OnceLock<Option<Box<Image>>>,
     bodies: ShardedCache<BodyKey, Option<Arc<BodyReads>>>,
     /// Per-body arity facts (the callee-arity layer), by entry and convention.
-    arities: ShardedCache<BodyKey, Option<Arc<BodyArity>>>,
+    arities: ShardedCache<ArityKey, Option<Arc<BodyArity>>>,
     /// Resolved transitive `CalleeArity` answers (flat `Copy` values), by entry
     /// and convention, avoiding repeated `resolve_arity` graph walks.
     resolved_arities: ShardedCache<BodyKey, Option<CalleeArity>>,
     /// The shown-arity layer's resolved answers, by entry and convention.
-    shown_arities: ShardedCache<BodyKey, Option<CalleeArity>>,
+    shown_arities: ShardedCache<ArityKey, Option<CalleeArity>>,
     /// The strict shown-arity layer's resolved answers, by entry and
     /// convention.
-    strict_shown_arities: ShardedCache<BodyKey, Option<CalleeArity>>,
+    strict_shown_arities: ShardedCache<ArityKey, Option<CalleeArity>>,
     /// Callee signatures (the callee-types layer), by entry and profile.
     signatures: ShardedCache<(u64, ProfileId), Option<Arc<BodySignature>>>,
     /// The image's caller index (the return-types layer), built on first
@@ -2803,7 +2816,7 @@ impl StoredReads {
         }
         // If `analyze_arity` already attempted this entry and failed to
         // decode/build it, skip re-analyzing the same unanalyzable body.
-        if let Some(None) = self.arities.get(entry, &key) {
+        if let Some(None) = self.arities.get(entry, &(entry, key.1, TailInputs::Legacy)) {
             return None;
         }
         let image = self.image()?;
@@ -3019,8 +3032,9 @@ impl StoredReads {
         entry: u64,
         convention: CallConvention,
         callees: &dyn CalleeSource,
+        tails: TailInputs,
     ) -> Option<Arc<BodyArity>> {
-        let key = (entry, convention_key(convention));
+        let key = (entry, convention_key(convention), tails);
         if let Some(known) = self.arities.get(entry, &key) {
             return known;
         }
@@ -3033,6 +3047,7 @@ impl StoredReads {
             convention,
             &resolve_slot_proto,
             Some(callees),
+            tails,
         )
         .map(Arc::new);
         if image.capture_failure().is_some() || super::cancel::requested() {
@@ -3064,7 +3079,7 @@ impl StoredReads {
             let resolved = callees.local_plt_target(address).unwrap_or(address);
             prototype_integer_arity(callees, resolved, convention)
                 .map(Arc::new)
-                .or_else(|| self.arity_body(resolved, convention, callees))
+                .or_else(|| self.arity_body(resolved, convention, callees, TailInputs::Legacy))
         });
         let tainted = self
             .image
@@ -3089,6 +3104,17 @@ impl StoredReads {
         callees: &dyn CalleeSource,
         strict: bool,
     ) -> Option<CalleeArity> {
+        self.shown_arity_with(entry, convention, callees, strict, TailInputs::Legacy)
+    }
+
+    pub(crate) fn shown_arity_with(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        callees: &dyn CalleeSource,
+        strict: bool,
+        tails: TailInputs,
+    ) -> Option<CalleeArity> {
         if !has_shown_arity(convention) {
             return self.callee_arity(entry, convention, callees);
         }
@@ -3100,7 +3126,7 @@ impl StoredReads {
                 exact_extended: true,
             });
         }
-        let key = (target, convention_key(convention));
+        let key = (target, convention_key(convention), tails);
         let cache = if strict {
             &self.strict_shown_arities
         } else {
@@ -3113,7 +3139,7 @@ impl StoredReads {
             let resolved = callees.local_plt_target(address).unwrap_or(address);
             prototype_integer_arity(callees, resolved, convention)
                 .map(Arc::new)
-                .or_else(|| self.arity_body(resolved, convention, callees))
+                .or_else(|| self.arity_body(resolved, convention, callees, tails))
         });
         let tainted = self
             .image

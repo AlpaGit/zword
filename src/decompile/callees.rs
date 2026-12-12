@@ -204,6 +204,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_go_tail_inputs() {
         hasher.update(b"\0go-tail-inputs/v1");
     }
+    if semantic.has_input_proofs() {
+        hasher.update(b"\0input-proofs/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -799,6 +802,7 @@ struct Entry {
     source: NameSource,
     go_integer_inputs: Option<u8>,
     go_area_words: Option<u8>,
+    go_input_groups: Option<crate::go_pclntab::GoGroups>,
 }
 
 /// The names of one image's call targets.
@@ -1705,6 +1709,7 @@ impl CalleeNames {
                     source: NameSource::ImportStub,
                     go_integer_inputs: None,
                     go_area_words: None,
+                    go_input_groups: None,
                 });
                 inserted.push(address);
             }
@@ -2203,6 +2208,20 @@ impl CalleeSource for CalleeNames {
             .shown_arity(address, convention, self, true)
     }
 
+    fn input_arity(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.reads.as_ref()?.shown_arity_with(
+            address,
+            convention,
+            self,
+            true,
+            super::calls::TailInputs::BranchWrites,
+        )
+    }
+
     fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
         self.functions
             .get(&address)?
@@ -2212,6 +2231,10 @@ impl CalleeSource for CalleeNames {
 
     fn go_area_words(&self, address: u64) -> Option<u8> {
         self.functions.get(&address)?.go_area_words
+    }
+
+    fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        self.functions.get(&address)?.go_input_groups
     }
 
     fn local_plt_target(&self, address: u64) -> Option<u64> {
@@ -4448,6 +4471,7 @@ impl Builder {
             source,
             go_integer_inputs: None,
             go_area_words: None,
+            go_input_groups: None,
         };
         let mut functions: HashMap<u64, Entry> = self
             .candidates
@@ -4484,6 +4508,7 @@ impl Builder {
                 {
                     entry.go_integer_inputs = count;
                     entry.go_area_words = area;
+                    entry.go_input_groups = function.input_groups;
                 }
             }
         }
@@ -4804,6 +4829,7 @@ pub(crate) fn prime_macho_arc_stub_for_tests(
             source: NameSource::ImportStub,
             go_integer_inputs: None,
             go_area_words: None,
+            go_input_groups: None,
         },
     );
     names.objc_arc_registers.insert(address, contract);
@@ -4902,6 +4928,7 @@ fn elf_local_plt_targets_map_unique_local_symbols_and_skip_ambiguous_or_external
         source,
         go_integer_inputs: None,
         go_area_words: None,
+        go_input_groups: None,
     };
     let functions = HashMap::from([
         (0x1010, entry("helper_zero", NameSource::ImportStub)),

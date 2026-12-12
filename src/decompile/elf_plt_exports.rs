@@ -178,12 +178,24 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs?.strict_shown_arity(address, convention)
     }
 
+    fn input_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.proofs?.input_arity(address, convention)
+    }
+
     fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
         self.proofs?.go_spilled_inputs(address)
     }
 
     fn go_area_words(&self, address: u64) -> Option<u8> {
         self.proofs?.go_area_words(address)
+    }
+
+    fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        self.proofs?.go_input_groups(address)
     }
 
     fn local_plt_target(&self, address: u64) -> Option<u64> {

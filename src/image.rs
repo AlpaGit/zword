@@ -7251,7 +7251,28 @@ fn elf_go_call_index<Header: object::read::elf::FileHeader<Endian = object::Litt
     let mut go = GoSections::default();
     let mut text_index = None;
     for (index, section) in sections.enumerate() {
-        let Some(kind) = GoSectionKind::elf(sections.section_name(endian, section).ok()) else {
+        let name = sections.section_name(endian, section).ok();
+        if name == Some(b".rodata") && header.is_type_64() {
+            let flags = section.sh_flags(endian);
+            go.arg_rodata = Some(
+                if go.arg_rodata.is_some()
+                    || flags.contains(elf::SHF_WRITE)
+                    || flags.contains(elf::SHF_EXECINSTR)
+                {
+                    None
+                } else {
+                    checked_elf_go_section(
+                        GoSectionKind::ReadOnly,
+                        flags,
+                        segments,
+                        section.sh_addr(endian).into(),
+                        section.sh_size(endian).into(),
+                        section.file_range(endian),
+                    )
+                },
+            );
+        }
+        let Some(kind) = GoSectionKind::elf(name) else {
             continue;
         };
         let mapped = checked_elf_go_section(
@@ -7398,6 +7419,7 @@ struct GoNamedSection {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GoSectionKind {
     Text,
+    ReadOnly,
     Table,
     BuildInfo,
     Module,
@@ -7429,6 +7451,7 @@ impl GoSectionKind {
 
 #[derive(Default)]
 struct GoSections {
+    arg_rodata: Option<Option<GoNamedSection>>,
     text: Option<Option<GoNamedSection>>,
     table: Option<Option<GoNamedSection>>,
     build_info: Option<Option<GoNamedSection>>,
@@ -7440,6 +7463,7 @@ impl GoSections {
     fn record(&mut self, kind: GoSectionKind, section: Option<GoNamedSection>) {
         let slot = match kind {
             GoSectionKind::Text => &mut self.text,
+            GoSectionKind::ReadOnly => &mut self.arg_rodata,
             GoSectionKind::Table => &mut self.table,
             GoSectionKind::BuildInfo => &mut self.build_info,
             GoSectionKind::Module => &mut self.module,
@@ -7498,13 +7522,20 @@ impl GoSections {
             }
             let mut code = text.vm.clone();
             let text_base = 8 + 2 * pointer_bytes..8 + 3 * pointer_bytes;
-            if matches!(
+            let needs_text = matches!(
                 bytes.get(..4),
                 Some(b"\xf0\xff\xff\xff" | b"\xf1\xff\xff\xff")
             ) && bytes
-                .get(text_base)
-                .is_some_and(|base| base.iter().all(|&byte| byte == 0))
-            {
+                .get(text_base.clone())
+                .is_some_and(|base| base.iter().all(|&byte| byte == 0));
+            let ro = self.arg_rodata.flatten().filter(|ro| {
+                bytes.starts_with(b"\xf1\xff\xff\xff\0\0\x01\x08")
+                    && ro.file.end <= length
+                    && ro.vm.end <= table.vm.start
+                    && text.vm.end <= ro.vm.start
+            });
+            let mut func_data = None;
+            if needs_text || ro.is_some() {
                 const MAX_MODULE_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
                 let module = self.module.or(self.legacy_module).flatten();
                 let module = module.filter(|section| section.file.end <= length);
@@ -7515,7 +7546,7 @@ impl GoSections {
                         let contents = data
                             .read_bytes_at(module.file.start, size)
                             .map_err(|_| anyhow!("reading Go moduledata section"))?;
-                        crate::go_moduledata::find_text(
+                        crate::go_moduledata::find_module(
                             contents,
                             table.vm.start,
                             bytes,
@@ -7525,7 +7556,27 @@ impl GoSections {
                     .transpose()
                     .map(Option::flatten);
                 code = match module_text {
-                    Ok(Some(text)) => text,
+                    Ok(Some(module)) => {
+                        if let Some(ro) = ro
+                            && (needs_text
+                                || bytes.get(text_base) == Some(&module.text.start.to_le_bytes()))
+                            && let Some(range) = module.func_data(&table.vm, &ro.vm)
+                        {
+                            func_data = if table.vm.contains(&range.start) {
+                                usize::try_from(range.start - table.vm.start)
+                                    .ok()
+                                    .and_then(|at| bytes.get(at..))
+                            } else {
+                                data.read_bytes_at(
+                                    ro.file.start + (range.start - ro.vm.start),
+                                    range.end - range.start,
+                                )
+                                .ok()
+                            };
+                        }
+                        if needs_text { module.text } else { code }
+                    }
+                    _ if !needs_text => code,
                     failure => {
                         let start = runtime_text(&code).with_context(|| match failure {
                             Err(error) => format!("Go PCLN zero text base is unverified: {error:#}"),
@@ -7535,7 +7586,12 @@ impl GoSections {
                     }
                 };
             }
-            let parsed = go_pclntab::parse(bytes, code, limit)?;
+            let mut parsed = go_pclntab::parse(bytes, code, limit)?;
+            if let Some(data) = func_data {
+                for entry in &mut parsed.entries {
+                    entry.input_groups = entry.trace_inputs(bytes, data);
+                }
+            }
             let build_id_range = go_build_id_range(data, &text, &parsed);
             let stack_abi_version = self
                 .build_info

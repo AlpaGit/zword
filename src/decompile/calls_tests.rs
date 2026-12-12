@@ -801,6 +801,88 @@ fn a_join_of_entry_and_a_possible_second_result_does_not_add_tail_arguments() {
 }
 
 #[test]
+fn indirect_tail_summary_and_rendering_agree_on_branch_writes() {
+    use crate::decompile::ssa_build::{
+        self,
+        tests::{block, branch, compare, function},
+    };
+    let abi = CallConvention::SysvAmd64;
+    let options = ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    for (arm, expected) in [(set("rdx", 5), 3), (call(abi, None), 2)] {
+        // RDX reaches the exit intact on the taken edge. The other
+        // edge either defines it or leaves a possible second result.
+        let ir = function(vec![
+            block(
+                0,
+                &[2, 0x20],
+                vec![compare(read("rdx"), constant(0)), branch(0x20, Some("e"))],
+            ),
+            block(2, &[0x20], vec![arm]),
+            block(
+                0x20,
+                &[],
+                vec![
+                    set("rdi", 7),
+                    set("rsi", 9),
+                    Effect::Branch {
+                        target: ControlTarget::Indirect {
+                            value: load(absolute(0x6000)),
+                        },
+                        condition: None,
+                    },
+                ],
+            ),
+        ]);
+        let mut built = ssa_build::build(&ir, &options).unwrap();
+        let summary = |f: &Function| {
+            let Terminator::IndirectJump { target, values, .. } = &f.blocks.last().unwrap().term
+            else {
+                panic!("expected an indirect jump");
+            };
+            shown_tail_arguments(
+                f,
+                *target,
+                values,
+                abi,
+                &call_instructions(f),
+                TailInputs::BranchWrites,
+            )
+            .unwrap()
+        };
+        let raw = summary(&built.function);
+        crate::decompile::call_results::name_extra_results(&mut built.function, None);
+        let (shown, beyond) = summary(&built.function);
+        assert_eq!(raw.0.len(), shown.len());
+        assert_eq!(raw.1.first_unshown, beyond.first_unshown);
+        let output = crate::decompile::pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            crate::decompile::profile::current(),
+            &options,
+            &NoCallees,
+        );
+        let tail = output
+            .emitted
+            .as_ref()
+            .unwrap()
+            .calls
+            .calls
+            .iter()
+            .find(|call| call.tail)
+            .unwrap();
+        assert_eq!(tail.args.len(), expected, "{}", text(&output));
+        assert_eq!(shown.len(), expected, "{}", text(&output));
+        assert_eq!(beyond.first_unshown, expected);
+        if expected == 2 {
+            assert!(beyond.held);
+        }
+    }
+}
+
+#[test]
 fn elf_exception_helpers_take_the_arguments_of_their_declarations() {
     struct Runtime(bool);
     impl CalleeSource for Runtime {
