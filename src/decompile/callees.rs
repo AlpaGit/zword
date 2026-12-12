@@ -52,6 +52,8 @@ use super::calls::{self, Callee, CalleeSource, ObjcArcRegister, Prototype};
 use super::darwin_stack_check;
 use super::protos::{self, Family};
 
+mod go_spills;
+
 /// Names the name sources and their rules. A change to either is a new
 /// version, and a new digest. v4 was taken by three separate batch 5
 /// tracks (RTTI vtable names, argument reads, Go names and Mach-O stubs);
@@ -191,6 +193,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     }
     if semantic.has_go_inputs() {
         hasher.update(b"\0go-inputs/v1");
+    }
+    if semantic.has_go_spills() {
+        hasher.update(b"\0go-spills/v1");
     }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
@@ -785,7 +790,7 @@ struct Entry {
     raw: Box<str>,
     library: Option<Box<str>>,
     source: NameSource,
-    go_empty_inputs: bool,
+    go_integer_inputs: Option<u8>,
 }
 
 /// The names of one image's call targets.
@@ -1690,7 +1695,7 @@ impl CalleeNames {
                     // Match the prototype lookup used by durable Mach-O stubs.
                     library: None,
                     source: NameSource::ImportStub,
-                    go_empty_inputs: false,
+                    go_integer_inputs: None,
                 });
                 inserted.push(address);
             }
@@ -2176,7 +2181,7 @@ impl CalleeSource for CalleeNames {
         ) {
             // Only the Go input layer asks this question. Its log keeps
             // the empty mask distinct from ordinary register reads.
-            return self.functions.get(&address)?.go_empty_inputs.then_some(
+            return (self.functions.get(&address)?.go_integer_inputs == Some(0)).then_some(
                 super::callee_reads::CalleeArity {
                     reads: 0,
                     exact: true,
@@ -2187,6 +2192,13 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()?
             .shown_arity(address, convention, self, true)
+    }
+
+    fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+        self.functions
+            .get(&address)?
+            .go_integer_inputs
+            .filter(|&n| n != 0)
     }
 
     fn local_plt_target(&self, address: u64) -> Option<u64> {
@@ -4421,26 +4433,34 @@ impl Builder {
             raw: raw.into_boxed_str(),
             library: library.map(String::into_boxed_str),
             source,
-            go_empty_inputs: false,
+            go_integer_inputs: None,
         };
         let mut functions: HashMap<u64, Entry> = self
             .candidates
             .into_iter()
             .map(|(address, source, raw, library)| (address, entry(raw, library, source)))
             .collect();
-        // Keep one bit in each existing name entry instead of a second
+        // Keep the count in each existing name entry instead of a second
         // address index. Reject ABI0 aliases and conflicting names.
         if let Some(go) = image.go_call_index()
             && go.table.layout == crate::go_pclntab::GoPclnLayout::Go120
         {
+            let amd64 = image.info.architecture == "x86_64";
             for function in &go.table.entries {
-                if function.empty_input_area()
+                let count = if function.empty_input_area() {
+                    Some(0)
+                } else if amd64 {
+                    go_spills::count(image, &go.table, function)
+                } else {
+                    None
+                };
+                if count.is_some()
                     && let Some(entry) = functions.get_mut(&function.address)
                     && entry.source == NameSource::GoRuntime
                     && function.name.as_deref() == Some(&*entry.raw)
                     && !entry.raw.ends_with(".abi0")
                 {
-                    entry.go_empty_inputs = true;
+                    entry.go_integer_inputs = count;
                 }
             }
         }
@@ -4759,7 +4779,7 @@ pub(crate) fn prime_macho_arc_stub_for_tests(
             raw: symbol.into(),
             library: Some("/usr/lib/libobjc.A.dylib".into()),
             source: NameSource::ImportStub,
-            go_empty_inputs: false,
+            go_integer_inputs: None,
         },
     );
     names.objc_arc_registers.insert(address, contract);
@@ -4856,7 +4876,7 @@ fn elf_local_plt_targets_map_unique_local_symbols_and_skip_ambiguous_or_external
         raw: name.to_owned().into_boxed_str(),
         library: None,
         source,
-        go_empty_inputs: false,
+        go_integer_inputs: None,
     };
     let functions = HashMap::from([
         (0x1010, entry("helper_zero", NameSource::ImportStub)),

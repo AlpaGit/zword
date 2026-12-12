@@ -2792,7 +2792,8 @@ fn replay_v2_verified(
                     ensure!(
                         log.declared_starts_match(profile.has_static_jump_targets())
                             && log.imports_match(profile.has_strict_tables())
-                            && log.go_inputs_match(profile.has_go_inputs()),
+                            && log
+                                .go_inputs_match(profile.has_go_inputs(), profile.has_go_spills()),
                         "recorded callee answers hold starts or imports of another layer"
                     );
                     log
@@ -2987,7 +2988,10 @@ fn derive_document(
                         ensure!(
                             log.declared_starts_match(profile.has_static_jump_targets())
                                 && log.imports_match(profile.has_strict_tables())
-                                && log.go_inputs_match(profile.has_go_inputs()),
+                                && log.go_inputs_match(
+                                    profile.has_go_inputs(),
+                                    profile.has_go_spills()
+                                ),
                             "recorded callee answers hold starts or imports of another layer"
                         );
                         log
@@ -4628,6 +4632,9 @@ mod callee_log {
     const DARWIN_STACK_CHECK_GO_INPUTS_VERSION: u8 = 23;
     const GO_AMD64_INPUTS: u8 = 41;
     const GO_ARM64_INPUTS: u8 = 42;
+    const GO_SPILLS_VERSION: u8 = 24;
+    const DARWIN_STACK_CHECK_GO_SPILLS_VERSION: u8 = 25;
+    const GO_AMD64_SPILLS: u8 = 43;
     const MAX_CONVENTION_TAG: u8 = 35;
     /// The last shown-arity tag (`shown_arity_tag`).
     const MAX_SHOWN_ARITY_TAG: u8 = 38;
@@ -4721,6 +4728,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_IMPORT_STUBS_VERSION
                     | GO_INPUTS_VERSION
                     | DARWIN_STACK_CHECK_GO_INPUTS_VERSION
+                    | GO_SPILLS_VERSION
+                    | DARWIN_STACK_CHECK_GO_SPILLS_VERSION
             )
         })
     }
@@ -5412,10 +5421,12 @@ mod callee_log {
     }
 
     impl Extension {
-        fn has_go_inputs(&self) -> bool {
+        fn go_tag(&self) -> Option<u8> {
             self.callee_arities
                 .keys()
-                .any(|&(_, tag)| tag >= GO_AMD64_INPUTS)
+                .map(|&(_, tag)| tag)
+                .filter(|&tag| tag >= GO_AMD64_INPUTS)
+                .max()
         }
 
         fn has_call_evidence(&self) -> bool {
@@ -5765,7 +5776,7 @@ mod callee_log {
                     let flags = input.byte()?;
                     let conv_tag = flags >> 2;
                     let max_tag = if allow_call_evidence {
-                        GO_ARM64_INPUTS
+                        GO_AMD64_SPILLS
                     } else if shown_arity {
                         MAX_SHOWN_ARITY_TAG
                     } else {
@@ -5783,7 +5794,14 @@ mod callee_log {
                     let reads =
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
-                        conv_tag < GO_AMD64_INPUTS || (reads == 0 && flags & 3 == 3),
+                        match conv_tag {
+                            GO_AMD64_SPILLS =>
+                                flags & 3 == 3
+                                    && (1..=0x1ff).contains(&reads)
+                                    && (reads + 1).is_power_of_two(),
+                            GO_AMD64_INPUTS | GO_ARM64_INPUTS => reads == 0 && flags & 3 == 3,
+                            _ => true,
+                        },
                         "invalid Go input area answer"
                     );
                     answers.insert(
@@ -6255,8 +6273,12 @@ mod callee_log {
             strict_tables || self.render.import_stubs.is_empty()
         }
 
-        pub(crate) fn go_inputs_match(&self, enabled: bool) -> bool {
-            enabled || !self.extension.has_go_inputs()
+        pub(crate) fn go_inputs_match(&self, enabled: bool, spills: bool) -> bool {
+            spills
+                || match self.extension.go_tag() {
+                    None => true,
+                    Some(tag) => enabled && tag != GO_AMD64_SPILLS,
+                }
         }
 
         /// Whether a declared start (code 3) appears only in a log of a
@@ -6427,11 +6449,14 @@ mod callee_log {
         fn encode_layout10(&self, entry: u64, late: bool) -> Result<Vec<u8>> {
             let preserved = late && !self.extension.callee_preserved.is_empty();
             let shown = late && self.extension.has_shown_arity();
+            let go = self.extension.go_tag();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
-                (true, true) if self.extension.has_go_inputs() => GO_INPUTS_VERSION,
-                (true, false) if self.extension.has_go_inputs() => {
-                    DARWIN_STACK_CHECK_GO_INPUTS_VERSION
+                (true, true) if go == Some(GO_AMD64_SPILLS) => GO_SPILLS_VERSION,
+                (true, false) if go == Some(GO_AMD64_SPILLS) => {
+                    DARWIN_STACK_CHECK_GO_SPILLS_VERSION
                 }
+                (true, true) if go.is_some() => GO_INPUTS_VERSION,
+                (true, false) if go.is_some() => DARWIN_STACK_CHECK_GO_INPUTS_VERSION,
                 (true, true) if !self.render.import_stubs.is_empty() => IMPORT_STUBS_VERSION,
                 (true, false) if !self.render.import_stubs.is_empty() => {
                     DARWIN_STACK_CHECK_IMPORT_STUBS_VERSION
@@ -6482,10 +6507,15 @@ mod callee_log {
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
             let mut input = Reader(bytes);
             let version = input.byte()?;
-            let go_inputs = matches!(
+            let spills = matches!(
                 version,
-                GO_INPUTS_VERSION | DARWIN_STACK_CHECK_GO_INPUTS_VERSION
+                GO_SPILLS_VERSION | DARWIN_STACK_CHECK_GO_SPILLS_VERSION
             );
+            let go_inputs = spills
+                || matches!(
+                    version,
+                    GO_INPUTS_VERSION | DARWIN_STACK_CHECK_GO_INPUTS_VERSION
+                );
             let imports = matches!(
                 version,
                 IMPORT_STUBS_VERSION | DARWIN_STACK_CHECK_IMPORT_STUBS_VERSION
@@ -6531,7 +6561,8 @@ mod callee_log {
                 | CALLEE_PRESERVED_VERSION
                 | CALL_EVIDENCE_VERSION
                 | IMPORT_STUBS_VERSION
-                | GO_INPUTS_VERSION => BTreeMap::new(),
+                | GO_INPUTS_VERSION
+                | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
                 | DARWIN_STACK_CHECK_BINARY_SIG_VERSION
@@ -6541,7 +6572,8 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_CALLEE_PRESERVED_VERSION
                 | DARWIN_STACK_CHECK_CALL_EVIDENCE_VERSION
                 | DARWIN_STACK_CHECK_IMPORT_STUBS_VERSION
-                | DARWIN_STACK_CHECK_GO_INPUTS_VERSION => {
+                | DARWIN_STACK_CHECK_GO_INPUTS_VERSION
+                | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
                     slots
@@ -6653,8 +6685,9 @@ mod callee_log {
                 );
             }
             // The last nonempty section determines the canonical version.
+            let go = extension.go_tag();
             ensure!(
-                go_inputs == extension.has_go_inputs(),
+                go_inputs == go.is_some() && spills == (go == Some(GO_AMD64_SPILLS)),
                 "Go input answers disagree with the journal version"
             );
             ensure!(
@@ -6848,6 +6881,14 @@ mod callee_log {
             convention: CallConvention,
         ) -> Option<CalleeArity> {
             self.shown_arity(address, convention)
+        }
+
+        fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+            let answer = self
+                .extension
+                .callee_arities
+                .get(&(address, GO_AMD64_SPILLS))?;
+            u8::try_from(answer.reads.count_ones()).ok()
         }
 
         fn closed_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
@@ -7528,6 +7569,24 @@ mod callee_log {
             let answer = self.inner.strict_shown_arity(address, convention);
             self.record_shown_arity(address, convention, answer);
             answer
+        }
+
+        fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+            let n = self
+                .inner
+                .go_spilled_inputs(address)
+                .filter(|n| (1..=9).contains(n))?;
+            let answer = CalleeArity {
+                reads: (1 << n) - 1,
+                exact: true,
+                exact_extended: true,
+            };
+            self.log
+                .borrow_mut()
+                .extension
+                .callee_arities
+                .insert((address, GO_AMD64_SPILLS), answer);
+            Some(n)
         }
 
         fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
@@ -9627,6 +9686,26 @@ mod tests {
     }
 
     #[test]
+    fn go_spilled_inputs_survive_offline_replay() -> Result<()> {
+        use crate::decompile::calls::CalleeSource;
+        struct Evidence;
+        impl CalleeSource for Evidence {
+            fn go_spilled_inputs(&self, _: u64) -> Option<u8> {
+                Some(3)
+            }
+        }
+        let recording = Recording::new(&Evidence);
+        assert_eq!(recording.go_spilled_inputs(ENTRY), Some(3));
+        let mut bytes = recording.into_log().encode_v2(ENTRY)?;
+        let replay = CalleeLog::decode(&bytes, ENTRY)?;
+        assert_eq!(replay.go_spilled_inputs(ENTRY), Some(3));
+        assert!(!replay.go_inputs_match(true, false));
+        bytes[0] = 22;
+        assert!(CalleeLog::decode(&bytes, ENTRY).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn go_input_evidence_survives_an_independent_body_query() -> Result<()> {
         use crate::decompile::callee_reads::CalleeArity;
         use crate::decompile::calls::CalleeSource;
@@ -9659,7 +9738,7 @@ mod tests {
             let replay = CalleeLog::decode(&bytes, ENTRY)?;
             assert_eq!(replay.strict_shown_arity(ENTRY, abi), area);
             assert_eq!(replay.callee_arity(ENTRY, abi), body);
-            assert!(!replay.go_inputs_match(false));
+            assert!(!replay.go_inputs_match(false, false));
             let mut older = bytes;
             older[0] = 18;
             assert!(CalleeLog::decode(&older, ENTRY).is_err());

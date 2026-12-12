@@ -531,6 +531,14 @@ This rule requires the Go 1.20 table layout, matching entry and name, clear func
 
 The low twelve bits still select a row. With the preceding argument layer present, rows 136 to 188 mirror native rows 36 to 88, including their gaps. The new digest adds `go-inputs/v1`. Journal versions 22 and 23 use arity tags 41 and 42 for Go input evidence so independent body queries cannot replace it. Previously saved plans keep their keys and rendering rules.
 
+### Go amd64 calls with a complete register spill
+
+The compiler can save inputs before growing the stack, restore them after the call and jump back to the function entry. For a direct ABIInternal call, Zword checks the entry guard, the branch to that sequence, the Go runtime stack growth target and the restart address. It requires the same consecutive full-width integer registers and stack slots in both directions. Their bytes must cover the entire argument area of an ordinary Go 1.20 layout entry.
+
+The recovered list counts physical words. A string, for example, can occupy two registers. The analysis tracks unchanged inputs through forwarding wrappers and uses the summary only when every required register has a value. Gaps, narrower moves, floating-point saves and partial coverage leave the earlier inference rules in place.
+
+Rows 236 to 288 retain the same gaps as rows 36 to 88. The digest adds `go-spills/v1`. Journal versions 24 and 25 store the register mask under tag 43. Earlier plans retain their own semantics.
+
 ## 32-bit x86 calls (PE i386)
 
 From semantic profile 79 (sweep profile v120, IR schema 49; `src/x86_32_abi.rs`) a call in a PE i386 function is modeled only when evidence fixes how many bytes its callee removes from the stack; otherwise it stays `__opaque` with the reason (`32-bit call stack effect is not known: ...`). The evidence, in the order it is used:

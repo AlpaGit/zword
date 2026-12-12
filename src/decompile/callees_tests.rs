@@ -180,7 +180,7 @@ fn observed_libobjc_arc_imports_have_fixed_signatures_only_at_their_binding() {
         raw: raw.into(),
         library: library.map(Into::into),
         source,
-        go_empty_inputs: false,
+        go_integer_inputs: None,
     };
     names.functions.insert(
         0x1000,
@@ -318,7 +318,7 @@ fn darwin_runtime_declarations_require_exact_libsystem_imports() {
         raw: raw.into(),
         library: Some("/usr/lib/libSystem.B.dylib".into()),
         source,
-        go_empty_inputs: false,
+        go_integer_inputs: None,
     };
     names
         .functions
@@ -702,7 +702,7 @@ fn vtable_names_label_calls_only() {
             raw: "vtable_5000::vfunc_0".into(),
             library: None,
             source: NameSource::VtableSlot,
-            go_empty_inputs: false,
+            go_integer_inputs: None,
         },
     );
     // Not a table name: no start for tail calls, no symbol name.
