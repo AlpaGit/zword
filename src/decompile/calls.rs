@@ -216,13 +216,17 @@ pub(crate) enum ShownArity {
     GoSpills,
     /// A proved Go input is a read of the value reaching that register.
     CallProofs,
+    /// Strict body summaries follow the tail argument rules of the renderer.
+    InputProofs,
 }
 
 impl ShownArity {
     /// The rules of `profile`.
     pub(crate) const fn of(profile: &super::profile::SemanticProfile) -> Self {
         if profile.has_argument_evidence() && profile.has_strict_shown_arity() {
-            if profile.has_call_proofs() {
+            if profile.has_input_proofs() {
+                Self::InputProofs
+            } else if profile.has_call_proofs() {
                 Self::CallProofs
             } else if profile.has_go_spills() {
                 Self::GoSpills
@@ -247,7 +251,11 @@ impl ShownArity {
     const fn argument_evidence(self) -> bool {
         matches!(
             self,
-            Self::ArgumentEvidence | Self::GoInputs | Self::GoSpills | Self::CallProofs
+            Self::ArgumentEvidence
+                | Self::GoInputs
+                | Self::GoSpills
+                | Self::CallProofs
+                | Self::InputProofs
         )
     }
 
@@ -512,6 +520,15 @@ pub trait CalleeSource {
         self.shown_arity(address, convention)
     }
 
+    /// Strict arity with branch evidence for unresolved indirect exits.
+    fn input_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.strict_shown_arity(address, convention)
+    }
+
     /// Full-width integer input registers proved by the Go amd64 stack
     /// growth path and its entire argument area, in ABIInternal order.
     fn go_spilled_inputs(&self, _address: u64) -> Option<u8> {
@@ -521,6 +538,10 @@ pub trait CalleeSource {
     /// Word-aligned input and output area of an ordinary Go amd64 entry.
     /// This alone proves neither argument count nor register assignment.
     fn go_area_words(&self, _address: u64) -> Option<u8> {
+        None
+    }
+
+    fn go_input_groups(&self, _address: u64) -> Option<crate::go_pclntab::GoGroups> {
         None
     }
 
@@ -2189,6 +2210,8 @@ pub struct CallTable {
     /// from a table that names functions (`CalleeSource::defined_name`).
     /// A stub, a thunk or an inferred name keeps `sub_<entry>`.
     pub definition_name: Option<String>,
+    /// Physical arguments remain individually addressable in the IR.
+    pub(crate) go_input_groups: Option<crate::go_pclntab::GoGroups>,
     /// Constants printed as the strings and data names they point at.
     pub constants: super::literals::Constants,
     by_value: FastHashMap<ValueId, u32>,
@@ -3764,6 +3787,28 @@ fn prototype_integer_param_bits(
     Some(bytes * 8)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TailInputs {
+    Legacy,
+    BranchWrites,
+}
+
+fn argument_state(function: &Function, arg: &Arg, tails: TailInputs) -> Held {
+    // Tail sites synthesize a write for every non-entry value. A join
+    // itself is not a write. Let the reaching definitions decide.
+    if tails == TailInputs::BranchWrites && matches!(function.value(arg.value).op, Op::Phi { .. }) {
+        held(
+            function,
+            &Arg {
+                written: false,
+                ..*arg
+            },
+        )
+    } else {
+        held(function, arg)
+    }
+}
+
 /// Where the argument registers an unresolved call or tail jump does not
 /// show begin, as a position among `convention`'s argument registers, and
 /// whether one of them at or past it is named in `site` and still holds
@@ -3774,6 +3819,7 @@ pub(super) fn entry_held_beyond(
     function: &Function,
     site: &CallSite,
     shown: &[(VarId, ValueId)],
+    tails: TailInputs,
 ) -> EntryBeyond {
     let Some(convention) = site.convention else {
         return EntryBeyond {
@@ -3794,7 +3840,8 @@ pub(super) fn entry_held_beyond(
         .map_or(0, |last| last + 1);
     let held_beyond = site.args.iter().any(|arg| {
         let ArgLoc::Register(var) = arg.loc;
-        position(var).is_some_and(|at| at >= first_unshown) && held(function, arg) == Held::Entry
+        position(var).is_some_and(|at| at >= first_unshown)
+            && argument_state(function, arg, tails) == Held::Entry
     });
     EntryBeyond {
         first_unshown,
@@ -3836,20 +3883,26 @@ pub(super) fn shown_arguments(
     function: &Function,
     site: &CallSite,
     calls_at: &BTreeSet<InsnIx>,
+    tails: TailInputs,
 ) -> Option<Vec<(VarId, ValueId)>> {
+    let tail = tails == TailInputs::BranchWrites;
     let (args, source) = arguments(
         function,
         site,
         None,
         None,
         &NoCallees,
-        false,
+        tail,
         0,
         calls_at,
         false,
         false,
         None,
-        ShownArity::On,
+        if tail {
+            ShownArity::InputProofs
+        } else {
+            ShownArity::On
+        },
         false,
     );
     let unknown = matches!(source, Source::Unknown | Source::AbiDefault)
@@ -3874,6 +3927,7 @@ pub(super) fn shown_tail_arguments(
     values: &[(RetLoc, ValueId)],
     convention: CallConvention,
     calls_at: &BTreeSet<InsnIx>,
+    tails: TailInputs,
 ) -> Option<(Vec<(VarId, ValueId)>, EntryBeyond)> {
     let &(_, mem) = values
         .iter()
@@ -3901,8 +3955,8 @@ pub(super) fn shown_tail_arguments(
         link_address: None,
         assumption: None,
     };
-    let shown = shown_arguments(function, &site, calls_at)?;
-    let beyond = entry_held_beyond(function, &site, &shown);
+    let shown = shown_arguments(function, &site, calls_at, tails)?;
+    let beyond = entry_held_beyond(function, &site, &shown, tails);
     Some((shown, beyond))
 }
 
@@ -4355,8 +4409,10 @@ fn arguments(
     if registers.is_empty() {
         return (Vec::new(), Source::Unknown);
     }
-    let go_words = if matches!(shown_arity, ShownArity::GoSpills | ShownArity::CallProofs)
-        && extended_abi_arity
+    let go_words = if matches!(
+        shown_arity,
+        ShownArity::GoSpills | ShownArity::CallProofs | ShownArity::InputProofs
+    ) && extended_abi_arity
         && convention == CallConvention::GoInternalAmd64
         && prototype.is_none()
         && let Target::Direct { address } = site.target
@@ -4368,8 +4424,10 @@ fn arguments(
     } else {
         None
     };
-    if shown_arity == ShownArity::CallProofs
-        && let Some(n) = go_words
+    if matches!(
+        shown_arity,
+        ShownArity::CallProofs | ShownArity::InputProofs
+    ) && let Some(n) = go_words
     {
         // Check the prefix on the stack. Do not construct heuristic state
         // for unused registers or allocate an argument list on failure.
@@ -4415,25 +4473,12 @@ fn arguments(
                 .args
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
-            // A tail jump has no recorded write flag. Its synthetic
-            // flag treats a join as a write, unlike an ordinary call.
-            // Look through the join without turning an untouched extra
-            // result into evidence for a longer argument list. Keep the
-            // candidate available to prototypes and callee read masks.
-            let held = if tail
-                && shown_arity.argument_evidence()
-                && matches!(function.value(arg.value).op, Op::Phi { .. })
-            {
-                held(
-                    function,
-                    &Arg {
-                        written: false,
-                        ..*arg
-                    },
-                )
+            let policy = if tail && shown_arity.argument_evidence() {
+                TailInputs::BranchWrites
             } else {
-                held(function, arg)
+                TailInputs::Legacy
             };
+            let held = argument_state(function, arg, policy);
             (held != Held::Unknown).then_some((arg, held))
         })
         .collect();
@@ -4507,14 +4552,17 @@ fn arguments(
             Target::Indirect { .. } => resolved_address,
         }
         && reads_are_asked(convention)
-        && let Some(arity) =
-            if shown_arity.strict() && super::callee_reads::has_shown_arity(convention) {
-                callees.strict_shown_arity(address, convention)
-            } else if shown_arity.on() && super::callee_reads::has_shown_arity(convention) {
-                callees.shown_arity(address, convention)
-            } else {
-                callees.callee_arity(address, convention)
-            }
+        && let Some(arity) = if shown_arity == ShownArity::InputProofs
+            && super::callee_reads::has_shown_arity(convention)
+        {
+            callees.input_arity(address, convention)
+        } else if shown_arity.strict() && super::callee_reads::has_shown_arity(convention) {
+            callees.strict_shown_arity(address, convention)
+        } else if shown_arity.on() && super::callee_reads::has_shown_arity(convention) {
+            callees.shown_arity(address, convention)
+        } else {
+            callees.callee_arity(address, convention)
+        }
     {
         callee_arity_checked = true;
         let is_exact = if extended_abi_arity {
@@ -5229,7 +5277,10 @@ fn describe(
             callees,
             matches!(
                 shown_arity,
-                ShownArity::GoInputs | ShownArity::GoSpills | ShownArity::CallProofs
+                ShownArity::GoInputs
+                    | ShownArity::GoSpills
+                    | ShownArity::CallProofs
+                    | ShownArity::InputProofs
             ) && prototype.is_none(),
         )
     {

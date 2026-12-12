@@ -1455,8 +1455,14 @@ impl Printer<'_> {
                     .summary
                     .params
                     .iter()
-                    .any(|param| param.place == ParamPlace::Register(*var));
-                let kind = if parameter {
+                    .position(|param| param.place == ParamPlace::Register(*var));
+                let kind = if let Some((group, ..)) =
+                    parameter.and_then(|i| calls.go_input_groups?.field(i))
+                {
+                    self.token(line, group, TokenKind::Param, value.origin, value.basis);
+                    line.text.push('.');
+                    TokenKind::Field
+                } else if parameter.is_some() {
                     TokenKind::Param
                 } else {
                     TokenKind::Global
@@ -7792,10 +7798,17 @@ impl Printer<'_> {
             None,
         );
         line.text.push('(');
-        let params = self.summary.params.clone();
+        let params = &self.summary.params;
         for (index, param) in params.iter().enumerate() {
-            if index > 0 {
+            let field = self
+                .calls
+                .go_input_groups
+                .and_then(|groups| groups.field(index));
+            if index > 0 && !matches!(field, Some((_, false, _))) {
                 line.text.push_str(", ");
+            }
+            if matches!(field, Some((_, true, _))) {
+                line.text.push_str("struct { ");
             }
             // A parameter in an XMM register is the whole register, as
             // the text reads it; a library type never replaces that.
@@ -7839,10 +7852,27 @@ impl Printer<'_> {
             self.token(
                 &mut line,
                 renamed.unwrap_or(&param.name),
-                TokenKind::Param,
+                if field.is_some() {
+                    TokenKind::Field
+                } else {
+                    TokenKind::Param
+                },
                 EMPTY_ORIGIN,
                 Basis::Assumed,
             );
+            if let Some((group, _, last)) = field {
+                line.text.push_str("; ");
+                if last {
+                    line.text.push_str("} ");
+                    self.token(
+                        &mut line,
+                        group,
+                        TokenKind::Param,
+                        EMPTY_ORIGIN,
+                        Basis::Derived,
+                    );
+                }
+            }
         }
         line.text.push_str(") {");
         self.push(line);

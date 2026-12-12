@@ -1135,6 +1135,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_go_spills)
         .map(profile::with_call_proofs)
         .map(profile::with_go_tail_inputs)
+        .map(profile::with_input_proofs)
     })
 }
 
@@ -2431,6 +2432,24 @@ fn typed_text(
         profile.has_extended_abi_arity(),
         profile.has_use_types(),
     );
+    if profile.has_input_proofs()
+        && let Some(abi @ crate::ir::CallConvention::GoInternalAmd64) = convention
+        && let Some(groups) = callees.go_input_groups(function.entry)
+        && groups.words() == summary.params.len()
+        && summary
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .eq(calls::argument_registers(abi)[..groups.words()]
+                .iter()
+                .copied())
+        && (side.is_some_and(|s| s.go_forwarder)
+            || callees.go_spilled_inputs(function.entry).map(usize::from) == Some(groups.words()))
+    {
+        // The slow path or the proved forwarder pins the physical
+        // registers. Only the independent trace record groups them.
+        table.go_input_groups = Some(groups);
+    }
     if unread.is_some() {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;

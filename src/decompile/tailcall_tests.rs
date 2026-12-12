@@ -293,6 +293,9 @@ impl CalleeSource for GoWrapper {
     fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
         (address == 0x100).then_some(self.saved)
     }
+    fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        (address == 0).then(|| crate::go_pclntab::GoGroups::from_mask(0b1001011).unwrap())
+    }
 }
 
 impl GoWrapper {
@@ -313,6 +316,31 @@ impl GoWrapper {
             self,
         )
     }
+}
+
+#[test]
+fn go_tail_groups_keep_two_scalars_before_a_pair_and_a_triple() {
+    use crate::decompile::ssa_build::tests::{based, load};
+    let render = |n| {
+        GoWrapper {
+            area: Some(n),
+            saved: n,
+        }
+        .render(
+            vec![write("rax", load(based("rax", 16)))],
+            profile::current(),
+        )
+    };
+    let body = text(&render(7));
+    assert!(
+        body.contains("go_arg3, struct {") && body.contains("go_arg4) {"),
+        "{body}"
+    );
+    assert!(
+        body.contains("rbx, go_arg3.rcx, go_arg3.rdi, go_arg4.rsi, go_arg4.r8, go_arg4.r9)"),
+        "{body}"
+    );
+    assert!(text(&render(6)).contains("r8) {"));
 }
 
 #[test]
@@ -338,7 +366,9 @@ fn go_tail_wrapper_keeps_the_receiver_and_untouched_words() {
     let body = text(&output);
     assert!(params(&output), "{body}");
     assert!(
-        body.contains("rax->field_10, rbx, rcx, rdi, rsi, r8, r9)"),
+        body.contains(
+            "rax->field_10, rbx, go_arg3.rcx, go_arg3.rdi, go_arg4.rsi, go_arg4.r8, go_arg4.r9)"
+        ),
         "{body}"
     );
     for (area, change) in [

@@ -4634,6 +4634,9 @@ mod callee_log {
     const GO_AREA_VERSION: u8 = 26;
     const DARWIN_STACK_CHECK_GO_AREA_VERSION: u8 = 27;
     const GO_AMD64_AREA: u8 = 44;
+    const GO_GROUPS_VERSION: u8 = 28;
+    const DARWIN_STACK_CHECK_GO_GROUPS_VERSION: u8 = 29;
+    const GO_AMD64_GROUPS: u8 = 45;
     const MAX_CONVENTION_TAG: u8 = 35;
     /// The last shown-arity tag (`shown_arity_tag`).
     const MAX_SHOWN_ARITY_TAG: u8 = 38;
@@ -4731,6 +4734,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_GO_SPILLS_VERSION
                     | GO_AREA_VERSION
                     | DARWIN_STACK_CHECK_GO_AREA_VERSION
+                    | GO_GROUPS_VERSION
+                    | DARWIN_STACK_CHECK_GO_GROUPS_VERSION
             )
         })
     }
@@ -5777,7 +5782,7 @@ mod callee_log {
                     let flags = input.byte()?;
                     let conv_tag = flags >> 2;
                     let max_tag = if allow_call_evidence {
-                        GO_AMD64_AREA
+                        GO_AMD64_GROUPS
                     } else if shown_arity {
                         MAX_SHOWN_ARITY_TAG
                     } else {
@@ -5796,6 +5801,9 @@ mod callee_log {
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
                         match conv_tag {
+                            GO_AMD64_GROUPS =>
+                                flags & 3 == 3
+                                    && crate::go_pclntab::GoGroups::from_mask(reads).is_some(),
                             GO_AMD64_AREA => flags & 3 == 3 && (1..=9).contains(&reads),
                             GO_AMD64_SPILLS =>
                                 flags & 3 == 3
@@ -6279,10 +6287,11 @@ mod callee_log {
             &self,
             profile: &crate::decompile::profile::SemanticProfile,
         ) -> bool {
-            profile.has_go_tail_inputs()
+            profile.has_input_proofs()
                 || match self.extension.go_tag() {
                     None => true,
-                    Some(GO_AMD64_AREA) => false,
+                    Some(GO_AMD64_GROUPS) => false,
+                    Some(GO_AMD64_AREA) => profile.has_go_tail_inputs(),
                     Some(GO_AMD64_SPILLS) => profile.has_go_spills(),
                     Some(_) => profile.has_go_inputs(),
                 }
@@ -6458,6 +6467,10 @@ mod callee_log {
             let shown = late && self.extension.has_shown_arity();
             let go = self.extension.go_tag();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if go == Some(GO_AMD64_GROUPS) => GO_GROUPS_VERSION,
+                (true, false) if go == Some(GO_AMD64_GROUPS) => {
+                    DARWIN_STACK_CHECK_GO_GROUPS_VERSION
+                }
                 (true, true) if go == Some(GO_AMD64_AREA) => GO_AREA_VERSION,
                 (true, false) if go == Some(GO_AMD64_AREA) => DARWIN_STACK_CHECK_GO_AREA_VERSION,
                 (true, true) if go == Some(GO_AMD64_SPILLS) => GO_SPILLS_VERSION,
@@ -6516,6 +6529,10 @@ mod callee_log {
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
             let mut input = Reader(bytes);
             let version = input.byte()?;
+            let groups = matches!(
+                version,
+                GO_GROUPS_VERSION | DARWIN_STACK_CHECK_GO_GROUPS_VERSION
+            );
             let area = matches!(
                 version,
                 GO_AREA_VERSION | DARWIN_STACK_CHECK_GO_AREA_VERSION
@@ -6524,7 +6541,8 @@ mod callee_log {
                 version,
                 GO_SPILLS_VERSION | DARWIN_STACK_CHECK_GO_SPILLS_VERSION
             );
-            let go_inputs = area
+            let go_inputs = groups
+                || area
                 || spills
                 || matches!(
                     version,
@@ -6577,6 +6595,7 @@ mod callee_log {
                 | IMPORT_STUBS_VERSION
                 | GO_INPUTS_VERSION
                 | GO_AREA_VERSION
+                | GO_GROUPS_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -6589,6 +6608,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_IMPORT_STUBS_VERSION
                 | DARWIN_STACK_CHECK_GO_INPUTS_VERSION
                 | DARWIN_STACK_CHECK_GO_AREA_VERSION
+                | DARWIN_STACK_CHECK_GO_GROUPS_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -6705,7 +6725,8 @@ mod callee_log {
             ensure!(
                 go_inputs == go.is_some()
                     && spills == (go == Some(GO_AMD64_SPILLS))
-                    && area == (go == Some(GO_AMD64_AREA)),
+                    && area == (go == Some(GO_AMD64_AREA))
+                    && groups == (go == Some(GO_AMD64_GROUPS)),
                 "Go input answers disagree with the journal version"
             );
             ensure!(
@@ -6915,6 +6936,14 @@ mod callee_log {
                 .callee_arities
                 .get(&(address, GO_AMD64_AREA))?;
             u8::try_from(answer.reads).ok()
+        }
+
+        fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+            let answer = self
+                .extension
+                .callee_arities
+                .get(&(address, GO_AMD64_GROUPS))?;
+            crate::go_pclntab::GoGroups::from_mask(answer.reads)
         }
 
         fn closed_argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
@@ -7597,6 +7626,13 @@ mod callee_log {
             answer
         }
 
+        fn input_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
+            // A recording belongs to one profile and its own callee digest.
+            let answer = self.inner.input_arity(address, convention);
+            self.record_shown_arity(address, convention, answer);
+            answer
+        }
+
         fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
             let n = self
                 .inner
@@ -7630,6 +7666,19 @@ mod callee_log {
                 },
             );
             Some(n)
+        }
+
+        fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+            let groups = self.inner.go_input_groups(address)?;
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, GO_AMD64_GROUPS),
+                CalleeArity {
+                    reads: u32::from(groups.mask()),
+                    exact: true,
+                    exact_extended: true,
+                },
+            );
+            Some(groups)
         }
 
         fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
@@ -9781,6 +9830,28 @@ mod tests {
         check(&recording);
         let bytes = recording.into_log().encode_v2(ENTRY)?;
         check(&CalleeLog::decode(&bytes, ENTRY)?);
+        Ok(())
+    }
+
+    #[test]
+    fn go_trace_boundaries_require_the_matching_journal_and_profile() -> Result<()> {
+        use crate::decompile::{calls::CalleeSource, profile};
+        use crate::go_pclntab::GoGroups;
+        struct Evidence;
+        impl CalleeSource for Evidence {
+            fn go_input_groups(&self, _: u64) -> Option<GoGroups> {
+                GoGroups::from_mask(0b101)
+            }
+        }
+        let recording = Recording::new(&Evidence);
+        assert_eq!(recording.go_input_groups(ENTRY), GoGroups::from_mask(5));
+        let mut bytes = recording.into_log().encode_v2(ENTRY)?;
+        let replay = CalleeLog::decode(&bytes, ENTRY)?;
+        assert_eq!(replay.go_input_groups(ENTRY), GoGroups::from_mask(5));
+        assert!(replay.go_inputs_match(profile::current()));
+        assert!(!replay.go_inputs_match(profile::profile(0xffff_ffff_ffff_b1e5).unwrap()));
+        bytes[0] = 26;
+        assert!(CalleeLog::decode(&bytes, ENTRY).is_err());
         Ok(())
     }
 
