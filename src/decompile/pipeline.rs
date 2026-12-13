@@ -1147,6 +1147,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_go_bounds)
         .map(profile::with_register_returns)
         .map(profile::with_bounds_registers)
+        .map(profile::with_managed_abi)
     })
 }
 
@@ -2409,10 +2410,43 @@ fn typed_text(
     let callee_types = profile
         .has_callee_types()
         .then(|| profile::without_callee_types(profile));
-    // The readable-declarations layer: a `void` callee's
-    // leftover register that only reaches returns is no result.
+    let convention = calls::function_convention(ir, side);
+    // Keep a declaration local to the definition. A body signature can
+    // also be queried through a tail transfer to a shared throwing stub.
+    if purpose == Purpose::Output
+        && profile.has_managed_abi()
+        && convention == Some(crate::ir::CallConvention::SysvAmd64)
+    {
+        table.managed = callees.native_aot_signature(function.entry);
+    }
+    let managed_void = table
+        .managed
+        .is_some_and(|sig| sig.result() == calls::managed::Class::Void);
+    // Filter only the observations at a return. Keep the lifted writes,
+    // preserved registers and memory effects. Never synthesize a value.
+    if let Some(signature) = table.managed {
+        use hir::{RetLoc, Terminator};
+        let integer = signature.result() == calls::managed::Class::Integer;
+        let mut changed = false;
+        for block in &mut function.blocks {
+            if let Terminator::Return { values, .. } = &mut block.term {
+                let prior = values.len();
+                values.retain(|(loc, _)| match loc {
+                    RetLoc::Integer(_) => integer,
+                    RetLoc::Vector(_) => !integer && !managed_void,
+                    RetLoc::Second(_) => false,
+                    _ => true,
+                });
+                changed |= values.len() != prior;
+            }
+        }
+        if changed {
+            function.recount();
+        }
+    }
+    // A void callee's leftover register is no result.
     let forgotten = match side {
-        Some(side) if profile.has_readable_declarations() => {
+        Some(side) if profile.has_readable_declarations() && table.managed.is_none() => {
             let results = super::library_types::void_call_results(
                 function,
                 &table,
@@ -2427,16 +2461,17 @@ fn typed_text(
     };
     // The return-types layer: a result every caller in the
     // image ignores is no result.
-    let unread = (profile.has_return_types() && profile.has_library_types())
-        .then(|| {
-            super::return_uses::forget_unread_result(
-                ir,
-                function,
-                callees,
-                profile.has_source_structure(),
-            )
-        })
-        .flatten();
+    let unread =
+        (table.managed.is_none() && profile.has_return_types() && profile.has_library_types())
+            .then(|| {
+                super::return_uses::forget_unread_result(
+                    ir,
+                    function,
+                    callees,
+                    profile.has_source_structure(),
+                )
+            })
+            .flatten();
     // A return those layers left no value names no second
     // register either.
     if let Some(plan) = pair_plan {
@@ -2444,7 +2479,6 @@ fn typed_text(
     }
     use crate::go_pclntab::GoFrame;
     use crate::ir::CallConvention::{GoInternalAmd64, SysvAmd64};
-    let convention = calls::function_convention(ir, side);
     let flat_groups = || {
         if profile.has_frame_bounds() {
             callees.go_bounded_groups(function.entry)
@@ -2530,7 +2564,7 @@ fn typed_text(
         // registers. Only the independent trace record groups them.
         table.go_input_groups = Some(groups);
     }
-    if unread.is_some() {
+    if managed_void || unread.is_some() {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
     }
@@ -2558,7 +2592,7 @@ fn typed_text(
     // The two register classes the body reads, with no order
     // between them: the signature lists a parameter order the
     // body does not establish.
-    mixed_parameters = summary.mixed_parameter_classes();
+    mixed_parameters = table.managed.is_none() && summary.mixed_parameter_classes();
     // Row 83: an entry value or a call's result the function
     // never touched stays reported only where evidence says it
     // is a floating-point value of the function's.

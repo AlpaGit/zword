@@ -3,7 +3,11 @@
 //! module pointer and section directory, never a scan for magic bytes.
 //! See dotnet/runtime StackTraceMethodMappingNode and NativeFormatReaderGen.
 
+use crate::decompile::calls::{ManagedSignature, managed::Class};
 use crate::nav_format::{Details, Layout, Region, Source};
+
+#[cfg(test)]
+mod tests;
 
 const METADATA: u32 = 313;
 const STACK_TRACE: u32 = 327;
@@ -23,21 +27,40 @@ fn offset(region: &Region, address: u64, size: u64) -> Option<u64> {
     region.file_offset.checked_add(delta)
 }
 
-// The two groups share one allocation. Earlier profiles only search the
-// void prefix. Neither lookup needs the metadata snapshot after loading.
+// A single PC index serves both historical budgets and the new ABI.
+// Copy rows during the in-place sort and compaction.
+#[derive(Debug, Clone, Copy)]
+struct Row {
+    pc: u64,
+    signature: Option<ManagedSignature>,
+    legacy_void: bool,
+    legacy_scalar: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Entries {
-    pcs: Vec<u64>,
-    void: usize,
+    rows: Vec<Row>,
 }
 
 impl Entries {
+    fn lookup(&self, pc: u64) -> Option<&Row> {
+        self.rows
+            .binary_search_by_key(&pc, |r| r.pc)
+            .ok()
+            .map(|i| &self.rows[i])
+    }
+
     pub(super) fn void(&self, pc: u64) -> bool {
-        self.pcs[..self.void].binary_search(&pc).is_ok()
+        self.lookup(pc).is_some_and(|r| r.legacy_void)
     }
 
     pub(super) fn no_inputs(&self, pc: u64) -> bool {
-        self.void(pc) || self.pcs[self.void..].binary_search(&pc).is_ok()
+        self.lookup(pc)
+            .is_some_and(|r| r.legacy_void || r.legacy_scalar)
+    }
+
+    pub(super) fn signature(&self, pc: u64) -> Option<ManagedSignature> {
+        self.lookup(pc)?.signature
     }
 }
 
@@ -237,7 +260,30 @@ fn register_result(data: &[u8], handle: u32) -> Option<bool> {
     )
 }
 
-fn simple_owner(data: &[u8], owner: u32, budget: &mut usize) -> Option<bool> {
+// The old readers charged the five lists one by one on every
+// candidate. Replay the charges, including a failure between lists,
+// without rereading their contents.
+#[derive(Default)]
+struct Owner {
+    simple: Option<bool>,
+    charges: [usize; 5],
+    cost: usize,
+}
+
+impl Owner {
+    fn charge(&self, left: &mut usize) -> Option<bool> {
+        if let Some(after) = left.checked_sub(self.cost) {
+            *left = after;
+            return self.simple;
+        }
+        for &n in &self.charges {
+            *left = left.checked_sub(n)?;
+        }
+        self.simple
+    }
+}
+
+fn simple_owner(data: &[u8], owner: u32, limit: usize, state: &mut Owner) -> Option<bool> {
     let mut ty = record(data, owner & 0x01ff_ffff)?;
     match owner >> 25 {
         // The compiler represents instantiated reference owners using a
@@ -262,9 +308,13 @@ fn simple_owner(data: &[u8], owner: u32, budget: &mut usize) -> Option<bool> {
             }
             // Five handle lists precede generic parameters. Bound the total
             // walk even when many records point at the same long list.
-            for _ in 0..5 {
+            for charge in &mut state.charges {
                 let count = usize::try_from(number(&mut ty)?).ok()?;
-                *budget = budget.checked_sub(count)?;
+                *charge = count;
+                state.cost = state.cost.saturating_add(count);
+                if state.cost > limit {
+                    return None;
+                }
                 for _ in 0..count {
                     number(&mut ty)?;
                 }
@@ -275,46 +325,196 @@ fn simple_owner(data: &[u8], owner: u32, budget: &mut usize) -> Option<bool> {
     }
 }
 
+// Only the outer reference crosses the ABI boundary. Still follow the
+// element handles so a generic instantiation cannot hide behind a ByRef.
+fn indirect(data: &[u8], mut handle: u32) -> Option<Class> {
+    for _ in 0..16 {
+        let mut ty = record(data, handle >> 7)?;
+        match handle & 127 {
+            TYPE_DEFINITION | TYPE_REFERENCE => return Some(Class::Integer),
+            0x3e => {
+                let sig = number(&mut ty)?;
+                // Array, ByReference, Pointer, SZArray.
+                if !matches!(sig & 127, 1 | 2 | 0x32 | 0x37) {
+                    return None;
+                }
+                let mut spec = record(data, sig >> 7)?;
+                handle = number(&mut spec)?;
+                if sig & 127 == 1 && !(1..=32).contains(&number(&mut spec)?) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn classify(data: &[u8], mut handle: u32) -> Option<Class> {
+    if handle & 127 == 0x3e {
+        return indirect(data, handle);
+    }
+    for depth in 0..32 {
+        if handle & 127 != TYPE_DEFINITION {
+            return None;
+        }
+        let mut ty = record(data, handle >> 7)?;
+        let flags = number(&mut ty)?;
+        let base = number(&mut ty)?;
+        number(&mut ty)?;
+        let name = string(data, number(&mut ty)?)?;
+        if name.is_empty() || name.len() > 1024 || name.contains(&b'`') || handle == base {
+            return None;
+        }
+        if name == b"ValueType" && core_type(data, handle, name)? {
+            return None;
+        }
+        if depth == 0 && name == b"Void" && core_type(data, handle, name)? {
+            return Some(Class::Void);
+        }
+        if base == 0 {
+            // Interfaces have no base class (TypeAttributes.Interface).
+            return (flags & 0x20 != 0 || core_type(data, handle, b"Object")?)
+                .then_some(Class::Integer);
+        }
+        if core_type(data, base, b"Enum")? {
+            return (depth == 0).then_some(Class::Integer);
+        }
+        if core_type(data, base, b"ValueType")? {
+            if depth != 0 || !core_type(data, handle, name)? {
+                return None;
+            }
+            return match name {
+                b"Single" => Some(Class::Single),
+                b"Double" => Some(Class::Double),
+                b"Boolean" | b"Char" | b"Byte" | b"SByte" | b"Int16" | b"UInt16" | b"Int32"
+                | b"UInt32" | b"Int64" | b"UInt64" | b"IntPtr" | b"UIntPtr" => Some(Class::Integer),
+                _ => None,
+            };
+        }
+        handle = base;
+    }
+    None
+}
+
+fn declaration(data: &[u8], mut sig: &[u8]) -> Option<ManagedSignature> {
+    // Default or HasThis alone. The generic count is a separate field.
+    let instance = match number(&mut sig)? {
+        0 => false,
+        0x20 => true,
+        _ => return None,
+    };
+    if number(&mut sig)? != 0 {
+        return None;
+    }
+    let result = classify(data, number(&mut sig)?)?;
+    let count = usize::try_from(number(&mut sig)?).ok()?;
+    let mut buffer = [Class::Void; 14];
+    let params = buffer.get_mut(..count)?;
+    for arg in &mut *params {
+        *arg = classify(data, number(&mut sig)?)?;
+    }
+    if number(&mut sig)? != 0 {
+        return None;
+    }
+    // Both an object reference and an unboxed value type's managed
+    // receiver take the first integer register.
+    ManagedSignature::new(result, instance, params)
+}
+
+struct Budgets {
+    current: usize,
+    void: usize,
+    scalar: usize,
+    legacy_valid: bool,
+}
+
+impl Budgets {
+    fn apply(&mut self, data: &[u8], raw: u32, rows: &mut [Row]) {
+        if rows.is_empty() {
+            return;
+        }
+        // Only a reader that will be charged may authorize a walk. This
+        // keeps total work bounded even for repeated large invalid owners.
+        let mut limit = self.current;
+        if self.legacy_valid {
+            if limit < self.void && rows.iter().any(|r| r.legacy_void) {
+                limit = self.void;
+            }
+            if limit < self.scalar && rows.iter().any(|r| r.legacy_scalar) {
+                limit = self.scalar;
+            }
+        }
+        let mut state = Owner::default();
+        state.simple = simple_owner(data, raw, limit, &mut state);
+        let simple = state.charge(&mut self.current) == Some(true);
+        for row in rows {
+            if !simple {
+                row.signature = None;
+            }
+            if row.legacy_void {
+                let valid = state.charge(&mut self.void);
+                self.legacy_valid &= valid.is_some();
+                row.legacy_void = valid == Some(true);
+            } else if row.legacy_scalar {
+                row.legacy_scalar = state.charge(&mut self.scalar) == Some(true);
+            }
+        }
+    }
+}
+
 fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Entries> {
     let mut bytes = map;
     let count = usize::try_from(word(&mut bytes)?).ok()?;
     if count > MAX_ENTRIES || count > bytes.len() / 5 {
         return None;
     }
-    // Commands are ordered by owner, not PC. Sort once, including rejected
-    // signatures so a conflicting or hidden alias cannot win by order.
+    // The index owns eligible answers after the blobs are released.
+    // Keep rejected rows until conflicts at the same PC are resolved.
     let mut rows = Vec::with_capacity(count);
-    let mut budget = MAX_BLOB as usize;
-    // New declarations cannot consume the old profile's owner walk budget.
-    let mut register_budget = budget;
-    let (mut owner, mut name, mut void, mut register) = (0, 0, false, false);
+    let mut budgets = Budgets {
+        current: MAX_BLOB as usize,
+        void: MAX_BLOB as usize,
+        scalar: MAX_BLOB as usize,
+        legacy_valid: true,
+    };
+    let (mut raw, mut start) = (0, 0);
+    let mut named = None;
+    let mut signature = None;
+    let (mut void, mut scalar) = (false, false);
     for _ in 0..count {
         let flags = *bytes.split_off_first()?;
         if flags & !31 != 0 || flags & 12 == 12 {
             return None;
         }
         if flags & 1 != 0 {
-            owner = word(&mut bytes)?;
+            budgets.apply(data, raw, &mut rows[start..]);
+            start = rows.len();
+            raw = word(&mut bytes)?;
         }
         if flags & 2 != 0 {
-            name = number(&mut bytes)?;
+            named = string(data, number(&mut bytes)?).map(|s| !s.is_empty());
         }
         if flags & 12 != 0 {
             let mut sig = record(data, number(&mut bytes)?)?;
             void = false;
-            register = false;
+            scalar = false;
+            signature = None;
             if flags & 8 != 0 {
                 number(&mut bytes)?; // method instantiation
-            } else if number(&mut sig)? == 0 && number(&mut sig)? == 0 {
-                let result = number(&mut sig)?;
-                if core_type(data, result, b"Void")? {
-                    void = number(&mut sig)? == 0 && number(&mut sig)? == 0;
-                } else {
-                    // A malformed additional candidate cannot discard an
-                    // existing void proof elsewhere in the module.
-                    register = number(&mut sig) == Some(0)
-                        && number(&mut sig) == Some(0)
-                        && register_result(data, result) == Some(true);
+            } else {
+                signature = declaration(data, sig);
+                // Preserve both old questions, including the distinction
+                // between a malformed void and a rejected scalar answer.
+                if number(&mut sig)? == 0 && number(&mut sig)? == 0 {
+                    let result = number(&mut sig)?;
+                    if core_type(data, result, b"Void")? {
+                        void = number(&mut sig)? == 0 && number(&mut sig)? == 0;
+                    } else {
+                        scalar = number(&mut sig) == Some(0)
+                            && number(&mut sig) == Some(0)
+                            && register_result(data, result) == Some(true);
+                    }
                 }
             }
         }
@@ -322,26 +522,40 @@ fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Entrie
         let rel = word(&mut bytes)?.cast_signed();
         let pc = base.checked_add_signed(i64::from(rel))?;
         offset(code, pc, 1)?;
-        // StackTraceHidden (bit 4) governs presentation only. A hidden
-        // frame with no metadata carries no declaration to begin with.
-        let empty =
-            void && !string(data, name)?.is_empty() && simple_owner(data, owner, &mut budget)?;
-        let scalar = register
-            && string(data, name).is_some_and(|s| !s.is_empty())
-            && simple_owner(data, owner, &mut register_budget) == Some(true);
-        rows.push((pc, empty, scalar));
+        budgets.legacy_valid &= !void || named.is_some();
+        let valid = named == Some(true);
+        rows.push(Row {
+            pc,
+            signature: signature.filter(|_| valid),
+            legacy_void: valid && void,
+            legacy_scalar: valid && scalar,
+        });
     }
     if !bytes.is_empty() {
         return None;
     }
-    rows.sort_unstable();
-    if rows.windows(2).any(|w| w[0].0 == w[1].0) {
-        return None;
+    budgets.apply(data, raw, &mut rows[start..]);
+    rows.sort_unstable_by_key(|r| r.pc);
+    let legacy_valid = budgets.legacy_valid && !rows.windows(2).any(|w| w[0].pc == w[1].pc);
+    let mut kept = 0;
+    let mut i = 0;
+    while i < rows.len() {
+        let mut row = rows[i];
+        i += 1;
+        while i < rows.len() && rows[i].pc == row.pc {
+            if row.signature != rows[i].signature {
+                row.signature = None;
+            }
+            i += 1;
+        }
+        row.legacy_void &= legacy_valid;
+        row.legacy_scalar &= legacy_valid;
+        if row.signature.is_some() || row.legacy_void || row.legacy_scalar {
+            rows[kept] = row;
+            kept += 1;
+        }
     }
-    let count = rows.iter().filter(|r| r.1 || r.2).count();
-    let mut pcs = Vec::with_capacity(count);
-    pcs.extend(rows.iter().filter_map(|r| r.1.then_some(r.0)));
-    let void = pcs.len();
-    pcs.extend(rows.iter().filter_map(|r| r.2.then_some(r.0)));
-    Some(Entries { pcs, void })
+    rows.truncate(kept);
+    rows.shrink_to_fit();
+    Some(Entries { rows })
 }

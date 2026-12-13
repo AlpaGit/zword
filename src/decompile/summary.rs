@@ -606,7 +606,15 @@ pub(super) fn summarize_with_go_floats(
             .position(|value| matches!(value.op, Op::LiveIn(same) if same == var))
     };
     let mut params = Vec::new();
-    if let Some(convention) = convention {
+    if let Some(signature) = calls.managed {
+        // The summary outlives the source. Store even unused declared
+        // positions, using the existing sentinel for an absent variable.
+        params.extend(signature.registers().map(|(root, _)| Param {
+            place: ParamPlace::Register(register(function, root).unwrap_or(VarId::MAX)),
+            name: root.to_owned(),
+            confidence: Confidence::High,
+        }));
+    } else if let Some(convention) = convention {
         let registers = argument_registers(convention);
         let read: Vec<Option<(VarId, bool)>> = registers
             .iter()

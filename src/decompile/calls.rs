@@ -35,6 +35,8 @@ use super::ssa_build::integer_return_register;
 
 #[path = "calls_i386.rs"]
 pub(super) mod i386;
+pub(super) mod managed;
+pub use managed::ManagedSignature;
 
 /// Most stack arguments one call shows.
 pub const MAX_STACK_ARGUMENTS: usize = 12;
@@ -167,7 +169,7 @@ pub enum SignatureEvidence {
     /// has no row for (`library_types::declared`), for a call bound to
     /// that library: the use-types layer only.
     DocumentedDeclaration,
-    /// Direct, static NativeAOT declaration with no parameters or hidden return buffer.
+    /// Original direct NativeAOT call with a register-only declaration.
     NativeAotSignature,
     /// Two implicit operands selected by Go 1.26 PCDATA. Only the register
     /// operands have SSA values in args. The encoding includes literal
@@ -443,6 +445,11 @@ pub trait CalleeSource {
     }
 
     fn prototype(&self, _callee: &Callee<'_>) -> Option<Prototype> {
+        None
+    }
+
+    /// Register-only System V declaration at the original method entry.
+    fn native_aot_signature(&self, _address: u64) -> Option<ManagedSignature> {
         None
     }
 
@@ -2279,6 +2286,8 @@ pub struct CallTable {
     /// from a table that names functions (`CalleeSource::defined_name`).
     /// A stub, a thunk or an inferred name keeps `sub_<entry>`.
     pub definition_name: Option<String>,
+    /// Register order and result declared for this function itself.
+    pub(crate) managed: Option<ManagedSignature>,
     /// Physical arguments remain individually addressable in the IR.
     pub(crate) go_input_groups: Option<crate::go_pclntab::GoGroups>,
     pub(crate) go_stack_pair: Option<(StackAccess, u8)>,
@@ -3498,7 +3507,7 @@ fn held(function: &Function, arg: &Arg) -> Held {
 /// ABIInternal preserves no argument registers. A proved read can consume
 /// a further result of the preceding Go call without an intervening move.
 /// Candidate registers alone never establish such a read.
-fn go_input_reaches(
+fn input_reaches(
     function: &Function,
     id: ValueId,
     register: VarId,
@@ -4514,7 +4523,7 @@ fn arguments(
             else {
                 break;
             };
-            if !go_input_reaches(function, arg.value, var, callees) {
+            if !input_reaches(function, arg.value, var, callees) {
                 break;
             }
             *slot = Some((var, arg.value));
@@ -5042,7 +5051,7 @@ fn panic_inputs(
             .iter()
             .find(|arg| arg.loc == ArgLoc::Register(var))?
             .value;
-        if !go_input_reaches(function, value, var, callees) {
+        if !input_reaches(function, value, var, callees) {
             return None;
         }
         inputs[n] = Some(RecoveredArg {
@@ -5388,26 +5397,52 @@ fn describe(
     // A terminal jump may be the last step of a shared forwarding
     // stub. Its eventual destination cannot describe the call into the
     // stub. Require the original direct call to name the same entry.
-    let managed_empty = !tail
+    let managed = if !tail
         && prototype.is_none()
         && site.convention == Some(CallConvention::SysvAmd64)
-        && call_ir.is_some_and(|ir| {
-            let (Target::Direct { address }, Some(Callee::Address(entry))) = (site.target, callee)
-            else {
-                return false;
+        && let Some(ir) = call_ir
+        && let (Target::Direct { address }, Some(Callee::Address(entry))) = (site.target, callee)
+        && address == entry
+    {
+        let managed_abi = profile.is_some_and(|p| p.has_managed_abi());
+        let original = || {
+            super::original_instruction(ir, function, instruction).is_some_and(|insn| {
+                let [
+                    Effect::AbiCall {
+                        target: ControlTarget::Direct { address: raw },
+                        ..
+                    },
+                    extra @ ..,
+                ] = insn.effects.as_slice()
+                else {
+                    return false;
+                };
+                // A preservation retry appends identity writes after
+                // the same direct call. No other effect may follow it.
+                *raw == entry
+                    && (extra.is_empty()
+                        || managed_abi
+                            && crate::callee_effects::kept_call(&insn.effects)
+                                == Some(CallConvention::SysvAmd64))
+            })
+        };
+        if managed_abi {
+            callees
+                .native_aot_signature(entry)
+                .filter(|_| original())
+                .and_then(|sig| sig.arguments(function, site, callees))
+        } else {
+            let empty = if profile.is_some_and(|p| p.has_register_returns()) {
+                callees.native_aot_no_inputs(entry)
+            } else {
+                callees.native_aot_empty(entry)
             };
-            address == entry
-                && (if profile.is_some_and(|p| p.has_register_returns()) {
-                    callees.native_aot_no_inputs(entry)
-                } else {
-                    callees.native_aot_empty(entry)
-                })
-                && super::original_instruction(ir, function, instruction).is_some_and(|insn| {
-                    matches!(insn.effects.as_slice(), [crate::ir::Effect::AbiCall {
-                        target: crate::ir::ControlTarget::Direct { address: raw }, ..
-                    }] if *raw == entry)
-                })
-        });
+            (empty && original()).then(Vec::new)
+        }
+    } else {
+        None
+    };
+    let declared_managed = managed.is_some();
     let bounds = if profile.is_some_and(|p| p.has_go_bounds())
         && !tail
         && prototype.is_none()
@@ -5423,10 +5458,8 @@ fn describe(
     let bounds_code = bounds.as_ref().map(|(encoded, _)| *encoded);
     let (mut args, mut arity) = if let Some((_, inputs)) = bounds {
         (inputs, Source::Summary)
-    } else if managed_empty {
-        // No register bank supplies arguments. In particular a live XMM
-        // value cannot be a floating point argument of this declaration.
-        (Vec::new(), Source::Prototype)
+    } else if let Some(inputs) = managed {
+        (inputs, Source::Prototype)
     } else if contract_arg.is_some() || objc_arc.is_some() {
         let argument = contract_arg
             .and_then(|root| register(function, root))
@@ -5638,7 +5671,7 @@ fn describe(
         inferred_arity,
         signature_evidence: if let Some(encoded) = bounds_code {
             Some(SignatureEvidence::GoPanicBounds { encoded })
-        } else if managed_empty {
+        } else if declared_managed {
             Some(SignatureEvidence::NativeAotSignature)
         } else {
             prototype.and_then(|prototype| match (arc_contracts, prototype.row) {

@@ -4650,6 +4650,10 @@ mod callee_log {
     const DARWIN_STACK_CHECK_GO_BOUNDS_VERSION: u8 = 33;
     // Keyed by direct call PC. The destination is fixed by that instruction.
     const GO_AMD64_BOUNDS: u8 = 47;
+    const MANAGED_SIGNATURE: u8 = 48;
+    const MANAGED_VERSION: u8 = 34;
+    const DARWIN_STACK_CHECK_MANAGED_VERSION: u8 = 35;
+    use crate::decompile::calls::ManagedSignature;
     const MAX_CONVENTION_TAG: u8 = 35;
     /// The last shown-arity tag (`shown_arity_tag`).
     const MAX_SHOWN_ARITY_TAG: u8 = 38;
@@ -4753,6 +4757,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_GO_FRAME_VERSION
                     | GO_BOUNDS_VERSION
                     | DARWIN_STACK_CHECK_GO_BOUNDS_VERSION
+                    | MANAGED_VERSION
+                    | DARWIN_STACK_CHECK_MANAGED_VERSION
             )
         })
     }
@@ -5799,7 +5805,7 @@ mod callee_log {
                     let flags = input.byte()?;
                     let conv_tag = flags >> 2;
                     let max_tag = if allow_call_evidence {
-                        GO_AMD64_BOUNDS
+                        MANAGED_SIGNATURE
                     } else if shown_arity {
                         MAX_SHOWN_ARITY_TAG
                     } else {
@@ -5818,6 +5824,8 @@ mod callee_log {
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
                         match conv_tag {
+                            MANAGED_SIGNATURE =>
+                                flags & 3 == 3 && ManagedSignature::decode(reads).is_some(),
                             GO_AMD64_BOUNDS =>
                                 flags & 3 == 3
                                     && u16::try_from(reads)
@@ -6313,6 +6321,9 @@ mod callee_log {
             &self,
             profile: &crate::decompile::profile::SemanticProfile,
         ) -> bool {
+            if self.extension.go_tag() == Some(MANAGED_SIGNATURE) {
+                return profile.has_managed_abi();
+            }
             if profile.has_go_bounds() {
                 return true;
             }
@@ -6511,6 +6522,10 @@ mod callee_log {
             let shown = late && self.extension.has_shown_arity();
             let go = self.extension.go_tag();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if go == Some(MANAGED_SIGNATURE) => MANAGED_VERSION,
+                (true, false) if go == Some(MANAGED_SIGNATURE) => {
+                    DARWIN_STACK_CHECK_MANAGED_VERSION
+                }
                 (true, true) if go == Some(GO_AMD64_BOUNDS) => GO_BOUNDS_VERSION,
                 (true, false) if go == Some(GO_AMD64_BOUNDS) => {
                     DARWIN_STACK_CHECK_GO_BOUNDS_VERSION
@@ -6612,7 +6627,12 @@ mod callee_log {
                 version,
                 GO_SPILLS_VERSION | DARWIN_STACK_CHECK_GO_SPILLS_VERSION
             );
-            let go_inputs = bounds
+            let managed = matches!(
+                version,
+                MANAGED_VERSION | DARWIN_STACK_CHECK_MANAGED_VERSION
+            );
+            let go_inputs = managed
+                || bounds
                 || frame
                 || groups
                 || area
@@ -6671,6 +6691,7 @@ mod callee_log {
                 | GO_GROUPS_VERSION
                 | GO_FRAME_VERSION
                 | GO_BOUNDS_VERSION
+                | MANAGED_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -6686,6 +6707,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_GO_GROUPS_VERSION
                 | DARWIN_STACK_CHECK_GO_FRAME_VERSION
                 | DARWIN_STACK_CHECK_GO_BOUNDS_VERSION
+                | DARWIN_STACK_CHECK_MANAGED_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -6805,7 +6827,8 @@ mod callee_log {
                     && area == (go == Some(GO_AMD64_AREA))
                     && groups == (go == Some(GO_AMD64_GROUPS))
                     && frame == (go == Some(GO_AMD64_FRAME))
-                    && bounds == (go == Some(GO_AMD64_BOUNDS)),
+                    && bounds == (go == Some(GO_AMD64_BOUNDS))
+                    && managed == (go == Some(MANAGED_SIGNATURE)),
                 "Go input answers disagree with the journal version"
             );
             ensure!(
@@ -6976,6 +6999,15 @@ mod callee_log {
 
         fn native_aot_empty(&self, address: u64) -> bool {
             self.address_prototypes.get(&address) == Some(&NATIVE_AOT_EMPTY)
+        }
+
+        fn native_aot_signature(&self, address: u64) -> Option<ManagedSignature> {
+            ManagedSignature::decode(
+                self.extension
+                    .callee_arities
+                    .get(&(address, MANAGED_SIGNATURE))?
+                    .reads,
+            )
         }
 
         fn go_panic_bounds(&self, pc: u64, _: u64) -> Option<u16> {
@@ -7716,6 +7748,19 @@ mod callee_log {
                     .insert(slot, class.clone());
             }
             answer
+        }
+
+        fn native_aot_signature(&self, address: u64) -> Option<ManagedSignature> {
+            let signature = self.inner.native_aot_signature(address)?;
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, MANAGED_SIGNATURE),
+                CalleeArity {
+                    reads: signature.encode(),
+                    exact: true,
+                    exact_extended: true,
+                },
+            );
+            Some(signature)
         }
 
         fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
@@ -10067,6 +10112,49 @@ mod tests {
         let bytes = recording.into_log().encode_v2(ENTRY)?;
         let replay = CalleeLog::decode(&bytes, ENTRY)?;
         assert_eq!(replay.go_frame_with_aligned_restart(ENTRY), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_declarations_replay_only_in_their_layer() -> Result<()> {
+        use crate::decompile::{
+            calls::{CalleeSource, ManagedSignature},
+            profile,
+        };
+        struct Runtime;
+        impl CalleeSource for Runtime {
+            fn native_aot_signature(&self, pc: u64) -> Option<ManagedSignature> {
+                ManagedSignature::decode(if pc == ENTRY {
+                    0xc000_0036
+                } else {
+                    0x8000_0000
+                })
+            }
+            fn darwin_stack_check_slot(&self, _: u64) -> bool {
+                true
+            }
+        }
+        for darwin in [false, true] {
+            let source = Recording::new(&Runtime);
+            if darwin {
+                assert!(source.darwin_stack_check_slot(ENTRY));
+            }
+            for pc in [ENTRY, ENTRY + 64] {
+                assert!(source.native_aot_signature(pc).is_some());
+            }
+            let bytes = source.into_log().encode_v2(ENTRY)?;
+            let replay = CalleeLog::decode_for(&bytes, ENTRY, profile::current())?;
+            for pc in [ENTRY, ENTRY + 64] {
+                assert_eq!(
+                    replay.native_aot_signature(pc),
+                    Runtime.native_aot_signature(pc)
+                );
+            }
+            for row in [0xb505, 0xb569, 0xb5cd, 0xb631] {
+                let prior = profile::profile(0xffff_ffff_ffff_0000 | row).unwrap();
+                assert!(CalleeLog::decode_for(&bytes, ENTRY, prior).is_err());
+            }
+        }
         Ok(())
     }
 
