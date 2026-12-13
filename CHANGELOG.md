@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go bounds registers (iteration 51).** SSA now tracks the registers named by Go 1.26 amd64 bounds checks even when they fall outside the usual argument list. A missing definition keeps ordinary call recovery. A separate profile preserves earlier sweeps.
+- **Blind comparison.** From `f018c71` to `307c74a`, explicit lists inconsistent with the encoded operands fell from 1,924 to 100 among 25,497 rendered Caddy calls. Another 160 calls remained outside partial output. Six more function headers matched the debug twin, with no lost matches. All 2,415 direct NativeAOT calls to known parameterless entries kept empty lists.
+
 - **NativeAOT register returns (iteration 50).** Direct calls to static, nongeneric methods with empty parameter lists can now use a resolved class or integer result to exclude a hidden return buffer. The image must supply the declaration. Older profiles retain their original treatment of these calls.
 - **Blind comparison.** From `002a598` to `6fce212`, unknown argument lists in the NativeAOT image fell from 1,182 to 1,052 across 1,039 and 915 distinct instruction and destination pairs respectively. All 286 additional call proofs agreed with the parameter counts of the debug twin. Strict completion stayed at 8,751 of 9,044 functions.
 
