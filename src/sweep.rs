@@ -2314,9 +2314,23 @@ fn panic_bounds_newest_key(key: ProfileKey) -> ProfileKey {
     with_macho_metadata_starts_discovery(with_stub_padding_discovery(panic_bounds_key(key)))
 }
 
+fn register_returns_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_register_returns(panic_bounds_profile(prior))
+}
+
+fn register_returns_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, register_returns_profile)
+}
+
+fn register_returns_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(register_returns_key(key)))
+}
+
 fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     go_semantic_key(key, |prior| {
-        semantic_profiles::with_register_returns(panic_bounds_profile(prior))
+        semantic_profiles::with_bounds_registers(register_returns_profile(prior))
     })
 }
 
@@ -2340,6 +2354,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     // An iterator must own the historic keys after the caller drops the request.
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let returns = register_returns_key(key.clone());
+    let returns_newest = register_returns_newest_key(key.clone());
     let panic = panic_bounds_key(key.clone());
     let panic_newest = panic_bounds_newest_key(key.clone());
     let managed = managed_key(key.clone());
@@ -2373,6 +2389,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     [
         (newest != latest).then_some(newest),
         Some(latest),
+        (returns_newest != returns).then_some(returns_newest),
+        Some(returns),
         (panic_newest != panic).then_some(panic_newest),
         Some(panic),
         (managed_newest != managed).then_some(managed_newest),
@@ -5309,6 +5327,8 @@ impl SweepRunner {
                         || *key == flat_trace_newest_key(profile(&key.name))
                         || *key == frame_provenance_key(profile(&key.name))
                         || *key == frame_provenance_newest_key(profile(&key.name))
+                        || *key == register_returns_key(profile(&key.name))
+                        || *key == register_returns_newest_key(profile(&key.name))
                         || *key == panic_bounds_key(profile(&key.name))
                         || *key == panic_bounds_newest_key(profile(&key.name))
                         || *key == managed_key(profile(&key.name))
@@ -8027,6 +8047,8 @@ mod tests {
                             || detached == super::flat_trace_newest_key(key.clone())
                             || detached == super::frame_provenance_key(key.clone())
                             || detached == super::frame_provenance_newest_key(key.clone())
+                            || detached == super::register_returns_key(key.clone())
+                            || detached == super::register_returns_newest_key(key.clone())
                             || detached == super::panic_bounds_key(key.clone())
                             || detached == super::panic_bounds_newest_key(key.clone())
                             || detached == super::managed_key(key.clone())
@@ -12690,6 +12712,8 @@ mod tests {
             listed.next(&newest);
             listed.next(&latest);
             for historic in [
+                register_returns_newest_key,
+                register_returns_key,
                 panic_bounds_newest_key,
                 panic_bounds_key,
                 managed_newest_key,

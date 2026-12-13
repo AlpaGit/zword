@@ -235,6 +235,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_register_returns() {
         hasher.update(b"\0native-aot-register-returns/v1");
     }
+    if semantic.has_bounds_registers() {
+        hasher.update(b"\0go-panic-bounds/v2");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 

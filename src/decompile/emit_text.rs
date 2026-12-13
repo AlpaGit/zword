@@ -4263,6 +4263,14 @@ impl Printer<'_> {
                     Operand::Register(_) => {
                         if let Some(arg) = registers.next() {
                             self.operand(line, arg.value, TERNARY + 1);
+                        } else {
+                            self.token(
+                                line,
+                                "/* unknown operand */",
+                                TokenKind::Unknown,
+                                site_origin,
+                                Basis::Unknown,
+                            );
                         }
                     }
                 }

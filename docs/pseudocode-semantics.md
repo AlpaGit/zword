@@ -581,6 +581,8 @@ Rows 1436 to 1488 add `native-aot-register-returns/v1`. The same NativeAOT direc
 
 The `go_panic_bounds` evidence retains the encoded check kind, signedness and operands. Only register operands appear in the physical argument list, in check order. These inputs do not declare source parameters, a result or a termination effect. Journal versions 32 and 33 record tag 47 by call PC. Earlier layers retain their original keys and interpretation.
 
+Rows 1536 to 1588 add `go-panic-bounds/v2`. SSA tracks registers selected by the check even outside the ABIInternal argument bank (RDX, R12, R13 and R15). Each such read uses the definition reaching the original call before its clobbers. A repeated register supplies both operands. Ordinary calls keep their existing argument bank. Earlier layers replay tag 47 with their original bank.
+
 Rows 1136 to 1188 use the digest component `frame-bounds/v1`. Trace reads stop at independent FUNCDATA starts. Functions may share a record. Pending rows on older profiles retain their original trace limits. Journal versions 30 and 31 accept a one-register prefix under tag 46 only from the frame provenance layer onward. This preserves the physical input count without creating a group.
 
 For large frames, both the subtraction underflow and the guard comparison must branch to the same verified restart. When ordinary calls supply no Go convention, replacing the System V default requires a complete restart, an independent argument trace and reads of exactly that integer register prefix. Rows 1036 to 1088 keep the previous gaps and add `frame-provenance/v1` to the digest. The journal still records the selected frame and grouping under the existing tags.
