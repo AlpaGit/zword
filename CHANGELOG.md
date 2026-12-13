@@ -2,8 +2,11 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Cold reads (iteration 59).** A sweep that decodes a landing pad now stores that function's tokens and documents directly. Earlier pins still export their text. If replay needs a missing landing pad graph, the reader explains why a fresh sweep is needed. The extra storage is largest on the Rust binaries.
+- **Profile keys.** A marked 12-bit counter above the existing proof bits starts at generation zero. Earlier plans retain their identifiers and can resume alongside new plans. Fresh pins reflect the new manifests. The rendered pseudocode and strict completion rules are unchanged.
+
 - **Publication memory (iteration 58).** Finished rows waiting for publication form groups of at most 1 MiB, and claims pause once 16 MiB is waiting, as in 0.2.2. Buffered export text now counts toward both bounds. Exports are byte-identical and stores made by `2d941d6` resume unchanged.
-- **Paired costs.** Against `2d941d6` on 17 binaries, the median of per-binary peak memory ratios is 0.914 and the summed peak falls 7.4%. Stores grow 4.7% and summed time 3.7%, mostly in runs that follow the deletion of a large store, where the extra durability barriers wait longer. Against 0.2.2 on seven binaries, the median peak ratio falls from 1.359 to 1.202.
+- **Paired costs.** Against `2d941d6` on 17 binaries, the median of per-binary peak memory ratios is 0.914 and the summed peak falls 7.4%. Stores grow 4.7% because smaller groups create more containers (37 instead of 3 on SQLite PE). Summed time rises 3.7%, mostly in runs after deletion of the Caddy store, when the extra durability barriers wait longer. Against 0.2.2 on seven binaries, the median peak ratio falls from 1.359 to 1.202.
 
 - **Call arguments (iteration 57).** On x86-64 and AArch64, direct calls can discard trailing temporaries when the callee cannot read them. Constants and loads stay visible even when the callee ignores them. Verified ELF imports identify single-pointer C++ delete and exception helpers. A separate profile keeps earlier stores readable.
 - **Blind comparison.** From `d2b9527` to `13c778b`, 765 previously conflicting argument lists matched the debug contracts. Header counts gained 39 matches without losing any. Three more functions met the strict completion criteria.
