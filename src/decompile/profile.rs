@@ -1939,7 +1939,8 @@ const fn generation_bits(number: u16) -> ProfileId {
 
 pub(crate) const CURRENT_GENERATION_BITS: ProfileId = generation_bits(CURRENT_GENERATION);
 pub(crate) const EXTENDED_OFFSETS: ProfileId = ProfileId::MAX << 77;
-const CURRENT_OFFSETS: ProfileId = (EXTENDED_OFFSETS & !GENERATION_FIELD) | CURRENT_GENERATION_BITS;
+pub(crate) const CURRENT_OFFSETS: ProfileId =
+    (EXTENDED_OFFSETS & !GENERATION_FIELD) | CURRENT_GENERATION_BITS;
 
 // Decode before resolving rules. An unmarked id is an exact alias for
 // generation zero, but retains its original bytes for hashing and replay.
@@ -6022,6 +6023,7 @@ mod tests {
     /// The lazy offsets of the former `u32` id: every bit from 0x200000 to
     /// 0x80000000.
     const U32_LAZY_OFFSETS: ProfileId = 0xffe0_0000;
+    const CURRENT_LAZY: ProfileId = (LAZY_OFFSETS & !GENERATION_FIELD) | CURRENT_GENERATION_BITS;
 
     /// The id `before_callee_types()` served with row 82 (the former `u32`
     /// ceiling) and now with row 86. Saved pins, sweep keys and cache names
@@ -8151,11 +8153,11 @@ mod tests {
         for layers in subsets(special) {
             combinations.extend([layers, layers | low, layers | newest]);
         }
-        combinations.push(LAZY_OFFSETS);
+        combinations.push(CURRENT_LAZY);
         combinations.retain(|&lazy| lazy != 0);
         combinations.sort_unstable();
         combinations.dedup();
-        assert!(combinations.contains(&LAZY_OFFSETS));
+        assert!(combinations.contains(&CURRENT_LAZY));
         for offset in offsets {
             assert!(combinations.binary_search(&offset).is_ok());
         }
@@ -8509,7 +8511,7 @@ mod tests {
         } else {
             let rows: Vec<_> = lazy_twin_rows().collect();
             assert!(!rows.is_empty());
-            assert_eq!(check_lazy_twin_rows(&rows, &[LAZY_OFFSETS]), rows.len());
+            assert_eq!(check_lazy_twin_rows(&rows, &[CURRENT_LAZY]), rows.len());
         }
     }
 
@@ -9437,7 +9439,7 @@ mod tests {
     #[test]
     fn row_80_dispatches_over_row_75_and_unassigned_ids_have_no_profile() {
         for id in UNASSIGNED_ROWS {
-            for flags in [0, READABLE_PROFILE_OFFSET, 0x1fb000, LAZY_OFFSETS] {
+            for flags in [0, READABLE_PROFILE_OFFSET, 0x1fb000, CURRENT_LAZY] {
                 assert_eq!(profile(id | flags), None, "{:#x}", id | flags);
                 assert_eq!(base_profile_id(id | flags), id | flags);
             }

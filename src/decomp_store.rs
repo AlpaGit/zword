@@ -12830,7 +12830,7 @@ mod tests {
         assert!(after.profile.has_leavew());
         assert_eq!(
             after.profile.id ^ leavew.profile.id,
-            (1 << 76) | profile::EXTENDED_OFFSETS
+            (1 << 76) | profile::CURRENT_OFFSETS
         );
         assert_eq!(after.decompilation.text(), leavew.decompilation.text());
         assert_eq!(after.ir.schema_version, before.ir.schema_version);
@@ -13158,7 +13158,7 @@ mod tests {
         assert_eq!(
             profile::current().id,
             x1.id
-                | profile::EXTENDED_OFFSETS
+                | profile::CURRENT_OFFSETS
                 | 1 << 59
                 | 1 << 62
                 | 1 << 64
