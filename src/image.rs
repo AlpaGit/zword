@@ -7962,6 +7962,9 @@ impl GoSections {
                     data.read_bytes_at(section.file.start, size).ok()
                 });
             if let Some(info) = release {
+                if let Some(index) = go_pclntab::assembly::Index::read(&parsed, bytes, info) {
+                    parsed.assembly = index;
+                }
                 parsed.bounds = go_pclntab::bounds::index(&parsed, bytes, info);
             }
             if let Some(trace) = func_data {

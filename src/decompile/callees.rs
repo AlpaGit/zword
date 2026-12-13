@@ -240,6 +240,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_managed_abi() {
         hasher.update(b"\0native-aot-sysv/v1");
     }
+    if semantic.has_go_contracts() {
+        hasher.update(b"\0go-amd64-contracts/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2551,6 +2554,13 @@ impl CalleeSource for CalleeNames {
             true,
             super::calls::TailInputs::BranchWrites,
         )
+    }
+
+    fn go_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
+        match self.functions.get(&address)?.go_proof? {
+            go_spills::Proof::Assembly(contract) => Some(contract),
+            _ => None,
+        }
     }
 
     fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
@@ -4924,6 +4934,15 @@ impl Builder {
                 let groups = function.input_groups.or(function.legacy_groups);
                 let proof = if function.empty_input_area() {
                     Some(Proof::Physical(0))
+                } else if amd64 && function.flag & 4 != 0 && image.info.format == "elf" {
+                    go.table.assembly.lookup(address).and_then(|contract| {
+                        let mut buf = [0; 174];
+                        let len = usize::try_from(function.end.checked_sub(address)?)
+                            .ok()?
+                            .min(buf.len());
+                        let code = image.read_code_into(address, &mut buf[..len]).ok()?;
+                        contract.matches(code).then_some(Proof::Assembly(contract))
+                    })
                 } else if amd64 {
                     go_spills::count(image, &go.table, function, groups)
                         .or_else(|| function.legacy_stack_pair.map(Proof::Stack))

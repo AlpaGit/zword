@@ -22,6 +22,7 @@ const MOV: [(u8, u8); 9] = [
 /// Mutually exclusive evidence, copied out of a borrowed name entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Proof {
+    Assembly(crate::go_pclntab::assembly::Contract),
     Physical(u8),
     Displaced(u8),
     Padded(u8),

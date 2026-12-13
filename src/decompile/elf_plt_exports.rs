@@ -254,6 +254,10 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs?.input_arity(address, convention)
     }
 
+    fn go_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
+        self.proofs?.go_assembly(address)
+    }
+
     fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
         self.proofs?.go_spilled_inputs(address)
     }

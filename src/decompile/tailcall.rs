@@ -58,28 +58,44 @@ pub(super) fn go_forwarder(
     ir: &FunctionIr,
     side: &super::pipeline::GraphSideInfo,
     callees: &dyn CalleeSource,
+    contracts: bool,
 ) -> bool {
-    use crate::ir::{BinaryOp, CallConvention, EffectiveAddress, Location, RegisterSlice, Value};
     let [target] = side.go_tail_targets.as_slice() else {
         return false;
     };
+    side.architecture == "x86_64" && forwards(ir, *target, callees, contracts)
+}
+
+pub(super) fn forwards(
+    ir: &FunctionIr,
+    target: u64,
+    callees: &dyn CalleeSource,
+    contracts: bool,
+) -> bool {
+    use crate::ir::{BinaryOp, CallConvention, EffectiveAddress, Location, RegisterSlice, Value};
     let [block] = ir.blocks.as_slice() else {
         return false;
     };
     let Some((jump, body)) = block.instructions.split_last() else {
         return false;
     };
-    if side.architecture != "x86_64"
-        || block.start != ir.entry
-        || ir.entry == *target
+    if block.start != ir.entry
+        || ir.entry == target
         || jump.status != LiftStatus::Exact
         || !matches!(jump.effects.as_slice(), [Effect::Branch {
             target: ControlTarget::Direct { address }, condition: None
-        }] if address == target)
+        }] if *address == target)
     {
         return false;
     }
-    let Some(words @ 1..=9) = callees.go_spilled_inputs(*target) else {
+    let Some(words @ 1..=9) = callees.go_spilled_inputs(target).or_else(|| {
+        if contracts
+            && let Some(crate::go_pclntab::GoFrame::Spills(n)) = callees.go_bounded_frame(target)
+        {
+            return Some(n);
+        }
+        None
+    }) else {
         return false;
     };
     if callees.go_area_words(ir.entry) != Some(words) {

@@ -1640,8 +1640,8 @@ fn native_with_scratch(
             }
             side.tail_targets = starts;
             side.go_tail_targets = go_tail_targets(&ir, side, callees);
-            side.go_forwarder =
-                profile.has_go_tail_inputs() && super::tailcall::go_forwarder(&ir, side, callees);
+            side.go_forwarder = profile.has_go_tail_inputs()
+                && super::tailcall::go_forwarder(&ir, side, callees, profile.has_go_contracts());
         }
         calls::assume_go_register_abi(&mut ir, side.as_ref());
         if let Some(side) = side.as_ref() {
@@ -1761,7 +1761,8 @@ fn native_with_scratch(
         side.float_sites = sites.clone();
     }
     let go_spills = (calls_pass && profile.has_go_spills()).then_some(callees);
-    let go_bounds = (calls_pass && profile.has_bounds_registers()).then_some(callees);
+    let go_bounds = (calls_pass && profile.has_bounds_registers())
+        .then_some((callees, profile.has_go_contracts()));
     let mut built = ssa_build::build_with_float_sites_scratch(
         &ir,
         options,
@@ -1844,7 +1845,12 @@ fn native_with_scratch(
                     super::tailcall::trim_except(&mut again, callees, &kept, arm_starts);
                 trimmed_side.go_tail_targets = go_tail_targets(&again, &trimmed_side, callees);
                 trimmed_side.go_forwarder = profile.has_go_tail_inputs()
-                    && super::tailcall::go_forwarder(&again, &trimmed_side, callees);
+                    && super::tailcall::go_forwarder(
+                        &again,
+                        &trimmed_side,
+                        callees,
+                        profile.has_go_contracts(),
+                    );
                 calls::assume_go_register_abi(&mut again, Some(&trimmed_side));
                 calls::assume_aapcs32_vfp(&mut again, Some(&trimmed_side));
                 crate::callee_effects::keep_across_calls(

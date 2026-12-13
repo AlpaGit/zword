@@ -4785,6 +4785,9 @@ mod callee_log {
     const MANAGED_SIGNATURE: u8 = 48;
     const MANAGED_VERSION: u8 = 34;
     const DARWIN_STACK_CHECK_MANAGED_VERSION: u8 = 35;
+    const GO_ASSEMBLY: u8 = 49;
+    const GO_ASSEMBLY_VERSION: u8 = 36;
+    const DARWIN_STACK_CHECK_GO_ASSEMBLY_VERSION: u8 = 37;
     use crate::decompile::calls::ManagedSignature;
     const MAX_CONVENTION_TAG: u8 = 35;
     /// The last shown-arity tag (`shown_arity_tag`).
@@ -4891,6 +4894,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_GO_BOUNDS_VERSION
                     | MANAGED_VERSION
                     | DARWIN_STACK_CHECK_MANAGED_VERSION
+                    | GO_ASSEMBLY_VERSION
+                    | DARWIN_STACK_CHECK_GO_ASSEMBLY_VERSION
             )
         })
     }
@@ -6101,7 +6106,7 @@ mod callee_log {
                     let flags = input.byte()?;
                     let conv_tag = flags >> 2;
                     let max_tag = if allow_call_evidence {
-                        MANAGED_SIGNATURE
+                        GO_ASSEMBLY
                     } else if shown_arity {
                         MAX_SHOWN_ARITY_TAG
                     } else {
@@ -6120,6 +6125,10 @@ mod callee_log {
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
                         match conv_tag {
+                            GO_ASSEMBLY =>
+                                flags & 3 == 3
+                                    && crate::go_pclntab::assembly::Contract::decode(reads)
+                                        .is_some(),
                             MANAGED_SIGNATURE =>
                                 flags & 3 == 3 && ManagedSignature::decode(reads).is_some(),
                             GO_AMD64_BOUNDS =>
@@ -6816,6 +6825,9 @@ mod callee_log {
             &self,
             profile: &crate::decompile::profile::SemanticProfile,
         ) -> bool {
+            if self.extension.go_tag() == Some(GO_ASSEMBLY) {
+                return profile.has_go_contracts();
+            }
             if self.extension.go_tag() == Some(MANAGED_SIGNATURE) {
                 return profile.has_managed_abi();
             }
@@ -7017,6 +7029,8 @@ mod callee_log {
             let shown = late && self.extension.has_shown_arity();
             let go = self.extension.go_tag();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if go == Some(GO_ASSEMBLY) => GO_ASSEMBLY_VERSION,
+                (true, false) if go == Some(GO_ASSEMBLY) => DARWIN_STACK_CHECK_GO_ASSEMBLY_VERSION,
                 (true, true) if go == Some(MANAGED_SIGNATURE) => MANAGED_VERSION,
                 (true, false) if go == Some(MANAGED_SIGNATURE) => {
                     DARWIN_STACK_CHECK_MANAGED_VERSION
@@ -7126,7 +7140,12 @@ mod callee_log {
                 version,
                 MANAGED_VERSION | DARWIN_STACK_CHECK_MANAGED_VERSION
             );
-            let go_inputs = managed
+            let assembly = matches!(
+                version,
+                GO_ASSEMBLY_VERSION | DARWIN_STACK_CHECK_GO_ASSEMBLY_VERSION
+            );
+            let go_inputs = assembly
+                || managed
                 || bounds
                 || frame
                 || groups
@@ -7187,6 +7206,7 @@ mod callee_log {
                 | GO_FRAME_VERSION
                 | GO_BOUNDS_VERSION
                 | MANAGED_VERSION
+                | GO_ASSEMBLY_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7203,6 +7223,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_GO_FRAME_VERSION
                 | DARWIN_STACK_CHECK_GO_BOUNDS_VERSION
                 | DARWIN_STACK_CHECK_MANAGED_VERSION
+                | DARWIN_STACK_CHECK_GO_ASSEMBLY_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7323,7 +7344,8 @@ mod callee_log {
                     && groups == (go == Some(GO_AMD64_GROUPS))
                     && frame == (go == Some(GO_AMD64_FRAME))
                     && bounds == (go == Some(GO_AMD64_BOUNDS))
-                    && managed == (go == Some(MANAGED_SIGNATURE)),
+                    && managed == (go == Some(MANAGED_SIGNATURE))
+                    && assembly == (go == Some(GO_ASSEMBLY)),
                 "Go input answers disagree with the journal version"
             );
             ensure!(
@@ -7503,6 +7525,15 @@ mod callee_log {
                     .get(&(address, MANAGED_SIGNATURE))?
                     .reads,
             )
+        }
+
+        fn go_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
+            let reads = self
+                .extension
+                .callee_arities
+                .get(&(address, GO_ASSEMBLY))?
+                .reads;
+            crate::go_pclntab::assembly::Contract::decode(reads)
         }
 
         fn go_panic_bounds(&self, pc: u64, _: u64) -> Option<u16> {
@@ -8402,6 +8433,19 @@ mod callee_log {
                 },
             );
             Some(signature)
+        }
+
+        fn go_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
+            let contract = self.inner.go_assembly(address)?;
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, GO_ASSEMBLY),
+                CalleeArity {
+                    reads: u32::from(contract as u8),
+                    exact: true,
+                    exact_extended: true,
+                },
+            );
+            Some(contract)
         }
 
         fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
@@ -11395,6 +11439,36 @@ mod tests {
         let bytes = recording.into_log().encode_v2(ENTRY)?;
         let replay = CalleeLog::decode(&bytes, ENTRY)?;
         assert_eq!(replay.go_frame_with_aligned_restart(ENTRY), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn go_assembly_replay_requires_its_version_and_profile() -> Result<()> {
+        use crate::decompile::{calls::CalleeSource, profile};
+        use crate::go_pclntab::assembly::Contract;
+        struct Runtime;
+        impl CalleeSource for Runtime {
+            fn go_assembly(&self, pc: u64) -> Option<Contract> {
+                (pc == ENTRY).then_some(Contract::Unspill)
+            }
+            fn darwin_stack_check_slot(&self, _: u64) -> bool {
+                true
+            }
+        }
+        let current = profile::current();
+        let prior = profile::profile(current.id & !(1 << 111)).unwrap();
+        for darwin in [true, false] {
+            let source = Recording::new(&Runtime);
+            if darwin {
+                assert!(source.darwin_stack_check_slot(ENTRY));
+            }
+            assert_eq!(source.go_assembly(ENTRY), Some(Contract::Unspill));
+            let bytes = source.into_log().encode_v2(ENTRY)?;
+            let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
+            assert_eq!(replay.go_assembly(ENTRY), Some(Contract::Unspill));
+            assert_eq!(replay.go_assembly(ENTRY + 1), None);
+            assert!(CalleeLog::decode_for(&bytes, ENTRY, prior).is_err());
+        }
         Ok(())
     }
 
