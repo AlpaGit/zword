@@ -247,6 +247,10 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs?.strict_shown_arity(address, convention)
     }
 
+    fn integer_limit(&self, address: u64, convention: CallConvention) -> Option<u8> {
+        self.proofs?.integer_limit(address, convention)
+    }
+
     fn input_arity(
         &self,
         address: u64,

@@ -905,6 +905,53 @@ fn indirect_tail_summary_and_rendering_agree_on_branch_writes() {
 }
 
 #[test]
+fn elf_integer_declarations_require_an_exact_import() {
+    use crate::decompile::{pipeline, profile};
+    struct Runtime(&'static str, bool);
+    impl CalleeSource for Runtime {
+        fn name(&self, _: u64) -> Option<String> {
+            // The source returns an owned symbol to the renderer.
+            Some(self.0.to_owned())
+        }
+        fn is_import_stub(&self, _: u64) -> bool {
+            self.1
+        }
+        fn name_evidence(&self, _: u64) -> Option<String> {
+            // The evidence outlives this lookup.
+            Some("elf_import".to_owned())
+        }
+    }
+    let recover = |layer, symbol, imported| {
+        let out = pipeline::native(
+            program(vec![
+                set("rdi", 9),
+                set("rsi", 7),
+                call(CallConvention::SysvAmd64, None),
+                ret(),
+            ]),
+            Some(side("elf", "x86_64")),
+            layer,
+            &Default::default(),
+            &Runtime(symbol, imported),
+        );
+        let call = &out.emitted.as_ref().unwrap().calls.calls[0];
+        (call.args.len(), call.signature_evidence)
+    };
+    let current = profile::current();
+    let prior = profile::profile(current.id & !(1 << 114)).unwrap();
+    for symbol in ["_ZdaPv", "_ZdlPv", "_ZSt20__throw_length_errorPKc"] {
+        assert_eq!(recover(prior, symbol, true), (2, None));
+        assert_eq!(recover(current, symbol, false), (2, None));
+        assert_eq!(
+            recover(current, symbol, true),
+            (1, Some(SignatureEvidence::DocumentedDeclaration))
+        );
+    }
+    assert_eq!(recover(current, "_ZdaPvm", true).0, 2);
+    assert_eq!(recover(current, "_ZdaPv_extra", true), (2, None));
+}
+
+#[test]
 fn elf_exception_helpers_take_the_arguments_of_their_declarations() {
     struct Runtime(bool);
     impl CalleeSource for Runtime {
@@ -3700,6 +3747,54 @@ fn explicit_call_arguments_show_only_the_objc_stub_receiver() {
         listing.contains("/* inferred receiver */, ... /* argument count unknown */"),
         "{listing}"
     );
+}
+
+#[test]
+fn integer_limit_trims_only_written_surplus_above_a_proven_input() {
+    use crate::decompile::{callee_reads::CalleeArity, pipeline, profile};
+    struct Partial(u32);
+    impl CalleeSource for Partial {
+        fn input_arity(&self, _: u64, _: CallConvention) -> Option<CalleeArity> {
+            Some(CalleeArity {
+                reads: self.0,
+                ..Default::default()
+            })
+        }
+        fn integer_limit(&self, _: u64, _: CallConvention) -> Option<u8> {
+            Some(1)
+        }
+    }
+    for (abi, format, arch) in [
+        (CallConvention::SysvAmd64, "elf", "x86_64"),
+        (CallConvention::MicrosoftX64, "pe", "x86_64"),
+        (CallConvention::Aapcs64, "elf", "aarch64"),
+    ] {
+        let regs = argument_registers(abi);
+        let count = |layer, reads| {
+            let ir = program(vec![
+                set(regs[0], 1),
+                set(regs[1], 2),
+                call(abi, None),
+                ret(),
+            ]);
+            let out = pipeline::native(
+                ir,
+                Some(side(format, arch)),
+                layer,
+                &Default::default(),
+                &Partial(reads),
+            );
+            out.emitted.unwrap().calls.calls[0].args.len()
+        };
+        let current = profile::current();
+        assert_eq!(
+            count(profile::profile(current.id & !(1 << 114)).unwrap(), 1),
+            2
+        );
+        assert_eq!(count(current, 0), 2);
+        assert_eq!(count(current, 3), 2);
+        assert_eq!(count(current, 1), 1, "{abi:?}");
+    }
 }
 
 #[test]

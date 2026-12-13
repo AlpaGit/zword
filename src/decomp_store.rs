@@ -4797,6 +4797,20 @@ mod callee_log {
     const GO_HEADER_VERSION: u8 = 40;
     const DARWIN_STACK_CHECK_GO_HEADER_VERSION: u8 = 41;
     const GO_HEADER: u8 = 51;
+    const LIMIT_VERSION: u8 = 42;
+    const DARWIN_STACK_CHECK_LIMIT_VERSION: u8 = 43;
+    const SYSV_LIMIT: u8 = 52;
+    const WIN64_LIMIT: u8 = 53;
+    const AAPCS64_LIMIT: u8 = 54;
+
+    fn limit_tag(convention: CallConvention) -> Option<u8> {
+        match convention {
+            CallConvention::SysvAmd64 => Some(SYSV_LIMIT),
+            CallConvention::MicrosoftX64 => Some(WIN64_LIMIT),
+            CallConvention::Aapcs64 => Some(AAPCS64_LIMIT),
+            _ => None,
+        }
+    }
     use crate::decompile::calls::ManagedSignature;
     const MAX_CONVENTION_TAG: u8 = 35;
     /// The last shown-arity tag (`shown_arity_tag`).
@@ -4909,6 +4923,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_GO_COMPILED_VERSION
                     | GO_HEADER_VERSION
                     | DARWIN_STACK_CHECK_GO_HEADER_VERSION
+                    | LIMIT_VERSION
+                    | DARWIN_STACK_CHECK_LIMIT_VERSION
             )
         })
     }
@@ -6119,7 +6135,7 @@ mod callee_log {
                     let flags = input.byte()?;
                     let conv_tag = flags >> 2;
                     let max_tag = if allow_call_evidence {
-                        GO_HEADER
+                        AAPCS64_LIMIT
                     } else if shown_arity {
                         MAX_SHOWN_ARITY_TAG
                     } else {
@@ -6138,6 +6154,9 @@ mod callee_log {
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
                         match conv_tag {
+                            SYSV_LIMIT => flags & 3 == 0 && (1..6).contains(&reads),
+                            WIN64_LIMIT => flags & 3 == 0 && (1..4).contains(&reads),
+                            AAPCS64_LIMIT => flags & 3 == 0 && (1..8).contains(&reads),
                             GO_HEADER =>
                                 flags & 3 == 3
                                     && crate::go_pclntab::GoHeader::decode(reads).is_some(),
@@ -6843,6 +6862,18 @@ mod callee_log {
             &self,
             profile: &crate::decompile::profile::SemanticProfile,
         ) -> bool {
+            if self.extension.go_tag().is_some_and(|tag| tag >= SYSV_LIMIT) {
+                if !profile.has_integer_limits() {
+                    return false;
+                }
+                // AArch64 plans omit the Go amd64 layers.
+                return profile.has_go_headers()
+                    || self
+                        .extension
+                        .callee_arities
+                        .keys()
+                        .all(|&(_, tag)| !(GO_ASSEMBLY..=GO_HEADER).contains(&tag));
+            }
             if self.extension.go_tag() == Some(GO_HEADER) {
                 return profile.has_go_headers();
             }
@@ -7053,6 +7084,10 @@ mod callee_log {
             let shown = late && self.extension.has_shown_arity();
             let go = self.extension.go_tag();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if go.is_some_and(|tag| tag >= SYSV_LIMIT) => LIMIT_VERSION,
+                (true, false) if go.is_some_and(|tag| tag >= SYSV_LIMIT) => {
+                    DARWIN_STACK_CHECK_LIMIT_VERSION
+                }
                 (true, true) if go == Some(GO_HEADER) => GO_HEADER_VERSION,
                 (true, false) if go == Some(GO_HEADER) => DARWIN_STACK_CHECK_GO_HEADER_VERSION,
                 (true, true) if go == Some(GO_ENTRY_KIND) => GO_COMPILED_VERSION,
@@ -7182,7 +7217,9 @@ mod callee_log {
                 version,
                 GO_HEADER_VERSION | DARWIN_STACK_CHECK_GO_HEADER_VERSION
             );
-            let go_inputs = header
+            let limits = matches!(version, LIMIT_VERSION | DARWIN_STACK_CHECK_LIMIT_VERSION);
+            let go_inputs = limits
+                || header
                 || compiled
                 || assembly
                 || managed
@@ -7249,6 +7286,7 @@ mod callee_log {
                 | GO_ASSEMBLY_VERSION
                 | GO_COMPILED_VERSION
                 | GO_HEADER_VERSION
+                | LIMIT_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7268,6 +7306,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_GO_ASSEMBLY_VERSION
                 | DARWIN_STACK_CHECK_GO_COMPILED_VERSION
                 | DARWIN_STACK_CHECK_GO_HEADER_VERSION
+                | DARWIN_STACK_CHECK_LIMIT_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7383,6 +7422,7 @@ mod callee_log {
             let go = extension.go_tag();
             ensure!(
                 go_inputs == go.is_some()
+                    && limits == go.is_some_and(|tag| tag >= SYSV_LIMIT)
                     && spills == (go == Some(GO_AMD64_SPILLS))
                     && area == (go == Some(GO_AMD64_AREA))
                     && groups == (go == Some(GO_AMD64_GROUPS))
@@ -7626,6 +7666,11 @@ mod callee_log {
                 .get(&(address, tag))
                 .or_else(|| self.extension.callee_arities.get(&(address, 0)))
                 .copied()
+        }
+
+        fn integer_limit(&self, address: u64, convention: CallConvention) -> Option<u8> {
+            let key = (address, limit_tag(convention)?);
+            u8::try_from(self.extension.callee_arities.get(&key)?.reads).ok()
         }
 
         fn shown_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
@@ -8658,6 +8703,20 @@ mod callee_log {
             let answer = self.inner.strict_shown_arity(address, convention);
             self.record_shown_arity(address, convention, answer);
             answer
+        }
+
+        fn integer_limit(&self, address: u64, convention: CallConvention) -> Option<u8> {
+            let tag = limit_tag(convention)?;
+            let limit = self.inner.integer_limit(address, convention)?;
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, tag),
+                CalleeArity {
+                    reads: u32::from(limit),
+                    exact: false,
+                    exact_extended: false,
+                },
+            );
+            Some(limit)
         }
 
         fn input_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
@@ -11590,7 +11649,7 @@ mod tests {
             }
         }
         let current = profile::current();
-        let prior = profile::profile(current.id & !(7 << 111)).unwrap();
+        let prior = profile::profile(current.id & !(15 << 111)).unwrap();
         for darwin in [true, false] {
             let source = Recording::new(&Runtime);
             if darwin {
@@ -11609,7 +11668,7 @@ mod tests {
             assert!(source.go_compiled_entry(ENTRY + 1));
             assert!(source.go_copy_entry(ENTRY + 2));
             let mut bytes = source.into_log().encode_v2(ENTRY)?;
-            let old = profile::profile(current.id & !(3 << 112)).unwrap();
+            let old = profile::profile(current.id & !(7 << 112)).unwrap();
             assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
             let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
             assert!(replay.go_compiled_entry(ENTRY + 1));
@@ -11620,6 +11679,32 @@ mod tests {
             bytes[0] -= 2;
             assert!(CalleeLog::decode_for(&bytes, ENTRY, current).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn integer_limit_replays_only_in_its_own_layer() -> Result<()> {
+        use crate::decompile::{calls::CalleeSource, profile};
+        use crate::ir::CallConvention;
+        struct Local;
+        impl CalleeSource for Local {
+            fn integer_limit(&self, _: u64, _: CallConvention) -> Option<u8> {
+                Some(2)
+            }
+        }
+        let abi = CallConvention::SysvAmd64;
+        let source = Recording::new(&Local);
+        assert_eq!(source.integer_limit(ENTRY, abi), Some(2));
+        let bytes = source.into_log().encode_v2(ENTRY)?;
+        let current = profile::current();
+        let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
+        assert_eq!(replay.integer_limit(ENTRY, abi), Some(2));
+        assert_eq!(
+            replay.integer_limit(ENTRY, CallConvention::MicrosoftX64),
+            None
+        );
+        let prior = profile::profile(current.id & !(1 << 114)).unwrap();
+        assert!(CalleeLog::decode_for(&bytes, ENTRY, prior).is_err());
         Ok(())
     }
 
@@ -11647,7 +11732,7 @@ mod tests {
         for pc in [ENTRY, ENTRY + 1] {
             assert_eq!(replay.go_header(pc), Runtime.go_header(pc));
         }
-        let old = profile::profile(current.id & !(1 << 113)).unwrap();
+        let old = profile::profile(current.id & !(3 << 113)).unwrap();
         assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
         Ok(())
     }

@@ -230,13 +230,17 @@ pub(crate) enum ShownArity {
     CallProofs,
     /// Strict body summaries follow the tail argument rules of the renderer.
     InputProofs,
+    /// Track which integer positions can still reach an open call.
+    IntegerLimits,
 }
 
 impl ShownArity {
     /// The rules of `profile`.
     pub(crate) const fn of(profile: &super::profile::SemanticProfile) -> Self {
         if profile.has_argument_evidence() && profile.has_strict_shown_arity() {
-            if profile.has_input_proofs() {
+            if profile.has_integer_limits() {
+                Self::IntegerLimits
+            } else if profile.has_input_proofs() {
                 Self::InputProofs
             } else if profile.has_call_proofs() {
                 Self::CallProofs
@@ -268,6 +272,7 @@ impl ShownArity {
                 | Self::GoSpills
                 | Self::CallProofs
                 | Self::InputProofs
+                | Self::IntegerLimits
         )
     }
 
@@ -705,6 +710,11 @@ pub trait CalleeSource {
         convention: CallConvention,
     ) -> Option<super::callee_reads::CalleeArity> {
         self.strict_shown_arity(address, convention)
+    }
+
+    /// Upper bound on integer positions, independent of other argument banks.
+    fn integer_limit(&self, _address: u64, _convention: CallConvention) -> Option<u8> {
+        None
     }
 
     /// Full-width integer input registers proved by the Go amd64 stack
@@ -4715,7 +4725,10 @@ fn arguments(
     }
     let go_words = if matches!(
         shown_arity,
-        ShownArity::GoSpills | ShownArity::CallProofs | ShownArity::InputProofs
+        ShownArity::GoSpills
+            | ShownArity::CallProofs
+            | ShownArity::InputProofs
+            | ShownArity::IntegerLimits
     ) && extended_abi_arity
         && convention == CallConvention::GoInternalAmd64
         && prototype.is_none()
@@ -4730,7 +4743,7 @@ fn arguments(
     };
     if matches!(
         shown_arity,
-        ShownArity::CallProofs | ShownArity::InputProofs
+        ShownArity::CallProofs | ShownArity::InputProofs | ShownArity::IntegerLimits
     ) && let Some(n) = go_words
         && let Some(args) = go_register_inputs(function, site, callees, &registers[..n], None)
     {
@@ -4784,7 +4797,7 @@ fn arguments(
         prototype,
         extended_abi_arity,
     );
-    let (count, source) = match prototype {
+    let (mut count, source) = match prototype {
         Some(prototype) if !prototype.variadic => {
             let int_count = if convention == CallConvention::SysvAmd64 {
                 prototype_param_banks(prototype, convention)
@@ -4826,8 +4839,10 @@ fn arguments(
             Target::Indirect { .. } => resolved_address,
         }
         && reads_are_asked(convention)
-        && let Some(arity) = if shown_arity == ShownArity::InputProofs
-            && super::callee_reads::has_shown_arity(convention)
+        && let Some(arity) = if matches!(
+            shown_arity,
+            ShownArity::InputProofs | ShownArity::IntegerLimits
+        ) && super::callee_reads::has_shown_arity(convention)
         {
             callees.input_arity(address, convention)
         } else if shown_arity.strict() && super::callee_reads::has_shown_arity(convention) {
@@ -4845,6 +4860,22 @@ fn arguments(
             arity.exact
         };
         let mask_count = (32 - arity.reads.leading_zeros()) as usize;
+        // A written temporary past the last possible input is not a
+        // parameter. Keep the heuristic source, never manufacture a
+        // prefix or infer an empty list from a register bound.
+        if shown_arity == ShownArity::IntegerLimits
+            && !is_exact
+            && !tail
+            && matches!(site.target, Target::Direct { .. })
+            && mask_count > 0
+            && mask_count < count
+            && floats.iter().all(Option::is_none)
+            && state.iter().take(mask_count).all(Option::is_some)
+            && let Some(limit) = callees.integer_limit(address, convention).map(usize::from)
+            && (mask_count..count).contains(&limit)
+        {
+            count = limit;
+        }
         let float_max = if extended_abi_arity && convention == CallConvention::MicrosoftX64 {
             floats
                 .iter()
@@ -6330,10 +6361,18 @@ fn describe(
                     Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
                 ) =>
         {
-            super::library_types::declared::row("elf", name).filter(|_| {
-                callees.is_import_stub(address)
-                    && callees.name_evidence(address).as_deref() == Some("elf_import")
-            })
+            super::library_types::declared::row("elf", name)
+                .or_else(|| {
+                    if shown_arity == ShownArity::IntegerLimits {
+                        super::library_types::declared::elf_pointer(name)
+                    } else {
+                        None
+                    }
+                })
+                .filter(|_| {
+                    callees.is_import_stub(address)
+                        && callees.name_evidence(address).as_deref() == Some("elf_import")
+                })
         }
         (Some(format), None, Some(name), Some(callee)) => {
             declared_row(format, name, callee, callees)
@@ -6517,6 +6556,7 @@ fn describe(
                     | ShownArity::GoSpills
                     | ShownArity::CallProofs
                     | ShownArity::InputProofs
+                    | ShownArity::IntegerLimits
             ) && prototype.is_none(),
         )
     {

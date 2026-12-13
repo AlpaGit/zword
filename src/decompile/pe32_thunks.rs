@@ -319,6 +319,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.strict_shown_arity(address, convention)
     }
 
+    fn integer_limit(&self, address: u64, convention: CallConvention) -> Option<u8> {
+        self.inner.integer_limit(address, convention)
+    }
+
     fn input_arity(
         &self,
         address: u64,

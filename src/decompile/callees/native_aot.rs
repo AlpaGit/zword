@@ -43,6 +43,10 @@ pub(super) struct Entries {
 }
 
 impl Entries {
+    pub(super) fn has_managed_code(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
     fn lookup(&self, pc: u64) -> Option<&Row> {
         self.rows
             .binary_search_by_key(&pc, |r| r.pc)

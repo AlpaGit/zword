@@ -250,6 +250,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_go_headers() {
         hasher.update(b"\0go-amd64-headers/v1");
     }
+    if semantic.has_integer_limits() {
+        hasher.update(b"\0integer-input-limits/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2552,6 +2555,17 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()?
             .shown_arity(address, convention, self, true)
+    }
+
+    fn integer_limit(&self, address: u64, convention: crate::ir::CallConvention) -> Option<u8> {
+        // A managed helper can use a private register convention even
+        // when no public method signature describes that address.
+        if self.native_aot_empty.has_managed_code() {
+            return None;
+        }
+        self.reads
+            .as_ref()?
+            .integer_limit(address, convention, self)
     }
 
     fn input_arity(

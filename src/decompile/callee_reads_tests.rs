@@ -316,6 +316,53 @@ fn single_segment_elf(code: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn integer_limit_preserves_unknown_indirect_inputs_individually() {
+    let abi = CallConvention::SysvAmd64;
+    let limit = |last: &[u8]| {
+        // Consume RDI, leave RSI untouched and replace RDX through R8.
+        // The indirect call could consume RSI and any remaining R9 bits.
+        let mut code = vec![0x48, 0x8b, 0x07, 0x31, 0xd2, 0x31, 0xc9, 0x45, 0x31, 0xc0];
+        code.extend_from_slice(last);
+        code.extend_from_slice(&[0xff, 0xd0, 0xc3]);
+        let image = Image::open_snapshot_bytes(
+            std::path::Path::new("indirect.elf"),
+            single_segment_elf(&code).into(),
+        )
+        .unwrap();
+        let reader = StoredReads::with_image(image);
+        reader.integer_limit(0x1000, abi, &super::super::calls::NoCallees)
+    };
+    assert_eq!(limit(&[0x41, 0xb1, 1]), None);
+    assert_eq!(limit(&[0x45, 0x31, 0xc9]), Some(2));
+}
+
+#[test]
+fn integer_limit_checks_forwarding_through_open_descendants() {
+    let abi = CallConvention::SysvAmd64;
+    let limit = |last: &[u8]| {
+        // Consume RDI and replace RSI, then forward to a local wrapper.
+        // The wrapper either overwrites every later register or leaves
+        // R9 live before calling an unknown target.
+        let mut code = vec![
+            0x48, 0x8b, 0x07, 0x31, 0xf6, 0xe8, 1, 0, 0, 0, 0xc3, 0x31, 0xd2, 0x31, 0xc9, 0x45,
+            0x31, 0xc0,
+        ];
+        code.extend_from_slice(last);
+        code.extend_from_slice(&[0xe8, 0, 0, 1, 0, 0xc3]);
+        let image = Image::open_snapshot_bytes(
+            std::path::Path::new("local.elf"),
+            single_segment_elf(&code).into(),
+        )
+        .unwrap();
+        let reader = StoredReads::with_image(image);
+        reader.integer_limit(0x1000, abi, &super::super::calls::NoCallees)
+    };
+    assert_eq!(limit(&[]), None);
+    assert_eq!(limit(&[0x41, 0xb1, 1]), None);
+    assert_eq!(limit(&[0x45, 0x31, 0xc9]), Some(1));
+}
+
+#[test]
 fn an_independent_read_survives_an_arity_budget_miss() {
     let abi = CallConvention::SysvAmd64;
     for arity_first in [true, false] {

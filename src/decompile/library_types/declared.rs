@@ -239,6 +239,32 @@ static ELF_EXCEPTIONS: &[FnSig] = &[
     sig("_ZSt28__throw_bad_array_new_lengthv", None, &[]),
 ];
 
+// Global unsized deallocation and the single-message overloads of
+// libstdc++ exception helpers (new and bits/functexcept.h). A sized or
+// aligned delete, or a variadic format helper, has a different symbol.
+static ELF_POINTERS: &[FnSig] = &[
+    sig("_ZdaPv", None, &[("ptr", K::P("void *", To::Opaque("")))]),
+    sig("_ZdlPv", None, &[("ptr", K::P("void *", To::Opaque("")))]),
+    sig("_ZSt19__throw_ios_failurePKc", None, MESSAGE),
+    sig("_ZSt19__throw_logic_errorPKc", None, MESSAGE),
+    sig("_ZSt19__throw_range_errorPKc", None, MESSAGE),
+    sig("_ZSt20__throw_domain_errorPKc", None, MESSAGE),
+    sig("_ZSt20__throw_length_errorPKc", None, MESSAGE),
+    sig("_ZSt20__throw_out_of_rangePKc", None, MESSAGE),
+    sig("_ZSt21__throw_runtime_errorPKc", None, MESSAGE),
+    sig("_ZSt22__throw_overflow_errorPKc", None, MESSAGE),
+    sig("_ZSt23__throw_underflow_errorPKc", None, MESSAGE),
+    sig("_ZSt24__throw_invalid_argumentPKc", None, MESSAGE),
+];
+const MESSAGE: &[(&str, K)] = &[("message", CONST_CHAR_P)];
+
+pub(crate) fn elf_pointer(name: &str) -> Option<&'static FnSig> {
+    if !name.starts_with("_Z") {
+        return None;
+    }
+    ELF_POINTERS.iter().find(|row| row.name == name)
+}
+
 /// The row declaring `name` for an image of `format` on a 64-bit target.
 pub fn row(format: &str, name: &str) -> Option<&'static FnSig> {
     let table: &'static [FnSig] = match format {
@@ -282,4 +308,5 @@ pub fn all() -> impl Iterator<Item = &'static FnSig> {
         .chain(DARWIN.iter())
         .chain(DARWIN_FRAMEWORKS.iter())
         .chain(ELF_EXCEPTIONS)
+        .chain(ELF_POINTERS)
 }

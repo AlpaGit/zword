@@ -1152,6 +1152,10 @@ impl SemanticProfile {
         self.id & REGISTER_RETURNS_PROFILE_OFFSET != 0
     }
 
+    pub(crate) const fn has_integer_limits(&self) -> bool {
+        self.id & INTEGER_LIMITS_PROFILE_OFFSET != 0
+    }
+
     pub(crate) const fn has_go_headers(&self) -> bool {
         self.id & GO_HEADERS_PROFILE_OFFSET != 0
     }
@@ -1840,6 +1844,7 @@ const MANAGED_ABI_PROFILE_OFFSET: ProfileId = 1 << 110;
 const GO_CONTRACTS_PROFILE_OFFSET: ProfileId = 1 << 111;
 const GO_OPERANDS_PROFILE_OFFSET: ProfileId = 1 << 112;
 const GO_HEADERS_PROFILE_OFFSET: ProfileId = 1 << 113;
+const INTEGER_LIMITS_PROFILE_OFFSET: ProfileId = 1 << 114;
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
@@ -1921,8 +1926,8 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
     | NEXT_LAYER_OFFSETS;
 /// The lazy layers `for_graph` peels and restores as they are: every one but
 /// the Objective-C messages layer, which only a Mach-O graph keeps.
-const GENERATIONS: ProfileId = ((1 << 19) - 1) << 95;
-pub(crate) const EXTENDED_OFFSETS: ProfileId = ((1 << 37) - 1) << 77;
+const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
+pub(crate) const EXTENDED_OFFSETS: ProfileId = ((1 << 38) - 1) << 77;
 // These passes survive graph selection on every architecture.
 const PLAIN_LAYER_OFFSETS: ProfileId = EXTENDED_OFFSETS
     | (LAZY_OFFSETS & ((1 << 58) - 1) & !(OBJC_MESSAGES_PROFILE_OFFSET | LEAVEW_PROFILE_OFFSET));
@@ -2272,8 +2277,12 @@ fn twins(combination: usize) -> &'static [SemanticProfile; TWIN_ROWS] {
 fn twin_indices(id: ProfileId) -> Option<(usize, usize)> {
     let base = id & !TWIN_OFFSETS;
     let flags = id & TABLE_OFFSETS;
-    // Proof layers form a prefix, each relies on the preceding evidence.
-    let proofs = (id & GENERATIONS) >> 95;
+    // The integer proof also applies to the AArch64 prefix, which
+    // omits the three Go amd64 layers.
+    let proofs = (id & GENERATIONS & !INTEGER_LIMITS_PROFILE_OFFSET) >> 95;
+    if id & INTEGER_LIMITS_PROFILE_OFFSET != 0 && !matches!(proofs, 0xffff | 0x7ffff) {
+        return None;
+    }
     if (proofs != 0 && (id & ARGUMENT_EVIDENCE_PROFILE_OFFSET == 0 || proofs & (proofs + 1) != 0))
         || !is_twin_row(base)
         || id & !(TWIN_OFFSETS | 0xfff) != 0
@@ -4155,9 +4164,13 @@ fn layered_profile() -> &'static SemanticProfile {
             frames,
         )))),
     )));
-    with_go_headers(with_go_operands(with_go_contracts(with_managed_abi(
-        with_bounds_registers(with_register_returns(bounds)),
+    with_integer_limits(with_go_headers(with_go_operands(with_go_contracts(
+        with_managed_abi(with_bounds_registers(with_register_returns(bounds))),
     ))))
+}
+
+pub(crate) fn with_integer_limits(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, INTEGER_LIMITS_PROFILE_OFFSET, 0)
 }
 
 pub(crate) fn with_go_headers(base: &'static SemanticProfile) -> &'static SemanticProfile {
@@ -6107,7 +6120,7 @@ mod tests {
         let wide = current().id;
         assert_eq!(before_x64_call_evidence().id >> 64, 4095);
         assert_eq!(upstream_profile().id >> 64, 8191);
-        assert_eq!(wide >> 64, (1 << 50) - 1);
+        assert_eq!(wide >> 64, (1 << 51) - 1);
         assert_eq!(id_json(wide), format!("\"{wide}\""));
         assert_eq!(id_json(ProfileId::MAX), format!("\"{}\"", ProfileId::MAX));
         assert_eq!(id_json(ProfileId::from(u64::MAX)), u64::MAX.to_string());
@@ -6143,9 +6156,9 @@ mod tests {
         // bit 72 the layer of callers' later calls and overwrites of X1,
         // bit 73 the guarded clamp layer and bit 74 the SIMD conversion
         // layer. Bit 75 covers full stack stores and bit 76 adds x86-64
-        // call evidence. The proof layers occupy bits 77 through 113.
+        // call evidence. The proof layers occupy bits 77 through 114.
         assert_eq!(profile(wide), Some(current()));
-        assert_eq!(profile(wide | 1 << 114), None);
+        assert_eq!(profile(wide | 1 << 115), None);
         assert_eq!(profile(1 << 111 | NATIVE_HIR_PROFILE), None);
     }
 
@@ -7841,7 +7854,10 @@ mod tests {
                 let abi = with_managed_abi(registers);
                 let contracts = with_go_contracts(abi);
                 let operands = with_go_operands(contracts);
-                assert_eq!(profile(old | GENERATIONS), Some(with_go_headers(operands)));
+                assert_eq!(
+                    profile(old | GENERATIONS),
+                    Some(with_integer_limits(with_go_headers(operands)))
+                );
                 assert_eq!(profile(old | (((1 << 18) - 1) << 95)), Some(operands));
                 assert!(contracts.has_go_contracts() && !abi.has_go_contracts());
                 assert_eq!(profile(old | (((1 << 16) - 1) << 95)), Some(abi));

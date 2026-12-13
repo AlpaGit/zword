@@ -167,6 +167,9 @@ pub struct BodyArity {
     /// entry value: the unknown callee may read it, so under the strict
     /// rules (`PassSet::STRICT_SHOWN_ARITY`) the body is open.
     pub shown_entry_open: bool,
+    /// Integer inputs exposed to unresolved transfers, including
+    /// preserved bits. None if the body cannot bound such transfers.
+    pub integer_exposed: Option<u32>,
     /// Direct tail jumps to a callee with a prototype, whose reads are
     /// already in `shown_direct`: the strict rules follow no forward to them.
     pub shown_prototyped_tails: Vec<u64>,
@@ -1848,6 +1851,7 @@ fn body_arity_full(
     // An unresolved indirect call or tail jump leaves an argument register
     // past what it shows holding its entry value (strict rules only).
     let mut shown_entry_open = false;
+    let mut exposed = 0u32;
     let mut shown_prototyped_tails: Vec<u64> = Vec::new();
     // Entry values an unresolved indirect call is shown to take unchanged
     // in their own register: the body is closed only if it reads each of
@@ -2018,6 +2022,7 @@ fn body_arity_full(
                             // caller-saved entry registers were already clobbered.
                             exact = false;
                             if resolved_slot.is_none() && resolved_import_mask.is_none() {
+                                exposed |= indirect_unread_entry_bits | unnamed;
                                 if positional_c {
                                     let reach = reachable_without_call.get_or_insert_with(|| {
                                         blocks_reachable_without_call(function, convention)
@@ -2156,6 +2161,11 @@ fn body_arity_full(
                     // tail call its text shows, as for an unresolved call.
                     unresolved_tail_jump = true;
                     has_non_call_inexact = true;
+                    exposed |= unnamed;
+                    for &(_, value) in values {
+                        let (bits, overflow) = reachable_entry_bits(function, value, &bit_of);
+                        exposed |= if overflow { u32::MAX } else { bits };
+                    }
                     let calls_at =
                         calls_at.get_or_insert_with(|| super::calls::call_instructions(function));
                     match super::calls::shown_tail_arguments(
@@ -2343,6 +2353,7 @@ fn body_arity_full(
         shown_closed,
         shown_closed_if_callees_exact,
         shown_entry_open,
+        integer_exposed: (shown_extended && save_area == 0).then_some(exposed),
         shown_prototyped_tails,
     }
 }
@@ -2394,6 +2405,7 @@ fn prototype_integer_arity(
         shown_closed: true,
         shown_closed_if_callees_exact: false,
         shown_entry_open: false,
+        integer_exposed: Some(0),
         shown_prototyped_tails: Vec::new(),
     })
 }
@@ -3852,6 +3864,73 @@ impl StoredReads {
         strict: bool,
     ) -> Option<CalleeArity> {
         self.shown_arity_with(entry, convention, callees, strict, TailInputs::Legacy)
+    }
+
+    pub(crate) fn integer_limit(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        callees: &dyn CalleeSource,
+    ) -> Option<u8> {
+        if !is_positional_c_abi(convention) || callees.is_import_stub(entry) {
+            return None;
+        }
+        let registers = argument_registers(convention);
+        let bank = (1_u32 << registers.len()) - 1;
+        let mut budget = MAX_BODIES;
+        let possible = self.possible_inputs(
+            entry,
+            convention,
+            callees,
+            bank,
+            MAX_ARITY_DEPTH,
+            &mut budget,
+        );
+        if possible == 0 || possible & (bank ^ (bank >> 1)) != 0 {
+            return None;
+        }
+        u8::try_from(u32::BITS - possible.leading_zeros()).ok()
+    }
+
+    // A descendant can make the full signature uncertain without ever
+    // receiving a particular integer input. Follow only values still in
+    // their original register. Copies to another location already count
+    // as direct reads. On any open edge keep all positions reaching it.
+    fn possible_inputs(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        callees: &dyn CalleeSource,
+        wanted: u32,
+        depth: usize,
+        budget: &mut usize,
+    ) -> u32 {
+        if depth == 0 || *budget == 0 {
+            return wanted;
+        }
+        *budget -= 1;
+        let target = callees.local_plt_target(entry).unwrap_or(entry);
+        if let Some(mask) = prototype_integer_mask(callees, &Callee::Address(target), convention) {
+            return mask & wanted;
+        }
+        let Some(body) = self.arity_body(target, convention, callees, TailInputs::BranchWrites)
+        else {
+            return wanted;
+        };
+        let Some(exposed) = body.integer_exposed else {
+            return wanted;
+        };
+        let mut possible = (body.reads.direct | body.shown_direct | exposed) & wanted;
+        // Use the full SSA forwards. Narrowing a displayed byte cannot
+        // prove that the next body ignores the register's high bits.
+        for &(child, forwarded) in &body.reads.forwarded {
+            let remaining = forwarded & wanted & !possible;
+            if remaining != 0 {
+                possible |=
+                    self.possible_inputs(child, convention, callees, remaining, depth - 1, budget);
+            }
+        }
+        possible
     }
 
     pub(crate) fn shown_arity_with(
