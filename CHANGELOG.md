@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go amd64 operands (iteration 55).** Verified bounds checks can read live outputs of indirect calls. Assembly contracts check the supported Go release range and the panicIndex jump target. An untouched X15 entry value can supply two adjacent ABI0 stack words. Conflicting tail input counts leave the arguments unknown. A separate profile keeps earlier stores readable.
+- **Blind comparison.** From `0ae2e9e` to `63c40d9`, Caddy bounds checks gained 100 matches for a total of 25,497. Direct helper calls gained 32 matches for a total of 4,585 of 4,591. Prior writes to X15 prevented an entry-value proof at six sites. Unknown named calls fell from 3,585 to 3,549 occurrences across 17 images.
+
 - **Go amd64 assembly and wrappers (iteration 54).** On ELF, direct calls to selected Go 1.24.4 and 1.26.0 helpers use checked register or stack inputs. A missing input keeps the whole list unknown. Go tail wrappers can use a verified stack restart to recover forwarded words. The new semantic profile preserves earlier plans.
 - **Blind comparison.** From `427a22f` to `1852010`, 4,553 of 4,591 direct helper calls matched the expected input locations, up from zero. The other 38 remained unresolved or lost a contradictory list. All 157 previously unresolved transfers in six wrapper families matched their expected register prefixes. Unknown named calls across the panel fell from 3,902 to 3,585 occurrences.
 
