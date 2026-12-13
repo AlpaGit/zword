@@ -5623,21 +5623,20 @@ impl<'a> Builder<'a> {
                 self.function.imports.push(import.as_ref().clone());
                 self.insns[self.current as usize].import = Some(index);
             }
+            let kept = crate::callee_effects::kept_call(&instruction.effects);
             let keeps_writes = matches!(unknowns, Unknowns::None | Unknowns::Bounded)
                 || exact_link
-                || crate::callee_effects::kept_call(&instruction.effects).is_some();
+                || kept.is_some();
             if unknowns == Unknowns::Call(CallConvention::MipsO32) {
                 let writes = std::mem::take(&mut self.pending);
                 self.publish_writes(&writes);
             }
-            // A call whose contract hands back the convention's own result
-            // register is not a call of the convention (the Microsoft x64
-            // stack probe, `super::pe_stack_probe`): every register it
-            // keeps is left as it was, not written with its own value, so
-            // a later call does not find it set.
-            let keeps_unwritten = unknowns == Unknowns::Call(CallConvention::MicrosoftX64)
-                && crate::callee_effects::kept_call(&instruction.effects).is_some()
-                && crate::callee_effects::kept_registers(&instruction.effects).contains(&"rax");
+            // Microsoft x64 register preservation, including a stack probe,
+            // leaves the reaching definitions in place. Publishing synthetic
+            // self-copies would count untouched argument registers as set
+            // at a later call. A real earlier write stays on the stack.
+            let keeps_unwritten =
+                unknowns == Unknowns::Call(CallConvention::MicrosoftX64) && kept.is_some();
             self.commit(
                 block,
                 unknowns,

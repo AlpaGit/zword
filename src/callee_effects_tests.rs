@@ -1044,7 +1044,7 @@ fn aarch64_strict_trap_check_takes_any_brk_and_rejects_what_it_cannot_explain() 
     };
     // GCC's `__builtin_trap` on Linux, `brk #1000`: it never returns.
     assert!(summarize(0xd420_7d00, SummaryMode::TrapCheckedStrict));
-    // v147 took only `brk #1` (review of 895fd36, I1).
+    // v147 took only `brk #1`.
     assert!(!summarize(0xd420_7d00, SummaryMode::TrapChecked));
     // A system call returns to the next instruction, which writes x9.
     assert!(!summarize(0xd400_0001, SummaryMode::TrapCheckedStrict));

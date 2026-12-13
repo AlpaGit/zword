@@ -661,7 +661,7 @@ const PE_I386_ABI_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-swe
 /// From v128: new sweeps of PE32 i386 inputs (v120 before), with v120's
 /// graphs (`AnalysisProfile::I386Abi`) and IR schema, and the readable twin
 /// of semantic row 84, which shows a direct call of a 32-bit import thunk
-/// under the import's name and prototype (upstream sweep v128 too). v120 and
+/// under the import's name and prototype. v120 and
 /// earlier sweeps keep their keys.
 const PE_I386_IMPORT_THUNKS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v128");
 /// From v122: new sweeps of PE32+ x64 inputs (v116 before),
@@ -2677,7 +2677,7 @@ fn mba_add_newest_key(key: ProfileKey) -> ProfileKey {
 
 /// Plans made under the AAPCS64 floating-point results layer over mixed
 /// Boolean-arithmetic (`PassSet::AAPCS64_FLOAT_RESULTS`, profile bit 83) in
-/// Iteration 23C, with the use-types callee digest: their callee logs hold
+/// the use-types variant. Their callee logs hold
 /// none of the answers recorded runs used to lose. Such plans keep the key
 /// and their bytes.
 fn aapcs64_float_results_v1_semantic_key(key: ProfileKey) -> ProfileKey {
@@ -2694,9 +2694,9 @@ fn aapcs64_float_results_v1_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(aapcs64_float_results_v1_semantic_key(key))
 }
 
-/// Plans Iteration 23D (`c2cda87`) made: the AAPCS64 floating-point results
-/// profile (bit 83) with the recorded-answers callee digest that build gave
-/// it (`callees::recorded_answers_digest_on_float_results`). Such plans keep
+/// Legacy plans use the AAPCS64 floating-point results profile (bit 83)
+/// with the recorded-answers callee digest
+/// (`callees::recorded_answers_digest_on_float_results`). Such plans keep
 /// the key and resume under that build's rules, which the recorded-answers
 /// twin (bit 84) holds (`rendering_profile_of`).
 fn recorded_answers_on_float_results_semantic_key(key: ProfileKey) -> ProfileKey {
@@ -2716,12 +2716,12 @@ fn recorded_answers_on_float_results_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the recorded-answers layer over the AAPCS64
-/// floating-point results layer (profile bit 84), Iteration 24B: their
+/// floating-point results layer (profile bit 84): their
 /// callee sources take the recorded-answers digest
 /// (`callees::source_digest_for_profile`), a recorded run keeps every answer
 /// it uses (the use-types layer's import pointers and read-only values, void
 /// results, local PLT targets, strings and data names), so a sweep prints
-/// what the direct decompile prints, and the review's three text corrections
+/// what the direct decompile prints, and the three text corrections
 /// apply. Such plans keep the key and their bytes.
 fn recorded_answers_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = aapcs64_float_results_v1_semantic_key(key);
@@ -2740,7 +2740,7 @@ fn recorded_answers_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the shown-arity layer over the recorded-answers layer
-/// (profile bit 85), Iteration 26: a callee's argument count is proved
+/// (profile bit 85): a callee's argument count is proved
 /// against what the text shows, and their callee sources take the
 /// shown-arity digest (`callees::source_digest_for_profile`), whose
 /// recorded runs keep the shown-arity answers. Such plans keep the key and
@@ -2762,7 +2762,7 @@ fn shown_arity_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the strict shown-arity layer over the shown-arity layer
-/// (profile bit 86), Iteration 27B: an unresolved indirect call or tail
+/// (profile bit 86): an unresolved indirect call or tail
 /// jump that leaves an argument register past what it shows holding the
 /// entry value leaves its body open, an argument a prototype declares wider
 /// than the bits written is not narrowed, and a direct tail jump to a
@@ -2786,7 +2786,7 @@ fn strict_shown_arity_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the unread-unknown-bits layer over the strict
-/// shown-arity layer (profile bit 87), Iteration 28: unknown bits nothing
+/// shown-arity layer (profile bit 87): unknown bits nothing
 /// reads leave the text. Their callee sources take the layer's digest, whose
 /// recorded runs keep the answers of callees decompiled under it. Such plans
 /// keep the key and their bytes.
@@ -2807,7 +2807,7 @@ fn unread_unknown_bits_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the callee-preserved-registers layer over the
-/// unread-unknown-bits layer (profile bit 88), Iteration 29: caller-saved
+/// unread-unknown-bits layer (profile bit 88): caller-saved
 /// integer and vector registers proved intact across local, non-interposable
 /// direct callees stay live across calls. Their callee sources take the
 /// layer's digest, whose recorded runs keep the proved preserved masks. Such
@@ -2829,7 +2829,7 @@ fn callee_preserved_regs_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the callee-saved table-bases layer over the
-/// callee-preserved-registers layer (profile bit 89), Iteration 30: a jump
+/// callee-preserved-registers layer (profile bit 89): a jump
 /// table whose base a caller keeps in a callee-saved register across calls
 /// to callees proved to keep it is a switch. Their callee sources take the
 /// layer's digest. Such plans keep the key and their bytes.
@@ -2850,7 +2850,7 @@ fn callee_saved_table_bases_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the strict callee proofs (profile bit 90) over the
-/// callee-saved table-bases layer, Iteration 31: callees proved under the
+/// callee-saved table-bases layer: callees proved under the
 /// strict layouts (tags 11 to 16). Their callee sources take the layer's
 /// digest. Such plans keep the key and their bytes.
 fn strict_callee_proofs_semantic_key(key: ProfileKey) -> ProfileKey {
@@ -2870,7 +2870,7 @@ fn strict_callee_proofs_newest_key(key: ProfileKey) -> ProfileKey {
 }
 
 /// Plans made under the indirect-tail-targets layer (profile bit 91) over
-/// the strict callee proofs, Iteration 32. Their callee sources take the
+/// the strict callee proofs. Their callee sources take the
 /// layer's digest. Such plans keep the key and their bytes.
 fn indirect_tail_targets_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = strict_callee_proofs_semantic_key(key);
@@ -2904,7 +2904,7 @@ fn static_jump_targets_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
-/// Whether a plan was made under rules a review found wrong: sweep v146,
+/// Whether a plan was made under superseded rules: sweep v146,
 /// whose noreturn proofs took a call that a trap or `int3` follows
 /// (`analysis::NoReturnRules::TrapAfterCallV1`), or the callee
 /// preserved-registers layer of bit 88 alone, which proved a register kept
@@ -4211,7 +4211,7 @@ fn static_jump_targets_and_older_keys(key: ProfileKey) -> impl Iterator<Item = P
         // arity: its key with the discovery marker.
         (recorded_marked != recorded).then_some(recorded_marked),
         (recorded != recorded_v1).then_some(recorded),
-        // A v125 plan of Iteration 23D, which kept the recorded answers under
+        // A v125 plan, which kept the recorded answers under
         // bit 83: its key with the discovery marker.
         (recorded_v1_marked != recorded_v1).then_some(recorded_v1_marked),
         (recorded_v1 != float_results_v1).then_some(recorded_v1),
@@ -4746,7 +4746,7 @@ fn profile(name: &str) -> ProfileKey {
 }
 
 /// The semantic profile that renders the functions of a plan: the one its
-/// key pins, or for a plan of Iteration 23D under bit 83 with the
+/// key pins, or for a plan under bit 83 with the
 /// recorded-answers digest, the recorded-answers twin that keeps that
 /// build's rules (`callees::rendering_profile`).
 fn rendering_profile_of(profile: Option<&ProfileKey>) -> &'static SemanticProfile {
@@ -7034,12 +7034,8 @@ impl SweepRunner {
                         || *key == sliced_strings_newest_key(profile(&key.name))
                         || *key == merged_exits_semantic_key(profile(&key.name))
                         || *key == merged_exits_newest_key(profile(&key.name))
-                        // The plans of Iteration 24B (recorded answers), of
-                        // Iterations 26 and 27 (shown arity, sweeps v146
-                        // and v147 among them) and of Iteration 27B (strict
-                        // shown arity) resume under their own semantic
-                        // profile, callee digest and analysis profile, so a
-                        // plan never mixes renderings.
+                        // Preserve the semantic profile, callee digest and analyzer
+                        // of every resumed plan.
                         || *key == recorded_answers_semantic_key(profile(&key.name))
                         || *key == recorded_answers_newest_key(profile(&key.name))
                         || *key == shown_arity_semantic_key(profile(&key.name))
@@ -16174,13 +16170,13 @@ user-definitions
 
     /// The recorded-answers layer (bit 84) over the AAPCS64 floating-point
     /// results layer, whatever the architecture, under the shown-arity layer
-    /// today. The plans of Iteration 23D (bit 83 with the recorded-answers
-    /// digest), of Iteration 23C (bit 83 with the use-types digest) and of
+    /// today. The plans (bit 83 with the recorded-answers
+    /// digest), (bit 83 with the use-types digest) and of
     /// the mixed Boolean-arithmetic layer stay findable, each with its own
-    /// sweep id; a 23D plan resumes under the recorded-answers twin, a 23C
-    /// plan under its own profile (audit B1 of 016cc11).
+    /// sweep id; a recorded-answers plan resumes under the recorded-answers twin, a use-types
+    /// plan under its own profile.
     #[test]
-    fn new_plans_print_recorded_answers_and_the_23c_and_23d_keys_stay_findable() {
+    fn new_plans_print_recorded_answers_and_both_float_keys_stay_findable() {
         for name in [
             READABLE_SWEEP_PROFILE,
             ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE,
@@ -16210,7 +16206,7 @@ user-definitions
                 semantic_profiles::without_aapcs64_float_results(below).id,
                 mba_add.semantic_profile
             );
-            // The 23D key is the 23C profile with the digest the new key has.
+            // The recorded-answers key is the use-types profile with the digest the new key has.
             assert_eq!(recorded_v1.semantic_profile, float_results.semantic_profile);
             assert_eq!(recorded_v1.callee_sources, latest.callee_sources);
             assert_ne!(recorded_v1.callee_sources, float_results.callee_sources);
@@ -16246,10 +16242,10 @@ user-definitions
 
     /// New plans print the shown-arity layer (bit 85) over the recorded
     /// answers, with a callee digest of their own; the recorded-answers
-    /// plans of Iteration 24B stay findable and render under their own
+    /// plans stay findable and render under their own
     /// profile.
     #[test]
-    fn new_plans_print_the_shown_arity_and_the_24b_keys_stay_findable() {
+    fn new_plans_print_the_shown_arity_and_the_recorded_answer_keys_stay_findable() {
         for name in [
             READABLE_SWEEP_PROFILE,
             ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE,
@@ -16284,7 +16280,7 @@ user-definitions
     }
 
     /// New plans resolve static jump targets (bit 92) over the indirect tail
-    /// targets, with a callee digest of their own; the plans of Iteration 32
+    /// targets, with a callee digest of their own; the plans
     /// stay findable and render under their own profile.
     #[test]
     fn new_plans_resolve_static_jump_targets_and_the_32_keys_stay_findable() {
@@ -16323,7 +16319,7 @@ user-definitions
     }
 
     /// The indirect tail targets (bit 91) over the strict callee proofs,
-    /// with a callee digest of their own; the plans of Iteration 31 stay
+    /// with a callee digest of their own; the plans stay
     /// findable and render under their own profile.
     #[test]
     fn new_plans_read_indirect_tail_targets_and_the_31_keys_stay_findable() {
@@ -16363,7 +16359,7 @@ user-definitions
 
     /// The strict callee proofs (bit 90) over the callee-saved table-bases
     /// layer, with a callee digest of their own; the table-bases plans of
-    /// Iteration 30 stay findable and render under their own profile.
+    /// the preceding layer stay findable and render under their own profile.
     #[test]
     fn new_plans_prove_callees_strictly_and_the_30_keys_stay_findable() {
         for name in [
@@ -16402,7 +16398,7 @@ user-definitions
 
     /// The callee-saved table-bases layer (bit 89) over the
     /// callee-preserved-registers layer, with a callee digest of its own;
-    /// the callee-preserved-registers plans of Iteration 29 stay findable and
+    /// the callee-preserved-registers plans stay findable and
     /// render under their own profile.
     #[test]
     fn new_plans_prove_callee_saved_table_bases_and_the_29_keys_stay_findable() {
@@ -16444,7 +16440,7 @@ user-definitions
 
     /// The callee-preserved-registers layer (bit 88) over the
     /// unread-unknown-bits layer, with a callee digest of its own; the
-    /// unread-unknown-bits plans of Iteration 28 stay findable and render
+    /// unread-unknown-bits plans stay findable and render
     /// under their own profile.
     #[test]
     fn new_plans_prove_callee_preserved_regs_and_the_28_keys_stay_findable() {
@@ -16484,9 +16480,9 @@ user-definitions
 
     /// The unread-unknown-bits layer (bit 87) over the strict shown arity,
     /// with a callee digest of its own; the strict shown-arity plans of
-    /// Iteration 27B stay findable and render under their own profile.
+    /// the preceding layer stay findable and render under their own profile.
     #[test]
-    fn new_plans_leave_unread_unknown_bits_out_and_the_27b_keys_stay_findable() {
+    fn new_plans_leave_unread_unknown_bits_out_and_the_strict_arity_keys_stay_findable() {
         for name in [
             READABLE_SWEEP_PROFILE,
             ELF_X64_STRICT_TRAP_SWEEP_PROFILE,
@@ -16522,7 +16518,7 @@ user-definitions
     }
 
     /// The strict shown-arity layer (bit 86) over the shown arity, with a
-    /// callee digest of its own; the shown-arity plans of Iteration 26 stay
+    /// callee digest of its own; the shown-arity plans stay
     /// findable and render under their own profile.
     #[test]
     fn the_strict_shown_arity_plans_and_the_26_keys_stay_findable() {
@@ -18646,7 +18642,7 @@ user-definitions
         Ok(())
     }
 
-    /// A v146 plan, as Iteration 27 wrote it (the shown-arity key of bit 85
+    /// A v146 plan, under shown arity (the shown-arity key of bit 85
     /// over sweep v146), opens under this build with the rules it was made
     /// with (`AnalysisProfile::PreStrictTraps` and its own semantic profile,
     /// never the strict layer of bit 86) but is not resumed: its noreturn

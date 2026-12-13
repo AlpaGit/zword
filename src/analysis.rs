@@ -12475,7 +12475,7 @@ mod table_proposal_tests {
                 reaches_after_call(&bytes, caller, AnalysisProfile::Current)?,
                 "{caller:x}"
             );
-            // As v146 printed them, they did not (review of 895fd36, B1).
+            // As v146 printed them, they did not.
             assert!(
                 !reaches_after_call(&bytes, caller, AnalysisProfile::PreStrictTraps)?,
                 "{caller:x}"

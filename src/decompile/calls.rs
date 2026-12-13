@@ -211,9 +211,9 @@ pub struct Prototype {
 pub(crate) enum ShownArity {
     /// Before the shown-arity layer.
     Off,
-    /// The shown-arity layer as Iteration 26 printed it.
+    /// Original shown-arity rules before the stricter register checks.
     On,
-    /// The shown-arity layer with the review's corrections: an argument a
+    /// The shown-arity layer with the stricter rules: an argument a
     /// prototype declares wider than the bits written over its register's
     /// entry value is not narrowed, and callee arity is asked with the
     /// strict proofs (`CalleeSource::strict_shown_arity`).
@@ -3256,7 +3256,7 @@ fn sp_entry_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64
                     if let Some(&(_, prior_offset)) = visiting.iter().find(|&&(id, _)| id == value)
                     {
                         // A back-edge to an active Phi is sound only when the
-                        // cycle's net stack adjustment is strictly zero (B7).
+                        // cycle's net stack adjustment is strictly zero.
                         return (here_offset == prior_offset).then_some(SpStep::ZeroDriftCycle);
                     }
                     visiting.push((value, here_offset));
@@ -4039,8 +4039,7 @@ fn argument_state(function: &Function, arg: &Arg, tails: TailInputs) -> Held {
 /// show begin, as a position among `convention`'s argument registers, and
 /// whether one of them at or past it is named in `site` and still holds
 /// the function's entry value there (`Held::Entry`): the unknown callee may
-/// read it, so what the call shows bounds nothing (strict shown arity, the
-/// review's B2). Registers the function never names are the caller's to
+/// read it, so what the call shows bounds nothing (strict shown arity). Registers the function never names are the caller's to
 /// check (`callee_reads::body_arity_full`).
 pub(super) fn entry_held_beyond(
     function: &Function,
@@ -5618,15 +5617,12 @@ fn sysv_float_arguments(
         return;
     }
     // The XMM registers the builder lists at the call, by number.
-    let listed: Vec<Option<&Arg>> = SYSV_VECTOR_ARGUMENTS
-        .iter()
-        .map(|root| {
-            let var = register(function, root)?;
-            site.args
-                .iter()
-                .find(|arg| arg.loc == ArgLoc::Register(var))
-        })
-        .collect();
+    let listed = SYSV_VECTOR_ARGUMENTS.map(|root| {
+        let var = register(function, root)?;
+        site.args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))
+    });
     if listed.iter().all(Option::is_none) {
         return;
     }

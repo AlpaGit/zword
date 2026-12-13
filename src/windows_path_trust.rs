@@ -2588,7 +2588,7 @@ pub mod windows_profile {
 
         /// A generated file outside a store keeps its own protected list:
         /// an entry granted later, with inheritance, on a folder above it
-        /// does not reach it (audit I3).
+        /// does not reach it.
         #[test]
         fn a_generated_file_outside_a_store_ignores_later_grants_above_it() -> Result<()> {
             let root = OwnerOnly::new("generated")?;

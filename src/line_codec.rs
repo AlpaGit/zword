@@ -1442,7 +1442,7 @@ mod tests {
         oom_chunk.extend_from_slice(&oom_extra);
         assert!(decode(&oom_chunk, 128).is_err());
 
-        // Hostile v4 chunk repeating CALL_SAME_AS_SOURCE must be rejected (B1)
+        // Hostile v4 chunk repeating CALL_SAME_AS_SOURCE must be rejected
         // and duplicate matching call sites round-trip safely via delta encoding.
         let dup_source = SourceSpan {
             address: 0x1000,

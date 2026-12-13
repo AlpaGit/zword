@@ -586,7 +586,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
 
     // When the inner runtime helper is unanalyzed (`None`), overwriting `rdi`
     // (arg 0) does NOT prove `rsi..r9` are unread: `exact_extended` stays false
-    // (B4: never drop `arg1..arg5` on an unclosed callee).
+    // (never drop `arg1..arg5` on an unclosed callee).
     let resolved_unclosed = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(helper_arity.clone()),
         _ => None,
@@ -686,7 +686,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
 
     // A nested throw wrapper calling a closed inner noreturn helper whose own
     // callee is unanalyzed (`0x9000` -> `None`) must NOT guess `arg1..arg5`
-    // are unused: `exact_extended` stays false (B4).
+    // are unused: `exact_extended` stays false.
     let nested_noreturn = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
@@ -823,7 +823,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
 
     // 3. A complete function whose two exits both forward `arg1..` to an
     //    unanalyzed target (`0x9000` -> `None`) must NOT promote `exact_extended`
-    //    (B4: `die(unused, msg)` must never silently drop `msg`).
+    //    (`die(unused, msg)` must never silently drop `msg`).
     let all_noreturn = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
@@ -920,7 +920,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
         })
     );
 
-    // 1b. Counterexample (I9): wrapper P kills rdi (0b1) and tail-jumps to
+    // 1b. Counterexample: wrapper P kills rdi (0b1) and tail-jumps to
     //     closed child C which reads rdi (0b1) and forwards unkilled rsi (0b10)
     //     to uncertain grandchild G. Because G may read rsi, P MUST NOT be
     //     promoted to exact 0 arguments.
@@ -1129,7 +1129,7 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
 
     // 2. Callback wrapper `int wrapper(int unused, void *ctx) { return g_cb(2, ctx); }`:
     //    overwriting `rdi` before an unresolved first-wave indirect call must
-    //    NOT set `exact_extended = true` (B4: `ctx` in `rsi` may be read by `g_cb`).
+    //    NOT set `exact_extended = true` (`ctx` in `rsi` may be read by `g_cb`).
     let init_ir = program(vec![
         write("rdi", constant(2)),
         indirect_call(fn_ptr()),
@@ -1191,7 +1191,7 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
     );
 
     // 2c. Method/adapter `log(&self, msg) { log_impl(TAG, msg); }` calling an
-    //     unclosed callee (`None`) must NOT promote `exact_extended` (B4).
+    //     unclosed callee (`None`) must NOT promote `exact_extended`.
     let zero_arg_with_big_callee = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(BodyArity {
             reads: BodyReads {
@@ -1284,7 +1284,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
     // 2. Closed panic chain: `panic_bounds_check` (0x1000) -> `panic_fmt`
     //    (0x2000, reads 0b111) -> `rust_begin_unwind` (0x3000, closed, reads 0b1).
     //    Resolves to exact 3 args (`0b111`). If `0x3000` instead forwards to an
-    //    unclosed `0x4000`, `exact_extended` stays false (B4: never drop `arg1..`).
+    //    unclosed `0x4000`, `exact_extended` stays false (never drop `arg1..`).
     let panic_chain_closed = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(pb_with_slot.clone()),
         0x2000 => Some(BodyArity {
@@ -1604,7 +1604,7 @@ fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
     );
     assert_eq!(init_xor_arity.reads.direct, 0);
     assert!(init_xor_arity.arg0_killed);
-    // Unresolved first-wave indirect call keeps `exact_extended = false` (B4).
+    // Unresolved first-wave indirect call keeps `exact_extended = false`.
     assert!(!init_xor_arity.exact_extended);
     // When the slot has a known 1-arg prototype (using only the zeroed `rdi`),
     // `exact_extended` IS proved true with 0 args.
@@ -1770,7 +1770,7 @@ fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
 
     // 5. End-to-end `analyze_arity_with` on a real x86-64 ELF machine-code function
     //    (`mov edi, 2; call *[rip+0x100]; ret`): without a known slot prototype
-    //    `exact_extended` stays false (B4: cannot assume `rsi..` are unused),
+    //    `exact_extended` stays false (cannot assume `rsi..` are unused),
     //    while with a known 1-arg slot prototype it resolves to 0-arg exact.
     let code: [u8; 12] = [
         0xbf, 0x02, 0x00, 0x00, 0x00, // mov edi, 2
@@ -1816,7 +1816,7 @@ fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
 }
 
 #[test]
-fn b5_b6_i2_i8_soundness_phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
+fn phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
     use crate::ir::{BinaryOp, ControlTarget, Effect, Location, RegisterSlice, Value};
 
     let options = BuildOptions {
@@ -2003,7 +2003,7 @@ fn b5_b6_i2_i8_soundness_phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
         "AArch64 `eor x1, x0, x0` must not mark x0 killed"
     );
 
-    // I2: `convention_key` keeps i386 calling convention variants distinct.
+    // `convention_key` keeps i386 calling convention variants distinct.
     let i386_key = |kind: crate::ir::I386Kind| {
         convention_key(CallConvention::I386(crate::ir::I386Call {
             kind,
@@ -2191,7 +2191,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         })
     );
 
-    // Negative counterexample (B4): if the noreturn callee actually reads `rsi`
+    // Negative counterexample: if the noreturn callee actually reads `rsi`
     // (`0b11`) while the helper only overwrote `rdi`, `rsi` MUST be reported read!
     let throw_reads_rsi = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(throw_body.clone()),
@@ -2436,7 +2436,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         })
     );
 
-    // 4. B4 soundness: `g_cb(ctx, v)` where `rdi = ctx` is an unread entry
+    // 4. `g_cb(ctx, v)` where `rdi = ctx` is an unread entry
     //    parameter passed straight through and `rsi = v` was tested in an `if`
     //    must keep BOTH arguments (`rdi`, `rsi`), never truncating to `g_cb()`.
     //   mov rsi, [rbx] ; 48 8b 33
@@ -2471,7 +2471,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         "B4: g_cb(ctx, v) must never truncate to 0 args, got:\n{cb_text}"
     );
 
-    // 5. B3 soundness: `wrapper(int a, double b)` forwards `rdi` to `callee(int, double)`
+    // 5. `wrapper(int a, double b)` forwards `rdi` to `callee(int, double)`
     //    which has `reads: 0b1, exact: false, exact_extended: false` (reads xmm0).
     //    `wrapper.exact` and `wrapper.exact_extended` MUST BOTH become `false`.
     let b3_wrapper_ir = program(vec![
@@ -2519,7 +2519,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         "B3: wrapper.exact_extended must be false"
     );
 
-    // 6. I5 soundness: Microsoft x64 `wrapper(double x)` clobbers rcx..r9 and calls
+    // 6. Microsoft x64 `wrapper(double x)` clobbers rcx..r9 and calls
     //    `callee(x)` (which reads xmm0 -> exact=false). `callee` must be in
     //    `checked_callees` and `wrapper` must NOT prove exact 0-arg.
     let win64_wrapper_ir = program(vec![
@@ -2557,7 +2557,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
     assert!(!win64_resolved.exact);
     assert!(!win64_resolved.exact_extended);
 
-    // 7. I7 DAG memoization: a depth-6 diamond graph (2 nodes per level = 13 nodes)
+    // 7. DAG memoization: a depth-6 diamond graph (2 nodes per level = 13 nodes)
     //    would take 2^6 = 64+ visits without memoization and blow MAX_BODIES,
     //    but with per-query DAG memoization resolves cleanly to exact_extended = true.
     let mut visits = 0_usize;
@@ -2743,7 +2743,7 @@ fn an_unresolved_first_wave_indirect_call_reads_the_arguments_it_shows() {
     assert!(arity.shown_closed);
     assert_eq!(arity.shown_direct, 0);
     // RSI..R9 still hold the entry values the handler may read: the strict
-    // rules leave the body open (review of 895fd36, B2).
+    // rules leave the body open.
     assert!(arity.shown_entry_open);
     // An entry value moved into a shown argument is read.
     let arity = arity_of(
@@ -2846,7 +2846,7 @@ fn strict_shown_arity_keeps_a_wrapper_open_while_later_arguments_hold_entry_valu
     assert!(arity.shown_closed && arity.shown_entry_open);
     let resolve =
         |strict| resolve_shown_arity(0x1000, strict, |_| Some(arity.clone())).expect("answers");
-    // Iteration 26 closed it at one argument, and its callers dropped x
+    // The earlier arity proof closed it at one argument, and its callers dropped x
     // and y.
     let plain = resolve(false);
     assert!(plain.exact);

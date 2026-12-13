@@ -661,7 +661,7 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
         ),
         Some(1)
     );
-    // M3: f80_to_f64_bits RNE rounding (exact midpoint rounds to even) and pseudo-infinity -> NaN.
+    // f80_to_f64_bits RNE rounding (exact midpoint rounds to even) and pseudo-infinity -> NaN.
     let one_plus_half_ulp: u128 =
         (u128::from(0x3fff_u16) << 64) | u128::from((1_u64 << 63) | 0x400);
     assert_eq!(
@@ -681,7 +681,7 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
         pseudo_out.is_nan(),
         "pseudo-infinity must decode as NaN, not Inf"
     );
-    // M4: x87_cw root width is 16 bits.
+    // x87_cw root width is 16 bits.
     assert_eq!(crate::ir::register_root_bits("x87_cw"), 16);
 
     // 3. End-to-end x87 function (no SSE/AVX): schema 50 stays partial/opaque,
@@ -755,7 +755,7 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
         DecompilationStatus::Complete,
         "expected Complete x87 fucomip decompilation"
     );
-    // M1: fucomip must not reference phantom mxcsr/mxcsr_status variables.
+    // fucomip must not reference phantom mxcsr/mxcsr_status variables.
     assert!(
         cmp_out
             .decompilation
@@ -765,7 +765,7 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
         "x87 fucomip should not touch mxcsr"
     );
 
-    // 5. B1: EVEX 512-bit RIP-relative memory operand must offset absolute addresses
+    // 5. EVEX 512-bit RIP-relative memory operand must offset absolute addresses
     //    across quarters (+0, +16, +32, +48 for vpminsd; +0, +8, +16, +24 for vpmovsxdq).
     fn collect_mem_absolutes(value: &Value, out: &mut Vec<u64>) {
         match value {
@@ -814,7 +814,7 @@ fn evex_schema51_integer_families_and_x87_subset_lift_evaluate_and_gate() {
     }
     assert_eq!(addrs2, vec![0x40110a, 0x401112, 0x40111a, 0x401122]);
 
-    // 6. M5: segment-prefixed EVEX instruction detected by graph_has_x86_avx512_or_x87.
+    // 6. segment-prefixed EVEX instruction detected by graph_has_x86_avx512_or_x87.
     // fs: vpminsd zmm0, zmm1, [rax] ; 64 62 f2 75 48 39 00 ; ret ; c3
     let seg_evex: &[u8] = &[0x64, 0x62, 0xf2, 0x75, 0x48, 0x39, 0x00, 0xc3];
     let seg_graph = crate::analysis::test_x64_graph(seg_evex, 0x403000, 0x403000);

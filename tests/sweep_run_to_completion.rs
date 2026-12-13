@@ -291,7 +291,7 @@ fn versions_before(bytes: &[u8], suffix: &str) -> Vec<String> {
         let start = bytes[..end]
             .iter()
             // A package version: digits and dots, and a pre-release tag
-            // such as `-alpagit`.
+            // such as `-dev`.
             .rposition(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')))
             .map_or(0, |index| index + 1);
         found.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());

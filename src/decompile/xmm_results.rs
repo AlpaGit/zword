@@ -552,10 +552,6 @@ impl Sites {
             IssueKind::FloatReturnNotRendered => {
                 self.returns.insert(hidden.site);
             }
-            // Row 83 also tracks untouched entry values and call results.
-            // Keep them for diagnostics, but only a local definition is
-            // evidence for placing an inferred argument in the call.
-            _ if hidden.origins != WRITTEN => {}
             _ if hidden.read => *self.spare.entry(hidden.site).or_default() |= 1 << hidden.register,
             _ => *self.arguments.entry(hidden.site).or_default() |= 1 << hidden.register,
         }
@@ -571,9 +567,30 @@ pub(crate) fn sites(ir: &FunctionIr, convention: FloatConvention) -> Sites {
 
 /// [`sites`] over an analysis already computed with [`Sites::NONE`].
 pub(crate) fn sites_from(entries: &[Hidden]) -> Sites {
+    collect_sites(entries, false)
+}
+
+/// System V can forward leading arguments when the caller locally sets
+/// another slot of the same call. The caller filters those sites.
+pub(super) fn collect_sites(entries: &[Hidden], forward: bool) -> Sites {
     let mut sites = Sites::default();
     for entry in entries {
-        sites.insert(entry);
+        if entry.origins == WRITTEN || entry.kind == IssueKind::FloatReturnNotRendered {
+            sites.insert(entry);
+        }
+    }
+    if forward {
+        // Only a higher slot set locally justifies a forwarded prefix.
+        // At a join, a possible write to XMM0 on one path alone cannot
+        // turn an untouched XMM0 on another path into a parameter.
+        for entry in entries {
+            if entry.kind == IssueKind::FloatCallArgumentNotRendered
+                && entry.origins != WRITTEN
+                && u16::from(sites.shown(entry.site)) >> (entry.register + 1) != 0
+            {
+                sites.insert(entry);
+            }
+        }
     }
     for (address, read) in &sites.spare {
         if let Some(unread) = sites.arguments.get_mut(address) {

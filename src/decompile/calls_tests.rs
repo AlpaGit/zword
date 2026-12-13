@@ -299,6 +299,28 @@ fn text_of(output: &crate::decompile::pipeline::Output) -> String {
 }
 
 #[test]
+fn kept_registers_do_not_extend_the_next_microsoft_call() {
+    let mut ir = program(vec![
+        call(CallConvention::MicrosoftX64, None),
+        set("rcx", 1),
+        set("rdx", 2),
+        call(CallConvention::MicrosoftX64, None),
+        ret(),
+    ]);
+    // The effect list owns the register names for both calls.
+    assert_eq!(
+        crate::callee_effects::keep_across_calls(
+            &mut ir,
+            &[(0x9000, vec!["r8".to_owned(), "r9".to_owned()])]
+        ),
+        2
+    );
+    let output = run(&ir, Some(side("pe", "x86_64")));
+    let printed = text(&output);
+    assert!(printed.contains("sub_9000(1, 2)"), "{printed}");
+}
+
+#[test]
 fn an_argument_register_a_previous_call_left_unknown_ends_the_list() {
     // After the first call RCX is unknown. Setting RDX alone does not make
     // RCX an argument, and no unknown value is printed.
@@ -3300,6 +3322,28 @@ fn callee_arity_layer_resolves_zero_arg_and_trims_spurious_writes() {
         after.emitted.as_ref().unwrap().calls.calls[0].arity,
         Source::Summary
     );
+
+    // Reloading the second input after a call proves a caller parameter
+    // even when a closed callee only uses the first argument.
+    let restored = program(vec![
+        write("rbx", read("rdx")),
+        set("rcx", 1),
+        call(CallConvention::MicrosoftX64, None),
+        write("rdx", read("rbx")),
+        set("rcx", 2),
+        call(CallConvention::MicrosoftX64, None),
+        ret(),
+    ]);
+    let output = crate::decompile::pipeline::native(
+        restored,
+        Some(side("pe", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &one_src,
+    );
+    let printed = text(&output);
+    assert!(printed.contains("sub_9000(2)"), "{printed}");
+    assert!(printed.contains("uint64_t rdx)"), "{printed}");
 }
 
 #[test]
@@ -4021,7 +4065,7 @@ fn sp_entry_offset_rejects_nested_phi_loop_drift_and_accepts_zero_drift() {
     let v1 = push_val(&mut f, Op::LiveIn(sp));
     let v1_m16 = push_val(&mut f, Op::Bin(BinaryOp::Subtract, v1, c16));
     // Drifting nested loop: v2 = Phi([v1, v3]), v5 = Phi([v2, v1_m16]), v3 = v5 + 16.
-    // The cycle v2 -> v5 -> v3 -> v2 adds +16 per iteration and must return None (B7).
+    // The cycle v2 -> v5 -> v3 -> v2 adds +16 per iteration and must return None.
     let v2 = push_val(
         &mut f,
         Op::Phi {
@@ -4313,7 +4357,7 @@ fn a_prototype_wider_than_the_written_bits_keeps_the_whole_register_under_strict
                 row: lookup.prototype.row_id().0,
             });
     assert!(llabs.is_some());
-    // Iteration 26 narrowed the argument to the byte (review of 895fd36, I2).
+    // The earlier arity proof narrowed the argument to the byte.
     assert_eq!(first_bits(llabs, ShownArity::On), 8);
     // The strict rules keep the 64-bit parameter whole.
     assert_eq!(first_bits(llabs, ShownArity::Strict), 64);

@@ -362,7 +362,7 @@ fn a_named_datum_given_to_a_structure_pointer_keeps_one_cast() {
         ]),
         &image,
     );
-    // The fork's literal printer already gives the named datum one cast
+    // The literal printer already gives the named datum one cast
     // below the use-types layer.
     assert!(
         before.contains("(struct s_1000_1 *)(uint64_t)&counter")

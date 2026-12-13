@@ -562,6 +562,27 @@ fn real_uses_with(
             _ => {
                 printed_operands(function, calls, id, &mut operands);
                 if call_boundaries && let Some(call) = calls.of_value(id) {
+                    // An explicitly reloaded input is a use by the caller,
+                    // even if the closed callee ignores that trailing slot.
+                    // Keep the callee's shorter argument list. A register
+                    // that merely passed through has no reaching write.
+                    if call.arity == super::calls::Source::Summary
+                        && call.convention == Some(CallConvention::MicrosoftX64)
+                        && let Op::Call(site) = &function.value(id).op
+                    {
+                        for arg in &site.args {
+                            if arg.written
+                                && let Op::LiveIn(entry) = function.value(arg.value).op
+                                && arg.loc == super::hir::ArgLoc::Register(entry)
+                                && matches!(
+                                    function.var_name_ref(entry).as_ref(),
+                                    "rcx" | "rdx" | "r8" | "r9"
+                                )
+                            {
+                                mark(arg.value, &mut used, &mut work);
+                            }
+                        }
+                    }
                     let passed = |arg: &super::calls::RecoveredArg| {
                         arg.confidence == Confidence::Low
                             && matches!((arg.place, &function.value(arg.value).op),

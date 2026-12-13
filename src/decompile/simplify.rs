@@ -1634,7 +1634,7 @@ pub(crate) fn run_with_scratch(
         }
     }
     // Release oversized rule-engine and SCCP buffers once per function, outside
-    // the fixpoint loop, to avoid repeated allocator/mmap churn across rounds (I9).
+    // the fixpoint loop, to avoid repeated allocator/mmap churn across rounds.
     scratch.cx.reset_capped();
     scratch.sccp.reset_capped();
     // Dead-code elimination also removes the values the passes above

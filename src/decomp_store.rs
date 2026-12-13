@@ -646,7 +646,7 @@ impl PublishedDecompilation {
 }
 
 /// The native profile whose rules wrote a manifest's output: the profile it
-/// claims, or for a bit-83 artifact of Iteration 23D the recorded-answers
+/// claims, or for a bit-83 artifact the recorded-answers
 /// twin that keeps that build's rules (`callees::rendering_profile`).
 fn stored_profile(manifest: &Manifest) -> Option<&'static SemanticProfile> {
     let callee_sources = manifest
@@ -4363,7 +4363,7 @@ mod compact_manifest {
             diagnostics_omitted_from_payload: flags & FLAG_DIAGNOSTICS_OMITTED != 0,
         };
         let mut actual = encode_sha256_hex(&hash_manifest(&manifest)?);
-        // Iteration 23D (`c2cda87`) wrote its bit-83 artifacts under another
+        // The recorded-answers variant wrote its bit-83 artifacts under another
         // callee digest than the profile has now: the one its recorded
         // answers took (`callees::recorded_answers_digest_on_float_results`).
         // Such an artifact proves that digest by its identifier.
@@ -8915,7 +8915,7 @@ pub(crate) fn artifact_contents(
 mod callee_log_tests {
     /// The void results, local PLT targets, strings and data names a run
     /// asks for are recorded and replayed, so a sweep prints what the direct
-    /// decompile prints (audit I1 of 071bebb); they take version 12.
+    /// decompile prints; they take version 12.
     #[test]
     fn void_plt_string_and_data_answers_round_trip() -> anyhow::Result<()> {
         struct Source;
@@ -9068,9 +9068,9 @@ mod callee_log_tests {
     }
 
     /// A sweep under a profile before the recorded-answers layer (bit 84),
-    /// the 23C one (bit 83) among them, neither gives nor keeps those
+    /// the use-types one (bit 83) among them, neither gives nor keeps those
     /// answers, so it prints what it printed under its key; a run under the
-    /// current profile, or under a plan Iteration 23D made with bit 83 and
+    /// current profile, or under a legacy plan with bit 83 and
     /// the recorded-answers digest (`callees::rendering_profile`), gives and
     /// keeps them.
     #[test]
@@ -9096,7 +9096,7 @@ mod callee_log_tests {
         let float_results = profile::before_recorded_answers();
         let mba_add = profile::without_aapcs64_float_results(float_results);
         for earlier in [float_results, mba_add] {
-            // A 23C plan, or an earlier one, renders under its own profile.
+            // A use-types plan, or an earlier one, renders under its own profile.
             let rendering = callees::rendering_profile(
                 earlier,
                 Some(callees::source_digest_for_profile(earlier.id)),
@@ -9109,9 +9109,9 @@ mod callee_log_tests {
             assert_eq!(recording.data_name(0x404000), None);
             assert_ne!(recording.into_log().encode_v2(0x401000)?[0], 12);
         }
-        // A 23D plan: bit 83 with the digest that build gave it.
+        // A recorded-answers plan: bit 83 with the digest that build gave it.
         let digest = callees::recorded_answers_digest_on_float_results(float_results)
-            .context("bit 52 has the 23D digest")?;
+            .context("bit 83 has the recorded-answers digest")?;
         assert_eq!(digest, callees::source_digest_for_profile(current.id));
         let resumed = callees::rendering_profile(float_results, Some(digest));
         assert_eq!(resumed, current);
@@ -9163,7 +9163,7 @@ mod callee_log_tests {
         assert!(recording.pe32_import_thunk(0x401000).is_none());
         let log = recording.into_log();
         let bytes = log.encode(0x401000)?;
-        // A section added after version 10 takes version 12 (audit I1), which
+        // A section added after version 10 takes version 12, which
         // a build that knows none of them reports as another version's.
         assert_eq!(bytes[0], 12);
         assert_eq!(log.encode_v2(0x401000)?, bytes);
@@ -9799,12 +9799,12 @@ mod callee_log_tests {
         assert!(!callee_log::other_version(&bytes_v7));
         assert_eq!(CalleeLog::decode(&bytes_v7, 0x1000)?, log_v7);
 
-        // Legacy v4/v5 logs written by 22a33dd still decode cleanly.
+        // Legacy v4/v5 logs still decode cleanly.
         let mut legacy_v4 = bytes_v6;
         legacy_v4[0] = 4;
         assert_eq!(CalleeLog::decode(&legacy_v4, 0x1000)?, log_v6);
 
-        // v6/v7 with empty arity tables must be rejected (M5).
+        // v6/v7 with empty arity tables must be rejected.
         let empty_v4 = CalleeLog::default().encode(0x1000)?;
         assert_eq!(empty_v4[0], 4);
         let mut empty_v6 = empty_v4.clone();
@@ -9824,7 +9824,7 @@ mod callee_log_tests {
         );
 
         // Multiple calling conventions for the same callee address stay
-        // distinct across encode/decode (M5).
+        // distinct across encode/decode.
         struct MultiConv;
         impl CalleeSource for MultiConv {
             fn callee_arity(
@@ -13989,11 +13989,10 @@ mod tests {
     }
 
     /// A compact artifact of the AAPCS64 floating-point results profile
-    /// (bit 83) reads back whichever build wrote it: Iteration 23C with the
-    /// use-types callee digest, the profile's digest again, or Iteration 23D
-    /// with the recorded-answers digest it gave bit 83, whose output the
-    /// recorded-answers twin (bit 84) renders and replays. Any other digest
-    /// is refused (audit B1 of 016cc11).
+    /// (bit 83) accepts the use-types digest, its own digest or the legacy
+    /// recorded-answers digest. The recorded-answers twin (bit 84) renders
+    /// and replays the last of these. Any other digest
+    /// is refused.
     #[test]
     fn bit_52_artifacts_with_either_callee_digest_read_back() -> Result<()> {
         use crate::decompile::{callees, pipeline};
@@ -14001,7 +14000,7 @@ mod tests {
         let graph = compact_manifest_test_graph();
         let requested = profile::before_recorded_answers();
         let output = pipeline::run(&graph, &pipeline::Context::for_profile(requested));
-        // The graph's row of the 23C profile.
+        // The graph's row of the use-types profile.
         let float_results = output.profile;
         assert!(float_results.has_aapcs64_float_results() && !float_results.has_recorded_answers());
         let log = CalleeLog::default();
@@ -14020,23 +14019,23 @@ mod tests {
         assert_eq!(encoded.manifest.semantic_profile, float_results.id);
         let recipe = compact_manifest::encode(&encoded.manifest)
             .context("expected native manifest to encode compactly")?;
-        // 23C: bit 83's digest is again the use-types one it was written with.
+        // use-types: bit 83's digest is again the use-types one it was written with.
         assert_eq!(
             callees::source_digest_for_profile(float_results.id),
             callees::source_digest_before_literal_answers(float_results.id)
         );
         let read = compact_manifest::decode(&recipe, BINARY_ID, graph.entry, &encoded.artifact_id)?;
         assert_eq!(stored_profile(&read), Some(float_results));
-        // 23D: the same recipe under the identifier that build's digest gave.
+        // recorded-answers: the same recipe under the identifier that build's digest gave.
         let digest = callees::recorded_answers_digest_on_float_results(float_results)
-            .context("bit 52 has the 23D digest")?;
+            .context("bit 83 has the recorded-answers digest")?;
         let mut written = encoded.manifest;
         written.dependencies = Some(std::collections::BTreeMap::from([(
             CALLEE_SOURCES.to_owned(),
             digest.to_owned(),
         )]));
-        let id_23d = encode_sha256_hex(&hash_manifest(&written)?);
-        let read = compact_manifest::decode(&recipe, BINARY_ID, graph.entry, &id_23d)?;
+        let recorded_id = encode_sha256_hex(&hash_manifest(&written)?);
+        let read = compact_manifest::decode(&recipe, BINARY_ID, graph.entry, &recorded_id)?;
         assert_eq!(read.dependencies, written.dependencies);
         assert_eq!(
             stored_profile(&read),
@@ -14138,7 +14137,7 @@ mod tests {
         );
 
         // Forged compact manifests whose SHA-256 matches their attacker-chosen ID
-        // must still be rejected by full structural validation (B1).
+        // must still be rejected by full structural validation.
         let encode_forged = |mutated: &Manifest| -> Result<Manifest> {
             let forged_id = encode_sha256_hex(&hash_manifest(mutated)?);
             let forged_recipe = compact_manifest::encode(mutated)
@@ -14181,7 +14180,7 @@ mod tests {
             serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
         bad_encoding.line_encoding = Some(99);
         assert!(encode_forged(&bad_encoding).is_err());
-        // 6. Unfrozen profiles fall back to JSON instead of compact_manifest (I7).
+        // 6. Unfrozen profiles fall back to JSON instead of compact_manifest.
         let mut unfrozen =
             serde_json::from_slice::<Manifest>(&serde_json::to_vec(&encoded.manifest)?)?;
         unfrozen.semantic_profile = UNFROZEN_PROFILES[0];

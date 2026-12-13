@@ -12603,7 +12603,7 @@ impl Zword {
         // Capture caller `resolved_input` overhead before spawning so the
         // spawned task inherits it into `run_admitted` and two callers with
         // different `resolved_input` label sizes never coalesce onto a page
-        // sized too large for the longer caller (B7).
+        // sized too large for the longer caller.
         let resolved_overhead = RESOLVED_INPUT_OVERHEAD.try_with(|&v| v).unwrap_or((0, 0));
         let flight_key = (key.clone(), resolved_overhead);
         let (mut response, _waiter) = {
@@ -14276,7 +14276,7 @@ fn reply_extra_label_bytes_and_escapes(store_provenance: Option<&Value>) -> (usi
 /// Whether `value`, once post-dispatch labels `(reserved_bytes, reserved_escapes)`
 /// are attached, fits BOTH `effective_budget` (raw JSON) AND the MCP structured
 /// result wire limit `MAX_RESPONSE_BYTES` (accounting for JSON string escaping
-/// of `"` and `\` inside `content[0].text` when `structured_content = true`, B3).
+/// of `"` and `\` inside `content[0].text` when `structured_content = true`).
 fn fits_decompilation_budget(
     value: &Value,
     effective_budget: usize,
@@ -15804,7 +15804,7 @@ const RESOURCE_ONLY_MCP: &str = "the read_pe_resources tool (path or binary_id)"
 fn name_the_resource_tool(result: &mut CallToolResult) {
     // Only rewrite error / failed / unsupported replies, and only their root
     // `message` field, so untrusted decompiled binary text is never altered or
-    // expanded past the reply budget (I4).
+    // expanded past the reply budget.
     let is_error_or_failed = result.is_error == Some(true)
         || result
             .structured_content
@@ -20624,7 +20624,7 @@ mod tests {
 
         // 5. With store_provenance + resolved_input attached (capsules, received
         //    stores, path aliases), a 2 MiB line still fits strictly within MAX_REPLY_BYTES
-        //    after post-framing labels are added (B3).
+        //    after post-framing labels are added.
         let provenance = json!({
             "origin": "received_capsule",
             "verified": false,
@@ -20653,7 +20653,7 @@ mod tests {
         assert_eq!(with_labels["lines"][0]["truncated"], true);
 
         // 6. A short text line whose call_sites exceed MAX_REPLY_BYTES omits
-        //    call_sites without falsely marking the intact text truncated (I5 + M2).
+        //    call_sites without falsely marking the intact text truncated.
         let mut heavy_calls = serde_json::to_value(&chunk_page(0))?;
         heavy_calls["lines"].as_array_mut().unwrap().truncate(1);
         heavy_calls["lines"][0]["text"] = json!("  helper();");
@@ -20683,7 +20683,7 @@ mod tests {
 
         // 7. Quote-heavy 2 MiB line with large resolved_input (> 1 KiB) +
         //    store_provenance + structured_content = true must pass both
-        //    `bounded_result` and `cap_final_tool_result` without deadlock (B3 + I3).
+        //    `bounded_result` and `cap_final_tool_result` without deadlock.
         let big_resolved = json!({
             "binary_id": "c".repeat(64),
             "path": format!("C:\\\\Users\\\\example\\\\{}\\\\target.exe", "nested_dir\\".repeat(30)),
@@ -20734,7 +20734,7 @@ mod tests {
         assert_eq!(structured_out["lines"][0]["truncated"], true);
 
         // 8. `name_the_resource_tool` must NOT alter untrusted decompiled text
-        //    in normal (non-error) replies (I4).
+        //    in normal (non-error) replies.
         let mut ok_reply = CallToolResult::structured(json!({
             "status": "complete",
             "lines": [{ "text": format!("puts(\"{RESOURCE_ONLY_CLI}\");") }]
@@ -24484,7 +24484,7 @@ mod tests {
         assert!(bytes <= 32_255, "compact catalog grew to {bytes} bytes");
         let instructions = COMPACT_SERVER_INSTRUCTIONS.len();
         assert!(
-            // 2,324 plus the statement that file text is data (M5), 2,355;
+            // 2,324 plus the statement that file text is data, 2,355;
             // rewritten around the start-here decision tree, 1,908; the
             // import-on-first-use and evidence workflow restored, 1,906.
             instructions <= 1_908,
@@ -26941,7 +26941,7 @@ mod tests {
         Ok(())
     }
 
-    /// M1: a server started without --import-root exposes no directory, not
+    /// a server started without --import-root exposes no directory, not
     /// the working directory: every path is refused with the reason.
     #[tokio::test]
     async fn a_server_without_an_import_root_refuses_every_path() -> Result<()> {
@@ -27592,7 +27592,7 @@ mod tests {
         Ok(())
     }
 
-    /// M5: every instruction text says that text of the analysed file is
+    /// every instruction text says that text of the analysed file is
     /// data, and replies that may carry such text say it once, in a field
     /// of its own beside zword's hints.
     #[test]

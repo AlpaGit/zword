@@ -270,16 +270,5 @@ pub(crate) fn saves_vector_registers(function: &Function) -> bool {
 /// its XMM registers (`calls::sysv_float_arguments`): listing the others
 /// would only make the builder keep values no text shows.
 pub(crate) fn written_sites(entries: &[super::xmm_results::Hidden]) -> super::xmm_results::Sites {
-    let mut sites = super::xmm_results::sites_from(entries);
-    let written: std::collections::BTreeSet<u64> = entries
-        .iter()
-        .filter(|entry| {
-            entry.kind == super::hir::IssueKind::FloatCallArgumentNotRendered
-                && entry.origins & super::xmm_results::WRITTEN != 0
-        })
-        .map(|entry| entry.site)
-        .collect();
-    sites.arguments.retain(|site, _| written.contains(site));
-    sites.spare.retain(|site, _| written.contains(site));
-    sites
+    super::xmm_results::collect_sites(entries, true)
 }

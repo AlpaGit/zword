@@ -14,7 +14,7 @@ pub(crate) const MAX_SCRATCH_MAP_CAP: usize = 2_048;
 pub(crate) const MAX_SCRATCH_BYTES: usize = 64 * 1024;
 /// Byte ceiling for a single reused `Vec` or `VecDeque` so structs with large
 /// element sizes (e.g. decoded instruction records or SSA plans) never pin
-/// megabytes per worker thread while keeping medium functions hot (I9).
+/// megabytes per worker thread while keeping medium functions hot.
 const MAX_SCRATCH_VEC_BYTES: usize = 128 * 1024;
 /// Maximum `u64` words kept in a reused `BitMatrix` (64 KiB = 8,192 words).
 pub(crate) const MAX_SCRATCH_BIT_WORDS: usize = MAX_SCRATCH_BYTES / std::mem::size_of::<u64>();

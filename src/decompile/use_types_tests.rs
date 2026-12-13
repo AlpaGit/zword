@@ -407,9 +407,7 @@ fn an_arithmetic_shift_sign_extended_keeps_its_casts() {
     );
 }
 
-/// The use-types and mixed Boolean-arithmetic layers keep the bits upstream
-/// published them under (37 and 38); the fork's own layers take the bits
-/// past upstream's.
+/// Use types and mixed Boolean arithmetic keep bits 37 and 38.
 #[test]
 fn the_layer_is_bit_37_and_the_mixed_boolean_arithmetic_layer_bit_38() {
     let before = profile::before_use_types();

@@ -328,8 +328,7 @@ impl PassSet {
     /// profiles keep their old text. Applied last, over `RECORDED_ANSWERS`
     /// (profile bit 85).
     pub const SHOWN_ARITY: Self = Self(1 << 77);
-    /// Strict shown arity: the shown-arity layer's proofs without what the
-    /// review of `895fd36` found they over-read (B2, I2, I3). An unresolved
+    /// Strict shown arity limits the proof to observed register reads. An unresolved
     /// indirect call or tail jump that leaves an argument register past the
     /// arguments it shows holding the entry value leaves the body open; an
     /// argument a prototype declares wider than the bits written over the
@@ -1037,7 +1036,7 @@ impl SemanticProfile {
         self.passes.contains(PassSet::AAPCS64_FLOAT_RESULTS)
     }
 
-    /// Whether a recorded run keeps every answer and the review's three text
+    /// Whether a recorded run keeps every answer and the three text
     /// corrections apply: the twins at offset `1 << 53`.
     pub(crate) const fn has_recorded_answers(&self) -> bool {
         self.passes.contains(PassSet::RECORDED_ANSWERS)
@@ -1510,7 +1509,7 @@ pub const X86_AVX512_X87_PROFILE: ProfileId = 88;
 /// selects for a PE32 i386 graph with a direct call whose earlier selection
 /// is row 79: it shows a direct call of a 32-bit import thunk (`jmp dword
 /// ptr [slot]`) under the import's name and with its declared prototype
-/// (`pe32_thunks`, upstream's row 84, tester report H6). Every other graph
+/// (`pe32_thunks`, row 84, tester report H6). Every other graph
 /// keeps row 88's selection byte for byte.
 pub const PE_I386_IMPORT_THUNKS_PROFILE: ProfileId = 84;
 /// The dispatcher of `current()` after row 84, and the profile it selects
@@ -4693,63 +4692,63 @@ pub(crate) fn before_pair_results() -> &'static SemanticProfile {
 }
 
 /// The dispatcher of `current()` before the static-jump-targets layer: the
-/// indirect-tail-targets twin of the one before (Iteration 32).
+/// indirect-tail-targets twin of the one before.
 #[cfg(test)]
 pub(crate) fn before_static_jump_targets() -> &'static SemanticProfile {
     with_indirect_tail_targets(before_indirect_tail_targets())
 }
 
 /// The dispatcher of `current()` before the indirect-tail-targets layer:
-/// the strict callee proofs twin of the one before (Iteration 31).
+/// the strict callee proofs twin of the one before.
 #[cfg(test)]
 pub(crate) fn before_indirect_tail_targets() -> &'static SemanticProfile {
     with_strict_callee_proofs(before_strict_callee_proofs())
 }
 
 /// The dispatcher of `current()` before the strict callee proofs layer: the
-/// callee-saved table-bases twin of the one before (Iteration 30).
+/// callee-saved table-bases twin of the one before.
 #[cfg(test)]
 pub(crate) fn before_strict_callee_proofs() -> &'static SemanticProfile {
     with_callee_saved_table_bases(before_callee_saved_table_bases())
 }
 
 /// The dispatcher of `current()` before the callee-saved table-bases layer:
-/// the callee-preserved-registers twin of the one before (Iteration 29).
+/// the callee-preserved-registers twin of the one before.
 #[cfg(test)]
 pub(crate) fn before_callee_saved_table_bases() -> &'static SemanticProfile {
     with_callee_preserved_regs(before_callee_preserved_regs())
 }
 
 /// The dispatcher of `current()` before the callee-preserved-registers layer:
-/// the unread-unknown-bits twin of the one before (Iteration 28).
+/// the unread-unknown-bits twin of the one before.
 #[cfg(test)]
 pub(crate) fn before_callee_preserved_regs() -> &'static SemanticProfile {
     with_unread_unknown_bits(before_unread_unknown_bits())
 }
 
 /// The dispatcher of `current()` before the unread-unknown-bits layer: the
-/// strict shown-arity twin of the one before (Iteration 27B).
+/// strict shown-arity twin of the one before.
 #[cfg(test)]
 pub(crate) fn before_unread_unknown_bits() -> &'static SemanticProfile {
     with_strict_shown_arity(before_strict_shown_arity())
 }
 
 /// The dispatcher of `current()` before the strict shown-arity layer: the
-/// shown-arity twin of the one before (Iteration 26).
+/// shown-arity twin of the one before.
 #[cfg(test)]
 pub(crate) fn before_strict_shown_arity() -> &'static SemanticProfile {
     with_shown_arity(before_shown_arity())
 }
 
 /// The dispatcher of `current()` before the shown-arity layer: the
-/// recorded-answers twin of the one before (Iteration 24B).
+/// recorded-answers twin of the one before.
 #[cfg(test)]
 pub(crate) fn before_shown_arity() -> &'static SemanticProfile {
     with_recorded_answers(before_recorded_answers())
 }
 
 /// The dispatcher of `current()` before the recorded-answers layer: the
-/// AAPCS64 floating-point results twin of the one before (Iteration 23C).
+/// AAPCS64 floating-point results twin of the one before.
 #[cfg(test)]
 pub(crate) fn before_recorded_answers() -> &'static SemanticProfile {
     with_aapcs64_float_results(before_aapcs64_float_results())
@@ -4778,7 +4777,7 @@ pub(crate) fn before_use_types() -> &'static SemanticProfile {
 
 /// The tests of the use-types layer compare it with the text below it as
 /// the layers the layer was written over print it: return types, without
-/// this fork's later layers, whose own rules (frame structures, data symbol
+/// the later layers, whose own rules (frame structures, data symbol
 /// names, storage comments) would already change that text.
 #[cfg(test)]
 pub(crate) fn before_use_types_alone() -> &'static SemanticProfile {

@@ -355,7 +355,7 @@ fn a_resolver_thunk_that_reloads_its_spilled_arguments_tail_calls_the_result() {
     // again (`resolver_arguments`): the target takes all the thunk was
     // given (the integer and vector argument registers and the stack
     // arguments), which `(?)` says without claiming an argument count, and
-    // the spills are saves. Before the layer the fork's callee-arity layers
+    // the spills are saves. Before the layer the callee-arity layers
     // already make the jump a tail call passing the four reloaded
     // home-space slots: the slots are the entry stack pointer's `rsp + 8`
     // to `rsp + 0x20`, the stores of rcx, rdx, r8 and r9 to them are

@@ -6211,7 +6211,7 @@ mod derived {
 
     pub(super) fn open(located: &batch_pack::Located, use_cache: bool) -> Result<StoredGraph> {
         let container = located.container();
-        // Bound derived header read to 64 bytes before touching payload or cache (I1).
+        // Bound derived header read to 64 bytes before touching payload or cache.
         let (artifact_id, header, mut payload) = located.open_derived(64, false)?;
         let cached = GRAPHS.lock().ok().and_then(|graphs| {
             graphs

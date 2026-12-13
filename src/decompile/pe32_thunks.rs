@@ -294,7 +294,7 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.resource_note(query)
     }
 
-    // The fork's callee answers, which the inner source gives as before.
+    // The callee answers, which the inner source gives as before.
     fn callee_arity(
         &self,
         address: u64,

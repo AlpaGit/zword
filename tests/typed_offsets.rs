@@ -259,9 +259,7 @@ fn a_scaled_index_step_is_not_scaled() {
 
 #[test]
 fn an_unresolved_step_leaves_the_answer_and_the_signature_partial() {
-    // `mov eax, [rsi + rdi*4]; ret`. Upstream's stored body reads
-    // `*(uint32_t *)(rsi + rdi * 4)`, a step the prototype cannot scale. The
-    // fork's stored body already indexes a `uint32_t *rsi` (`rsi[rdi]`), so
+    // `mov eax, [rsi + rdi*4]; ret`. The stored body already indexes a `uint32_t *rsi` (`rsi[rdi]`), so
     // under the prototype it is the element `out[n]`, which C scales
     // exactly as the machine does: the type and the answer are complete.
     let scratch = fixtures::Scratch::new("typed-step-unresolved");

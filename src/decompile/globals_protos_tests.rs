@@ -487,7 +487,7 @@ fn a_load_of_other_data_stays_a_load() {
 /// A sweep records the callee answers of its run and a later read replays
 /// them: the import pointers and the constant data the layer reads are among
 /// them, so the recorded run, the replay of its log after a round trip and
-/// the direct decompile print one text (audit B2).
+/// the direct decompile print one text.
 #[test]
 fn a_recorded_run_and_its_replay_print_what_the_direct_decompile_prints() {
     let mut image = darwin();

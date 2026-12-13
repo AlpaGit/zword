@@ -369,7 +369,7 @@ fn elf_local_slots_reject_interposable_shared_library_special_shndx_and_rodata()
         .expect("open bad_relaent.elf");
     assert_eq!(image.local_plt_slot_target(0x6000), None);
 
-    // 6. I9: DT_BIND_NOW / DF_1_NOW without PT_GNU_RELRO does NOT make a
+    // 6. DT_BIND_NOW / DF_1_NOW without PT_GNU_RELRO does NOT make a
     //    writable GLOB_DAT slot read-only, so local_target must stay None.
     let mut bind_now_glob = rdynamic_elf64_with_local_plt_noreturn();
     // Change relocation at 0x2300 from R_X86_64_JUMP_SLOT (7) to R_X86_64_GLOB_DAT (6).

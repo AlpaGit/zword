@@ -1941,7 +1941,7 @@ mod tests {
 
     #[test]
     fn v4_parallel_loop_truncation_is_symmetric_and_br_table_prints_bound_vals() {
-        // I6: BrTable targeting a 2-param loop with swapped args must print
+        // BrTable targeting a 2-param loop with swapped args must print
         // the fresh parallel temp names (`bound_vals`) inside `branch_table(...)`,
         // not the already-overwritten loop variables.
         // Function (i32, i32, i32) -> (i32, i32):

@@ -1243,7 +1243,7 @@ mod leb_tests {
         assert_eq!(super::cie_of(&[8, 0, 0, 0, 1, 0, 0, 0], u64::MAX - 1), None);
 
         // Hostile CIE with 'z' augmentation whose ULEB128 length exceeds the
-        // buffer must return None without panicking (B2).
+        // buffer must return None without panicking.
         let hostile_cie = [
             0x20, 0, 0, 0, // declared length = 32
             0, 0, 0, 0, // CIE ID = 0
@@ -1500,7 +1500,7 @@ mod tests {
             Some((0x1000, 0x50))
         );
 
-        // I7: 32-bit ELF `DW_EH_PE_pcrel | DW_EH_PE_udata4` (0x13) wraps modulo 2^32
+        // 32-bit ELF `DW_EH_PE_pcrel | DW_EH_PE_udata4` (0x13) wraps modulo 2^32
         // (field 0x2008 + 0xffff_eff8u32 == 0x1000).
         let mut pcrel_udata4 = Vec::new();
         pcrel_udata4.extend_from_slice(&12u32.to_le_bytes());
@@ -1512,7 +1512,7 @@ mod tests {
             Some((0x1000, 0x40))
         );
 
-        // I7: 64-bit ELF `DW_EH_PE_pcrel | DW_EH_PE_udata8` (0x14) with negative
+        // 64-bit ELF `DW_EH_PE_pcrel | DW_EH_PE_udata8` (0x14) with negative
         // two's-complement offset (>= 2^63) wraps modulo 2^64 cleanly.
         let mut pcrel_udata8 = Vec::new();
         pcrel_udata8.extend_from_slice(&20u32.to_le_bytes());

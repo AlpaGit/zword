@@ -431,7 +431,7 @@ fn a_spill_a_thunk_reloads_for_its_jump_stays_memory() {
     let after = run_with(&graph, profile::current_alone(), &source);
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
-    // The fork's rows already end the function with the jump; the layer
+    // The rows already end the function with the jump; the layer
     // states it as a tail call.
     let _ = before;
     assert_eq!(after.decompilation.status, DecompilationStatus::Complete);

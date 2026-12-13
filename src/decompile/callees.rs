@@ -373,9 +373,9 @@ pub(crate) fn records_every_answer(profile: &super::profile::SemanticProfile) ->
     profile.has_recorded_answers()
 }
 
-/// The callee digest Iteration 23D (`c2cda87`) gave a profile of the AAPCS64
+/// The legacy callee digest for a profile of the AAPCS64
 /// floating-point results layer (bit 83) without the recorded-answers layer
-/// (bit 84), when it kept the recorded answers and the review's corrections
+/// (bit 84), when it kept the recorded answers and the stricter rules
 /// under bit 83 itself: the digest of that profile's recorded-answers twin.
 /// `None` for any other profile.
 pub(crate) fn recorded_answers_digest_on_float_results(
@@ -387,8 +387,8 @@ pub(crate) fn recorded_answers_digest_on_float_results(
 
 /// The profile whose rules rendered the output of a sweep plan or a stored
 /// artifact of `profile` with callee digest `callee_sources`: the
-/// recorded-answers twin for a bit-83 profile with the digest Iteration 23D
-/// gave it (`recorded_answers_digest_on_float_results`), so what that build
+/// recorded-answers twin for a bit-83 profile with the legacy digest
+/// (`recorded_answers_digest_on_float_results`), so what that build
 /// wrote reads and resumes as it was written; `profile` itself otherwise.
 pub(crate) fn rendering_profile(
     profile: &'static super::profile::SemanticProfile,
@@ -4890,25 +4890,37 @@ impl Builder {
             go_area_words: None,
             go_input_groups: None,
         };
-        let mut functions: HashMap<u64, Entry> = self
-            .candidates
-            .into_iter()
-            .map(|(address, source, raw, library)| (address, entry(raw, library, source)))
-            .collect();
-        // Grow only for ambiguous traces, in strictly increasing table order.
+        // Merge the two sorted tables before dropping the raw Go name.
+        // Display identifiers alone lose punctuation and cannot prove identity.
+        let go = image
+            .go_call_index()
+            .filter(|index| index.table.layout == crate::go_pclntab::GoPclnLayout::Go120);
+        let amd64 = image.info.architecture == "x86_64";
+        let go_bounds = go
+            .filter(|_| amd64)
+            .and_then(|index| index.table.bounds.as_ref().map(Arc::clone));
+        let mut records = go.map_or(&[][..], |index| index.table.entries.as_slice());
+        // Only ambiguous traces need a separate entry, in address order.
         let mut bounded_frames = Vec::new();
-        let mut go_bounds = None;
-        // Keep the count in each existing name entry instead of a second
-        // address index. Reject ABI0 aliases and conflicting names.
-        if let Some(go) = image.go_call_index()
-            && go.table.layout == crate::go_pclntab::GoPclnLayout::Go120
-        {
-            let amd64 = image.info.architecture == "x86_64";
-            if amd64 {
-                // Shared by sweep workers after the image lookup ends.
-                go_bounds = go.table.bounds.as_ref().map(Arc::clone);
+        // The name index owns the retained entries after the candidates are released.
+        let mut functions = HashMap::with_capacity(self.candidates.len());
+        for (address, source, raw, library) in self.candidates {
+            if source != NameSource::GoRuntime {
+                functions.insert(address, entry(raw, library, source));
+                continue;
             }
-            for function in &go.table.entries {
+            while let Some((function, rest)) = records.split_first()
+                && function.address < address
+            {
+                records = rest;
+            }
+            let matching = records.first().filter(|function| {
+                function.address == address
+                    && function.name.as_deref() == Some(raw.as_str())
+                    && !raw.ends_with(".abi0")
+            });
+            let mut entry = entry(raw, library, source);
+            if let (Some(go), Some(function)) = (go, matching) {
                 use go_spills::Proof;
                 let groups = function.input_groups.or(function.legacy_groups);
                 let proof = if function.empty_input_area() {
@@ -4927,12 +4939,7 @@ impl Builder {
                 } else {
                     None
                 };
-                if (proof.is_some() || area.is_some() || function.stack_pair.is_some())
-                    && let Some(entry) = functions.get_mut(&function.address)
-                    && entry.source == NameSource::GoRuntime
-                    && function.name.as_deref() == Some(&*entry.raw)
-                    && !entry.raw.ends_with(".abi0")
-                {
+                if proof.is_some() || area.is_some() || function.stack_pair.is_some() {
                     entry.go_proof = proof;
                     entry.go_area_words = area;
                     entry.go_input_groups = groups;
@@ -4948,6 +4955,7 @@ impl Builder {
                     }
                 }
             }
+            functions.insert(address, entry);
         }
         // A PLT entry reaches the function of its name in this image only
         // when no module loaded before the image can interpose the name: an

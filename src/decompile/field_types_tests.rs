@@ -655,7 +655,7 @@ fn an_escaped_region_whose_inside_is_compared_is_no_stack_struct() {
     // The case above, with `lea rdx, [rsp+0x38]; cmp rdx, rdi; sete al;
     // movzx eax, al; add al, [rsp+0x38]`: the function compares the address
     // of the byte it reads. A structure there would print that address as
-    // the frame address and its byte as a field (audit I5), so under the
+    // the frame address and its byte as a field, so under the
     // use-types layer, which sees the comparison, the region stays bytes of
     // the frame as a frame object does.
     let code: &[u8] = &[

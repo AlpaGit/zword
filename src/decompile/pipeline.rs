@@ -1687,7 +1687,8 @@ fn native_with_scratch(
                 if renders_float_returns
                     && (abi == super::xmm_results::FloatConvention::MicrosoftX64
                         || (abi == super::xmm_results::FloatConvention::SysVAmd64
-                            && profile.has_extended_abi_arity())) =>
+                            && profile.has_extended_abi_arity()
+                            && !profile.has_floats_and_saves())) =>
             {
                 super::xmm_results::sites_from(entries)
             }

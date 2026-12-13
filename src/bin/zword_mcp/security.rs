@@ -1425,7 +1425,7 @@ mod tests {
         map
     }
 
-    /// M8: bodies reserve a share of the server's buffer budget before they
+    /// bodies reserve a share of the server's buffer budget before they
     /// are read, so concurrent large bodies cannot aggregate past it.
     #[test]
     fn request_bodies_reserve_a_bounded_share_of_the_buffer_budget() {
@@ -1451,7 +1451,7 @@ mod tests {
         assert_eq!(body_budget_units(Some(u64::MAX), true, usize::MAX), budget);
     }
 
-    /// M4: without the token, with a wrong one, from a web page or under a
+    /// without the token, with a wrong one, from a web page or under a
     /// rebound name, a request does not reach the MCP service.
     #[test]
     fn http_requests_need_the_token_and_this_servers_host_and_origin() {
@@ -1647,7 +1647,7 @@ mod tests {
         server.abort();
     }
 
-    /// M8: an HTTP request must carry the inline text tools document. A
+    /// an HTTP request must carry the inline text tools document. A
     /// 20 KB `interop_import` text is small; the body cap matches the stdio
     /// transport's 16 MiB line limit and leaves room for the 4 MiB inline
     /// text limit plus the JSON-RPC envelope and JSON escaping. A body over
@@ -2717,7 +2717,7 @@ mod tests {
         link.shutdown(std::time::Duration::from_secs(1));
     }
 
-    /// M2: the output is one plain name in a directory outside the store
+    /// the output is one plain name in a directory outside the store
     /// and outside every dot-directory.
     #[test]
     fn patch_outputs_are_plain_names_in_a_dedicated_directory() {

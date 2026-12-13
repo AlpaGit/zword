@@ -50,7 +50,7 @@ The current build supports local evaluation with a headless CLI, shared MCP sess
 
 ### Local candidate evidence
 
-Earlier private beta checks exercised packaging, checksum verification, first use, interrupted sweep recovery, and saved-result reopening on selected Windows and Linux environments. Those observations belong to their original builds and do not certify the next archive. A release candidate needs one frozen source revision and the six exact downloadable archives, each with checksum and provenance checks, clean native CLI and MCP setup, concurrent clients, interruption recovery, source-free replay, and a previous-store upgrade. [First-use procedure](quickstart.md), [Public evidence status](../benchmarks/evidence-status.md)
+Earlier private beta checks exercised packaging, checksum verification, first use, interrupted sweep recovery, and saved-result reopening on selected Windows and Linux environments. Those observations belong to their original builds and do not certify the next archive. A release candidate needs one frozen source revision and the six exact downloadable archives, each with checksum and provenance checks, clean native CLI and MCP setup, concurrent clients, interruption recovery, source-free replay, and a previous-store upgrade. [First-use procedure](quickstart.md) · [Public evidence status](../benchmarks/evidence-status.md)
 
 ### Previous beta.1 evidence
 
