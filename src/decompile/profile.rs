@@ -7874,7 +7874,7 @@ mod tests {
             assert_eq!(read >> 127, 1);
             assert_eq!((read >> 115) & 4095, u128::from(number));
             assert_eq!(generation(read), Some(number));
-            assert_eq!(profile(read).is_some(), number <= CURRENT_GENERATION);
+            assert_eq!(profile(read).is_some(), number == 0);
             assert_eq!(read & ((1 << 115) - 1), low);
         }
     }
