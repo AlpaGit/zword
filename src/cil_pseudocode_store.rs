@@ -32,10 +32,11 @@ pub(crate) enum Profile {
     V2,
     V3,
     V4,
+    V5,
 }
 
 impl Profile {
-    pub(crate) const CURRENT: Self = Self::V4;
+    pub(crate) const CURRENT: Self = Self::V5;
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
@@ -43,11 +44,12 @@ impl Profile {
             Self::V2 => "cil_pseudocode-v2",
             Self::V3 => "cil_pseudocode-v3",
             Self::V4 => "cil_pseudocode-v4",
+            Self::V5 => "cil_pseudocode-v5",
         }
     }
 
     pub(crate) fn from_name(name: &str) -> Result<Self> {
-        [Self::V1, Self::V2, Self::V3, Self::V4]
+        [Self::V1, Self::V2, Self::V3, Self::V4, Self::V5]
             .into_iter()
             .find(|profile| profile.name() == name)
             .context("unsupported CIL sweep profile")
@@ -59,6 +61,7 @@ impl Profile {
             Self::V2 => 2,
             Self::V3 => 3,
             Self::V4 => 4,
+            Self::V5 => 5,
         }
     }
 
@@ -69,6 +72,9 @@ impl Profile {
             Self::V3 => "inferred instruction-level CIL pseudocode v3 with bounded stack analysis",
             Self::V4 => {
                 "inferred instruction-level CIL pseudocode v4 with bounded stack analysis and metadata symbol names"
+            }
+            Self::V5 => {
+                "inferred instruction-level CIL pseudocode v5 with bounded stack analysis and checked metadata operands"
             }
         }
     }
@@ -279,8 +285,16 @@ impl SharedCilInput {
         })
     }
 
-    pub(crate) fn parse_metadata(&self) -> Isolated<Option<Result<PseudocodeInput<'_>>>> {
-        isolate_member(|| self.snapshot.bytes.as_deref().map(PseudocodeInput::parse))
+    pub(crate) fn parse_metadata(
+        &self,
+        profile: Profile,
+    ) -> Isolated<Option<Result<PseudocodeInput<'_>>>> {
+        isolate_member(|| {
+            self.snapshot
+                .bytes
+                .as_deref()
+                .map(|bytes| PseudocodeInput::parse(bytes, profile == Profile::V5))
+        })
     }
 
     pub(crate) fn build_chunk(
@@ -381,6 +395,7 @@ fn build_misses_into_pack(
                             local_parsed.get_or_init(|| {
                                 PseudocodeInput::parse(
                                     snapshot.bytes.as_deref().expect("bytes present"),
+                                    profile == Profile::V5,
                                 )
                             });
                         })
@@ -527,7 +542,7 @@ impl VerifiedSnapshot {
                 .push("CIL input exceeds the 64 MiB pseudocode budget".into());
             return Vec::new();
         };
-        let parsed = parsed.get_or_init(|| PseudocodeInput::parse(bytes));
+        let parsed = parsed.get_or_init(|| PseudocodeInput::parse(bytes, profile == Profile::V5));
         self.render_with_parsed(metadata, parsed, profile)
     }
 
@@ -548,6 +563,11 @@ impl VerifiedSnapshot {
             Ok(input) => match input.method(metadata.token) {
                 Ok((method, signature)) => {
                     let context = (profile != Profile::V1).then_some(input);
+                    if context.is_none() && input.take_signature_limit() {
+                        metadata
+                            .diagnostics
+                            .push(cil_pseudocode::SIGNATURE_LIMIT.into());
+                    }
                     return render(bytes, method, signature, metadata, context, profile);
                 }
                 Err(error) => record_error(metadata, &error),
@@ -606,8 +626,8 @@ fn render(
         &body,
         signature,
         context,
-        matches!(profile, Profile::V3 | Profile::V4),
-        profile == Profile::V4,
+        matches!(profile, Profile::V3 | Profile::V4 | Profile::V5),
+        matches!(profile, Profile::V4 | Profile::V5),
     );
     metadata.status = analysis.status.to_string();
     if method.body_status == "partial" && metadata.status == "complete" {
@@ -782,7 +802,7 @@ pub fn page(
         Profile::CURRENT,
     )
     .map(|(file, manifest)| (ArtifactSource::File(file), manifest));
-    for profile in [Profile::V3, Profile::V2, Profile::V1] {
+    for profile in [Profile::V4, Profile::V3, Profile::V2, Profile::V1] {
         if !opened.as_ref().is_err_and(is_not_found) {
             break;
         }
@@ -790,7 +810,13 @@ pub fn page(
             .map(|(file, manifest)| (ArtifactSource::File(file), manifest));
     }
     if opened.as_ref().is_err_and(is_not_found) {
-        for profile in [Profile::V4, Profile::V3, Profile::V2, Profile::V1] {
+        for profile in [
+            Profile::V5,
+            Profile::V4,
+            Profile::V3,
+            Profile::V2,
+            Profile::V1,
+        ] {
             if let Some(found) =
                 open_shared_artifact(root, &directory, binary_id, token, artifact_id, profile)?
             {

@@ -61,7 +61,7 @@ fn checked_under(
 fn both(name: &str, ir: &FunctionIr) -> (String, String) {
     let current = profile::current();
     assert!(current.has_source_structure());
-    let below = profile::before_source_structure();
+    let below = profile::without_source_structure(current);
     assert!(!below.has_source_structure());
     let (_, now) = checked_under(name, ir, current);
     let (_, before) = checked_under(&format!("{name} (below the layer)"), ir, below);

@@ -409,11 +409,11 @@ pub(crate) fn run_with_scratch(
     // changed, so a cap leaves the function untouched.
     reset_vec_filled(&mut scratch.folded, blocks, None);
     let folded = &mut scratch.folded;
-    let mut successors: Vec<Vec<u32>> = Vec::with_capacity(blocks);
+    let mut successors: Vec<smallvec::SmallVec<[u32; 4]>> = Vec::with_capacity(blocks);
     for (index, block) in function.blocks.iter().enumerate() {
         let index = index as BlockId;
         if !executable[index as usize] {
-            successors.push(Vec::new());
+            successors.push(dom::Edges::new());
             continue;
         }
         if let Terminator::Branch { cond, .. } = &block.term
@@ -428,7 +428,7 @@ pub(crate) fn run_with_scratch(
         {
             let target = if constant == 1 { *then_ } else { *else_ };
             folded[index as usize] = Some(target);
-            successors.push(vec![target]);
+            successors.push(smallvec::smallvec![target]);
             continue;
         }
         successors.push(
@@ -440,15 +440,15 @@ pub(crate) fn run_with_scratch(
                 .collect(),
         );
     }
-    let order = dom::reverse_postorder(&successors, 0, budget)?;
+    let order = dom::reverse_postorder_by(blocks, |node| &successors[node], 0, budget)?;
     reset_vec_filled(&mut scratch.remap, blocks, u32::MAX);
     let remap = &mut scratch.remap;
     for (position, &old) in order.iter().enumerate() {
         remap[old as usize] = position as u32;
     }
     let cfg_changes = order.len() != blocks || folded.iter().any(Option::is_some);
-    let mut new_successors: Vec<Vec<u32>> = Vec::new();
-    let mut new_predecessors: Vec<Vec<u32>> = Vec::new();
+    let mut new_successors: Vec<dom::Edges> = Vec::new();
+    let mut new_predecessors: Vec<dom::Edges> = Vec::new();
     let mut tree = None;
     if cfg_changes {
         new_successors = order
@@ -474,7 +474,7 @@ pub(crate) fn run_with_scratch(
                     .collect()
             })
             .collect();
-        tree = Some(dom::dominators(
+        tree = Some(dom::dominators_from(
             &new_successors,
             &new_predecessors,
             0,
@@ -590,8 +590,8 @@ pub(crate) fn run_with_scratch(
                 }
             }
         }
-        block.preds = new_predecessors[position].clone();
-        block.succs = new_successors[position].clone();
+        block.preds = new_predecessors[position].to_vec();
+        block.succs = new_successors[position].to_vec();
         block.idom = tree.idom[position];
         block.loop_header = None;
         kept.push(block);

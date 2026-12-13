@@ -20,7 +20,7 @@ use crate::graph_codec::{self, BlockCheckpoint, BlockDecoder};
 use crate::semantic_pack::ManifestCache;
 
 use super::{
-    BlockLocation, EncodedGraph, MAX_CALL_TARGETS, MAX_GRAPH_LOAD_BYTES, MAX_MANIFEST_BYTES,
+    BlockLocation, EncodedGraph, MAX_GRAPH_CALL_TARGETS, MAX_GRAPH_LOAD_BYTES, MAX_MANIFEST_BYTES,
     MAX_PAGE_BYTES, MAX_WARNING_BYTES, MAX_WARNINGS, Manifest, STORE_VERSION, derived,
     validate_binary_id, validate_manifest,
 };
@@ -371,7 +371,7 @@ fn decode_manifest_v5(
     let instruction_count = usize::try_from(cursor.varint()?).context("v5 instruction_count")?;
     let call_target_count = usize::try_from(cursor.varint()?).context("v5 call_target_count")?;
     ensure!(
-        call_target_count <= MAX_CALL_TARGETS && call_target_count <= cursor.0.len(),
+        call_target_count <= MAX_GRAPH_CALL_TARGETS && call_target_count <= cursor.0.len(),
         "indexed graph v5 call target count exceeds bounds"
     );
     let mut call_targets = Vec::new();

@@ -228,6 +228,18 @@ fn no_fingerprint() -> Arc<Fingerprint> {
 }
 
 impl Cache {
+    /// The summary held for `target` at `depth`: kept for that depth, or for
+    /// every depth.
+    #[cfg(test)]
+    fn held(&self, target: u64, depth: u32) -> Option<&(Arc<Fingerprint>, Summary)> {
+        self.summaries
+            .get(&(target, depth, SummaryMode::Legacy))
+            .or_else(|| {
+                self.summaries
+                    .get(&(target, ANY_DEPTH, SummaryMode::Legacy))
+            })
+    }
+
     /// Keep `summary` of `target`, within [`MAX_CACHED_SUMMARIES`] and
     /// [`MAX_CACHED_BYTES`]: the cache starts over when either would be
     /// exceeded, and a fingerprint larger than the byte bound is not kept.
@@ -267,6 +279,11 @@ fn fingerprint_bytes(fingerprint: &Fingerprint) -> usize {
 /// only after every byte of the callee code it was computed from is read
 /// again and found equal ([`Fingerprint`]).
 pub(crate) fn image_key(image: &crate::image::Image) -> u64 {
+    image.callee_summary_key(|| image_key_uncached(image))
+}
+
+/// [`image_key`], worked out from the image.
+fn image_key_uncached(image: &crate::image::Image) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = crate::fast_hash::FxHasher::default();
     if let Some(entry) = image.info.entry {
@@ -306,6 +323,28 @@ fn still_holds(image: &crate::image::Image, fingerprint: &Fingerprint) -> bool {
 /// hands them back too.
 pub(crate) const NESTED_DEPTH: u32 = 2;
 /// Nesting depth for ELF AArch64 under `SummaryMode::Current` (`v145`).
+const ANY_DEPTH: u32 = u32::MAX;
+/// The cache depth bit of a summary read from the callee's own `Current`
+/// graph ([`crate::analysis::callee_keeps`]), which answers only for that
+/// setting.
+const KEEPS_DEPTH: u32 = 1 << 30;
+/// The cache depth bit of a summary under `callee_keeps` whose code was
+/// lifted with barriers modeled, which answers only for that setting.
+const SYSTEM_DEPTH: u32 = 1 << 29;
+/// The cache depth bit of a summary under `callee_keeps` that reads calls
+/// through rebased slots and indirect jumps whose destinations are all
+/// recovered (`callee_keeps::Setting::auth_slots`), which answers only for
+/// that setting.
+const AUTH_DEPTH: u32 = 1 << 28;
+/// The cache depth bit of a summary under `callee_keeps` whose callee graph
+/// reads a dynamic linker's dispatch tables
+/// (`callee_keeps::Setting::dylinker_tables`), which answers only for that
+/// setting.
+const DYLINKER_DEPTH: u32 = 1 << 27;
+/// Only a summary built with the new register branch proofs can answer
+/// for that profile. This also separates depth-independent summaries.
+const BRANCH_PROOFS_DEPTH: u32 = 1 << 26;
+/// Distinct direct callees of one summarized callee summarized in turn.
 const NESTED_DEPTH_V2: u32 = 3;
 /// Distinct direct callees of one summarized callee summarized in turn.
 const MAX_NESTED_CALLEES: usize = 4;
@@ -362,7 +401,20 @@ fn summarize_at(
     mode: SummaryMode,
 ) -> (Summary, Option<Arc<Fingerprint>>) {
     let capture = image.verified_capture_id();
-    let cache_key = (target, depth, mode);
+    let setting_bits = match crate::analysis::callee_keeps::setting() {
+        None => 0,
+        Some(setting) if setting.profile == crate::analysis::AnalysisProfile::Current => {
+            KEEPS_DEPTH | SYSTEM_DEPTH | AUTH_DEPTH | DYLINKER_DEPTH | BRANCH_PROOFS_DEPTH
+        }
+        Some(setting) if setting.dylinker_tables => {
+            KEEPS_DEPTH | SYSTEM_DEPTH | AUTH_DEPTH | DYLINKER_DEPTH
+        }
+        Some(setting) if setting.auth_slots => KEEPS_DEPTH | SYSTEM_DEPTH | AUTH_DEPTH,
+        Some(setting) if setting.system_summaries => KEEPS_DEPTH | SYSTEM_DEPTH,
+        Some(_) => KEEPS_DEPTH,
+    };
+    let (key_depth, any_depth_key) = (depth | setting_bits, ANY_DEPTH & !setting_bits);
+    let cache_key = (target, key_depth, mode);
     let candidate = {
         let cache = image
             .callee_summaries()
@@ -372,6 +424,7 @@ fn summarize_at(
             cache
                 .summaries
                 .get(&cache_key)
+                .or_else(|| cache.summaries.get(&(target, any_depth_key, mode)))
                 .map(|(fp, summary)| (summary.clone(), Arc::clone(fp)))
         } else {
             None
@@ -389,7 +442,7 @@ fn summarize_at(
         crate::io_stats::count(crate::io_stats::Event::SummaryHit);
         return (summary, Some(fingerprint));
     }
-    let (summary, fingerprint) = summarize_uncached_at(image, key, target, depth, mode);
+    let (summary, fingerprint, any_depth) = summarize_uncached_at(image, key, target, depth, mode);
     let fingerprint = fingerprint.map(|fingerprint| {
         if fingerprint.is_empty() {
             no_fingerprint()
@@ -418,7 +471,15 @@ fn summarize_at(
             cache.summaries.clear();
             cache.bytes = 0;
         }
-        cache.remember(cache_key, Arc::clone(fingerprint), summary.clone());
+        cache.remember(
+            if any_depth {
+                (target, any_depth_key, mode)
+            } else {
+                cache_key
+            },
+            Arc::clone(fingerprint),
+            summary.clone(),
+        );
     }
     (summary, fingerprint)
 }
@@ -476,23 +537,28 @@ fn partial_graph_is_explained(graph: &crate::analysis::FunctionGraph) -> bool {
 /// failed, is not cached.
 #[cfg(test)]
 fn summarize_uncached(image: &crate::image::Image, target: u64) -> (Summary, Option<Fingerprint>) {
-    summarize_uncached_at(image, image_key(image), target, 0, SummaryMode::Legacy)
+    let (summary, fingerprint, _) =
+        summarize_uncached_at(image, image_key(image), target, 0, SummaryMode::Legacy);
+    (summary, fingerprint)
 }
 
 /// [`summarize_uncached`] with nested direct callees summarized `depth`
 /// levels deep: a call of the callee to a function whose own summary hands
 /// a register back keeps that register across the call. The fingerprint
 /// then covers the nested callees' bytes as well.
+///
+/// The flag is set when the summary is the same at every depth: the callee
+/// has no nested direct callee its summary could look into.
 fn summarize_uncached_at(
     image: &crate::image::Image,
     key: u64,
     target: u64,
     depth: u32,
     mode: SummaryMode,
-) -> (Summary, Option<Fingerprint>) {
+) -> (Summary, Option<Fingerprint>, bool) {
     let candidates = candidates_for(&image.info.architecture, &image.info.format, mode);
     if candidates.is_empty() {
-        return (Summary::default(), Some(Vec::new()));
+        return (Summary::default(), Some(Vec::new()), true);
     }
     let aarch64_extended =
         mode.is_extended() && crate::aarch64::is_aarch64(&image.info.architecture);
@@ -505,7 +571,25 @@ fn summarize_uncached_at(
     } else {
         SUMMARY_LIMITS
     };
-    let Ok(graph) = (if aarch64_extended {
+    let setting = crate::analysis::callee_keeps::setting()
+        .filter(|_| image.info.format == "macho" && image.info.architecture == "aarch64");
+    let own = setting
+        .and_then(|setting| {
+            let _summarizing = crate::analysis::callee_keeps::summarizing();
+            crate::analysis::analyze_function_with_profile(
+                image,
+                target,
+                SUMMARY_LIMITS,
+                setting.profile,
+                None,
+            )
+            .ok()
+        })
+        .filter(|graph| graph.status == AnalysisStatus::Complete);
+    let returning_only = own.is_some();
+    let Ok(graph) = (if let Some(g) = own {
+        Ok(g)
+    } else if aarch64_extended {
         crate::analysis::analyze_for_callee_summary(image, target, limits)
     } else {
         crate::analysis::analyze_function_with_profile(
@@ -516,7 +600,7 @@ fn summarize_uncached_at(
             None,
         )
     }) else {
-        return (Summary::default(), None);
+        return (Summary::default(), None, true);
     };
     let keep_fp = image.verified_capture_id().is_none();
     let mut fingerprint = if keep_fp
@@ -560,13 +644,13 @@ fn summarize_uncached_at(
         if !partial_safe_candidate {
             let summary = Summary {
                 preserved_writes: if check_preserved {
-                    return_suffix_writes(&graph)
+                    return_suffix_writes(&graph, image.is_arm64e_x1())
                 } else {
                     Vec::new()
                 },
                 ..Summary::default()
             };
-            return (summary, fingerprint);
+            return (summary, fingerprint, true);
         }
     }
     let ir_schema = if aarch64_extended {
@@ -574,7 +658,28 @@ fn summarize_uncached_at(
     } else {
         crate::decompile::profile::native().ir_schema
     };
-    let mut ir = crate::ir::lift_function_for_schema(&graph, ir_schema);
+    let native = ir_schema;
+    let schema = if setting.is_some_and(|setting| setting.system_summaries) {
+        native.max(crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION)
+    } else {
+        native
+    };
+    let mut ir = crate::ir::lift_function_for_schema_x1(&graph, schema, image.is_arm64e_x1());
+    // Blocks no path from which reaches a return, for a graph whose calls
+    // that do not return end their paths.
+    let ends = if returning_only {
+        ending_blocks(&ir)
+    } else {
+        vec![false; ir.blocks.len()]
+    };
+    // Under `callee_keeps::Setting::auth_slots` (Mach-O arm64 `Current`,
+    // sweeps from v168) a callee whose every indirect jump is a `BR` the
+    // graph followed to the one address an ADRP and an ADD form (a
+    // `register branch:` record) goes on within the callee; a callee with
+    // any other indirect jump (a jump table) still has no summary.
+    let register_jumps =
+        setting.is_some_and(|setting| setting.auth_slots) && register_jumps_only(&graph);
+
     let max_nesting = if aarch64_v2 {
         MAX_NESTING_INSTRUCTIONS_V2
     } else if aarch64_extended {
@@ -588,7 +693,8 @@ fn summarize_uncached_at(
         MAX_NESTED_CALLEES
     };
     let mut tail_summaries: BTreeMap<u64, Summary> = BTreeMap::new();
-    if depth > 0 && graph.instruction_count <= max_nesting {
+    let mut any_depth = true;
+    if graph.instruction_count <= max_nesting {
         let mut nested: Vec<(u64, Vec<String>)> = Vec::new();
         let mut callees = std::collections::BTreeSet::new();
         let mut tail_callees = std::collections::BTreeSet::new();
@@ -597,7 +703,10 @@ fn summarize_uncached_at(
         } else {
             crate::fast_hash::FastHashSet::default()
         };
-        for block in &ir.blocks {
+        for (block, end) in ir.blocks.iter().zip(&ends) {
+            if *end {
+                continue;
+            }
             // Under BoundedV1/Current, skip noreturn-only call blocks (empty
             // successors) so `bl __stack_chk_fail` / `bl abort` do not consume
             // nested slots. Under Current, collect local direct tail jumps
@@ -636,7 +745,9 @@ fn summarize_uncached_at(
                 }
             }
         }
-        if callees.len().saturating_add(tail_callees.len()) <= max_nested_callees {
+        let count = callees.len().saturating_add(tail_callees.len());
+        any_depth = count == 0 || count > max_nested_callees;
+        if depth > 0 && !any_depth {
             for callee in callees {
                 let (summary, bytes) = summarize_at(image, key, callee, depth - 1, mode);
                 match (&mut fingerprint, bytes) {
@@ -663,16 +774,21 @@ fn summarize_uncached_at(
             }
         }
     }
-    (
-        summarize_ir_with_context(&ir, candidates, check_preserved, mode, &tail_summaries),
-        fingerprint,
-    )
+    let summary = if aarch64_extended {
+        summarize_ir_with_context(&ir, candidates, check_preserved, mode, &tail_summaries)
+    } else {
+        summarize_ir_with(&ir, candidates, check_preserved, &ends, register_jumps)
+    };
+    (summary, fingerprint, any_depth)
 }
 
 /// An incomplete callee can still show a possible overwrite: a normal
 /// return has a decoded suffix that writes the register and does not
 /// restore it afterwards. Never name an output from this local witness.
-fn return_suffix_writes(graph: &crate::analysis::FunctionGraph) -> Vec<(&'static str, bool)> {
+fn return_suffix_writes(
+    graph: &crate::analysis::FunctionGraph,
+    arm64e_x1: bool,
+) -> Vec<(&'static str, bool)> {
     let mut observed = [false; AARCH64_PRESERVED_GPRS.len()];
     for block in &graph.blocks {
         let Some((last, suffix)) = block.instructions.split_last() else {
@@ -686,7 +802,7 @@ fn return_suffix_writes(graph: &crate::analysis::FunctionGraph) -> Vec<(&'static
             if record.flow != "next" {
                 break;
             }
-            let lifted = crate::ir::lift_aarch64_record(
+            let lifted = crate::ir::lift_aarch64_record_with_x1(
                 graph,
                 record,
                 // The schema current() had before row 80 (sweep v121): the
@@ -694,6 +810,7 @@ fn return_suffix_writes(graph: &crate::analysis::FunctionGraph) -> Vec<(&'static
                 // artifacts, keep their bytes. An instruction only schema 60
                 // lifts ends the scan here, which is the conservative answer.
                 crate::ir::X86_PACKED_CONVERT_IR_SCHEMA_VERSION,
+                arm64e_x1,
             );
             if lifted.status != LiftStatus::Exact {
                 break;
@@ -756,13 +873,13 @@ fn fingerprint(graph: &crate::analysis::FunctionGraph, keep: bool) -> Option<Fin
         if record.jump_table.is_some() {
             return None;
         }
-        let bytes = crate::ir::decode_hex(&record.bytes)?;
+        let bytes = record.bytes.as_slice();
         if bytes.len() != record.size as usize || bytes.is_empty() {
             return None;
         }
         any = true;
         if keep {
-            instructions.push((record.address, bytes));
+            instructions.push((record.address, bytes.to_vec()));
         }
     }
     if !keep {
@@ -1090,6 +1207,245 @@ fn summarize_ir_with_context(
             .iter()
             .enumerate()
             .filter(|(index, _)| defined.get(&(*index as VarId)).copied().unwrap_or(false))
+            .filter_map(|(_, var)| match &var.variable {
+                Variable::Register { root } if root != "sp" && root != "rsp" => Some(root.clone()),
+                Variable::Flags => Some("flags".to_owned()),
+                Variable::Nzcv => Some("nzcv".to_owned()),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Summary {
+        kept: kept_registers,
+        written,
+        preserved_writes: AARCH64_PRESERVED_GPRS
+            .into_iter()
+            .zip(preserved_returns)
+            .filter_map(|(root, count)| (count != 0).then_some((root, count == returns)))
+            .collect(),
+    }
+}
+
+/// Prove the returned value comes from modeled register computations
+/// independent of the entry value. A reload, including a wrapped load or
+/// one through a frame pointer, may restore the ABI-preserved register.
+fn register_jumps_only(graph: &crate::analysis::FunctionGraph) -> bool {
+    let followed: std::collections::BTreeSet<u64> = graph
+        .warnings
+        .iter()
+        .filter_map(|warning| {
+            let rest = warning
+                .strip_prefix(crate::analysis::REGISTER_BRANCH_WARNING_PREFIX)?
+                .strip_prefix("jump at 0x")?;
+            u64::from_str_radix(rest.split(' ').next()?, 16).ok()
+        })
+        .collect();
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|record| record.flow == "indirect_branch")
+        .all(|record| followed.contains(&record.address))
+}
+
+/// The blocks of `ir` no path from which reaches a return: a block that
+/// ends in a call or a trap (BRK, UDF, HLT) with no successor (the
+/// analysis proved the call does not return), or whose successors are all
+/// such blocks, to a greatest fixed point. A successor outside the blocks
+/// may return.
+pub(crate) fn ending_blocks(ir: &FunctionIr) -> Vec<bool> {
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let ends_itself = |block: &crate::ir::IrBlock| {
+        block.successors.is_empty()
+            && block.instructions.last().is_some_and(|last| {
+                last.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::AbiCall { .. } | Effect::Call { .. } | Effect::Aarch64Trap { .. }
+                    )
+                }) && !last.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Return { .. } | Effect::RegisterReturn { .. }
+                    )
+                })
+            })
+    };
+    let mut ends = vec![true; ir.blocks.len()];
+    loop {
+        let mut changed = false;
+        for (position, block) in ir.blocks.iter().enumerate() {
+            if !ends[position] {
+                continue;
+            }
+            let still = if block.successors.is_empty() {
+                ends_itself(block)
+            } else {
+                block
+                    .successors
+                    .iter()
+                    .all(|successor| index.get(successor).is_some_and(|&next| ends[next]))
+            };
+            if !still {
+                ends[position] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return ends;
+        }
+    }
+}
+
+/// [`summarize_ir`] where the blocks `ends` marks reach no return: what
+/// their instructions do, a call included, changes nothing a return hands
+/// back.
+pub(crate) fn summarize_ir_with(
+    ir: &FunctionIr,
+    candidates: &[&'static str],
+    check_preserved: bool,
+    ends: &[bool],
+    register_jumps: bool,
+) -> Summary {
+    let mut conventions: Vec<CallConvention> = Vec::new();
+    for instruction in ir
+        .blocks
+        .iter()
+        .zip(ends.iter().copied().chain(std::iter::repeat(false)))
+        .filter(|(_, ends)| !ends)
+        .flat_map(|(block, _)| &block.instructions)
+    {
+        for effect in &instruction.effects {
+            match effect {
+                Effect::AbiCall { convention, .. } => conventions.push(*convention),
+                Effect::Opaque { .. } | Effect::Call { .. } | Effect::BoundedOpaque { .. } => {
+                    return Summary::default();
+                }
+                _ => {}
+            }
+        }
+        let call = instruction
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::AbiCall { .. }));
+        if instruction.status != LiftStatus::Exact && !call {
+            return Summary::default();
+        }
+    }
+    let options = BuildOptions {
+        observe_all_exits: true,
+        ..BuildOptions::default()
+    };
+    let Ok(build) = ssa_build::build(ir, &options) else {
+        return Summary::default();
+    };
+    summarize_returns(
+        &build.function,
+        candidates,
+        &conventions,
+        check_preserved,
+        register_jumps,
+    )
+}
+
+fn summarize_returns(
+    function: &crate::decompile::hir::Function,
+    candidates: &[&'static str],
+    conventions: &[CallConvention],
+    check_preserved: bool,
+    recovered_jumps: bool,
+) -> Summary {
+    let mut returns = 0usize;
+    // SSA variable IDs index function.vars directly. Intersect the evidence
+    // at every return, including all observations of the same variable.
+    #[derive(Clone, Copy)]
+    struct Returned {
+        seen: bool,
+        kept: bool,
+        defined: bool,
+    }
+    let initial = Returned {
+        seen: false,
+        kept: true,
+        defined: conventions.is_empty(),
+    };
+    let mut returned = vec![initial; function.vars.len()];
+    let mut preserved_returns = [0; AARCH64_PRESERVED_GPRS.len()];
+    let check_preserved = check_preserved && conventions.is_empty();
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::Return { values, .. } => {
+                returns += 1;
+                for &(loc, value) in values {
+                    let var = loc.var();
+                    let state = &mut returned[usize::from(var)];
+                    state.seen = true;
+                    let op = &function.value(value).op;
+                    let entry = matches!(op, Op::LiveIn(of) if *of == var);
+                    state.kept &= entry;
+                    state.defined = state.defined && !entry && defines(function, value);
+                    if check_preserved
+                        && !entry
+                        && let Variable::Register { root } =
+                            &function.vars[usize::from(var)].variable
+                        && let Some(index) =
+                            AARCH64_PRESERVED_GPRS.iter().position(|&name| name == root)
+                        && defines_preserved(function, value, var)
+                    {
+                        preserved_returns[index] += 1;
+                    }
+                }
+                // A tracked register a return does not list is not known
+                // to be handed back there.
+                for state in &mut returned {
+                    state.kept &= state.seen;
+                    state.defined &= state.seen;
+                    state.seen = false;
+                }
+            }
+            Terminator::Jump(_)
+            | Terminator::Branch { .. }
+            | Terminator::Switch { .. }
+            | Terminator::NoReturn => {}
+            Terminator::IndirectJump { targets, .. } if recovered_jumps && !targets.is_empty() => {}
+            Terminator::TailCall { .. }
+            | Terminator::IndirectJump { .. }
+            | Terminator::Unrecovered { .. } => return Summary::default(),
+        }
+    }
+    if returns == 0 {
+        return Summary::default();
+    }
+    let kept_registers = candidates
+        .iter()
+        .copied()
+        .filter(|root| {
+            let tracked = function.vars.iter().position(
+                |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+            );
+            match tracked {
+                Some(index) => returned[index].kept,
+                // Untracked: no instruction names it, and no call may
+                // change it.
+                None => conventions
+                    .iter()
+                    .all(|convention| convention.preserves_register(root)),
+            }
+        })
+        .collect();
+    let written = if conventions.is_empty() {
+        function
+            .vars
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| returned[*index].defined)
             .filter_map(|(_, var)| match &var.variable {
                 Variable::Register { root } if root != "sp" && root != "rsp" => Some(root.clone()),
                 Variable::Flags => Some("flags".to_owned()),

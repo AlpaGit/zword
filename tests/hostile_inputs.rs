@@ -73,6 +73,8 @@ hostile! {
     dex_survives_hostile_mutation => "dex",
     jvm_class_files_survive_hostile_mutation => "jvm_class",
     wasm_modules_survive_hostile_mutation => "wasm",
+    i64_database_sections_survive_hostile_mutation => "i64",
+    i64_database_files_survive_hostile_mutation => "i64_file",
     descriptor_views_survive_hostile_mutation => "descriptor_views",
     artifact_dispatch_survives_cross_format_mutation => "artifact_dispatch",
 }
@@ -296,6 +298,12 @@ fn corpus_seeds_decode_to_independently_known_values() {
     for go120 in [false, true] {
         let path = scratch.file("sample-go.elf", &corpus::go_elf(go120).bytes);
         let image = Image::open(&path).unwrap();
+        // The original symbol identifies the zero-sized Go 1.20 argument
+        // area even though its display name has already been sanitized.
+        use zword::decompile::{callees::CalleeNames, calls::CalleeSource};
+        let names = CalleeNames::build(&image, None);
+        let arity = names.strict_shown_arity(text, zword::ir::CallConvention::GoInternalAmd64);
+        assert_eq!(arity.is_some_and(|a| a.exact && a.reads == 0), go120);
         let found = discovery::discover(&image, checks::DISCOVERY);
         let go: Vec<_> = found
             .candidates

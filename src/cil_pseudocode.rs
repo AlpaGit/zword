@@ -12,6 +12,7 @@ const MAX_SWITCH_TARGETS: usize = 96;
 const MAX_CALL_OPERANDS: usize = 96;
 // Leave room for the loader's body diagnostic in the persisted summary.
 const MAX_DIAGNOSTICS: usize = 15;
+pub(crate) const SIGNATURE_LIMIT: &str = "CIL signature walk or custom modifier budget reached";
 
 pub(crate) struct CilPseudocode {
     pub status: &'static str,
@@ -473,6 +474,18 @@ pub(crate) fn render(
             stack_before,
             stack_after,
         });
+    }
+    if input.is_some_and(PseudocodeInput::take_signature_limit) {
+        // A name that did not fit falls back to its token. Keep the limit
+        // reason visible even after many opaque-instruction diagnostics.
+        if result.status == "complete" {
+            result.status = "partial";
+        }
+        if result.diagnostics.len() == MAX_DIAGNOSTICS {
+            // The final slot may contain the first failure.
+            result.diagnostics.remove(MAX_DIAGNOSTICS - 2);
+        }
+        result.diagnostics.insert(0, SIGNATURE_LIMIT.into());
     }
     result
 }

@@ -298,6 +298,28 @@ fn text_of(output: &crate::decompile::pipeline::Output) -> String {
 }
 
 #[test]
+fn kept_registers_do_not_extend_the_next_microsoft_call() {
+    let mut ir = program(vec![
+        call(CallConvention::MicrosoftX64, None),
+        set("rcx", 1),
+        set("rdx", 2),
+        call(CallConvention::MicrosoftX64, None),
+        ret(),
+    ]);
+    // The effect list owns the register names for both calls.
+    assert_eq!(
+        crate::callee_effects::keep_across_calls(
+            &mut ir,
+            &[(0x9000, vec!["r8".to_owned(), "r9".to_owned()])]
+        ),
+        2
+    );
+    let output = run(&ir, Some(side("pe", "x86_64")));
+    let printed = text(&output);
+    assert!(printed.contains("sub_9000(1, 2)"), "{printed}");
+}
+
+#[test]
 fn an_argument_register_a_previous_call_left_unknown_ends_the_list() {
     // After the first call RCX is unknown. Setting RDX alone does not make
     // RCX an argument, and no unknown value is printed.
@@ -2038,7 +2060,10 @@ fn go_bounds_operands_follow_the_call_pc() {
             "{root}: {current}"
         );
         let fallback = run(u16::MAX, now, go, root);
-        for id in [0xffff_ffff_ffff_b569, 0xffff_ffff_ffff_b5cd] {
+        for id in [
+            (1_u128 << 108) - 0x4fab - (1 << 60),
+            (1_u128 << 109) - 0x4fab - (1 << 60),
+        ] {
             // The closure context RDX was already an SSA candidate.
             let expected = if root == "rdx" { &current } else { &fallback };
             assert_eq!(
@@ -2061,7 +2086,7 @@ fn go_bounds_operands_follow_the_call_pc() {
             "{text}"
         );
     }
-    let previous = profile::profile(0xffff_ffff_ffff_b505).unwrap();
+    let previous = profile::profile((1_u128 << 107) - 0x4fab - (1 << 60)).unwrap();
     assert_eq!(render(u16::MAX, now, go), render(code, previous, go));
     let sysv = CallConvention::SysvAmd64;
     assert_eq!(render(code, now, sysv), render(code, previous, sysv));
@@ -2146,7 +2171,7 @@ fn go_indirect_call_can_consume_a_pointer_after_an_argument_gap() {
             &Method,
         ))
     };
-    let previous = profile::profile(0xffff_ffff_ffff_b43d).unwrap();
+    let previous = profile::profile((1_u128 << 105) - 0x4fab - (1 << 60)).unwrap();
     let old = render(false, false, previous);
     assert!(old.contains("return stack_58;"), "{old}");
     for damage in [false, true] {
@@ -2206,7 +2231,7 @@ fn go_frame_returns_the_written_stack_value() {
         render(72, profile::current(), Vec::new()),
         render(
             80,
-            profile::profile(0xffff_ffff_ffff_b249).unwrap(),
+            profile::profile((1_u128 << 100) - 0x4fab - (1 << 60)).unwrap(),
             Vec::new(),
         ),
     ] {
@@ -2226,11 +2251,11 @@ fn go_frame_returns_the_written_stack_value() {
             store(based("r10", 0), constant(3)),
         ]
     };
-    let previous = profile::profile(0xffff_ffff_ffff_b3d9).unwrap();
+    let previous = profile::profile((1_u128 << 104) - 0x4fab - (1 << 60)).unwrap();
     assert!(render(80, previous, escape()).contains("return stack_58;"));
     let escaped = render(
         80,
-        profile::profile(0xffff_ffff_ffff_b43d).unwrap(),
+        profile::profile((1_u128 << 105) - 0x4fab - (1 << 60)).unwrap(),
         escape(),
     );
     assert!(escaped.contains("return 9;"), "{escaped}");
@@ -2310,7 +2335,10 @@ fn go_restart_and_trace_identify_inputs_without_a_go_call() {
     );
     for fallback in [
         render(2, profile::current()),
-        render(3, profile::profile(0xffff_ffff_ffff_b3d9).unwrap()),
+        render(
+            3,
+            profile::profile((1_u128 << 104) - 0x4fab - (1 << 60)).unwrap(),
+        ),
     ] {
         assert!(
             fallback.contains("rdi, ") && fallback.contains("rsi, "),
@@ -3293,6 +3321,28 @@ fn callee_arity_layer_resolves_zero_arg_and_trims_spurious_writes() {
         after.emitted.as_ref().unwrap().calls.calls[0].arity,
         Source::Summary
     );
+
+    // Reloading the second input after a call proves a caller parameter
+    // even when a closed callee only uses the first argument.
+    let restored = program(vec![
+        write("rbx", read("rdx")),
+        set("rcx", 1),
+        call(CallConvention::MicrosoftX64, None),
+        write("rdx", read("rbx")),
+        set("rcx", 2),
+        call(CallConvention::MicrosoftX64, None),
+        ret(),
+    ]);
+    let output = crate::decompile::pipeline::native(
+        restored,
+        Some(side("pe", "x86_64")),
+        crate::decompile::profile::current(),
+        &options,
+        &one_src,
+    );
+    let printed = text(&output);
+    assert!(printed.contains("sub_9000(2)"), "{printed}");
+    assert!(printed.contains("uint64_t rdx)"), "{printed}");
 }
 
 #[test]
@@ -4199,6 +4249,8 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
         None,
         ShownArity::Off,
         false,
+        false,
+        &mut StackEvidence::default(),
     );
     assert_eq!(source, Source::Prototype);
     assert_eq!(args.len(), 2, "expected (xmm0, rdi) for ldexp");
@@ -4227,6 +4279,8 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
         None,
         ShownArity::Off,
         false,
+        false,
+        &mut StackEvidence::default(),
     );
     assert_eq!(ldexpl_source, Source::Prototype);
     assert!(
@@ -4289,6 +4343,8 @@ fn a_prototype_wider_than_the_written_bits_keeps_the_whole_register_under_strict
             None,
             shown,
             false,
+            false,
+            &mut StackEvidence::default(),
         );
         built.function.value(args[0].value).bits
     };

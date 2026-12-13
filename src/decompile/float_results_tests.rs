@@ -1,4 +1,4 @@
-//! The AAPCS64 floating-point results layer (profile bit 52) over the four
+//! The AAPCS64 floating-point results layer (profile bit 83) over the four
 //! conventions whose floating-point returns Zword renders.
 //!
 //! Each case is a function given by its instruction bytes. Under AAPCS64 a

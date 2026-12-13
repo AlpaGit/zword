@@ -1,4 +1,4 @@
-//! The field-types layer (`PassSet::FIELD_TYPES`, profile bit 46): each
+//! The field-types layer (`PassSet::FIELD_TYPES`, profile bit 77): each
 //! case is a PE32+ x86-64 function given by its instruction bytes, decoded
 //! and lifted through the whole pipeline, printed under the dispatcher
 //! before the layer and under `current()`. The expected text is worked out

@@ -303,7 +303,6 @@ impl Runner {
         }
         let path = open()?;
         let shared = SharedCilInput::open(&self.root, &self.plan.binary_id, &path, self.profile)?;
-        let parsed = shared.parse_metadata();
         let next_group = AtomicUsize::new(0);
         let total_processed = AtomicUsize::new(0);
         let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
@@ -315,6 +314,9 @@ impl Runner {
                     .name(format!("cil-sweep-{worker}"))
                     .stack_size(WORKER_STACK_BYTES)
                     .spawn_scoped(scope, || {
+                        // Signature limits are per method. Each worker needs its own
+                        // parser state, while the assembly bytes and pack index are shared.
+                        let parsed = shared.parse_metadata(self.profile);
                         while let Some(&group) = {
                             if first_error.lock().is_ok_and(|err| err.is_some()) {
                                 None
@@ -750,6 +752,66 @@ mod tests {
     }
 
     #[test]
+    fn v3_to_v5_plans_sweep_one_managed_assembly_side_by_side() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let source = root.join("synthetic-3.dll");
+        fs::write(&source, synthetic_managed_pe(3))?;
+        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+
+        // A new plan is v5.
+        let prepared = prepare_with_snapshot(root, binary_id, &snapshot.path)?;
+        assert_eq!(prepared.method_count, 3);
+        let current = Runner::open(root, binary_id, &prepared.sweep_id)?
+            .run_with_snapshot(3, || Ok(snapshot.path.clone()))?;
+        assert_eq!(
+            (current.complete, current.pending, current.failed),
+            (3, 0, 0)
+        );
+
+        let mut plans = vec![(prepared.sweep_id, 5)];
+        for schema in [3, 4] {
+            let plan = format!(
+                r#"{{"binary_id":"{binary_id}","profile":"cil_pseudocode-v{schema}","method_count":3}}"#
+            );
+            let id = crate::fast_hash::sha256_hex(plan.as_bytes());
+            let directory = sweep_directory(root, binary_id, &id, true)?;
+            checked_directory(&directory, "claims", true)?;
+            checked_directory(&directory, "results", true)?;
+            fs::write(directory.join("plan.json"), plan)?;
+            let old = Runner::open(root, binary_id, &id)?
+                .run_with_snapshot(3, || Ok(snapshot.path.clone()))?;
+            assert_eq!((old.complete, old.pending, old.failed), (3, 0, 0));
+            plans.push((id, schema));
+        }
+
+        // All read back after the input is gone, each under its own schema.
+        fs::remove_file(&snapshot.path)?;
+        for (sweep_id, schema) in plans {
+            let page = read_page(root, binary_id, &sweep_id, 0, 3)?;
+            assert_eq!(page.entries.len(), 3);
+            for entry in page.entries {
+                let result = entry.result.context("a swept method has a result")?;
+                let artifact_id = result.artifact_id.context("a complete method is stored")?;
+                let doc =
+                    cil_pseudocode_store::page(root, binary_id, entry.token, &artifact_id, 0, 8)?;
+                assert_eq!(doc.artifact.metadata.schema_version, schema);
+                assert_eq!(doc.artifact.metadata.status, "complete");
+                let texts: Vec<_> = doc.lines.iter().map(|line| line.text.as_str()).collect();
+                // No tokens and no exception regions: these profiles print
+                // the same rows.
+                assert_eq!(
+                    texts,
+                    ["IL_0000: s0 = cil.ldc.i4.1(1)", "IL_0001: return s0"],
+                    "schema {schema}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_plan_resumes_with_legacy_artifacts() -> Result<()> {
         let (_test_root, scratch) = test_materialization()?;
         let root = scratch.directory();
@@ -779,7 +841,7 @@ mod tests {
             method_token(1),
             &snapshot.path,
         )?;
-        assert_eq!(current.metadata.schema_version, 4);
+        assert_eq!(current.metadata.schema_version, 5);
         let runner = Runner::open(root, binary_id, &sweep_id)?;
         let progress = runner.run_with_snapshot(1, || Ok(snapshot.path.clone()))?;
         assert_eq!((progress.unsupported, progress.pending), (2, 0));
@@ -803,7 +865,7 @@ mod tests {
             0,
             1,
         )?;
-        assert_eq!(artifact.artifact.metadata.schema_version, 4);
+        assert_eq!(artifact.artifact.metadata.schema_version, 5);
         Ok(())
     }
 
@@ -1029,7 +1091,7 @@ mod tests {
             })
             .count();
         assert_eq!(loose_count, 0, "expected zero loose per-method CIL files");
-        let packs_dir = obj_dir.join("cil-sweep-packs-v4");
+        let packs_dir = obj_dir.join("cil-sweep-packs-v5");
         let pack_files: Vec<PathBuf> = fs::read_dir(&packs_dir)?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
@@ -1068,7 +1130,7 @@ mod tests {
             .unwrap();
         let first_doc =
             cil_pseudocode_store::page(root, binary_id, method_token(0), first_id, 0, 8)?;
-        assert_eq!(first_doc.artifact.metadata.schema_version, 4);
+        assert_eq!(first_doc.artifact.metadata.schema_version, 5);
         assert_eq!(first_doc.lines.len(), 2);
         assert!(first_doc.lines[0].text.contains("cil.ldc.i4.1(1)"));
         assert!(first_doc.lines[1].text.contains("return s0"));

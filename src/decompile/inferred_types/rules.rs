@@ -497,6 +497,18 @@ impl Pass<'_> {
                                 || (self.fields && self.unprinted_join(reader, 0)) => {}
                             None => ev.refused = true,
                         },
+                        // The entry-spill-types layer: an addition with a
+                        // value the library-types pass prints as a pointer
+                        // makes this one its offset, no pointer (C has no
+                        // pointer plus pointer).
+                        Op::Bin(BinaryOp::Add, a, b)
+                            if self.library_pointer.is_some_and(|pointer| {
+                                let other = if *a == member { *b } else { *a };
+                                other != member && pointer(other)
+                            }) =>
+                        {
+                            ev.refused = true;
+                        }
                         Op::Bin(..) => {
                             let Some(stepped) =
                                 self.step_of_with_index(reader, member, &node_of, &has_ptr)

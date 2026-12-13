@@ -198,6 +198,7 @@ fn forwarding_is_followed_through_chains_without_looping() {
         direct,
         forwarded,
         exact: false,
+        ..BodyReads::default()
     };
     // A hands RCX and RDX to B; B reads RDX and hands RCX back to A. Only
     // RDX is read anywhere on the chain.
@@ -269,12 +270,14 @@ fn one_answer_looks_at_a_bounded_number_of_bodies() {
                     direct: 0,
                     forwarded: (1..=200).map(|destination| (destination, 1)).collect(),
                     exact: false,
+                    ..BodyReads::default()
                 }
             } else {
                 BodyReads {
                     direct: u32::from(address == reader),
                     forwarded: Vec::new(),
                     exact: false,
+                    ..BodyReads::default()
                 }
             })
         }
@@ -481,6 +484,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
                 exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -493,6 +497,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
                 exact: true,
                 direct: 0b01,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -519,6 +524,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
                 exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -531,6 +537,7 @@ fn resolve_arity_tracks_exactness_across_forwarded_calls() {
                 exact: false,
                 direct: 0b01,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: false,
@@ -602,6 +609,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
                 exact: false,
                 direct: 0b0001,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -628,6 +636,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
                 exact: true,
                 direct: 0,
                 forwarded: vec![(0x9000, 0b1111)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -655,6 +664,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
                 exact: true,
                 direct: 0,
                 forwarded: vec![(0x9000, 0b1110)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -682,6 +692,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
                 exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b1110)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -694,6 +705,7 @@ fn noreturn_helpers_and_arg0_killed_chains_recover_exact_extended_arity() {
                 exact: false,
                 direct: 0,
                 forwarded: vec![(0x9000, 0b1110)],
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -727,6 +739,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
                     exact: false,
                     direct: 0,
                     forwarded: vec![(0x2000, 0)],
+                    ..BodyReads::default()
                 },
                 exact: false,
                 exact_extended: false,
@@ -767,6 +780,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
                 exact: false,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b1110), (0x3000, 0b1110)],
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -787,6 +801,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
                 exact: false,
                 direct: 0,
                 forwarded: vec![(0x9000, 0b1110)],
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -814,6 +829,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
                 exact: false,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b1110), (0x3000, 0b1110)],
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -826,6 +842,7 @@ fn noreturn_propagation_rejects_truncated_and_mixed_tail_jump_functions() {
                 exact: false,
                 direct: 0,
                 forwarded: vec![(0x9000, 0b1110)],
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -857,6 +874,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
                 exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1000)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -869,6 +887,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
                 exact: true,
                 direct: 0b00_0111,
                 forwarded: vec![(0x3000, 0b11_1000)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -881,6 +900,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
                 exact: true,
                 direct: 0b00_0011,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -909,6 +929,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
                 exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1110)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -921,6 +942,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
                 exact: true,
                 direct: 0b00_0001,
                 forwarded: vec![(0x3000, 0b11_1110)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -933,6 +955,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
                 exact: false,
                 direct: 0,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: false,
@@ -959,6 +982,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
                 exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1000)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -971,6 +995,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
                 exact: false,
                 direct: 0b00_0111,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: false,
@@ -998,6 +1023,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
                 exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1110)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -1010,6 +1036,7 @@ fn killed_prefix_tail_jump_wrapper_resolves_exact_zero_arity() {
                 exact: true,
                 direct: 0b00_0011,
                 forwarded: vec![(0x3000, 0b11_1100)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -1130,6 +1157,7 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
                 exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1110)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -1142,6 +1170,7 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
                 exact: false,
                 direct: 0b00_0011,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: false,
@@ -1168,6 +1197,7 @@ fn rang4_post_call_indirect_and_zero_arg_c_bodies_prove_exact_extended_arity() {
                 exact: true,
                 direct: 0,
                 forwarded: vec![(0x2000, 0b11_1110)],
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -1261,6 +1291,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
                 exact: false,
                 direct: 0b0111,
                 forwarded: vec![(0x3000, 0b11_1110)],
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -1273,6 +1304,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
                 exact: false,
                 direct: 0b0001,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -1297,6 +1329,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
                 exact: false,
                 direct: 0b0001,
                 forwarded: vec![(0x4000, 0b11_1110)],
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -1324,6 +1357,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
                 exact: false,
                 direct: 0b0001,
                 forwarded: vec![(0x2000, 0b00_0011)],
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -1349,6 +1383,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
                 exact: false,
                 direct: 0b0010,
                 forwarded: vec![(0x2000, 0b11_1100)],
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -1375,6 +1410,7 @@ fn rang4_got_slot_resolution_and_noreturn_panic_helpers_recover_exact_arity() {
                 exact: false,
                 direct: 0b0001,
                 forwarded: vec![(0x2000, 0b11_1110)],
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -1668,6 +1704,7 @@ fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
             exact: false,
             direct: 0b0111,
             forwarded: Vec::new(),
+            ..BodyReads::default()
         },
         exact: false,
         exact_extended: true,
@@ -1694,6 +1731,7 @@ fn body_arity_resolves_import_slot_calls_tail_jumps_zeroing_and_sdsempty() {
             exact: false,
             direct: 0b1111,
             forwarded: Vec::new(),
+            ..BodyReads::default()
         },
         ..sdsnewlen_exact.clone()
     };
@@ -1837,6 +1875,7 @@ fn phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
                 exact: true,
                 direct: 0b01,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -2044,6 +2083,7 @@ fn phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
                 exact: true,
                 direct: 0b11_1111,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: true,
             exact_extended: true,
@@ -2067,6 +2107,7 @@ fn phi_insert_incomplete_cfg_aarch64_and_tail_jumps() {
                 exact: false,
                 direct: 0b11_1111,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: false,
@@ -2132,6 +2173,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                 exact: false,
                 direct: 0b01,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -2157,6 +2199,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                 exact: false,
                 direct: 0b11,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: true,
@@ -2316,6 +2359,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                 exact: false,
                 direct: 0b0011,
                 forwarded: vec![(0x2000, 0b11_1100)],
+                ..BodyReads::default()
             },
             exact_extended: true,
             ..BodyArity::default()
@@ -2325,6 +2369,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                 exact: false,
                 direct: 0b0111,
                 forwarded: vec![(0x3000, 0b11_1110)],
+                ..BodyReads::default()
             },
             exact_extended: true,
             ..BodyArity::default()
@@ -2334,6 +2379,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                 exact: false,
                 direct: 0b0001,
                 forwarded: vec![(0x4000, 0b11_1110)],
+                ..BodyReads::default()
             },
             exact_extended: true,
             ..BodyArity::default()
@@ -2343,6 +2389,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                 exact: false,
                 direct: 0,
                 forwarded: vec![(0x5000, 0b11_1111)],
+                ..BodyReads::default()
             },
             exact_extended: true,
             ..BodyArity::default()
@@ -2352,6 +2399,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                 exact: false,
                 direct: 0b0001,
                 forwarded: vec![(0x6000, 0b10_0000)],
+                ..BodyReads::default()
             },
             exact_extended: true,
             ..BodyArity::default()
@@ -2361,6 +2409,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                 exact: false,
                 direct: 0b01_1111,
                 forwarded: vec![(0x7000, 0b10_0000)],
+                ..BodyReads::default()
             },
             exact_extended: true,
             ..BodyArity::default()
@@ -2370,6 +2419,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                 exact: false,
                 direct: 0b0001,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact_extended: true,
             ..BodyArity::default()
@@ -2452,6 +2502,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                 exact: false,
                 direct: 0b1,
                 forwarded: Vec::new(),
+                ..BodyReads::default()
             },
             exact: false,
             exact_extended: false,
@@ -2519,6 +2570,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                     exact: false,
                     direct: 0b1,
                     forwarded: vec![(next_base, 0b10), (next_base + 1, 0b10)],
+                    ..BodyReads::default()
                 },
                 exact_extended: true,
                 checked_callees: vec![next_base, next_base + 1],
@@ -2530,6 +2582,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
                     exact: false,
                     direct: 0b11,
                     forwarded: Vec::new(),
+                    ..BodyReads::default()
                 },
                 exact_extended: true,
                 ..BodyArity::default()
@@ -2566,6 +2619,7 @@ fn shown_arity_reads_a_call_cycle_as_its_least_fixpoint() {
                     exact: false,
                     direct: 0b01,
                     forwarded: vec![(0x2000, 0b10)],
+                    ..BodyReads::default()
                 },
                 exact_extended: true,
                 shown_direct: 0b01,
@@ -2578,6 +2632,7 @@ fn shown_arity_reads_a_call_cycle_as_its_least_fixpoint() {
                     exact: false,
                     direct: second_reads,
                     forwarded: vec![(0x1000, 0b10)],
+                    ..BodyReads::default()
                 },
                 exact_extended: true,
                 shown_direct: second_reads,
@@ -2820,6 +2875,101 @@ fn strict_shown_arity_keeps_a_wrapper_open_while_later_arguments_hold_entry_valu
     );
 }
 
+#[test]
+fn arm32_tail_evidence_matches_the_v134_fallback_with_or_without_user_entries() {
+    use crate::annotations::{Source, tools::Writer};
+    use crate::arm32::ArmMode;
+    use crate::function_definitions::{self, Requested};
+    use crate::function_index::{self, Stored};
+    use crate::onecall::Session;
+    use crate::strings::{fixtures, import_fixture};
+
+    let bytes = include_bytes!("../../tests/fixtures/arm32_modes/cortex-a-branches.elf");
+    let scratch = fixtures::Scratch::new("arm32-tail-index");
+    let root = &scratch.0;
+    let id = import_fixture(root, bytes);
+    let open = || {
+        Ok((
+            crate::store::open_snapshot(root, &id)?,
+            crate::lookup::open_image_in_store(root, &id)?,
+        ))
+    };
+    let (snapshot, opened) = open().unwrap();
+    let crate::lookup::OpenedImage::Image(image) = opened else {
+        panic!("expected a native ELF image");
+    };
+    assert!(matches!(
+        function_index::load(root, &id).unwrap(),
+        Stored::Absent
+    ));
+    let read = || StoredReads::new(root.clone(), id.clone());
+    let fallback = read().read_arm32_tail_entries().unwrap();
+    assert!(fallback.contains(&(0x10074, ArmMode::Arm)));
+    assert!(fallback.contains(&(0x10094, ArmMode::Thumb)));
+    assert!(!fallback.iter().any(|(address, _)| *address == 0x1008c));
+
+    let cached = function_index::build(root, &id, &snapshot, &image).unwrap();
+    assert!(cached.is_arm32_tail_evidence_index());
+    assert_eq!(read().read_arm32_tail_entries().unwrap(), fallback);
+
+    let session = Session::new(root, &id, &open);
+    function_definitions::define(
+        &session,
+        &[Requested {
+            address: "0x1008c".to_owned(),
+            name: Some("unrelated_user_entry".to_owned()),
+        }],
+        false,
+        &Writer {
+            by: Source::User,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let with_user = function_index::build(root, &id, &snapshot, &image).unwrap();
+    assert!(with_user.header.user_definitions.is_some());
+    assert!(with_user.at_entry(0x1008c).is_some());
+    assert!(!with_user.is_arm32_tail_evidence_index());
+    assert_eq!(read().read_arm32_tail_entries().unwrap(), fallback);
+
+    let reads = read();
+    let token = super::super::cancel::CancelToken::new();
+    token.cancel();
+    assert!(!super::super::cancel::scoped(Some(token.id()), || {
+        reads.discovered_arm32_tail_entry(0x10094, ArmMode::Thumb)
+    }));
+    assert!(reads.arm32_tail_entries.lock().unwrap().is_none());
+    assert!(reads.discovered_arm32_tail_entry(0x10094, ArmMode::Thumb));
+}
+
+#[test]
+fn arm32_tail_evidence_is_never_cached_after_a_failed_capture_read() {
+    use crate::arm32::ArmMode;
+    use crate::strings::fixtures;
+    use sha2::{Digest, Sha256};
+
+    let bytes = include_bytes!("../../tests/fixtures/arm32_modes/cortex-a-branches.elf");
+    let scratch = fixtures::Scratch::new("arm32-tail-capture");
+    let path = scratch.0.join("input.elf");
+    std::fs::write(&path, bytes).unwrap();
+    let pages = crate::image::input::PagedSnapshot::capture(
+        std::fs::File::open(&path).unwrap(),
+        bytes.len() as u64,
+        &format!("{:x}", Sha256::digest(bytes)),
+        16,
+    )
+    .unwrap();
+    let handle = Image::open_paged_snapshot(&path, Arc::clone(&pages)).unwrap();
+    let mut reads = StoredReads::new(scratch.0.clone(), "unused".to_owned());
+    reads.use_owned_snapshot(handle.owned_snapshot().unwrap());
+    assert!(reads.image().is_some());
+    pages.forget_resident_pages();
+    pages.inject_read_failures(usize::MAX);
+    assert!(!reads.discovered_arm32_tail_entry(0x10094, ArmMode::Thumb));
+    assert!(handle.capture_failure().is_some());
+    assert!(reads.arm32_tail_entries.lock().unwrap().is_none());
+}
+
 /// An exact empty answer needs every body on the way to be exact: one
 /// that only hands its registers on to a function reading none of them
 /// reads none; an inexact body anywhere leaves no exact answer.
@@ -2829,6 +2979,7 @@ fn exact_reads_follow_only_exact_bodies() {
         direct,
         forwarded,
         exact,
+        ..BodyReads::default()
     };
     let table = |inexact: u64| {
         move |address: u64| {
@@ -2857,4 +3008,79 @@ fn exact_reads_follow_only_exact_bodies() {
     // A destination without an answer leaves none.
     let missing = |address: u64| (address == 1).then(|| body(0, vec![(9, 1)], true));
     assert_eq!(resolve_exact_reads(1, missing), None);
+}
+
+/// A reader keeps one answer of a function once for every profile it
+/// answers under, and answers each profile as a map by entry and profile
+/// would: the first answer a profile gets is kept, a profile without one
+/// has none, and a profile past the bits is kept by its id.
+#[test]
+fn signatures_keep_one_answer_for_the_profiles_it_answers() {
+    let signature = |name: &str| {
+        Some(Arc::new(BodySignature {
+            name: name.to_owned(),
+            params: Vec::new(),
+            returns: BodyReturn::Void,
+        }))
+    };
+    let mut signatures = Signatures::default();
+    let (a, b, c) = (signature("a"), signature("b"), None);
+    // One answer under profiles 10 and 11 (bits 1 and 2), and one under a
+    // profile past the bits.
+    signatures.insert(
+        0x1000,
+        &[(10, Some(1 << 1)), (11, Some(1 << 2)), (99, None)],
+        &a,
+    );
+    assert_eq!(signatures.by_entry[&0x1000].len(), 1);
+    for (profile, bit) in [(10, Some(1 << 1)), (11, Some(1 << 2)), (99, None)] {
+        let held = signatures.get(0x1000, profile, bit).unwrap();
+        assert!(Arc::ptr_eq(held.as_ref().unwrap(), a.as_ref().unwrap()));
+    }
+    // A profile with no answer has none, at this entry or another.
+    assert!(signatures.get(0x1000, 12, Some(1 << 3)).is_none());
+    assert!(signatures.get(0x2000, 10, Some(1 << 1)).is_none());
+    // The first answer a profile got is kept; a new profile takes the new
+    // answer, and the same answer again joins the record that holds it.
+    signatures.insert(0x1000, &[(10, Some(1 << 1)), (12, Some(1 << 3))], &b);
+    let held = signatures.get(0x1000, 10, Some(1 << 1)).unwrap();
+    assert!(Arc::ptr_eq(held.as_ref().unwrap(), a.as_ref().unwrap()));
+    let held = signatures.get(0x1000, 12, Some(1 << 3)).unwrap();
+    assert!(Arc::ptr_eq(held.as_ref().unwrap(), b.as_ref().unwrap()));
+    signatures.insert(0x1000, &[(13, Some(1 << 4))], &a);
+    assert_eq!(signatures.by_entry[&0x1000].len(), 2);
+    // "No signature" is an answer too, kept once.
+    signatures.insert(0x3000, &[(10, Some(1 << 1))], &c);
+    signatures.insert(0x3000, &[(11, Some(1 << 2))], &c);
+    assert_eq!(signatures.by_entry[&0x3000].len(), 1);
+    assert_eq!(signatures.get(0x3000, 11, Some(1 << 2)), Some(&None));
+    assert_eq!(signatures.len(), 3);
+}
+
+/// A reader keeps the answers read under a sweep plan's analyzer apart from
+/// those of one-function commands (`Current`): a process that ran both, or
+/// sweeps of plans with different analyzers, never hands one's answer to
+/// the other. A plan that analyzes under `Current` shares the commands'.
+#[test]
+fn signatures_read_under_a_plans_analyzer_are_kept_apart() {
+    use crate::analysis::AnalysisProfile;
+    let latest = super::super::profile::current().id;
+    let before = super::super::profile::before_current_signature_reads().id;
+    assert_eq!(signature_partition(latest), None);
+    {
+        let _plan = plan_analysis(AnalysisProfile::PreShiftedDispatch);
+        let shifted = signature_partition(latest);
+        assert!(shifted.is_some());
+        // Profiles before the layer read with the pinned analyzer anyway.
+        assert_eq!(signature_partition(before), None);
+        {
+            let _other = plan_analysis(AnalysisProfile::PrePeTolerantDirectory);
+            assert!(signature_partition(latest).is_some());
+            assert_ne!(signature_partition(latest), shifted);
+        }
+        assert_eq!(signature_partition(latest), shifted);
+        let _current = plan_analysis(AnalysisProfile::Current);
+        assert_eq!(signature_partition(latest), None);
+    }
+    assert_eq!(signature_partition(latest), None);
 }

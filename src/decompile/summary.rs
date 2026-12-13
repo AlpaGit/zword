@@ -86,6 +86,12 @@ pub struct FunctionSummary {
     pub return_count: u32,
     pub call_count: u32,
     pub tail_call_count: u32,
+    /// The floats-and-saves layer: the XMM registers the function's x64
+    /// unwind codes save (`CalleeSource::saved_vector_registers`), asked
+    /// only for a Microsoft x64 function that stores the entry value of one
+    /// of XMM6-XMM15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_vectors: Option<u16>,
 }
 
 impl FunctionSummary {
@@ -451,7 +457,7 @@ fn lane_preserving_use(function: &Function, reading: ValueId, op: &Op, root: &st
 /// Whether every use of `live` is a lane-preserving conversion of `root`
 /// and none is a terminator's value. [`live`] is the value of the
 /// register's entry.
-fn only_lane_preserved(function: &Function, live: ValueId, root: &str) -> bool {
+pub(crate) fn only_lane_preserved(function: &Function, live: ValueId, root: &str) -> bool {
     let mut seen = false;
     let mut lane = true;
     for block in &function.blocks {
@@ -486,15 +492,24 @@ fn only_lane_preserved(function: &Function, live: ValueId, root: &str) -> bool {
 /// the join: a loop that merges an argument register's entry value with
 /// what a call left in it, for the sake of a later call that shows no such
 /// argument, does not read the register.
-fn real_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
-    real_uses_with(function, calls, true)
+pub(super) fn real_uses(
+    function: &Function,
+    calls: &CallTable,
+    call_boundaries: bool,
+) -> Vec<bool> {
+    real_uses_with(function, calls, true, call_boundaries)
 }
 
 fn real_uses_without_stores(function: &Function, calls: &CallTable) -> Vec<bool> {
-    real_uses_with(function, calls, false)
+    real_uses_with(function, calls, false, false)
 }
 
-fn real_uses_with(function: &Function, calls: &CallTable, include_stores: bool) -> Vec<bool> {
+fn real_uses_with(
+    function: &Function,
+    calls: &CallTable,
+    include_stores: bool,
+    call_boundaries: bool,
+) -> Vec<bool> {
     let mut used = vec![false; function.values.len()];
     let mut work: Vec<ValueId> = Vec::new();
     let mark = |id: ValueId, used: &mut Vec<bool>, work: &mut Vec<ValueId>| {
@@ -545,6 +560,41 @@ fn real_uses_with(function: &Function, calls: &CallTable, include_stores: bool) 
             }
             _ => {
                 printed_operands(function, calls, id, &mut operands);
+                if call_boundaries && let Some(call) = calls.of_value(id) {
+                    // An explicitly reloaded input is a use by the caller,
+                    // even if the closed callee ignores that trailing slot.
+                    // Keep the callee's shorter argument list. A register
+                    // that merely passed through has no reaching write.
+                    if call.arity == super::calls::Source::Summary
+                        && call.convention == Some(CallConvention::MicrosoftX64)
+                        && let Op::Call(site) = &function.value(id).op
+                    {
+                        for arg in &site.args {
+                            if arg.written
+                                && let Op::LiveIn(entry) = function.value(arg.value).op
+                                && arg.loc == super::hir::ArgLoc::Register(entry)
+                                && matches!(
+                                    function.var_name_ref(entry).as_ref(),
+                                    "rcx" | "rdx" | "r8" | "r9"
+                                )
+                            {
+                                mark(arg.value, &mut used, &mut work);
+                            }
+                        }
+                    }
+                    let passed = |arg: &super::calls::RecoveredArg| {
+                        arg.confidence == Confidence::Low
+                            && matches!((arg.place, &function.value(arg.value).op),
+                                (super::calls::ArgPlace::Register(var), Op::LiveIn(entry))
+                                    if var == *entry)
+                    };
+                    operands.retain(|&operand| {
+                        call.args
+                            .iter()
+                            .filter(|arg| arg.value == operand)
+                            .all(|arg| !passed(arg))
+                    });
+                }
                 for &operand in &operands {
                     mark(operand, &mut used, &mut work);
                 }
@@ -574,6 +624,7 @@ pub fn summarize(
         false,
         false,
         None,
+        false,
     )
 }
 
@@ -591,8 +642,9 @@ pub(super) fn summarize_with_go_floats(
     go_float_parameters: bool,
     printed_stack_reads: bool,
     restart_words: Option<usize>,
+    call_boundaries: bool,
 ) -> FunctionSummary {
-    let used = real_uses(function, calls);
+    let used = real_uses(function, calls, call_boundaries);
     let convention = if restart_words.is_some_and(|n| go_register_prefix(function, &used, n)) {
         Some(CallConvention::GoInternalAmd64)
     } else {
@@ -987,6 +1039,7 @@ pub(super) fn summarize_with_go_floats(
         return_count,
         call_count,
         tail_call_count,
+        saved_vectors: None,
     }
 }
 
@@ -1007,8 +1060,9 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
     ) {
         return true;
     }
-    let mut seen: Vec<ValueId> = Vec::new();
-    let mut work = vec![(value, 0u8)];
+    // Most walks meet a few joins: the lists stay on the stack.
+    let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
+    let mut work: smallvec::SmallVec<[(ValueId, u8); 16]> = smallvec::smallvec![(value, 0u8)];
     while let Some((id, depth)) = work.pop() {
         if seen.contains(&id) {
             continue;

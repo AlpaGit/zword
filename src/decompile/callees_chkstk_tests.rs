@@ -166,6 +166,11 @@ fn stack_check_proof_rejects_unauthenticated_or_mismatched_calls() {
     bytes[24..28].copy_from_slice(&0x80_u32.to_le_bytes());
     bytes[8..12].copy_from_slice(&0_u32.to_le_bytes());
     assert!(!valid_header(&bytes));
+    // arm64e.x1 (cpusubtype 0x8000000c) reads like arm64e.
+    bytes[8..12].copy_from_slice(&0x8000_000c_u32.to_le_bytes());
+    assert!(valid_header(&bytes));
+    bytes[8..12].copy_from_slice(&0x8000_0001_u32.to_le_bytes());
+    assert!(!valid_header(&bytes));
 }
 
 #[test]
@@ -364,7 +369,7 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
         )
     ));
 
-    let current = pipeline::Context::current();
+    let current = pipeline::Context::for_profile(profile::upstream_profile());
     let mut saved_x12 = graph.clone();
     let instructions = &mut saved_x12.blocks[0].instructions;
     instructions[1].bytes = crate::analysis::RecordBytes::from_hex("6c2480d2").unwrap(); // movz x12, #0x123
@@ -399,72 +404,44 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     assert_eq!(v86.profile.id, 60);
     assert!(unknown_at(&v86, "x12", call_pc));
     let unverified = pipeline::run_with(&saved_x12, &current, &NoCallees);
-    let below_float_results = profile::without_aapcs64_float_results(
-        profile::without_recorded_answers(profile::without_shown_arity(
-            profile::without_strict_shown_arity(profile::without_unread_unknown_bits(
-                profile::without_callee_preserved_regs(profile::without_callee_saved_table_bases(
-                    profile::without_strict_callee_proofs(profile::without_indirect_tail_targets(
-                        profile::without_static_jump_targets(profile::without_pair_results(
-                            profile::without_valid_c(profile::without_source_structure(
-                                profile::without_source_returns(
-                                    profile::without_unoptimized_switches(
-                                        profile::without_mba_carry_add(
-                                            profile::without_loads_read_once(
-                                                profile::without_strict_tables(
-                                                    profile::without_argument_evidence(
-                                                        unverified.profile,
-                                                    ),
-                                                ),
-                                            ),
-                                        ),
-                                    ),
-                                ),
-                            )),
-                        )),
-                    )),
-                )),
-            )),
-        )),
-    );
     assert_eq!(
-        profile::without_extended_abi_arity(profile::without_var_storage(
-            profile::without_merged_exits(profile::without_sliced_strings(
-                profile::without_callee_arity(profile::without_field_types(
-                    profile::without_use_types(profile::without_mba_add(below_float_results),)
-                ))
-            ))
-        )),
+        profile::without_arm32_tail_entries(unverified.profile),
         // A Mach-O graph: the Objective-C message, constant-literal,
         // library-types, readable-text, inferred-types, readable-structure
         // readable-declarations, named-types, exact-casts, struct-types and
         // propagated-types, callee-types, array-types, cast-types, names
-        // and return-types twins of the selection (and the field-types twin
-        // over them).
-        profile::with_return_types(profile::with_names(profile::with_cast_types(
-            profile::with_array_types(profile::with_callee_types(profile::with_propagated_types(
-                profile::with_struct_types(profile::with_exact_casts(profile::with_named_types(
-                    profile::with_readable_declarations(profile::with_readable_structure(
-                        profile::with_inferred_types(profile::with_readable_text(
-                            profile::with_library_types(profile::with_constant_literals(
-                                profile::with_objc_messages(profile::with_qualified_abi_header(
-                                    profile::with_terminal_noreturn_abi(
-                                        profile::with_objc_arc_contracts(
-                                            profile::with_explicit_call_arguments(
-                                                profile::with_readable(
-                                                    profile::with_call_site_evidence(
-                                                        profile::system_float_values()
-                                                    )
-                                                ),
-                                            )
-                                        ),
-                                    )
-                                ),)
+        // and return-types twins of the selection.
+        profile::with_same_callee_answers(profile::with_source_conditions(profile::with_floats_and_saves(profile::with_current_signature_reads(profile::with_call_boundaries(profile::with_unwind_parts(profile::with_source_expressions(profile::with_entry_spill_types(profile::with_called_starts(profile::with_explicit_operands(profile::with_loads_read_once(profile::with_mba_carry_add(profile::with_unoptimized_switches(profile::with_source_returns(profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(profile::with_mba_add(profile::with_use_types(
+            profile::with_return_types(profile::with_names(profile::with_cast_types(
+                profile::with_array_types(profile::with_callee_types(
+                    profile::with_propagated_types(profile::with_struct_types(
+                        profile::with_exact_casts(profile::with_named_types(
+                            profile::with_readable_declarations(profile::with_readable_structure(
+                                profile::with_inferred_types(profile::with_readable_text(
+                                    profile::with_library_types(profile::with_constant_literals(
+                                        profile::with_objc_messages(
+                                            profile::with_qualified_abi_header(
+                                                profile::with_terminal_noreturn_abi(
+                                                    profile::with_objc_arc_contracts(
+                                                        profile::with_explicit_call_arguments(
+                                                            profile::with_readable(
+                                                                profile::with_call_site_evidence(
+                                                                    profile::system_float_values()
+                                                                )
+                                                            ),
+                                                        )
+                                                    ),
+                                                )
+                                            ),
+                                        )
+                                    ),)
+                                ))
                             ))
                         ))
                     ))
                 )))
             )))
-        )))
+        ))))))))))))))))))
     );
     assert!(unknown_at(&unverified, "x12", call_pc));
 

@@ -71,22 +71,6 @@ pub(super) fn lift(word: u32, pe_gaps: bool) -> Option<(LiftStatus, Vec<Effect>)
         _ => {}
     }
 
-    if pe_gaps && word & 0xff20_0c00 == 0x1e20_0400 {
-        let code = ((word >> 12) & 15) as u8;
-        let signaling = word & 0x10 != 0;
-        let fallback = (word & 15) as u8;
-        return Some(fp(
-            ConditionalCompare {
-                code,
-                fallback,
-                signaling,
-            },
-            bits,
-            vec![left(), right()],
-            None,
-        ));
-    }
-
     if word & 0xff20_fc07 == 0x1e20_2000 {
         let op = if word & 0x10 == 0 {
             Compare
@@ -126,6 +110,36 @@ pub(super) fn lift(word: u32, pe_gaps: bool) -> Option<(LiftStatus, Vec<Effect>)
         return None;
     };
     Some(write_vector(rd, value))
+}
+
+/// FCCMP and FCCMPE (single and double precision): `0 0 0 11110 ftype 1
+/// Rm cond 01 Rn op nzcv`, op (bit 4) set for FCCMPE.
+pub(super) fn is_conditional_compare(word: u32) -> bool {
+    word & 0xff20_0c00 == 0x1e20_0400 && scalar_bits(word).is_some()
+}
+
+/// FCCMP or FCCMPE ([`is_conditional_compare`]): NZCV receives the flags of
+/// `fcmp Vn, Vm` (`fcmpe`) when the pre-instruction NZCV satisfies `cond`,
+/// and the immediate `nzcv` otherwise.
+pub(super) fn lift_conditional_compare(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    if !is_conditional_compare(word) {
+        return None;
+    }
+    let bits = scalar_bits(word)?;
+    let op = Aarch64FloatOp::ConditionalCompare {
+        code: ((word >> 12) & 15) as u8,
+        fallback: (word & 15) as u8,
+        signaling: word & 0x10 != 0,
+    };
+    Some(fp(
+        op,
+        bits,
+        vec![
+            read_vector((word >> 5) & 31, bits),
+            read_vector((word >> 16) & 31, bits),
+        ],
+        None,
+    ))
 }
 
 pub(super) fn lift_extrema(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
@@ -219,7 +233,7 @@ pub(super) fn lift_rounding_and_conversion(
             _ => return None,
         };
         let destination = (rd != 31).then(|| RegisterSlice {
-            root: format!("x{rd}").into(),
+            root: crate::ir::aarch64_x(rd),
             low_bit: 0,
             bits: integer_bits,
         });
@@ -244,6 +258,55 @@ pub(super) fn lift_rounding_and_conversion(
             floating_bits: floating_bits.into(),
             integer_bits: integer_bits.into(),
             fractional_bits,
+        }],
+    ))
+}
+
+/// Single- and double-precision scalar SCVTF, UCVTF, FCVTZS and FCVTZU
+/// (vector, integer) and FABD (scalar), from semantic profile bit 74:
+/// `01 U 11110 0 sz 10000 11101 10 Rn Rd` (SCVTF, UCVTF), `01 U 11110 1 sz
+/// 10000 11011 10 Rn Rd` (FCVTZS, FCVTZU) and `01 1 11110 1 sz 1 Rm 11010 1
+/// Rn Rd` (FABD). The integer is the low `esize` bits of a SIMD register.
+/// Under Arm's IsMerging(FPCR) the conversions keep the upper bits of Vd,
+/// and FABD those of Vn; otherwise they are zero. The half-precision forms
+/// (FEAT_FP16) are not lifted.
+pub(super) fn lift_simd_scalar(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    use Aarch64FloatFixedOp::*;
+
+    let bits: u8 = if word & (1 << 22) != 0 { 64 } else { 32 };
+    let rd = word & 31;
+    let rn = (word >> 5) & 31;
+    if word & 0xffa0_fc00 == 0x7ea0_d400 {
+        let rm = (word >> 16) & 31;
+        return Some(fp(
+            Aarch64FloatOp::AbsoluteDifference,
+            bits,
+            vec![read_vector(rn, bits), read_vector(rm, bits)],
+            Some((rd, Some(rn))),
+        ));
+    }
+    let op = match word & 0xffbf_fc00 {
+        0x5e21_d800 => FromSigned,
+        0x7e21_d800 => FromUnsigned,
+        0x5ea1_b800 => ToSigned {
+            round: Aarch64RoundingMode::TowardZero,
+        },
+        0x7ea1_b800 => ToUnsigned {
+            round: Aarch64RoundingMode::TowardZero,
+        },
+        _ => return None,
+    };
+    let destination = vector(rd, VECTOR_BITS);
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::Aarch64FloatFixed {
+            op,
+            source: Box::new(read_vector(rn, bits)),
+            destination: Some(destination.clone()),
+            merge_from: Some(destination),
+            floating_bits: bits.into(),
+            integer_bits: bits.into(),
+            fractional_bits: 0,
         }],
     ))
 }
@@ -284,7 +347,7 @@ fn fp(
 
 fn vector(number: u32, bits: u8) -> RegisterSlice {
     RegisterSlice {
-        root: format!("v{number}").into(),
+        root: crate::ir::aarch64_v(number),
         low_bit: 0,
         bits,
     }
@@ -439,7 +502,7 @@ mod tests {
                         op,
                         source: Box::new(read_vector(rn, floating_bits)),
                         destination: Some(RegisterSlice {
-                            root: format!("x{rd}").into(),
+                            root: crate::ir::aarch64_x(rd),
                             low_bit: 0,
                             bits: integer_bits,
                         }),
@@ -647,11 +710,83 @@ mod tests {
         }
     }
 
+    /// Semantic profile bit 74: the SIMD scalar conversions take their
+    /// integer from (or give it to) the low bits of a V register and merge
+    /// from Vd; scalar FABD merges from Vn. Encodings checked against
+    /// `objdump -d`: `scvtf d0, d1` 5e61d820, `ucvtf s2, s3` 7e21d862,
+    /// `fcvtzs d4, d5` 5ee1b8a4, `fcvtzu s6, s7` 7ea1b8e6, `fabd s0, s1, s2`
+    /// 7ea2d420, `fabd d3, d4, d5` 7ee5d483.
+    #[test]
+    fn simd_scalar_conversions_and_fabd_lift_under_bit_74() {
+        let fixed = |op, rd: u32, rn: u32, bits: u8| {
+            let destination = vector(rd, VECTOR_BITS);
+            (
+                LiftStatus::Exact,
+                vec![Effect::Aarch64FloatFixed {
+                    op,
+                    source: Box::new(read_vector(rn, bits)),
+                    destination: Some(destination.clone()),
+                    merge_from: Some(destination),
+                    floating_bits: bits.into(),
+                    integer_bits: bits.into(),
+                    fractional_bits: 0,
+                }],
+            )
+        };
+        let zero = TowardZero;
+        assert_eq!(
+            lift_simd_scalar(0x5e61_d820),
+            Some(fixed(FromSigned, 0, 1, 64))
+        );
+        assert_eq!(
+            lift_simd_scalar(0x7e21_d862),
+            Some(fixed(FromUnsigned, 2, 3, 32))
+        );
+        assert_eq!(
+            lift_simd_scalar(0x5ee1_b8a4),
+            Some(fixed(ToSigned { round: zero }, 4, 5, 64))
+        );
+        assert_eq!(
+            lift_simd_scalar(0x7ea1_b8e6),
+            Some(fixed(ToUnsigned { round: zero }, 6, 7, 32))
+        );
+        assert_eq!(
+            lift_simd_scalar(0x7ea2_d420),
+            Some(fp(
+                AbsoluteDifference,
+                32,
+                vec![read_vector(1, 32), read_vector(2, 32)],
+                Some((0, Some(1))),
+            ))
+        );
+        assert_eq!(
+            lift_simd_scalar(0x7ee5_d483),
+            Some(fp(
+                AbsoluteDifference,
+                64,
+                vec![read_vector(4, 64), read_vector(5, 64)],
+                Some((3, Some(4))),
+            ))
+        );
+        // Half precision (FEAT_FP16: scvtf h0, h1; fcvtzs h0, h1; fabd h0,
+        // h1, h2), the vector forms and the general-register SCVTF stay
+        // out of this lift.
+        for word in [
+            0x5e79_d820,
+            0x5ef9_b820,
+            0x7ec2_1420,
+            0x4e61_d820,
+            0x9e62_0020,
+        ] {
+            assert_eq!(lift_simd_scalar(word), None, "{word:#x}");
+        }
+    }
+
     #[test]
     fn lifts_fccmp_and_fccmpe_and_omits_merge_on_fcvt_and_scvtf() {
         // fccmp d1, d2, #0x4, ne (ftype=01, rm=2, cond=1, rn=1, op=0, nzcv=4)
         assert_eq!(
-            lift(0x1e62_1424),
+            super::lift_conditional_compare(0x1e62_1424),
             Some((
                 LiftStatus::Exact,
                 vec![Effect::Aarch64Float {
@@ -669,7 +804,7 @@ mod tests {
         );
         // fccmpe s3, s4, #0xa, lt (ftype=00, rm=4, cond=11, rn=3, op=1, nzcv=0xa)
         assert_eq!(
-            lift(0x1e24_b47a),
+            super::lift_conditional_compare(0x1e24_b47a),
             Some((
                 LiftStatus::Exact,
                 vec![Effect::Aarch64Float {

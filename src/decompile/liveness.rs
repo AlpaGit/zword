@@ -138,6 +138,16 @@ pub fn solve(
     exit_uses: &BitMatrix,
     budget: &mut Budget,
 ) -> Result<Liveness, LimitHit> {
+    solve_from(successors, predecessors, uses, defs, exit_uses, budget)
+}
+pub(super) fn solve_from<S: AsRef<[u32]>, P: AsRef<[u32]>>(
+    successors: &[S],
+    predecessors: &[P],
+    uses: &BitMatrix,
+    defs: &BitMatrix,
+    exit_uses: &BitMatrix,
+    budget: &mut Budget,
+) -> Result<Liveness, LimitHit> {
     let mut scratch = LivenessScratch::default();
     solve_into(
         successors,
@@ -155,9 +165,9 @@ pub fn solve(
 }
 
 /// As [`solve`], writing `live_in` and `live_out` into `scratch` with buffer reuse.
-pub(crate) fn solve_into(
-    successors: &[Vec<u32>],
-    predecessors: &[Vec<u32>],
+pub(crate) fn solve_into<S: AsRef<[u32]>, P: AsRef<[u32]>>(
+    successors: &[S],
+    predecessors: &[P],
     uses: &BitMatrix,
     defs: &BitMatrix,
     exit_uses: &BitMatrix,
@@ -180,7 +190,7 @@ pub(crate) fn solve_into(
         let block = block as usize;
         scratch.queued[block] = false;
         scratch.word_scratch.copy_from_slice(exit_uses.row(block));
-        for &successor in &successors[block] {
+        for &successor in successors[block].as_ref() {
             budget.spend(words + 1)?;
             for (out, &input) in scratch
                 .word_scratch
@@ -203,7 +213,7 @@ pub(crate) fn solve_into(
             *slot = value;
         }
         if changed {
-            for &predecessor in &predecessors[block] {
+            for &predecessor in predecessors[block].as_ref() {
                 if !std::mem::replace(&mut scratch.queued[predecessor as usize], true) {
                     scratch.pending.push(predecessor);
                 }

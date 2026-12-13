@@ -110,7 +110,7 @@ fn before(ir: &FunctionIr) -> String {
     let output = run_profile(
         ir,
         Some(side("elf", "x86_64")),
-        profile::before_source_returns(),
+        profile::with_var_storage(profile::before_source_returns()),
     );
     text(&output)
 }
