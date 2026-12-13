@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Call arguments (iteration 57).** On x86-64 and AArch64, direct calls can discard trailing temporaries when the callee cannot read them. Constants and loads stay visible even when the callee ignores them. Verified ELF imports identify single-pointer C++ delete and exception helpers. A separate profile keeps earlier stores readable.
+- **Blind comparison.** From `d2b9527` to `13c778b`, 765 previously conflicting argument lists matched the debug contracts. Header counts gained 39 matches without losing any. Three more functions met the strict completion criteria.
+
 - **Go amd64 headers (iteration 56).** On ELF, bounded compiler traces can group live inputs even without a stack guard. A partial write keeps its incoming register when a later use may read preserved bits. Method metadata and bounded stack reads can identify a stack receiver. Earlier stores retain their original semantics.
 - **Blind comparison.** From `d1efe05` to `8ddd1bd`, input counts gained 7,652 matches in Caddy and 512 in esbuild. No earlier match was lost. Strict completion stayed at 133,392 of 154,574 candidates.
 
