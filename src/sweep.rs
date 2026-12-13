@@ -2033,13 +2033,31 @@ fn go_header_key(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
-fn integer_limit_key(mut key: ProfileKey) -> ProfileKey {
+fn unary_integer_limit_key(mut key: ProfileKey) -> ProfileKey {
     let semantic = semantic_profiles::with_integer_limits(semantic_profile_of(Some(&key)));
     key.semantic_profile = semantic.id;
     // Reuse the digest storage owned by the plan.
     crate::decompile::callees::source_digest_for_profile(semantic.id)
         .clone_into(key.callee_sources.get_or_insert_with(String::new));
     key
+}
+
+fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+    let mut key = unary_integer_limit_key(key);
+    // Generation zero keeps the published callee digest. Distinct ids
+    // let either writer resume its own plan in the same store.
+    key.semantic_profile |= semantic_profiles::CURRENT_GENERATION_BITS;
+    key
+}
+
+// Check every field, including the callee digest. Generation zero and
+// the original unary id differ only by their wire marker.
+fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
+    if *key == latest {
+        return true;
+    }
+    latest.semantic_profile &= !semantic_profiles::CURRENT_GENERATION_BITS;
+    *key == latest
 }
 
 fn arm_integer_limits(name: &str) -> bool {
@@ -3805,6 +3823,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         // Each candidate plan needs its own digest.
         headers.clone().map(integer_limit_key),
         arm_integer_limits(&key.name).then(|| integer_limit_key(newest.clone())),
+        headers.clone().map(unary_integer_limit_key),
+        arm_integer_limits(&key.name).then(|| unary_integer_limit_key(newest.clone())),
         headers,
         stack_stores
             .clone()
@@ -7200,8 +7220,8 @@ impl SweepRunner {
                         || *key == previous_go_key(stack_store_newest_key(profile(&key.name)))
                         || *key == go_operand_key(previous_go_key(stack_store_newest_key(profile(&key.name))))
                         || *key == go_header_key(go_operand_key(previous_go_key(stack_store_newest_key(profile(&key.name)))))
-                        || (arm_integer_limits(&key.name) && *key == newest_key_for_snapshot(&key.name, false))
-                        || *key == newest_key_for_snapshot(&key.name, true)
+                        || (arm_integer_limits(&key.name) && matches_snapshot_key(key, newest_key_for_snapshot(&key.name, false)))
+                        || matches_snapshot_key(key, newest_key_for_snapshot(&key.name, true))
                         || *key == newest_key(profile(&key.name)))
             });
         let writable = known && !under_retired_rules(manifest.profile.as_ref());
@@ -10097,14 +10117,16 @@ mod tests {
                     // Only keys of the callee-types layer are wider.
                     assert!(super::semantic_profile_of(Some(&detached)).has_callee_types());
                     assert!(
-                        detached == super::newest_key_for_snapshot(&key.name, true)
-                            || detached == super::newest_key_for_snapshot(&key.name, false)
-                            || detached
-                                == super::go_header_key(super::go_operand_key(
-                                    super::previous_go_key(super::stack_store_newest_key(
-                                        key.clone()
-                                    ))
-                                ))
+                        super::matches_snapshot_key(
+                            &detached,
+                            super::newest_key_for_snapshot(&key.name, true)
+                        ) || super::matches_snapshot_key(
+                            &detached,
+                            super::newest_key_for_snapshot(&key.name, false)
+                        ) || detached
+                            == super::go_header_key(super::go_operand_key(super::previous_go_key(
+                                super::stack_store_newest_key(key.clone())
+                            )))
                             || detached
                                 == super::go_operand_key(super::previous_go_key(
                                     super::stack_store_newest_key(key.clone())
@@ -10516,8 +10538,14 @@ user-definitions
                     assert!(keys.contains(&coverage));
                     let old = super::with_x64_call_evidence(coverage.clone());
                     if key.semantic_profile & (1 << 114) != 0 {
-                        assert_eq!(key, &super::newest_key_for_snapshot(&key.name, true));
-                        assert_eq!(key.semantic_profile, old.semantic_profile | (15 << 111));
+                        assert!(super::matches_snapshot_key(
+                            key,
+                            super::newest_key_for_snapshot(&key.name, true)
+                        ));
+                        assert_eq!(
+                            key.semantic_profile & !(1 << 127),
+                            old.semantic_profile | (15 << 111)
+                        );
                         assert_ne!(key.callee_sources, old.callee_sources);
                     } else if key.semantic_profile & (1 << 113) != 0 {
                         assert_eq!(key.semantic_profile, old.semantic_profile | (7 << 111));
@@ -13739,6 +13767,22 @@ user-definitions
     }
 
     #[test]
+    fn binary_generation_keeps_unary_plans_addressable() {
+        for (cpu, name) in [
+            (SnapshotCpu::X64, ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
+            (SnapshotCpu::Other, ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE),
+        ] {
+            let new = cpu.newest_key(name);
+            assert_ne!(new.semantic_profile & (1 << 127), 0);
+            let mut old = new.clone();
+            old.semantic_profile &= !(1 << 127);
+            let mut keys = detached_semantic_keys(profile(name));
+            assert!(keys.any(|key| key == new));
+            assert!(keys.any(|key| key == old));
+        }
+    }
+
+    #[test]
     fn integer_limit_separates_old_and_new_plans() {
         for (cpu, name) in [
             (SnapshotCpu::X64, ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
@@ -13746,7 +13790,9 @@ user-definitions
         ] {
             let new = cpu.newest_key(name);
             let prior = detached_semantic_keys(profile(name))
-                .find(|key| key.semantic_profile == new.semantic_profile & !(1 << 114))
+                .find(|key| {
+                    key.semantic_profile == new.semantic_profile & !((1 << 114) | (1 << 127))
+                })
                 .unwrap();
             assert_ne!(prior.callee_sources, new.callee_sources);
             assert!(detached_semantic_keys(profile(name)).any(|key| key == new));
@@ -13766,10 +13812,21 @@ user-definitions
         let operands = go_operand_key(contracts.clone());
         let old = go_header_key(operands.clone());
         let now = cpu.newest_key(name);
-        assert_eq!(now.semantic_profile, old.semantic_profile | (1 << 114));
+        assert_eq!(
+            now.semantic_profile,
+            old.semantic_profile | (1 << 114) | (1 << 127)
+        );
         assert_ne!(now.callee_sources, old.callee_sources);
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
-        assert!(keys.starts_with(&[now.clone(), old.clone(), operands, contracts, x64, stores]));
+        assert!(keys.starts_with(&[
+            now.clone(),
+            unary_integer_limit_key(old.clone()),
+            old.clone(),
+            operands,
+            contracts,
+            x64,
+            stores
+        ]));
         let limits = DiscoveryLimits::default();
         let previous = prepare_sweep_profile(
             &fixture.root,
@@ -13800,7 +13857,7 @@ user-definitions
             graph.format = format.to_owned();
             let prior = semantics::for_graph(semantic_profile_of(Some(&old)), &graph);
             let fresh = semantics::for_graph(semantic_profile_of(Some(&now)), &graph);
-            assert_eq!(fresh.id, prior.id | (1 << 114));
+            assert_eq!(fresh.id, prior.id | (1 << 114) | (1 << 127));
             assert_ne!(
                 semantics::for_graph(semantics::current(), &graph).id & (1 << 76),
                 0

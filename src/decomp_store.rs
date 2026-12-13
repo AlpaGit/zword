@@ -796,7 +796,9 @@ fn with_output_parts<T>(
     let semantic_profile = output.profile.id;
     let go_recovery = output.go_recovery.as_deref();
     let macho_cleanup = output.macho_cleanup.as_deref();
-    let derive = sweep && derives_documents(semantic_profile);
+    let derive = sweep
+        && !callees.is_some_and(|log| log.served_landing_pad)
+        && derives_documents(semantic_profile);
     match &output.ssa {
         SsaDocument::Legacy(ssa) => f(OutputParts::Legacy(&SemanticParts {
             semantic_profile: if output.profile.is_legacy() {
@@ -2890,6 +2892,24 @@ fn replay_v2_verified(
     if output.decompilation.lines.len() != manifest.line_count
         || output.decompilation.unknowns.len() != manifest.unknown_count
     {
+        // Only inspect verified text on a failed replay. A table alone
+        // does not imply that the original run decoded a routine.
+        for chunk in &manifest.chunks {
+            let lines = storage.read_line_chunk(&chunk.blob, manifest.line_encoding)?;
+            if lines.iter().any(|line| {
+                line.source
+                    .text
+                    .starts_with(crate::decompile::unwind_parts::SHOWN_NOTE)
+            }) {
+                return Err(stale_unless_frozen(
+                    manifest.semantic_profile,
+                    anyhow::anyhow!(
+                        "cannot replay landing pad routines for graph {}: the old callee log lacks their graphs. Run a new sweep to store tokens and documents directly",
+                        manifest.graph_artifact_id
+                    ),
+                ));
+            }
+        }
         return Err(stale_unless_frozen(
             manifest.semantic_profile,
             anyhow::anyhow!(
@@ -4935,6 +4955,9 @@ mod callee_log {
 
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
     pub(crate) struct CalleeLog {
+        // Recording only. Such outputs store documents directly and
+        // never serialize the log.
+        pub(super) served_landing_pad: bool,
         darwin_stack_checks: BTreeMap<u64, ()>,
         names: BTreeMap<u64, String>,
         slot_names: BTreeMap<u64, String>,
@@ -5667,7 +5690,7 @@ mod callee_log {
     const VOID_SLOT: u8 = 2;
 
     impl Extension {
-        fn go_tag(&self) -> Option<u8> {
+        fn highest_input_tag(&self) -> Option<u8> {
             self.callee_arities
                 .keys()
                 .map(|&(_, tag)| tag)
@@ -6862,56 +6885,29 @@ mod callee_log {
             &self,
             profile: &crate::decompile::profile::SemanticProfile,
         ) -> bool {
-            if self.extension.go_tag().is_some_and(|tag| tag >= SYSV_LIMIT) {
-                if !profile.has_integer_limits() {
-                    return false;
-                }
-                // AArch64 plans omit the Go amd64 layers.
-                return profile.has_go_headers()
-                    || self
-                        .extension
-                        .callee_arities
-                        .keys()
-                        .all(|&(_, tag)| !(GO_ASSEMBLY..=GO_HEADER).contains(&tag));
-            }
-            if self.extension.go_tag() == Some(GO_HEADER) {
-                return profile.has_go_headers();
-            }
-            if self.extension.go_tag() == Some(GO_ENTRY_KIND) {
-                return profile.has_go_operands();
-            }
-            if self.extension.go_tag() == Some(GO_ASSEMBLY) {
-                return profile.has_go_contracts();
-            }
-            if self.extension.go_tag() == Some(MANAGED_SIGNATURE) {
-                return profile.has_managed_abi();
-            }
-            if profile.has_go_bounds() {
-                return true;
-            }
-            if self.extension.go_tag() == Some(GO_AMD64_BOUNDS) {
-                return false;
-            }
-            if profile.has_frame_provenance() {
-                return true;
-            }
-            // Only the provenance layer can record a physical prefix
-            // without a multiword trace, including a single register.
-            if profile.has_go_frames() {
-                return !self
-                    .extension
-                    .callee_arities
-                    .iter()
-                    .any(|(&(_, tag), a)| tag == GO_AMD64_FRAME && a.reads == 1);
-            }
-            match self.extension.go_tag() {
-                None => true,
-                Some(GO_AMD64_FRAME) => false,
-                Some(GO_AMD64_GROUPS) => profile.has_input_proofs(),
-                Some(GO_AMD64_AREA) => profile.has_go_tail_inputs(),
-                Some(GO_AMD64_SPILLS) => profile.has_go_spills(),
-                Some(_) => profile.has_go_inputs(),
-            }
+            // The highest tag selects a wire version only. Independent
+            // proofs can coexist, so validate every answer in one pass.
+            self.extension
+                .callee_arities
+                .iter()
+                .all(|(&(_, tag), answer)| match tag {
+                    GO_AMD64_INPUTS | GO_ARM64_INPUTS => profile.has_go_inputs(),
+                    GO_AMD64_SPILLS => profile.has_go_spills(),
+                    GO_AMD64_AREA => profile.has_go_tail_inputs(),
+                    GO_AMD64_GROUPS => profile.has_input_proofs(),
+                    // A single register requires physical frame provenance.
+                    GO_AMD64_FRAME => {
+                        profile.has_go_frames()
+                            && (answer.reads != 1 || profile.has_frame_provenance())
+                    }
+                    GO_AMD64_BOUNDS => profile.has_go_bounds(),
+                    MANAGED_SIGNATURE => profile.has_managed_abi(),
+                    GO_ASSEMBLY => profile.has_go_contracts(),
+                    GO_ENTRY_KIND => profile.has_go_operands(),
+                    GO_HEADER => profile.has_go_headers(),
+                    SYSV_LIMIT | WIN64_LIMIT | AAPCS64_LIMIT => profile.has_integer_limits(),
+                    _ => tag < GO_AMD64_INPUTS,
+                })
         }
 
         /// Whether a declared start (code 3) appears only in a log of a
@@ -6941,6 +6937,7 @@ mod callee_log {
                 inferred_names,
                 extension,
                 render: _,
+                served_landing_pad: _,
             } = self;
             darwin_stack_checks.is_empty()
                 && names.is_empty()
@@ -7082,42 +7079,50 @@ mod callee_log {
         fn encode_layout10(&self, entry: u64, late: bool) -> Result<Vec<u8>> {
             let preserved = late && !self.extension.callee_preserved.is_empty();
             let shown = late && self.extension.has_shown_arity();
-            let go = self.extension.go_tag();
+            let input_tag = self.extension.highest_input_tag();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
-                (true, true) if go.is_some_and(|tag| tag >= SYSV_LIMIT) => LIMIT_VERSION,
-                (true, false) if go.is_some_and(|tag| tag >= SYSV_LIMIT) => {
+                (true, true) if input_tag.is_some_and(|tag| tag >= SYSV_LIMIT) => LIMIT_VERSION,
+                (true, false) if input_tag.is_some_and(|tag| tag >= SYSV_LIMIT) => {
                     DARWIN_STACK_CHECK_LIMIT_VERSION
                 }
-                (true, true) if go == Some(GO_HEADER) => GO_HEADER_VERSION,
-                (true, false) if go == Some(GO_HEADER) => DARWIN_STACK_CHECK_GO_HEADER_VERSION,
-                (true, true) if go == Some(GO_ENTRY_KIND) => GO_COMPILED_VERSION,
-                (true, false) if go == Some(GO_ENTRY_KIND) => {
+                (true, true) if input_tag == Some(GO_HEADER) => GO_HEADER_VERSION,
+                (true, false) if input_tag == Some(GO_HEADER) => {
+                    DARWIN_STACK_CHECK_GO_HEADER_VERSION
+                }
+                (true, true) if input_tag == Some(GO_ENTRY_KIND) => GO_COMPILED_VERSION,
+                (true, false) if input_tag == Some(GO_ENTRY_KIND) => {
                     DARWIN_STACK_CHECK_GO_COMPILED_VERSION
                 }
-                (true, true) if go == Some(GO_ASSEMBLY) => GO_ASSEMBLY_VERSION,
-                (true, false) if go == Some(GO_ASSEMBLY) => DARWIN_STACK_CHECK_GO_ASSEMBLY_VERSION,
-                (true, true) if go == Some(MANAGED_SIGNATURE) => MANAGED_VERSION,
-                (true, false) if go == Some(MANAGED_SIGNATURE) => {
+                (true, true) if input_tag == Some(GO_ASSEMBLY) => GO_ASSEMBLY_VERSION,
+                (true, false) if input_tag == Some(GO_ASSEMBLY) => {
+                    DARWIN_STACK_CHECK_GO_ASSEMBLY_VERSION
+                }
+                (true, true) if input_tag == Some(MANAGED_SIGNATURE) => MANAGED_VERSION,
+                (true, false) if input_tag == Some(MANAGED_SIGNATURE) => {
                     DARWIN_STACK_CHECK_MANAGED_VERSION
                 }
-                (true, true) if go == Some(GO_AMD64_BOUNDS) => GO_BOUNDS_VERSION,
-                (true, false) if go == Some(GO_AMD64_BOUNDS) => {
+                (true, true) if input_tag == Some(GO_AMD64_BOUNDS) => GO_BOUNDS_VERSION,
+                (true, false) if input_tag == Some(GO_AMD64_BOUNDS) => {
                     DARWIN_STACK_CHECK_GO_BOUNDS_VERSION
                 }
-                (true, true) if go == Some(GO_AMD64_FRAME) => GO_FRAME_VERSION,
-                (true, false) if go == Some(GO_AMD64_FRAME) => DARWIN_STACK_CHECK_GO_FRAME_VERSION,
-                (true, true) if go == Some(GO_AMD64_GROUPS) => GO_GROUPS_VERSION,
-                (true, false) if go == Some(GO_AMD64_GROUPS) => {
+                (true, true) if input_tag == Some(GO_AMD64_FRAME) => GO_FRAME_VERSION,
+                (true, false) if input_tag == Some(GO_AMD64_FRAME) => {
+                    DARWIN_STACK_CHECK_GO_FRAME_VERSION
+                }
+                (true, true) if input_tag == Some(GO_AMD64_GROUPS) => GO_GROUPS_VERSION,
+                (true, false) if input_tag == Some(GO_AMD64_GROUPS) => {
                     DARWIN_STACK_CHECK_GO_GROUPS_VERSION
                 }
-                (true, true) if go == Some(GO_AMD64_AREA) => GO_AREA_VERSION,
-                (true, false) if go == Some(GO_AMD64_AREA) => DARWIN_STACK_CHECK_GO_AREA_VERSION,
-                (true, true) if go == Some(GO_AMD64_SPILLS) => GO_SPILLS_VERSION,
-                (true, false) if go == Some(GO_AMD64_SPILLS) => {
+                (true, true) if input_tag == Some(GO_AMD64_AREA) => GO_AREA_VERSION,
+                (true, false) if input_tag == Some(GO_AMD64_AREA) => {
+                    DARWIN_STACK_CHECK_GO_AREA_VERSION
+                }
+                (true, true) if input_tag == Some(GO_AMD64_SPILLS) => GO_SPILLS_VERSION,
+                (true, false) if input_tag == Some(GO_AMD64_SPILLS) => {
                     DARWIN_STACK_CHECK_GO_SPILLS_VERSION
                 }
-                (true, true) if go.is_some() => GO_INPUTS_VERSION,
-                (true, false) if go.is_some() => DARWIN_STACK_CHECK_GO_INPUTS_VERSION,
+                (true, true) if input_tag.is_some() => GO_INPUTS_VERSION,
+                (true, false) if input_tag.is_some() => DARWIN_STACK_CHECK_GO_INPUTS_VERSION,
                 (true, true) if !self.render.import_stubs.is_empty() => IMPORT_STUBS_VERSION,
                 (true, false) if !self.render.import_stubs.is_empty() => {
                     DARWIN_STACK_CHECK_IMPORT_STUBS_VERSION
@@ -7419,19 +7424,19 @@ mod callee_log {
                 );
             }
             // The last nonempty section determines the canonical version.
-            let go = extension.go_tag();
+            let input_tag = extension.highest_input_tag();
             ensure!(
-                go_inputs == go.is_some()
-                    && limits == go.is_some_and(|tag| tag >= SYSV_LIMIT)
-                    && spills == (go == Some(GO_AMD64_SPILLS))
-                    && area == (go == Some(GO_AMD64_AREA))
-                    && groups == (go == Some(GO_AMD64_GROUPS))
-                    && frame == (go == Some(GO_AMD64_FRAME))
-                    && bounds == (go == Some(GO_AMD64_BOUNDS))
-                    && managed == (go == Some(MANAGED_SIGNATURE))
-                    && assembly == (go == Some(GO_ASSEMBLY))
-                    && compiled == (go == Some(GO_ENTRY_KIND))
-                    && header == (go == Some(GO_HEADER)),
+                go_inputs == input_tag.is_some()
+                    && limits == input_tag.is_some_and(|tag| tag >= SYSV_LIMIT)
+                    && spills == (input_tag == Some(GO_AMD64_SPILLS))
+                    && area == (input_tag == Some(GO_AMD64_AREA))
+                    && groups == (input_tag == Some(GO_AMD64_GROUPS))
+                    && frame == (input_tag == Some(GO_AMD64_FRAME))
+                    && bounds == (input_tag == Some(GO_AMD64_BOUNDS))
+                    && managed == (input_tag == Some(MANAGED_SIGNATURE))
+                    && assembly == (input_tag == Some(GO_ASSEMBLY))
+                    && compiled == (input_tag == Some(GO_ENTRY_KIND))
+                    && header == (input_tag == Some(GO_HEADER)),
                 "Go input answers disagree with the journal version"
             );
             ensure!(
@@ -7462,6 +7467,7 @@ mod callee_log {
                 );
             }
             let log = Self {
+                served_landing_pad: false,
                 darwin_stack_checks,
                 names,
                 slot_names,
@@ -9045,12 +9051,13 @@ mod callee_log {
             answer
         }
 
-        /// Passed on and not recorded: a landing pad's routine is text
-        /// after the body, as an exception continuation's is, and no
-        /// stored document derived again from the log (the body's IR, SSA
-        /// and HIR) depends on it.
+        /// Replay verifies the whole text, including routines after the
+        /// body. The log cannot reproduce their graphs, so a successful
+        /// lookup requires storing tokens and documents with the text.
         fn landing_pad_graph(&self, pad: u64) -> Option<Arc<crate::analysis::FunctionGraph>> {
-            self.inner.landing_pad_graph(pad)
+            let graph = self.inner.landing_pad_graph(pad)?;
+            self.log.borrow_mut().served_landing_pad = true;
+            Some(graph)
         }
     }
 }
@@ -11688,6 +11695,10 @@ mod tests {
         use crate::ir::CallConvention;
         struct Local;
         impl CalleeSource for Local {
+            fn go_compiled_entry(&self, _: u64) -> bool {
+                true
+            }
+
             fn integer_limit(&self, _: u64, _: CallConvention) -> Option<u8> {
                 Some(2)
             }
@@ -11705,6 +11716,14 @@ mod tests {
         );
         let prior = profile::profile(current.id & !(1 << 114)).unwrap();
         assert!(CalleeLog::decode_for(&bytes, ENTRY, prior).is_err());
+        let arm = profile::profile(current.id & !(7 << 111)).unwrap();
+        assert!(CalleeLog::decode_for(&bytes, ENTRY, arm).is_ok());
+        let mixed = Recording::new(&Local);
+        assert!(mixed.go_compiled_entry(ENTRY + 1));
+        assert_eq!(mixed.integer_limit(ENTRY, abi), Some(2));
+        let bytes = mixed.into_log().encode_v2(ENTRY)?;
+        assert!(CalleeLog::decode_for(&bytes, ENTRY, current).is_ok());
+        assert!(CalleeLog::decode_for(&bytes, ENTRY, arm).is_err());
         Ok(())
     }
 

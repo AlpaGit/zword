@@ -966,6 +966,73 @@ impl CalleeSource for Answers<'_> {
     }
 }
 
+#[test]
+fn cold_sweep_reads_landing_pad_tokens_and_documents() {
+    use crate::decomp_store::{self as store, SemanticDocument as Doc};
+    let (scratch, image) = open();
+    let answers = Answers {
+        image: &image,
+        index: UnwindIndex::build(&image).unwrap(),
+        pads: true,
+    };
+    let root = &scratch.0;
+    let binary = "a".repeat(64);
+    let graph = crate::analysis::analyze_function(&image, GUARDED, PAD_LIMITS).unwrap();
+    let saved = crate::store::save_function(root, &binary, &graph).unwrap();
+    let context = Context::for_profile(profile::current());
+    let recording = store::Recording::for_profile(&answers, context.profile);
+    let mut output = pipeline::run_owned_with(graph, &context, &recording);
+    // Exercise the optional separate HIR slot too. The emitter normally
+    // stores only provenance in the SSA slot.
+    output.hir = output.ssa.hir().cloned();
+    assert!(output.hir.is_some());
+    let log = recording.into_log();
+    let pin = store::save_output_for_sweep(root, &binary, &saved.artifact_id, &output, Some(&log))
+        .unwrap()
+        .artifact_id;
+    let plain =
+        store::read_decompilation_page_with_tokens(root, &binary, GUARDED, &pin, 0, 128, false)
+            .unwrap();
+    assert!(
+        plain
+            .lines
+            .iter()
+            .any(|line| line.text.contains("landing_pad_401008("))
+    );
+    store::clear_derived_documents();
+    let tokens = store::read_decompilation_page(root, &binary, GUARDED, &pin, 0, 128);
+    let documents = [Doc::Ssa, Doc::Ir, Doc::Hir].map(|kind| {
+        store::clear_derived_documents();
+        store::read_semantic_document_page(root, &binary, GUARDED, &pin, kind, 0, 128)
+    });
+    assert!(
+        tokens.is_ok() && documents.iter().all(Result::is_ok),
+        "tokens {tokens:?}, SSA, IR and HIR {documents:?}"
+    );
+    let page = tokens.unwrap();
+    assert_eq!(page.lines.len(), output.decompilation.lines.len());
+    assert!(page.lines.iter().any(|line| !line.tokens.is_empty()));
+    for (read, written) in page.lines.iter().zip(&output.decompilation.lines) {
+        assert_eq!(read.text, written.text);
+        assert_eq!(read.tokens, written.tokens);
+    }
+    for doc in documents {
+        assert_eq!(doc.unwrap().page_bytes, 128);
+    }
+    // The old writer kept only the serializable answers.
+    let old = store::CalleeLog::decode(&log.encode_v2(GUARDED).unwrap(), GUARDED).unwrap();
+    let legacy =
+        store::save_output_for_sweep(root, &binary, &saved.artifact_id, &output, Some(&old))
+            .unwrap();
+    let err = store::read_decompilation_page(root, &binary, GUARDED, &legacy.artifact_id, 0, 128)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot replay landing pad routines"),
+        "{err:#}"
+    );
+}
+
 /// Under the layer each shape is partial with its header in front of the
 /// text the profile before the layer prints, which is unchanged; here no
 /// landing pad's code is decoded, so none is shown.

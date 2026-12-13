@@ -1907,7 +1907,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | SIMD_CONVERSIONS_PROFILE_OFFSET
     | STACK_STORE_COVERAGE_PROFILE_OFFSET
     | X64_CALL_EVIDENCE_PROFILE_OFFSET
-    | GENERATIONS;
+    | GENERATIONS
+    | GENERATION_FIELD;
 /// The twin offsets whose rows are made individually by `lazy_twin`.
 /// Each would double the number of combinations in `twins`. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1924,10 +1925,48 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
     | STRUCT_TYPES_PROFILE_OFFSET
     | PROPAGATED_TYPES_PROFILE_OFFSET
     | NEXT_LAYER_OFFSETS;
-/// The lazy layers `for_graph` peels and restores as they are: every one but
-/// the Objective-C messages layer, which only a Mach-O graph keeps.
+// Freeze the published unary proofs, including the AArch64 branch.
+// Binary generation zero carries those same rules. The lower 115 bits
+// remain intact so persisted keys and graph selections keep their ABI.
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
-pub(crate) const EXTENDED_OFFSETS: ProfileId = ((1 << 38) - 1) << 77;
+const GENERATION_MARKER: ProfileId = 1 << 127;
+const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
+const CURRENT_GENERATION: u16 = 0;
+const fn generation_bits(number: u16) -> ProfileId {
+    assert!(number < 4096);
+    GENERATION_MARKER | ((number as ProfileId) << 115)
+}
+
+pub(crate) const CURRENT_GENERATION_BITS: ProfileId = generation_bits(CURRENT_GENERATION);
+pub(crate) const EXTENDED_OFFSETS: ProfileId = ProfileId::MAX << 77;
+const CURRENT_OFFSETS: ProfileId = (EXTENDED_OFFSETS & !GENERATION_FIELD) | CURRENT_GENERATION_BITS;
+
+// Decode before resolving rules. An unmarked id is an exact alias for
+// generation zero, but retains its original bytes for hashing and replay.
+fn generation(id: ProfileId) -> Option<u16> {
+    if id & GENERATION_MARKER != 0 {
+        Some(((id & !GENERATION_MARKER) >> 115) as u16)
+    } else {
+        (id & GENERATION_FIELD == 0).then_some(0)
+    }
+}
+
+fn valid_proofs(id: ProfileId) -> bool {
+    let unary = id & GENERATIONS;
+    if unary == 0 {
+        return true;
+    }
+    if id & ARGUMENT_EVIDENCE_PROFILE_OFFSET == 0 {
+        return false;
+    }
+    // Historic prefixes end with optional Go amd64 proofs. Integer
+    // limits were published only after the managed ABI or Go headers.
+    let prefix = (unary & !INTEGER_LIMITS_PROFILE_OFFSET) >> 95;
+    let go = GO_CONTRACTS_PROFILE_OFFSET | GO_OPERANDS_PROFILE_OFFSET | GO_HEADERS_PROFILE_OFFSET;
+    prefix & (prefix + 1) == 0
+        && (unary & INTEGER_LIMITS_PROFILE_OFFSET == 0
+            || (unary & MANAGED_ABI_PROFILE_OFFSET != 0 && (unary & go == 0 || unary & go == go)))
+}
 // These passes survive graph selection on every architecture.
 const PLAIN_LAYER_OFFSETS: ProfileId = EXTENDED_OFFSETS
     | (LAZY_OFFSETS & ((1 << 58) - 1) & !(OBJC_MESSAGES_PROFILE_OFFSET | LEAVEW_PROFILE_OFFSET));
@@ -2277,13 +2316,8 @@ fn twins(combination: usize) -> &'static [SemanticProfile; TWIN_ROWS] {
 fn twin_indices(id: ProfileId) -> Option<(usize, usize)> {
     let base = id & !TWIN_OFFSETS;
     let flags = id & TABLE_OFFSETS;
-    // The integer proof also applies to the AArch64 prefix, which
-    // omits the three Go amd64 layers.
-    let proofs = (id & GENERATIONS & !INTEGER_LIMITS_PROFILE_OFFSET) >> 95;
-    if id & INTEGER_LIMITS_PROFILE_OFFSET != 0 && !matches!(proofs, 0xffff | 0x7ffff) {
-        return None;
-    }
-    if (proofs != 0 && (id & ARGUMENT_EVIDENCE_PROFILE_OFFSET == 0 || proofs & (proofs + 1) != 0))
+    if generation(id)? > CURRENT_GENERATION
+        || !valid_proofs(id)
         || !is_twin_row(base)
         || id & !(TWIN_OFFSETS | 0xfff) != 0
         || (flags & SYSTEM_PROFILE_OFFSET != 0 && base > AARCH64_AES_DISPATCH_PROFILE)
@@ -2607,7 +2641,7 @@ fn with_offsets(
     }
     let mut id = (profile_.id | add) & !remove;
     if remove & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0 {
-        id &= !GENERATIONS;
+        id &= !(GENERATIONS | GENERATION_FIELD);
     }
     twin_slot(id).unwrap_or(profile_)
 }
@@ -4147,7 +4181,7 @@ pub(crate) fn with_slot_calls_for_graph(
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
     static CURRENT: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
-    CURRENT.get_or_init(|| with_offsets(upstream_profile(), EXTENDED_OFFSETS, 0))
+    CURRENT.get_or_init(|| with_offsets(upstream_profile(), CURRENT_OFFSETS, 0))
 }
 pub(crate) fn upstream_profile() -> &'static SemanticProfile {
     with_x64_call_evidence(before_x64_call_evidence())
@@ -6120,7 +6154,7 @@ mod tests {
         let wide = current().id;
         assert_eq!(before_x64_call_evidence().id >> 64, 4095);
         assert_eq!(upstream_profile().id >> 64, 8191);
-        assert_eq!(wide >> 64, (1 << 51) - 1);
+        assert_eq!(wide >> 64, (1 << 63) | ((1 << 51) - 1));
         assert_eq!(id_json(wide), format!("\"{wide}\""));
         assert_eq!(id_json(ProfileId::MAX), format!("\"{}\"", ProfileId::MAX));
         assert_eq!(id_json(ProfileId::from(u64::MAX)), u64::MAX.to_string());
@@ -7191,7 +7225,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            GENERATIONS
+            CURRENT_GENERATION_BITS
+                + GENERATIONS
                 + ARGUMENT_EVIDENCE_PROFILE_OFFSET
                 + STRICT_TABLES_PROFILE_OFFSET
                 + X64_CALL_EVIDENCE_PROFILE_OFFSET
@@ -7827,10 +7862,47 @@ mod tests {
     }
 
     #[test]
+    fn binary_generation_round_trips_the_full_counter() {
+        let low = current().id & ((1 << 115) - 1);
+        for number in [0, 1, 2, 100, 4095] {
+            let id = low | generation_bits(number);
+            let json = id_json(id);
+            let read =
+                id_serde::deserialize(&mut serde_json::Deserializer::from_str(&json)).unwrap();
+            assert_eq!(read >> 127, 1);
+            assert_eq!((read >> 115) & 4095, u128::from(number));
+            assert_eq!(generation(read), Some(number));
+            assert_eq!(profile(read).is_some(), number <= CURRENT_GENERATION);
+            assert_eq!(read & ((1 << 115) - 1), low);
+        }
+    }
+
+    #[test]
+    fn binary_generation_preserves_unary_profiles() {
+        let marker = 1 << 127;
+        let base = upstream_profile().id | (((1 << 18) - 1) << 77);
+        for n in 0..=20 {
+            let id = base | (((1 << n) - 1) << 95);
+            let old = profile(id).unwrap();
+            let alias = profile(id | marker).unwrap();
+            assert_eq!(old.id, id);
+            assert_eq!(alias.id, id | marker);
+            assert_eq!(
+                *alias,
+                SemanticProfile {
+                    id: id | marker,
+                    ..*old
+                }
+            );
+        }
+        assert_eq!(current().id, marker | base | (((1 << 20) - 1) << 95));
+    }
+
+    #[test]
     fn go_input_rows_round_trip_without_aliasing_prior_layers() {
-        assert_eq!(current(), layered_profile());
+        assert_eq!(current().id, layered_profile().id | CURRENT_GENERATION_BITS);
         for row in NATIVE_HIR_PROFILE..=LAST_TWIN_ROW {
-            let old = row | (LAZY_OFFSETS & !GENERATIONS);
+            let old = row | (LAZY_OFFSETS & !(GENERATIONS | GENERATION_FIELD));
             let new = old | (((1 << 1) - 1) << 95);
             if let Some(prior) = profile(old) {
                 let next = with_go_inputs(prior);
@@ -8020,7 +8092,7 @@ mod tests {
             assert_eq!(seen & offset, 0);
             seen |= offset;
         }
-        assert_eq!(seen | GENERATIONS, LAZY_OFFSETS);
+        assert_eq!(seen | GENERATIONS | GENERATION_FIELD, LAZY_OFFSETS);
         // Pairwise layers and full prefixes across both widths, plus each
         // architecture-specific subset on three common base profiles.
         let low = LAZY_OFFSETS & 0xffff_ffff;
@@ -8930,7 +9002,7 @@ mod tests {
         );
         assert!(upstream_profile().has_valid_c());
         assert!(upstream_profile().has_pair_results() && upstream_profile().has_mba_add());
-        assert_eq!(current().id, upstream_profile().id | EXTENDED_OFFSETS);
+        assert_eq!(current().id, upstream_profile().id | CURRENT_OFFSETS);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             without_readable_text(before_inferred_types()),
