@@ -3770,10 +3770,10 @@ fn integer_limit_trims_only_written_surplus_above_a_proven_input() {
         (CallConvention::Aapcs64, "elf", "aarch64"),
     ] {
         let regs = argument_registers(abi);
-        let count = |layer, reads| {
+        let count = |layer, reads, surplus| {
             let ir = program(vec![
                 set(regs[0], 1),
-                set(regs[1], 2),
+                write(regs[1], surplus),
                 call(abi, None),
                 ret(),
             ]);
@@ -3787,13 +3787,20 @@ fn integer_limit_trims_only_written_surplus_above_a_proven_input() {
             out.emitted.unwrap().calls.calls[0].args.len()
         };
         let current = profile::current();
-        assert_eq!(
-            count(profile::profile(current.id & !(1 << 114)).unwrap(), 1),
-            2
-        );
-        assert_eq!(count(current, 0), 2);
-        assert_eq!(count(current, 3), 2);
-        assert_eq!(count(current, 1), 1, "{abi:?}");
+        let temporary = || add(read(regs[2]), constant(2));
+        let prior = profile::profile(current.id & !(1 << 114)).unwrap();
+        assert_eq!(count(prior, 1, temporary()), 2);
+        assert_eq!(count(current, 0, temporary()), 2);
+        assert_eq!(count(current, 3, temporary()), 2);
+        assert_eq!(count(current, 1, temporary()), 1, "{abi:?}");
+        // A callback can ignore arguments explicitly provided by its caller.
+        assert_eq!(count(current, 1, constant(0)), 2, "{abi:?}");
+        let sp = if abi == CallConvention::Aapcs64 {
+            "sp"
+        } else {
+            "rsp"
+        };
+        assert_eq!(count(current, 1, load(based(sp, 16))), 2, "{abi:?}");
     }
 }
 

@@ -14352,7 +14352,9 @@ user-definitions
             default.sweep_id,
             profile_id_for(
                 limits,
-                &latest_semantic_key(profile(ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE))
+                &integer_limit_key(latest_semantic_key(profile(
+                    ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE
+                )))
             )?
         );
         assert!(ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE.ends_with("+image-sweep-v198"));

@@ -251,7 +251,7 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
         hasher.update(b"\0go-amd64-headers/v1");
     }
     if semantic.has_integer_limits() {
-        hasher.update(b"\0integer-input-limits/v1");
+        hasher.update(b"\0integer-input-limits/v2");
     }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }

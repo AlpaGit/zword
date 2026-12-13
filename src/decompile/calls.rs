@@ -4873,6 +4873,12 @@ fn arguments(
             && state.iter().take(mask_count).all(Option::is_some)
             && let Some(limit) = callees.integer_limit(address, convention).map(usize::from)
             && (mask_count..count).contains(&limit)
+            // A callback may ignore positions the caller still supplies.
+            // Preserve explicit constants and reloads in the suffix.
+            && let Some(suffix) = state.get(limit..count)
+            && suffix.iter().flatten().all(|(arg, _)| {
+                !matches!(function.value(arg.value).op, Op::Const(_) | Op::Load { .. })
+            })
         {
             count = limit;
         }
