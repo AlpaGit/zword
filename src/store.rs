@@ -198,6 +198,14 @@ const ELF_X64_SIGNED_DISPATCH_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-elf-signed-dispatch-v1"
 );
+/// ELF x86-64 under `AnalysisProfile::Current` (sweep v187 and one-function
+/// commands): the rules of `ELF_X64_SIGNED_DISPATCH_ANALYZER` (sweep v186,
+/// `AnalysisProfile::PreUnguardedTables`), with the tables no guard but a
+/// mask bounds (`jump_table::DispatchForms::unguarded`).
+const ELF_X64_UNGUARDED_TABLES_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-unguarded-tables-v1"
+);
 /// Linked ARM32 ELF under `AnalysisProfile::Current` (sweep profile v134
 /// and one-function commands): the function-bounds rules, with the
 /// Thumb-only core an ELF declares in its own metadata as observed mode
@@ -499,14 +507,18 @@ fn analyzer_version(
     architecture: &str,
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
-    let profile = if profile == AnalysisProfile::PreSignedDispatch {
-        match (format, architecture) {
+    let profile = match profile {
+        AnalysisProfile::PreSignedDispatch => match (format, architecture) {
             ("pe", "x86_64") => return PE_NORETURN_CLOSURE_ANALYZER,
             ("elf", "x86_64") => return ELF_X64_SHIFTED_DISPATCH_ANALYZER,
             _ => AnalysisProfile::Current,
+        },
+        // Sweep v186 keeps its name; elsewhere the profile is `Current`.
+        AnalysisProfile::PreUnguardedTables if format == "elf" && architecture == "x86_64" => {
+            return ELF_X64_SIGNED_DISPATCH_ANALYZER;
         }
-    } else {
-        profile
+        AnalysisProfile::PreUnguardedTables => AnalysisProfile::Current,
+        profile => profile,
     };
     // Only `Current` itself (one-function commands and sweep v180)
     // continues after an ELF AArch64 system call; sweep v133 arrives as
@@ -570,12 +582,12 @@ fn analyzer_version(
         | AnalysisProfile::PreDylinkerTables => AnalysisProfile::Current,
         profile => profile,
     };
-    // ELF x86-64 v186 sign-extends short immediates in shifted tables.
-    // v145 was handled above. v137 keeps the unoptimized tables and v132
+    // ELF x86-64 v187 reads the tables no guard but a mask bounds; v186
+    // and v145 were handled above. v137 keeps the unoptimized tables and v132
     // keeps the PLT export analyzer.
     if format == "elf" && architecture == "x86_64" {
         match profile {
-            AnalysisProfile::Current => return ELF_X64_SIGNED_DISPATCH_ANALYZER,
+            AnalysisProfile::Current => return ELF_X64_UNGUARDED_TABLES_ANALYZER,
             AnalysisProfile::PreShiftedDispatch => return ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER,
             _ => {}
         }
@@ -3889,6 +3901,7 @@ fn current_manifest(
                     | ELF_X64_SHIFTED_DISPATCH_ANALYZER
                     | PE_X64_SIGNED_DISPATCH_ANALYZER
                     | ELF_X64_SIGNED_DISPATCH_ANALYZER
+                    | ELF_X64_UNGUARDED_TABLES_ANALYZER
                     | ELF_NORETURN_CLOSURE_ANALYZER
                     | ELF_PLT_EXPORTS_ANALYZER
                     | ELF_AARCH64_LINUX_SYSCALLS_ANALYZER
@@ -3916,13 +3929,15 @@ fn current_manifest(
 /// Whether a graph of an earlier analyzer is also the graph `profile`
 /// makes, so one-function commands reuse a swept function's graph and its
 /// pins as before. For `Current` (one-function commands, sweeps v185 and
-/// v186) and `PreSignedDispatch` (v144 and v145):
+/// v187), `PreUnguardedTables` (v186) and `PreSignedDispatch` (v144 and
+/// v145):
 ///
 /// * an ELF x86-64 graph of the PLT export analyzer (sweep v132) or of the
 ///   unoptimized-dispatch analyzer (sweep v137), when every indirect jump
 ///   it met was resolved: the dispatch forms `Current` adds
-///   (`analysis::dispatch_forms`), which are tried only at a jump the other
-///   rules leave unresolved, find nothing more.
+///   (`analysis::dispatch_forms`, `jump_table::DispatchForms::unguarded`),
+///   which are tried only at a jump the other rules leave unresolved, find
+///   nothing more.
 ///
 /// No earlier PE x64 graph is `Current`'s: `Current` also settles the
 /// calls that do not return over the direct-call graph there, which may
@@ -3940,7 +3955,9 @@ fn current_manifest(
 ///   for the graph.
 fn reusable_for(profile: AnalysisProfile, manifest: &Manifest, directory_alike: bool) -> bool {
     let current = match profile {
-        AnalysisProfile::Current | AnalysisProfile::PreSignedDispatch => true,
+        AnalysisProfile::Current
+        | AnalysisProfile::PreUnguardedTables
+        | AnalysisProfile::PreSignedDispatch => true,
         AnalysisProfile::PreShiftedDispatch => false,
         _ => return false,
     };
@@ -4092,6 +4109,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PrePeTolerantDirectory
             | AnalysisProfile::PreShiftedDispatch
             | AnalysisProfile::PreSignedDispatch
+            | AnalysisProfile::PreUnguardedTables
             | AnalysisProfile::PreLinuxSyscalls
             | AnalysisProfile::PreMachoUnwindRows
             | AnalysisProfile::PreDarwinSyscalls
@@ -5632,11 +5650,13 @@ mod derived {
                 | PE_TOLERANT_DIRECTORY_ANALYZER
                 | PE_DISPATCH_FORMS_ANALYZER
                 // v144 and v145 keep their analyzers, alongside v185 and
-                // v186 which sign-extend short immediates.
+                // v186 which sign-extend short immediates, and v187 which
+                // also reads the tables no guard but a mask bounds.
                 | PE_NORETURN_CLOSURE_ANALYZER
                 | ELF_X64_SHIFTED_DISPATCH_ANALYZER
                 | PE_X64_SIGNED_DISPATCH_ANALYZER
                 | ELF_X64_SIGNED_DISPATCH_ANALYZER
+                | ELF_X64_UNGUARDED_TABLES_ANALYZER
                 // `Current` names an ELF x86-64 or AArch64 graph with the
                 // PLT export analyzer; a graph of sweeps v130 and v131 keeps
                 // the closure analyzer's name (`PreElfPltExports`), and one
@@ -5673,6 +5693,7 @@ mod derived {
                     AnalysisProfile::PreClampedTables,
                     AnalysisProfile::PreDarwinSyscalls,
                     AnalysisProfile::PreMachoUnwindRows,
+                    AnalysisProfile::PreUnguardedTables,
                     AnalysisProfile::PreSignedDispatch,
                     AnalysisProfile::PreShiftedDispatch,
                     AnalysisProfile::PreUnoptimizedDispatch,
@@ -7076,8 +7097,24 @@ mod tests {
         // PLT export analyzer.
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "elf", "x86_64", None),
+            ELF_X64_UNGUARDED_TABLES_ANALYZER
+        );
+        assert_eq!(
+            analyzer_version(AnalysisProfile::PreUnguardedTables, "elf", "x86_64", None),
             ELF_X64_SIGNED_DISPATCH_ANALYZER
         );
+        // Sweep v186's profile is `Current` everywhere else.
+        for (format, architecture) in [("pe", "x86_64"), ("elf", "aarch64")] {
+            assert_eq!(
+                analyzer_version(
+                    AnalysisProfile::PreUnguardedTables,
+                    format,
+                    architecture,
+                    None
+                ),
+                analyzer_version(AnalysisProfile::Current, format, architecture, None)
+            );
+        }
         assert_eq!(
             analyzer_version(AnalysisProfile::PreSignedDispatch, "elf", "x86_64", None),
             ELF_X64_SHIFTED_DISPATCH_ANALYZER

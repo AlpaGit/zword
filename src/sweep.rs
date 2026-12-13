@@ -593,8 +593,17 @@ const ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+image-sweep-v145");
 /// From v186: v145 with sign-extended short immediates in guards and
 /// masks of shifted dispatches. v145 keeps the raw-byte interpretation.
+/// From v187, v186 plans arrive as `AnalysisProfile::PreUnguardedTables`
+/// and keep their graphs.
 const ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE: &str =
     concat!(identity_version!(), "+image-sweep-v186");
+/// From v187: new sweeps of ELF x86-64 inputs (v186 before), with v186's
+/// key under its own name over graphs made under `AnalysisProfile::Current`,
+/// as one-function commands make them: they also read a table with no
+/// guard whose selector a mask bounds (`jump_table::DispatchForms::unguarded`;
+/// analyzer `+reachable-disassembly-elf-unguarded-tables-v1`).
+const ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v187");
 const AARCH64_AES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v89");
 const MACHO_AARCH64_AES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v90");
 const PE_X64_VEX_EXTRACT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v91");
@@ -825,6 +834,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | ELF_X64_PLT_EXPORTS_SWEEP_PROFILE
             | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
             | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+            | ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE
             | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE
             | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE
             | ELF_AARCH64_NORETURN_CLOSURE_SWEEP_PROFILE
@@ -1152,6 +1162,7 @@ impl Manifest {
                     | ELF_X64_PLT_EXPORTS_SWEEP_PROFILE
                     | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
                     | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+                    | ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE
                     | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE
                     | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE
                     | ELF_AARCH64_NORETURN_CLOSURE_SWEEP_PROFILE
@@ -1975,6 +1986,7 @@ fn with_stub_padding_discovery(mut key: ProfileKey) -> ProfileKey {
             | ELF_X64_PLT_EXPORTS_SWEEP_PROFILE
             | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
             | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+            | ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE
             | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE
             | PE_X64_DISPATCH_FORMS_SWEEP_PROFILE
             | PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
@@ -2921,6 +2933,7 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
             | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE
             | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+            | ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE
             | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE
             | ORBIS_SWEEP_PROFILE
             | MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE
@@ -3373,6 +3386,7 @@ fn profile(name: &str) -> ProfileKey {
         | ELF_X64_PLT_EXPORTS_SWEEP_PROFILE
         | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
         | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+        | ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE
         | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE
         | ELF_AARCH64_NORETURN_CLOSURE_SWEEP_PROFILE
         | ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE
@@ -3497,6 +3511,7 @@ fn profile(name: &str) -> ProfileKey {
         | ELF_X64_PLT_EXPORTS_SWEEP_PROFILE
         | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
         | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+        | ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE
         | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE
         | ELF_AARCH64_NORETURN_CLOSURE_SWEEP_PROFILE
         | ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE
@@ -3669,6 +3684,7 @@ fn profile(name: &str) -> ProfileKey {
                 | ELF_X64_PLT_EXPORTS_SWEEP_PROFILE
                 | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
                 | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+                | ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE
                 | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE
                 | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE
                 | ELF_AARCH64_NORETURN_CLOSURE_SWEEP_PROFILE
@@ -4166,6 +4182,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(PE_X64_HANDLER_KIND_SWEEP_PROFILE),
         profile(ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE),
         profile(ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE),
+        profile(ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE),
         profile(ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
         profile(ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE),
         profile(ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE),
@@ -4551,7 +4568,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool, SnapshotCpu) {
             return x86(ORBIS_SWEEP_PROFILE);
         }
         if header[4..7] == [2, 1, 1] && header[18..20] == [62, 0] {
-            return x86(ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
+            return x86(ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE);
         }
         if header[4..7] == [1, 1, 1] && header[18..20] == [3, 0] {
             return x86(SWEEP_PROFILE);
@@ -5793,6 +5810,7 @@ impl SweepRunner {
             || manifest.profile.as_ref()
                 == Some(&profile(ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE))
             || manifest.profile.as_ref()
@@ -6090,9 +6108,13 @@ impl SweepRunner {
                 // Linked ARM32 ELF with the declared Thumb-only core.
                 | ARM32_ELF_CORE_SWEEP_PROFILE
                 // ELF x86-64 as one-function commands analyze it, the jump
-                // tables of unoptimized code and the shifted tables included.
-                | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE,
+                // tables of unoptimized code, the shifted tables and the
+                // tables no guard but a mask bounds included.
+                | ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE,
             ) => AnalysisProfile::Current,
+            // ELF x86-64 as one-function commands analyzed it before v187:
+            // a jump no guard bounds stays unresolved.
+            Some(ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE) => AnalysisProfile::PreUnguardedTables,
             // ELF AArch64 as one-function commands analyzed it before
             // v180: a system call ends its path as a trap.
             Some(ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE) => AnalysisProfile::PreLinuxSyscalls,
@@ -12471,15 +12493,27 @@ user-definitions
         Ok(())
     }
 
-    /// New ELF x86-64 plans select v186, v145 with signed immediates.
-    /// Both read a guarded table indexed by a shifted copy of the bounded
-    /// value (GCC's `switch (x >> 3)`), as one-function commands do. A v137 plan is
-    /// still found, opens as `PreShiftedDispatch` and keeps its graphs:
+    /// New ELF x86-64 plans select v187, which is v186 with the tables no
+    /// guard but a mask bounds, as v186 is v145 with signed immediates. All
+    /// read a guarded table indexed by a shifted copy of the bounded value
+    /// (GCC's `switch (x >> 3)`), as one-function commands do. A v137 plan
+    /// is still found, opens as `PreShiftedDispatch` and keeps its graphs:
     /// there the jump stays unresolved.
     #[test]
-    fn v186_is_the_elf_x64_default_and_v145_keeps_its_shifted_graphs() -> Result<()> {
+    fn v187_is_the_elf_x64_default_and_v145_keeps_its_shifted_graphs() -> Result<()> {
+        let v187 = ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE;
+        assert!(v187.ends_with("+image-sweep-v187") && is_sealed_profile(v187));
         let v186 = ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE;
         assert!(v186.ends_with("+image-sweep-v186") && is_sealed_profile(v186));
+        for key in [
+            profile as fn(&str) -> ProfileKey,
+            |name| latest_semantic_key(profile(name)),
+            |name| newest_key(profile(name)),
+        ] {
+            let mut renamed = key(v186);
+            renamed.name = v187.to_owned();
+            assert_eq!(key(v187), renamed);
+        }
         let v145 = ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE;
         let v137 = ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE;
         assert!(v145.ends_with("+image-sweep-v145") && is_sealed_profile(v145));
@@ -12499,7 +12533,7 @@ user-definitions
         let default = fixture.prepare();
         assert_eq!(
             default.sweep_id,
-            profile_id_for(limits, &newest_key_for_snapshot(v186, true))?
+            profile_id_for(limits, &newest_key_for_snapshot(v187, true))?
         );
         let shifted = fixture.prepare_shifted(v145)?;
         assert_eq!(
@@ -12532,12 +12566,59 @@ user-definitions
                     .context("missing stored entry")?,
             );
         }
-        // v186 and v145 read the table, v137 leaves the jump unresolved.
+        // v187 and v145 read the table, v137 leaves the jump unresolved.
         assert_eq!(rows[0].graph_status, Some(AnalysisStatus::Complete));
         assert_eq!(rows[1].graph_status, Some(AnalysisStatus::Complete));
         assert_eq!(rows[2].graph_status, Some(AnalysisStatus::Partial));
         assert_ne!(rows[0].graph_artifact_id, rows[1].graph_artifact_id);
         assert_ne!(rows[1].graph_artifact_id, rows[2].graph_artifact_id);
+        Ok(())
+    }
+
+    /// A v186 plan, made while v186 was the default, opens as
+    /// `PreUnguardedTables` and keeps its graphs: a jump whose selector only
+    /// a mask bounds stays unresolved there, where a v187 plan reads its
+    /// table and the function is complete.
+    #[test]
+    fn a_v186_plan_keeps_a_masked_jump_with_no_guard_unresolved() -> Result<()> {
+        let fixture = Fixture::build_with_bytes(&crate::jump_table::unguarded_elf_fixture());
+        let default = fixture.prepare();
+        let snapshot = open_snapshot(&fixture.root, &fixture.binary_id)?;
+        let key = newest_key_for_snapshot(ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE, true);
+        let earlier = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            DiscoveryLimits::default(),
+            key,
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        assert_ne!(default.sweep_id, earlier.sweep_id);
+        let mut rows = Vec::new();
+        for (id, expected) in [
+            (&default.sweep_id, AnalysisProfile::Current),
+            (&earlier.sweep_id, AnalysisProfile::PreUnguardedTables),
+        ] {
+            let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, id)?;
+            assert!(runner.writable);
+            assert!(runner.context.analysis_profile == expected);
+            drop(runner);
+            assert_eq!(
+                run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
+                0
+            );
+            rows.push(
+                read_sweep_page(&fixture.root, &fixture.binary_id, id, 0, 8)?
+                    .entries
+                    .into_iter()
+                    .find(|row| row.candidate.address == 0x40_1000)
+                    .and_then(|row| row.result)
+                    .context("missing stored entry")?,
+            );
+        }
+        assert_eq!(rows[0].graph_status, Some(AnalysisStatus::Complete));
+        assert_eq!(rows[0].status, SweepResultStatus::Complete);
+        assert_eq!(rows[1].graph_status, Some(AnalysisStatus::Partial));
         Ok(())
     }
 

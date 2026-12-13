@@ -2079,6 +2079,12 @@ pub(crate) enum AnalysisProfile {
     /// for short signed CMP and AND immediates in shifted dispatches.
     /// Otherwise identical to Current, including PE no-return closure.
     PreSignedDispatch,
+    /// `Current` as sweep v186 saved it for ELF x86-64, and one-function
+    /// commands before v187: a jump with no guard whose selector a mask
+    /// bounds stays unresolved (not read as under
+    /// `jump_table::DispatchForms::unguarded`). Identical
+    /// to `Current` for every other format and architecture.
+    PreUnguardedTables,
     /// `Current` as sweep v133 saves it for little-endian ELF AArch64, and
     /// one-function commands before v180: a system call (`svc #0`) ends
     /// its path as a trap. Identical to `Current` for every other format
@@ -2211,6 +2217,7 @@ impl AnalysisProfile {
                 | Self::PrePeTolerantDirectory
                 | Self::PreShiftedDispatch
                 | Self::PreSignedDispatch
+                | Self::PreUnguardedTables
                 | Self::PreLinuxSyscalls
                 | Self::PreMachoUnwindRows
                 | Self::PreDarwinSyscalls
@@ -2251,6 +2258,7 @@ impl AnalysisProfile {
             | Self::PrePeTolerantDirectory
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
+            | Self::PreUnguardedTables
             | Self::PreLinuxSyscalls
             | Self::PreMachoUnwindRows
             | Self::PreDarwinSyscalls
@@ -2303,6 +2311,7 @@ impl AnalysisProfile {
             Self::Current
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
+            | Self::PreUnguardedTables
             | Self::PeAnySizeDirectory => PeUnwindRule::ANY_SIZE,
             Self::PrePeTolerantDirectory | Self::PreUnoptimizedDispatch => PeUnwindRule {
                 in_code: true,
@@ -2731,8 +2740,13 @@ fn analyze_whole_function(
     profile: AnalysisProfile,
     inferred_arm_mode: Option<ArmMode>,
 ) -> Result<FunctionGraph> {
+    // Only `Current` itself reads the ELF x86-64 tables no guard bounds
+    // (sweeps from v187, one-function commands). Sweep v186 arrives as
+    // `PreUnguardedTables`, every other profile that is `Current` here as
+    // itself, and keeps the graphs it was saved with.
+    let unguarded_tables = profile == AnalysisProfile::Current;
     let legacy_shifted_immediates = profile == AnalysisProfile::PreSignedDispatch;
-    let profile = if legacy_shifted_immediates {
+    let profile = if legacy_shifted_immediates || profile == AnalysisProfile::PreUnguardedTables {
         AnalysisProfile::Current
     } else {
         profile
@@ -2930,6 +2944,9 @@ fn analyze_whole_function(
     let unoptimized_dispatch = crate::jump_table::DispatchForms {
         clamped: clamped_tables,
         legacy_shifted_immediates,
+        unguarded: unguarded_tables
+            && image.info.format == "elf"
+            && image.info.architecture == "x86_64",
         ..dispatch_forms(image, profile)
     };
     // Only `Current` itself settles the calls of PE x64 code that do not
@@ -3072,6 +3089,9 @@ pub(crate) fn dispatch_forms(
         shifted: matches!(profile, AnalysisProfile::Current) && (elf || pe),
         legacy_shifted_immediates: false,
         clamped: false,
+        // Only `Current` itself reads them, decided before the profiles
+        // that are `Current` here are reduced to it (`analyze_whole_function`).
+        unguarded: false,
     }
 }
 
