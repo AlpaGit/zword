@@ -1121,8 +1121,8 @@ impl SemanticProfile {
         self.passes.contains(PassSet::PADDED_SPILLS)
     }
 
-    // The pass mask is full. This refinement uses the existing profile
-    // generation so that neither the mask nor its wire format grows.
+    // Refinements after padded spills use a contiguous prefix of the
+    // 128-bit semantic ID. They need no additional pass-mask flags.
     pub(crate) const fn has_aligned_restarts(&self) -> bool {
         self.id & ALIGNED_RESTARTS_PROFILE_OFFSET != 0
     }
@@ -2587,7 +2587,7 @@ fn with_offsets(
     twin_slot(id).unwrap_or(profile_)
 }
 
-/// Restore the same generation after dispatch selected a different row.
+/// Restore the requested layers after dispatch selected a different row.
 fn restore_layers(
     base: &'static SemanticProfile,
     _requested: &SemanticProfile,
