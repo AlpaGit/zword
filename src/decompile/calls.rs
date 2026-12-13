@@ -472,6 +472,10 @@ pub trait CalleeSource {
         false
     }
 
+    fn go_header(&self, _address: u64) -> Option<crate::go_pclntab::GoHeader> {
+        None
+    }
+
     /// An ordinary compiled Go120 entry on ELF amd64, excluding ABI wrappers.
     fn go_compiled_entry(&self, _address: u64) -> bool {
         false
@@ -2447,6 +2451,7 @@ pub struct CallTable {
     /// Physical arguments remain individually addressable in the IR.
     pub(crate) go_input_groups: Option<crate::go_pclntab::GoGroups>,
     pub(crate) go_stack_pair: Option<(StackAccess, u8)>,
+    pub(crate) go_receiver: Option<(VarId, u8)>,
     /// Constants printed as the strings and data names they point at.
     pub constants: super::literals::Constants,
     by_value: FastHashMap<ValueId, u32>,

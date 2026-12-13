@@ -24,6 +24,9 @@ use super::confidence::Confidence;
 use super::emit::{cumulative_fp_status_input, printed_operands, terminator_operands};
 use super::hir::{Function, IntrinsicDef, Op, RetLoc, Terminator, ValueId, VarId};
 
+mod go_header;
+pub(super) use go_header::bind_header;
+
 pub const SUMMARY_SCHEMA_VERSION: u32 = 1;
 /// Most stack parameters one summary lists.
 pub const MAX_STACK_PARAMETERS: usize = 12;
@@ -625,7 +628,7 @@ pub fn summarize(
         false,
         false,
         None,
-        false,
+        &real_uses(function, calls, false),
     )
 }
 
@@ -643,10 +646,9 @@ pub(super) fn summarize_with_go_floats(
     go_float_parameters: bool,
     printed_stack_reads: bool,
     restart_words: Option<usize>,
-    call_boundaries: bool,
+    used: &[bool],
 ) -> FunctionSummary {
-    let used = real_uses(function, calls, call_boundaries);
-    let convention = if restart_words.is_some_and(|n| go_register_prefix(function, &used, n)) {
+    let convention = if restart_words.is_some_and(|n| go_register_prefix(function, used, n)) {
         Some(CallConvention::GoInternalAmd64)
     } else {
         convention
@@ -816,7 +818,7 @@ pub(super) fn summarize_with_go_floats(
                         .is_some_and(|value| used[value]);
                 let non_store_used =
                     sysv_variadic.then(|| real_uses_without_stores(function, calls));
-                let fp_used = non_store_used.as_deref().unwrap_or(&used);
+                let fp_used = non_store_used.as_deref().unwrap_or(used);
                 let fp_read: Vec<Option<(VarId, bool)>> = fp_regs
                     .iter()
                     .map(|root| {

@@ -260,6 +260,10 @@ impl CalleeSource for ElfPltExports<'_> {
             .is_some_and(|proofs| proofs.go_copy_entry(address))
     }
 
+    fn go_header(&self, address: u64) -> Option<crate::go_pclntab::GoHeader> {
+        self.proofs?.go_header(address)
+    }
+
     fn go_compiled_entry(&self, address: u64) -> bool {
         self.proofs
             .is_some_and(|proofs| proofs.go_compiled_entry(address))

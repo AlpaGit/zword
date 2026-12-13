@@ -5299,6 +5299,7 @@ mod tests {
                                 defer_return: None,
                                 arg_liveness: None,
                                 input_groups: None,
+                                header: None,
                                 stack_pair: None,
                                 legacy_groups: None,
                                 legacy_stack_pair: None,

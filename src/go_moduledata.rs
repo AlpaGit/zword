@@ -27,6 +27,23 @@ pub(crate) struct Module<'a> {
 }
 
 impl Module<'_> {
+    pub(crate) fn matches_typelinks(&self, ro: &Range<u64>, links: &Range<u64>) -> bool {
+        let Some(record) = self.record.get(..48 * 8) else {
+            return false;
+        };
+        let at = if ro.contains(&word(record, 40, 8)) {
+            44
+        } else {
+            45
+        };
+        let count = word(record, at + 1, 8);
+        word(record, 37, 8) == ro.start
+            && word(record, 38, 8) == ro.end
+            && word(record, at, 8) == links.start
+            && count == word(record, at + 2, 8)
+            && count.checked_mul(4) == Some(links.end - links.start)
+    }
+
     /// Go added a word after gofunc when it moved funcdata into pclntab.
     /// Bind both section mappings to this module's types and itablinks.
     pub(crate) fn matches_itabs(&self, ro: &Range<u64>, links: &Range<u64>) -> bool {

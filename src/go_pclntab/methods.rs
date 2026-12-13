@@ -112,6 +112,8 @@ impl<'a> Types<'a> {
             rest: trace,
             words: 1,
             budget: 64,
+            receiver: false,
+            array: false,
         };
         self.fields(arg, 0, 1, &mut cursor)?;
         (cursor.words > 10 && cursor.rest.first() == Some(&0xff))
@@ -146,6 +148,35 @@ impl<'a> Types<'a> {
             }
             let kind = *child.get(23)? & 31;
             match kind {
+                17 if trace.receiver => {
+                    let len = u8::try_from(word(child, 64)?).ok()?;
+                    let elem = self.at(word(child, 48)?)?;
+                    let stride = u8::try_from(word(elem, 0)?).ok()?;
+                    if len == 0
+                        || u64::from(len.checked_mul(stride)?) != size
+                        || !matches!(
+                            (*elem.get(23)? & 31, stride),
+                            (1 | 3 | 8, 1) | (4 | 9, 2) | (5 | 10, 4) | (2 | 6 | 7 | 11 | 12, 8)
+                        )
+                    {
+                        return None;
+                    }
+                    trace.array |= len > 1;
+                    if !stopped {
+                        if depth >= 3 {
+                            return None;
+                        }
+                        trace.take(0xfe)?;
+                        for i in 0..len {
+                            if trace.words >= 10 {
+                                trace.take(0xfc)?;
+                                break;
+                            }
+                            trace.scalar(at.checked_add(i * stride)?, stride)?;
+                        }
+                        trace.take(0xfd)?;
+                    }
+                }
                 25 => {
                     if !stopped {
                         trace.take(0xfe)?;
@@ -171,6 +202,8 @@ impl<'a> Types<'a> {
 }
 
 struct Trace<'a> {
+    receiver: bool,
+    array: bool,
     rest: &'a [u8],
     words: u8,
     budget: u8,
@@ -204,6 +237,135 @@ impl Trace<'_> {
             self.scalar(at.checked_add(i * 8)?, 8)?;
         }
         self.take(0xfd)
+    }
+}
+
+// The concrete Tfn accepts the value receiver itself. Ifn can instead
+// point to a pointer wrapper and cannot prove a stack receiver here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn receivers(
+    entries: &mut [GoFunction],
+    pcln: &[u8],
+    trace: &super::TraceData<'_>,
+    base: u64,
+    data: &[u8],
+    text: u64,
+    links: &[u8],
+    wrapper: u8,
+) -> Option<()> {
+    let types = Types { base, data, text };
+    let (links, []) = links.as_chunks::<4>() else {
+        return None;
+    };
+    // Collect only candidate bindings. Sort once so a shared Tfn is
+    // rejected before publishing anything, even on budget exhaustion.
+    let mut found = Vec::new();
+    let mut remaining = 131072usize;
+    for link in links {
+        let ptr = data.get(offset(link, 0)?..)?;
+        if ptr.get(23)? & 31 != 22 || word(ptr, 0)? != 8 {
+            continue;
+        }
+        let ty = types.at(word(ptr, 48)?)?;
+        if *ty.get(23)? != 25 || ty.get(20)? & 1 == 0 {
+            continue;
+        }
+        let size = word(ty, 0)?;
+        if !(8..=120).contains(&size) || !size.is_multiple_of(8) {
+            continue;
+        }
+        let extra = ty.get(80..)?;
+        let n = count(extra, 4)?;
+        remaining = remaining.checked_sub(n)?;
+        let methods = extra.get(offset(extra, 8)?..)?.get(..16 * n)?;
+        for m in methods.as_chunks::<16>().0 {
+            let Some(pc) = offset(m, 12).and_then(|off| text.checked_add(off as u64)) else {
+                continue;
+            };
+            let Ok(i) = entries.binary_search_by_key(&pc, |e| e.address) else {
+                continue;
+            };
+            let f = &entries[i];
+            if f.flag != 0
+                || (f.func_id != 0 && f.func_id != wrapper)
+                || f.args_size.map(u64::from) != Some(size + 8)
+            {
+                continue;
+            }
+            let Some(raw) = f
+                .trace_record(pcln, trace)
+                .filter(|r| r.first() == Some(&0xfe))
+            else {
+                continue;
+            };
+            if found.len() >= 4096 {
+                return None;
+            }
+            let width = types.receiver(ty, m, f, raw, u8::try_from(size).ok()?);
+            found.push((i, width));
+        }
+    }
+    found.sort_unstable_by_key(|v| v.0);
+    for group in found.chunk_by(|a, b| a.0 == b.0) {
+        if let [(i, Some(size))] = group {
+            entries[*i].header = Some(super::GoHeader::Receiver(*size));
+        }
+    }
+    Some(())
+}
+
+impl Types<'_> {
+    fn receiver(&self, ty: &[u8], m: &[u8], f: &GoFunction, raw: &[u8], size: u8) -> Option<u8> {
+        let name = self.data.get(offset(m, 0)?..)?;
+        let len = usize::from(*name.get(1)?);
+        let symbol = f.name.as_ref()?;
+        if !(1..128).contains(&len)
+            || symbol.contains('[')
+            || !symbol
+                .as_bytes()
+                .strip_suffix(name.get(2..2 + len)?)?
+                .ends_with(b".")
+        {
+            return None;
+        }
+        let sig = self.data.get(offset(m, 4)?..)?;
+        if sig.get(23)? & 31 != 19 || count(sig, 48)? != 1 || count(sig, 50)? > 1 {
+            return None;
+        }
+        let first = if sig.get(20)? & 1 != 0 { 72 } else { 56 };
+        let input = self.at(word(sig, first)?)?;
+        if !matches!(
+            *input.get(23)? & 31,
+            2 | 6 | 7 | 11 | 12 | 18 | 19 | 21 | 22 | 26
+        ) || word(input, 0)? != 8
+        {
+            return None;
+        }
+        if count(sig, 50)? == 1 {
+            let out = self.at(word(sig, first + 8)?)?;
+            if !matches!(*out.get(23)? & 31,1..=14|18..=24|26) {
+                return None;
+            }
+        }
+        let mut cursor = Trace {
+            rest: raw,
+            words: 0,
+            budget: 64,
+            receiver: true,
+            array: false,
+        };
+        cursor.take(0xfe)?;
+        self.fields(ty, 0, 1, &mut cursor)?;
+        if !cursor.array && cursor.words <= 9 {
+            return None;
+        }
+        if cursor.words >= 10 {
+            cursor.take(0xfc)?;
+        } else {
+            cursor.scalar(size, 8)?;
+        }
+        cursor.take(0xff)?;
+        Some(size)
     }
 }
 
@@ -278,6 +440,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn go_header_value_method_needs_its_own_tfn_and_array_layout() {
+        let mut data = [0u8; 768];
+        let mut put = |at: usize, n: u64| data[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        // A pointer link, its concrete struct, and a single [2]uint32 field.
+        put(0, 8);
+        put(48, 64);
+        put(64, 8);
+        put(120, 192);
+        put(128, 1);
+        put(136, 1);
+        put(152, 16);
+        put(160, (480 << 32) | 464);
+        put(168, (64 << 32) | 96);
+        put(200, 224);
+        put(224, 8);
+        put(272, 304);
+        put(288, 2);
+        put(304, 4);
+        put(536, 608);
+        put(608, 8);
+        data[23] = 22;
+        data[84] = 1;
+        data[87] = 25;
+        data[148] = 1;
+        data[247] = 17;
+        data[327] = 10;
+        data[464..467].copy_from_slice(&[0, 1, b'M']);
+        data[503] = 19;
+        data[528] = 1;
+        data[631] = 11;
+        let raw = [0xfe, 0xfe, 0, 4, 4, 4, 0xfd, 0xfd, 8, 8, 0xff];
+        let check = |bytes: &[u8], trace: &[u8], links: &[u8]| {
+            let mut rows = [GoFunction {
+                address: 0x1040,
+                end: 0x1060,
+                table_offset: 0,
+                name: Some("p.T.M".to_owned()),
+                func_id: 0,
+                func_id_offset: 40,
+                flag: 0,
+                flag_offset: 41,
+                args_size: Some(16),
+                args_size_offset: 8,
+                defer_return: None,
+                arg_liveness: None,
+                input_groups: None,
+                header: None,
+                stack_pair: None,
+                legacy_groups: None,
+                legacy_stack_pair: None,
+            }];
+            let mut pcln = [0; 68];
+            pcln[43] = 6;
+            let data = super::super::TraceData::new(&rows, &pcln, trace);
+            receivers(&mut rows, &pcln, &data, 0, bytes, 0x1000, links, 23);
+            rows[0].header
+        };
+        assert_eq!(
+            check(&data, &raw, &[0; 4]),
+            Some(super::super::GoHeader::Receiver(8))
+        );
+        assert_eq!(check(&data, &raw, &[0; 8]), None);
+        assert_eq!(check(&data, &raw[..10], &[0; 4]), None);
+        for at in [172, 288, 528, 608] {
+            let mut broken = data;
+            broken[at] ^= 1;
+            assert_eq!(check(&broken, &raw, &[0; 4]), None);
+        }
+    }
+
+    #[test]
     fn go_frame_needs_both_method_bindings_and_the_exact_compiler_trace() {
         let mut data = [0u8; 1024];
         // A named function receiver, an interface with one method and
@@ -338,6 +571,7 @@ mod tests {
                 defer_return: None,
                 arg_liveness: None,
                 input_groups: None,
+                header: None,
                 stack_pair: None,
                 legacy_groups: None,
                 legacy_stack_pair: None,

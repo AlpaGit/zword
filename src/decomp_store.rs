@@ -4794,6 +4794,9 @@ mod callee_log {
     const COPY_STEP: u32 = 2;
     const GO_COMPILED_VERSION: u8 = 38;
     const DARWIN_STACK_CHECK_GO_COMPILED_VERSION: u8 = 39;
+    const GO_HEADER_VERSION: u8 = 40;
+    const DARWIN_STACK_CHECK_GO_HEADER_VERSION: u8 = 41;
+    const GO_HEADER: u8 = 51;
     use crate::decompile::calls::ManagedSignature;
     const MAX_CONVENTION_TAG: u8 = 35;
     /// The last shown-arity tag (`shown_arity_tag`).
@@ -4904,6 +4907,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_GO_ASSEMBLY_VERSION
                     | GO_COMPILED_VERSION
                     | DARWIN_STACK_CHECK_GO_COMPILED_VERSION
+                    | GO_HEADER_VERSION
+                    | DARWIN_STACK_CHECK_GO_HEADER_VERSION
             )
         })
     }
@@ -6114,7 +6119,7 @@ mod callee_log {
                     let flags = input.byte()?;
                     let conv_tag = flags >> 2;
                     let max_tag = if allow_call_evidence {
-                        GO_ENTRY_KIND
+                        GO_HEADER
                     } else if shown_arity {
                         MAX_SHOWN_ARITY_TAG
                     } else {
@@ -6133,6 +6138,9 @@ mod callee_log {
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
                         match conv_tag {
+                            GO_HEADER =>
+                                flags & 3 == 3
+                                    && crate::go_pclntab::GoHeader::decode(reads).is_some(),
                             GO_ENTRY_KIND =>
                                 flags & 3 == 3 && matches!(reads, COMPILED | COPY_STEP),
                             GO_ASSEMBLY =>
@@ -6835,6 +6843,9 @@ mod callee_log {
             &self,
             profile: &crate::decompile::profile::SemanticProfile,
         ) -> bool {
+            if self.extension.go_tag() == Some(GO_HEADER) {
+                return profile.has_go_headers();
+            }
             if self.extension.go_tag() == Some(GO_ENTRY_KIND) {
                 return profile.has_go_operands();
             }
@@ -7042,6 +7053,8 @@ mod callee_log {
             let shown = late && self.extension.has_shown_arity();
             let go = self.extension.go_tag();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if go == Some(GO_HEADER) => GO_HEADER_VERSION,
+                (true, false) if go == Some(GO_HEADER) => DARWIN_STACK_CHECK_GO_HEADER_VERSION,
                 (true, true) if go == Some(GO_ENTRY_KIND) => GO_COMPILED_VERSION,
                 (true, false) if go == Some(GO_ENTRY_KIND) => {
                     DARWIN_STACK_CHECK_GO_COMPILED_VERSION
@@ -7165,7 +7178,12 @@ mod callee_log {
                 version,
                 GO_COMPILED_VERSION | DARWIN_STACK_CHECK_GO_COMPILED_VERSION
             );
-            let go_inputs = compiled
+            let header = matches!(
+                version,
+                GO_HEADER_VERSION | DARWIN_STACK_CHECK_GO_HEADER_VERSION
+            );
+            let go_inputs = header
+                || compiled
                 || assembly
                 || managed
                 || bounds
@@ -7230,6 +7248,7 @@ mod callee_log {
                 | MANAGED_VERSION
                 | GO_ASSEMBLY_VERSION
                 | GO_COMPILED_VERSION
+                | GO_HEADER_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7248,6 +7267,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_MANAGED_VERSION
                 | DARWIN_STACK_CHECK_GO_ASSEMBLY_VERSION
                 | DARWIN_STACK_CHECK_GO_COMPILED_VERSION
+                | DARWIN_STACK_CHECK_GO_HEADER_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7370,7 +7390,8 @@ mod callee_log {
                     && bounds == (go == Some(GO_AMD64_BOUNDS))
                     && managed == (go == Some(MANAGED_SIGNATURE))
                     && assembly == (go == Some(GO_ASSEMBLY))
-                    && compiled == (go == Some(GO_ENTRY_KIND)),
+                    && compiled == (go == Some(GO_ENTRY_KIND))
+                    && header == (go == Some(GO_HEADER)),
                 "Go input answers disagree with the journal version"
             );
             ensure!(
@@ -7557,6 +7578,15 @@ mod callee_log {
                 .callee_arities
                 .get(&(address, GO_ENTRY_KIND))
                 .is_some_and(|fact| fact.reads == COPY_STEP)
+        }
+
+        fn go_header(&self, address: u64) -> Option<crate::go_pclntab::GoHeader> {
+            crate::go_pclntab::GoHeader::decode(
+                self.extension
+                    .callee_arities
+                    .get(&(address, GO_HEADER))?
+                    .reads,
+            )
         }
 
         fn go_compiled_entry(&self, address: u64) -> bool {
@@ -8487,6 +8517,19 @@ mod callee_log {
                 },
             );
             true
+        }
+
+        fn go_header(&self, address: u64) -> Option<crate::go_pclntab::GoHeader> {
+            let header = self.inner.go_header(address)?;
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, GO_HEADER),
+                CalleeArity {
+                    reads: header.encode(),
+                    exact: true,
+                    exact_extended: true,
+                },
+            );
+            Some(header)
         }
 
         fn go_compiled_entry(&self, address: u64) -> bool {
@@ -11547,7 +11590,7 @@ mod tests {
             }
         }
         let current = profile::current();
-        let prior = profile::profile(current.id & !(3 << 111)).unwrap();
+        let prior = profile::profile(current.id & !(7 << 111)).unwrap();
         for darwin in [true, false] {
             let source = Recording::new(&Runtime);
             if darwin {
@@ -11566,7 +11609,7 @@ mod tests {
             assert!(source.go_compiled_entry(ENTRY + 1));
             assert!(source.go_copy_entry(ENTRY + 2));
             let mut bytes = source.into_log().encode_v2(ENTRY)?;
-            let old = profile::profile(current.id & !(1 << 112)).unwrap();
+            let old = profile::profile(current.id & !(3 << 112)).unwrap();
             assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
             let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
             assert!(replay.go_compiled_entry(ENTRY + 1));
@@ -11577,6 +11620,35 @@ mod tests {
             bytes[0] -= 2;
             assert!(CalleeLog::decode_for(&bytes, ENTRY, current).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn go_header_replays_under_its_own_layer() -> Result<()> {
+        use crate::decompile::{calls::CalleeSource, profile};
+        use crate::go_pclntab::GoHeader;
+        struct Runtime;
+        impl CalleeSource for Runtime {
+            fn go_header(&self, pc: u64) -> Option<GoHeader> {
+                Some(if pc == ENTRY {
+                    GoHeader::Registers(6)
+                } else {
+                    GoHeader::Receiver(56)
+                })
+            }
+        }
+        let source = Recording::new(&Runtime);
+        for pc in [ENTRY, ENTRY + 1] {
+            assert_eq!(source.go_header(pc), Runtime.go_header(pc));
+        }
+        let bytes = source.into_log().encode_v2(ENTRY)?;
+        let current = profile::current();
+        let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
+        for pc in [ENTRY, ENTRY + 1] {
+            assert_eq!(replay.go_header(pc), Runtime.go_header(pc));
+        }
+        let old = profile::profile(current.id & !(1 << 113)).unwrap();
+        assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
         Ok(())
     }
 

@@ -7589,10 +7589,12 @@ fn elf_go_call_index<Header: object::read::elf::FileHeader<Endian = object::Litt
     let mut text_index = None;
     for (index, section) in sections.enumerate() {
         let name = sections.section_name(endian, section).ok();
-        if matches!(name, Some(b".rodata" | b".itablink")) && header.is_type_64() {
+        if matches!(name, Some(b".rodata" | b".itablink" | b".typelink")) && header.is_type_64() {
             let flags = section.sh_flags(endian);
             let slot = if name == Some(b".rodata") {
                 &mut go.arg_rodata
+            } else if name == Some(b".typelink") {
+                &mut go.typelinks
             } else {
                 &mut go.itabs
             };
@@ -7793,6 +7795,7 @@ impl GoSectionKind {
 
 #[derive(Default)]
 struct GoSections {
+    typelinks: Option<Option<GoNamedSection>>,
     itabs: Option<Option<GoNamedSection>>,
     arg_rodata: Option<Option<GoNamedSection>>,
     text: Option<Option<GoNamedSection>>,
@@ -7879,6 +7882,7 @@ impl GoSections {
             });
             let mut func_data = None;
             let mut method_sections = None;
+            let mut receiver_sections = None;
             if needs_text || ro.is_some() {
                 const MAX_MODULE_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
                 let module = self.module.or(self.legacy_module).flatten();
@@ -7906,6 +7910,19 @@ impl GoSections {
                                 || bytes.get(text_base) == Some(&module.text.start.to_le_bytes()))
                             && let Some(range) = module.func_data(&table.vm, &ro.vm)
                         {
+                            if let Some(links) = self.typelinks.flatten()
+                                && links.file.end <= length
+                                && links.vm.end - links.vm.start <= 131072 * 4
+                                && ro.vm.end - ro.vm.start <= 32 * 1024 * 1024
+                                && module.matches_typelinks(&ro.vm, &links.vm)
+                            {
+                                receiver_sections = Some((
+                                    ro.vm.start,
+                                    ro.file.clone(),
+                                    links.file,
+                                    module.text.start,
+                                ));
+                            }
                             if let Some(links) = self.itabs.flatten()
                                 && links.file.end <= length
                                 && links.vm.end - links.vm.start <= 65536 * 8
@@ -7970,7 +7987,25 @@ impl GoSections {
             }
             if let Some(trace) = func_data {
                 let wrapper = release.and_then(go_pclntab::wrapper_id);
-                if let Some(data_bounds) = parsed.resolve_traces(bytes, trace, wrapper)
+                let resolved = parsed.resolve_traces(bytes, trace, wrapper);
+                if let Some(data_bounds) = resolved.as_ref()
+                    && let Some((base, ro, links, text)) = receiver_sections
+                    && let Some(wrapper) = wrapper
+                    && let Ok(links) = data.read_bytes_at(links.start, links.end - links.start)
+                    && let Ok(types) = data.read_go_table(ro.start, ro.end - ro.start)
+                {
+                    go_pclntab::methods::receivers(
+                        &mut parsed.entries,
+                        bytes,
+                        data_bounds,
+                        base,
+                        types,
+                        text,
+                        links,
+                        wrapper,
+                    );
+                }
+                if let Some(data_bounds) = resolved
                     && let Some((base, ro, links, text)) = method_sections
                     && parsed.entries.iter().any(|entry| {
                         entry

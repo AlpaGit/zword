@@ -2713,16 +2713,25 @@ fn typed_text(
     } else {
         None
     };
+    let mut used = summary::real_uses(function, &table, profile.has_call_boundaries());
+    let bound = profile.has_go_headers()
+        && matches!(convention, Some(GoInternalAmd64 | SysvAmd64))
+        && summary::bind_header(function, &mut table, callees, &mut used).is_some();
     let mut summary = summary::summarize_with_go_floats(
         function,
         &table,
-        convention,
+        if bound {
+            Some(GoInternalAmd64)
+        } else {
+            convention
+        },
         profile.renders_float_parameters() || side.is_some_and(|side| side.arm32_vfp_arguments),
         profile.has_extended_abi_arity(),
         profile.has_use_types(),
         leaf_groups.map(|g| g.words()),
-        profile.has_call_boundaries(),
+        &used,
     );
+    drop(used);
     let frame = if profile.has_go_frames() && convention == Some(GoInternalAmd64) {
         if profile.has_frame_provenance() {
             proven_frame()
@@ -2738,7 +2747,17 @@ fn typed_text(
     } else {
         None
     };
-    if let Some(groups) = leaf_groups
+    if table.go_receiver.is_some() {
+        // The declaration owns its parameter name after the SSA pass.
+        summary.params.insert(
+            0,
+            summary::Param {
+                place: summary::ParamPlace::Stack { offset: 8 },
+                name: "stack_8".to_owned(),
+                confidence: super::confidence::Confidence::High,
+            },
+        );
+    } else if let Some(groups) = leaf_groups
         && summary.convention == Some(GoInternalAmd64)
     {
         table.go_input_groups = Some(groups);

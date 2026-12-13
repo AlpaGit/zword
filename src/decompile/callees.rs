@@ -247,6 +247,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_go_operands() {
         hasher.update(b"\0go-amd64-operands/v1");
     }
+    if semantic.has_go_headers() {
+        hasher.update(b"\0go-amd64-headers/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -1039,6 +1042,7 @@ struct Entry {
     go_compiled: bool,
     go_area_words: Option<u8>,
     go_input_groups: Option<crate::go_pclntab::GoGroups>,
+    go_header: Option<std::num::NonZeroU32>,
 }
 
 /// The names of one image's call targets.
@@ -1953,6 +1957,7 @@ impl CalleeNames {
                     go_compiled: false,
                     go_area_words: None,
                     go_input_groups: None,
+                    go_header: None,
                 });
                 inserted.push(address);
             }
@@ -2567,6 +2572,10 @@ impl CalleeSource for CalleeNames {
         self.go_copy
             .as_ref()
             .is_some_and(|copy| copy.contains(address))
+    }
+
+    fn go_header(&self, address: u64) -> Option<crate::go_pclntab::GoHeader> {
+        crate::go_pclntab::GoHeader::decode(self.functions.get(&address)?.go_header?.get())
     }
 
     fn go_compiled_entry(&self, address: u64) -> bool {
@@ -4957,6 +4966,7 @@ impl Builder {
             go_compiled: false,
             go_area_words: None,
             go_input_groups: None,
+            go_header: None,
         };
         // Merge the two sorted tables before dropping the raw Go name.
         // Display identifiers alone lose punctuation and cannot prove identity.
@@ -5000,6 +5010,11 @@ impl Builder {
                 use go_spills::Proof;
                 let groups = function.input_groups.or(function.legacy_groups);
                 let proof = go_entry_proof(image, &go.table, function);
+                if amd64 && image.info.format == "elf" {
+                    entry.go_header = function
+                        .header
+                        .and_then(|h| std::num::NonZeroU32::new(h.encode()));
+                }
                 entry.go_compiled = amd64
                     && image.info.format == "elf"
                     && function.flag == 0
@@ -5402,6 +5417,7 @@ pub(crate) fn prime_macho_arc_stub_for_tests(
             go_compiled: false,
             go_area_words: None,
             go_input_groups: None,
+            go_header: None,
         },
     );
     names.objc_arc_registers.insert(address, contract);
@@ -5502,6 +5518,7 @@ fn elf_local_plt_targets_map_unique_local_symbols_and_skip_ambiguous_or_external
         go_compiled: false,
         go_area_words: None,
         go_input_groups: None,
+        go_header: None,
     };
     let functions = HashMap::from([
         (0x1010, entry("helper_zero", NameSource::ImportStub)),

@@ -48,6 +48,83 @@ impl GoFrame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GoGroups(std::num::NonZeroU16);
 
+/// A checked declaration for this body only, independent of call recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoHeader {
+    Registers(u32),
+    Receiver(u8),
+}
+
+impl GoHeader {
+    // Bits 0..9 end top-level parameters. Two bits per component encode
+    // log2(8 / size). The high bit distinguishes a verified stack receiver.
+    pub(crate) fn encode(self) -> u32 {
+        match self {
+            Self::Receiver(n) => (1 << 31) | u32::from(n),
+            Self::Registers(v) => v,
+        }
+    }
+
+    pub(crate) fn decode(raw: u32) -> Option<Self> {
+        if raw >> 31 != 0 {
+            let n = u8::try_from(raw & 0x7fff_ffff).ok()?;
+            return (n != 0 && n <= 120 && n.is_multiple_of(8)).then_some(Self::Receiver(n));
+        }
+        let count = Self::words(raw);
+        (count != 0 && raw >> (9 + 2 * count) == 0).then_some(Self::Registers(raw))
+    }
+
+    pub(crate) fn words(raw: u32) -> usize {
+        (32 - (raw & 511).leading_zeros()) as usize
+    }
+
+    pub(crate) fn width(raw: u32, index: usize) -> u16 {
+        64 >> ((raw >> (9 + 2 * index)) & 3)
+    }
+
+    fn parse(bytes: &[u8], size: u32) -> Option<Self> {
+        let mut it = bytes.iter().copied().take(64);
+        let mut offset = 0u32;
+        let mut count = 0;
+        let mut ends = 0;
+        let mut depth = 0usize;
+        let mut starts = [0; 3];
+        loop {
+            match it.next()? {
+                0xff if depth == 0 && offset.next_multiple_of(8) == size => {
+                    return Self::decode(ends);
+                }
+                0xfe => {
+                    *starts.get_mut(depth)? = count;
+                    depth += 1;
+                }
+                0xfd if depth > 0 => {
+                    depth -= 1;
+                    if starts[depth] == count {
+                        return None;
+                    }
+                }
+                at if at < 0xf0 && count < 9 => {
+                    let width = match it.next()? {
+                        n @ (1 | 2 | 4 | 8) => u32::from(n),
+                        _ => return None,
+                    };
+                    if u32::from(at) != offset.next_multiple_of(width) {
+                        return None;
+                    }
+                    offset = u32::from(at) + width;
+                    ends |= (3 - width.trailing_zeros()) << (9 + 2 * count);
+                    count += 1;
+                }
+                _ => return None,
+            }
+            if depth == 0 {
+                ends |= 1 << (count - 1);
+            }
+        }
+    }
+}
+
 impl GoGroups {
     // Local to the image index. Journals store only the selected boundaries.
     const RESTART_ONLY: u16 = 1 << 15;
@@ -178,6 +255,7 @@ pub(crate) struct GoFunction {
     pub defer_return: Option<GoDeferReturn>,
     pub arg_liveness: Option<GoArgLiveness>,
     pub input_groups: Option<GoGroups>,
+    pub header: Option<GoHeader>,
     pub stack_pair: Option<u8>,
     // Older plans consumed slot 5 without an independent end bound.
     // Keep distinct evidence so a pending row can finish on its original layer.
@@ -259,6 +337,19 @@ impl GoTable {
         };
         for entry in &mut self.entries {
             entry.input_groups = entry.trace_inputs(pcln, &data, wrapper);
+            entry.header = if entry.flag == 0
+                && (entry.func_id == 0 || Some(entry.func_id) == wrapper)
+                && entry
+                    .name
+                    .as_ref()
+                    .is_some_and(|s| !s.contains('[') && !s.ends_with(".abi0"))
+            {
+                entry
+                    .trace_record(pcln, &data)
+                    .and_then(|record| GoHeader::parse(record, entry.args_size?))
+            } else {
+                None
+            };
         }
         Some(data)
     }
@@ -599,6 +690,7 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
                 args_size_offset: (record_offset + FUNC_ARGS_OFFSET) as u64,
                 defer_return,
                 input_groups: None,
+                header: None,
                 stack_pair: None,
                 legacy_groups: None,
                 legacy_stack_pair: None,
@@ -860,6 +952,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn go_header_nested_boundaries_need_a_bounded_end_and_ordered_offsets() {
+        let trace = [0xfe, 0xfe, 0, 8, 0xfd, 8, 8, 0xfd, 16, 1, 0xff];
+        let Some(GoHeader::Registers(raw)) = GoHeader::parse(&trace, 24) else {
+            panic!()
+        };
+        assert_eq!(raw & 511, 6);
+        assert_eq!(GoHeader::width(raw, 2), 8);
+        for i in 0..trace.len() {
+            assert_eq!(GoHeader::parse(&trace[..i], 24), None);
+        }
+        for at in [0, 8, 17, 0xfc, 0xfd] {
+            let mut bad = trace;
+            bad[8] = at;
+            assert_eq!(GoHeader::parse(&bad, 24), None);
+        }
+        assert_eq!(GoHeader::parse(&trace, 32), None);
+    }
+
+    #[test]
     fn go_trace_respects_neighboring_and_shared_data() -> Result<()> {
         // Make room for six FUNCDATA slots in both records.
         let (mut bytes, second) = fixture(GoPclnLayout::Go120, 0, 8);
@@ -886,6 +997,10 @@ pub(crate) mod tests {
             table
                 .resolve_traces(&bytes, &data[..len], Some(22))
                 .unwrap();
+            assert_eq!(
+                table.entries[0].header,
+                expected.map(|v| GoHeader::Registers(u32::from(v)))
+            );
             assert_eq!(
                 table.entries[0].input_groups.map(GoGroups::mask),
                 expected,

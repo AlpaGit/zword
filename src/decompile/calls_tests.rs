@@ -2639,6 +2639,129 @@ fn go_frame_returns_the_written_stack_value() {
 }
 
 #[test]
+fn go_header_uses_the_body_prefix_without_a_restart() {
+    use crate::go_pclntab::GoHeader;
+    let body = header_body(
+        GoHeader::Registers(6),
+        vec![
+            store(based("rcx", 0), read("rax")),
+            store(based("rcx", 8), read("rbx")),
+            ret(),
+        ],
+    );
+    assert!(
+        body.contains("go_arg1.rax") && body.contains("go_arg1.rbx"),
+        "{body}"
+    );
+}
+
+fn header_body(header: crate::go_pclntab::GoHeader, effects: Vec<Effect>) -> String {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+    struct Evidence(crate::go_pclntab::GoHeader);
+    impl CalleeSource for Evidence {
+        fn go_header(&self, _: u64) -> Option<crate::go_pclntab::GoHeader> {
+            Some(self.0)
+        }
+    }
+    text(&pipeline::native(
+        program(effects),
+        Some(side("elf", "x86_64")),
+        profile::current(),
+        &BuildOptions::default(),
+        &Evidence(header),
+    ))
+}
+
+#[test]
+fn go_header_requires_a_read_from_the_receiver_before_any_alias() {
+    use crate::go_pclntab::GoHeader;
+    let body = |offset, alias| {
+        let mut effects = vec![];
+        if alias {
+            effects.push(store(based("rsp", 8), read("rax")));
+        }
+        effects.extend([
+            write("rax", add(load(based("rsp", offset)), read("rax"))),
+            ret(),
+        ]);
+        header_body(GoHeader::Receiver(16), effects)
+    };
+    let good = body(16, false);
+    assert!(
+        good.contains("go_stack_16_t stack_8, uint64_t rax)") && good.contains("stack_8.bytes + 8"),
+        "{good}"
+    );
+    for fallback in [body(20, false), body(16, true)] {
+        assert!(!fallback.contains("go_stack_16_t"), "{fallback}");
+    }
+}
+
+#[test]
+fn go_header_preserved_xmm_lane_is_only_an_input_if_read() {
+    use crate::go_pclntab::GoHeader;
+    let render = |lo| {
+        header_body(
+            GoHeader::Registers(2),
+            vec![
+                Effect::X86Float {
+                    op: crate::ir::X86FloatOp::Widen,
+                    bits: 64,
+                    integer_bits: None,
+                    register: crate::decompile::ssa_build::tests::slice("xmm0", 0, 128),
+                    source: Value::Read {
+                        location: Box::new(memory(based("rax", 0), 32)),
+                    },
+                },
+                store(
+                    based("rbx", 0),
+                    Value::Read {
+                        location: Box::new(location("xmm0", lo, 64)),
+                    },
+                ),
+                ret(),
+            ],
+        )
+    };
+    let low = render(0);
+    assert!(low.contains("go_arg1.rax"), "{low}");
+    let high = render(64);
+    assert!(
+        !high.contains("go_arg1.rax") && high.contains("xmm0"),
+        "{high}"
+    );
+}
+
+#[test]
+fn go_header_checks_demand_above_a_partial_write() {
+    use crate::go_pclntab::GoHeader;
+    let body = |width| {
+        header_body(
+            GoHeader::Registers(2),
+            vec![
+                Effect::Write {
+                    destination: location("rdi", 0, 8),
+                    value: read_bits("rax", 8),
+                    zero_extend_upper: false,
+                },
+                Effect::Write {
+                    destination: memory(based("rbx", 0), u16::from(width)),
+                    value: read_bits("rdi", width),
+                    zero_extend_upper: false,
+                },
+                ret(),
+            ],
+        )
+    };
+    let low = body(8);
+    assert!(low.contains("go_arg1.rax"), "{low}");
+    let full = body(64);
+    assert!(
+        full.contains("rdi") && !full.contains("go_arg1.rax"),
+        "{full}"
+    );
+}
+
+#[test]
 fn go_restart_and_trace_identify_inputs_without_a_go_call() {
     use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
     use crate::go_pclntab::{GoFrame, GoGroups};

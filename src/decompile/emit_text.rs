@@ -3315,9 +3315,19 @@ impl Printer<'_> {
 
     fn dereference(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
         let value = self.function.value(id);
-        if let Some((super::calls::StackAccess::Objects(sp), bytes)) = self.calls.go_stack_pair
+        let stack = self
+            .calls
+            .go_receiver
+            .map(|(sp, n)| (sp, n, 1))
+            .or_else(|| {
+                let (super::calls::StackAccess::Objects(sp), n) = self.calls.go_stack_pair? else {
+                    return None;
+                };
+                Some((sp, n, 2))
+            });
+        if let Some((sp, bytes, slots)) = stack
             && let Some(at) = super::calls::entry_stack_offset(self.function, address, sp)
-            && (8..8 + 2 * i64::from(bytes)).contains(&at)
+            && (8..8 + slots * i64::from(bytes)).contains(&at)
         {
             let start = if at < 8 + i64::from(bytes) {
                 8
@@ -8652,16 +8662,21 @@ impl Printer<'_> {
             "uint64_t"
         };
         // Build the spelling once for the declaration, input and result.
-        let stack_type = self.calls.go_stack_pair.map(|(_, bytes)| {
-            let name = format!("go_stack_{bytes}_t");
-            let mut def = Line::new(0);
-            let _ = write!(
-                def.text,
-                "typedef struct {{ uint8_t bytes[{bytes}]; }} {name};"
-            );
-            self.push(def);
-            name
-        });
+        let stack_type = self
+            .calls
+            .go_stack_pair
+            .map(|(_, n)| n)
+            .or_else(|| self.calls.go_receiver.map(|(_, n)| n))
+            .map(|bytes| {
+                let name = format!("go_stack_{bytes}_t");
+                let mut def = Line::new(0);
+                let _ = write!(
+                    def.text,
+                    "typedef struct {{ uint8_t bytes[{bytes}]; }} {name};"
+                );
+                self.push(def);
+                name
+            });
         let typed_return = self.types.and_then(|types| types.return_type());
         // The use-types layer: a function whose every return gives one
         // structure pointer variable (or 0) returns that pointer type.
@@ -8675,7 +8690,11 @@ impl Printer<'_> {
                 .spelling(super::inferred_types::Decl::Struct(index))
         });
         let returns = match self.summary.returns {
-            _ if let Some(name) = &stack_type => name.as_str(),
+            _ if self.calls.go_stack_pair.is_some()
+                && let Some(name) = &stack_type =>
+            {
+                name.as_str()
+            }
             // The pair-results layer: a return shows the second integer
             // return register's value beside the first, the two halves of
             // a 16-byte result.
