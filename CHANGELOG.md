@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **NativeAOT register signatures (iteration 52).** On ELF AMD64, direct calls and function headers can use the image's declared receiver, arguments and result when the entire signature fits in registers. Conflicting rows affect only their shared address. Previous profiles keep their original rules.
+- **Blind comparison.** From `db3a1d4` to `62df7bd`, register lists matched 11,161 of 11,161 comparable direct calls, up from 10,038. Header counts matched 5,606 of 7,012 functions, up from 5,135. Return presence matched 5,909 of 6,414, up from 5,523. Strict completion rose from 8,751 to 8,752 of 9,044 functions.
+
 - **Go bounds registers (iteration 51).** SSA now tracks the registers named by Go 1.26 amd64 bounds checks even when they fall outside the usual argument list. A missing definition keeps ordinary call recovery. A separate profile preserves earlier sweeps.
 - **Blind comparison.** From `f018c71` to `307c74a`, explicit lists inconsistent with the encoded operands fell from 1,924 to 100 among 25,497 rendered Caddy calls. Another 160 calls remained outside partial output. Six more function headers matched the debug twin, with no lost matches. All 2,415 direct NativeAOT calls to known parameterless entries kept empty lists.
 
