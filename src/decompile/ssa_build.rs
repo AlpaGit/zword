@@ -52,6 +52,13 @@ use super::scratch::{
 };
 use super::xmm_results::Sites as FloatSites;
 
+type GoCall = (
+    InsnIx,
+    CallConvention,
+    Option<u16>,
+    Option<crate::go_pclntab::assembly::Contract>,
+);
+
 /// Reused scratch buffers for [`build_with_float_sites_scratch`].
 #[derive(Default)]
 pub(crate) struct SsaScratch {
@@ -59,7 +66,7 @@ pub(crate) struct SsaScratch {
     plans: Vec<Plan>,
     block_first: Vec<InsnIx>,
     insns: Vec<Insn>,
-    go_calls: Vec<(InsnIx, CallConvention, Option<u16>)>,
+    go_calls: Vec<GoCall>,
     uses: BitMatrix,
     defs: BitMatrix,
     any_reads: BitMatrix,
@@ -309,7 +316,7 @@ pub(super) fn build_with_float_sites_scratch(
     callee_overwrites_preserved: &[(u64, Vec<String>)],
     float_sites: &FloatSites,
     go_spills: Option<&dyn super::calls::CalleeSource>,
-    go_bounds: Option<&dyn super::calls::CalleeSource>,
+    go_bounds: Option<(&dyn super::calls::CalleeSource, bool)>,
     scratch: &mut SsaScratch,
 ) -> Result<Build, BuildError> {
     if !supports_schema(ir.schema_version) {
@@ -4030,8 +4037,10 @@ struct Plan {
     defs: VarList,
     /// Bounded opaque writes or observed additional call clobbers.
     bounded: Vec<VarId>,
-    /// Trailing PCDATA reads in uses, outside the ABI argument bank.
+    /// Trailing PCDATA or helper reads in uses, outside the ABI argument bank.
     bounds_reads: u8,
+    /// A verified spill routine only stores through this base register.
+    spill_base: Option<VarId>,
     /// Go's stack-growth call, whose continuation restarts the function:
     /// what follows it keeps nothing the call could have changed.
     restarts: bool,
@@ -4327,7 +4336,7 @@ struct Builder<'a> {
     /// First instruction index of each block.
     block_first: Vec<InsnIx>,
     insns: Vec<Insn>,
-    go_calls: Vec<(InsnIx, CallConvention, Option<u16>)>,
+    go_calls: Vec<GoCall>,
     uses: BitMatrix,
     defs: BitMatrix,
     any_reads: BitMatrix,
@@ -4509,7 +4518,7 @@ impl<'a> Builder<'a> {
     fn collect(
         &mut self,
         go_spills: Option<&dyn super::calls::CalleeSource>,
-        go_bounds: Option<&dyn super::calls::CalleeSource>,
+        go_bounds: Option<(&dyn super::calls::CalleeSource, bool)>,
     ) -> Result<(), Stop> {
         self.budget.enter(Stage::Liveness);
         let mut go_inputs = 0;
@@ -4626,11 +4635,17 @@ impl<'a> Builder<'a> {
                     {
                         go_inputs = go_inputs.max(n);
                     }
-                    let bounds = go_bounds.and_then(|source| {
+                    let bounds = go_bounds.and_then(|(source, _)| {
                         let address = super::calls::bounds_target(instruction)?;
                         source.go_panic_bounds(instruction.address, address)
                     });
-                    self.go_calls.push((index, convention, bounds));
+                    let assembly = go_bounds.and_then(|(source, contracts)| {
+                        if !contracts {
+                            return None;
+                        }
+                        source.go_assembly(super::calls::assembly_target(instruction)?)
+                    });
+                    self.go_calls.push((index, convention, bounds, assembly));
                 }
                 plan.uses = std::mem::take(&mut recorder.uses);
                 plan.defs = std::mem::take(&mut recorder.defs);
@@ -4665,7 +4680,7 @@ impl<'a> Builder<'a> {
     /// Reads and bounds that depend on the complete variable set.
     fn resolve_late_reads(&mut self) -> Result<(), Stop> {
         // Go internal calls read every tracked register the ABI may pass.
-        for (index, convention, bounds) in std::mem::take(&mut self.go_calls) {
+        for (index, convention, bounds, assembly) in std::mem::take(&mut self.go_calls) {
             let plan = &mut self.plans[index as usize];
             for root in convention.input_registers() {
                 if let Some(var) = self.vars.lookup_register(root)
@@ -4674,8 +4689,22 @@ impl<'a> Builder<'a> {
                     plan.uses.push(var);
                 }
             }
-            // Only the two encoded operands can add reads. Mark them live
-            // before pruning phis, even if a predecessor was visited later.
+            // Private helper inputs and PCDATA may use non-ABI registers.
+            // Mark them live before pruning phis, even on back edges.
+            if let Some(contract) = assembly
+                && contract.registers().contains(&"r12")
+                && let Some(var) = self.vars.lookup_register("r12")
+            {
+                if let Some(pos) = plan.uses.iter().position(|&id| id == var) {
+                    plan.uses.remove(pos);
+                }
+                plan.uses.push(var);
+                if contract == crate::go_pclntab::assembly::Contract::Spill {
+                    plan.spill_base = Some(var);
+                } else {
+                    plan.bounds_reads += 1;
+                }
+            }
             if let Some(pair) = bounds.and_then(crate::go_pclntab::bounds::decode) {
                 for operand in pair {
                     if let crate::go_pclntab::bounds::Operand::Register(root) = operand
@@ -5255,6 +5284,12 @@ impl<'a> Builder<'a> {
                 let mask = self.call_mask(convention, darwin_stack_check);
                 for (slot, &word) in needed.iter_mut().zip(&self.call_masks[mask].1) {
                     *slot &= word;
+                }
+                if let Some(base) = self.plans[self.current as usize].spill_base {
+                    // This call reads the base and only stores through it.
+                    // It cannot supply a new definition to a later callRet.
+                    let bit = usize::from(base);
+                    needed[bit / 64] &= !(1 << (bit % 64));
                 }
                 changed.extend(iter_bits(&needed));
                 changed.rotate_left(extra);

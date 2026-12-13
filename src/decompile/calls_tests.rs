@@ -2019,6 +2019,180 @@ fn random_programs_keep_their_trace_as_a_microsoft_x64_image() {
 }
 
 #[test]
+fn go_assembly_carries_r12_only_through_a_verified_spill() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+    use crate::go_pclntab::assembly::Contract;
+    struct Runtime(bool);
+    impl CalleeSource for Runtime {
+        fn go_assembly(&self, address: u64) -> Option<Contract> {
+            match address {
+                0x9000 if self.0 => Some(Contract::Spill),
+                0x9010 => Some(Contract::CallRet),
+                _ => None,
+            }
+        }
+    }
+    let go = CallConvention::GoInternalAmd64;
+    let run = |verified| {
+        // The builder consumes the two calls and the synthetic stores.
+        let mut spill = instruction(0x1001, LiftStatus::Partial, vec![call(go, None)]);
+        spill.size = 5;
+        spill.bytes = "e8fa7f0000".into();
+        let mut transfer = instruction(
+            0x100a,
+            LiftStatus::Partial,
+            vec![
+                Effect::AbiCall {
+                    target: ControlTarget::Direct { address: 0x9010 },
+                    convention: go,
+                    link_address: None,
+                    go_evidence: None,
+                },
+                write("r12", read("r12")),
+            ],
+        );
+        transfer.size = 5;
+        transfer.bytes = "e801800000".into();
+        let ir = straight_line(vec![
+            instruction(0x1000, LiftStatus::Exact, vec![set("r12", 6)]),
+            spill,
+            instruction(0x1006, LiftStatus::Exact, vec![set("rdx", 2)]),
+            instruction(0x1007, LiftStatus::Exact, vec![set("rdi", 3)]),
+            instruction(0x1008, LiftStatus::Exact, vec![set("rsi", 4)]),
+            instruction(0x1009, LiftStatus::Exact, vec![set("rcx", 5)]),
+            transfer,
+            instruction(0x100f, LiftStatus::Exact, vec![ret()]),
+        ]);
+        text(&pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            profile::current(),
+            &BuildOptions::default(),
+            &Runtime(verified),
+        ))
+    };
+    let body = run(true);
+    assert!(body.contains("sub_9010(2, 3, 4, 5, 6)"), "{body}");
+    let other = run(false);
+    assert!(
+        other.contains("sub_9010(/* unknown arguments */)"),
+        "{other}"
+    );
+}
+
+#[test]
+fn go_assembly_uses_the_original_direct_call_and_all_private_registers() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+    use crate::go_pclntab::assembly::Contract;
+    struct Runtime(Contract);
+    impl CalleeSource for Runtime {
+        fn go_assembly(&self, address: u64) -> Option<Contract> {
+            (address == 0x9000).then_some(self.0)
+        }
+        fn name(&self, _: u64) -> Option<String> {
+            // The caller owns the name beyond the lookup.
+            Some("helper".into())
+        }
+    }
+    let run = |contract, last, convention, profile| {
+        // The pipeline consumes the synthetic instructions on each run.
+        let mut transfer = instruction(0x1006, LiftStatus::Partial, vec![call(convention, None)]);
+        transfer.size = 5;
+        transfer.bytes = "e8f57f0000".into();
+        let ir = straight_line(vec![
+            instruction(0x1000, LiftStatus::Exact, vec![set("rax", 1)]),
+            instruction(0x1001, LiftStatus::Exact, vec![set("rdx", 2)]),
+            instruction(0x1002, LiftStatus::Exact, vec![set("rdi", 3)]),
+            instruction(0x1003, LiftStatus::Exact, vec![set("rsi", 4)]),
+            instruction(0x1004, LiftStatus::Exact, vec![set("rcx", 5)]),
+            instruction(0x1005, LiftStatus::Exact, vec![set(last, 6)]),
+            transfer,
+            instruction(0x100b, LiftStatus::Exact, vec![ret()]),
+        ]);
+        text(&pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            profile,
+            &BuildOptions::default(),
+            &Runtime(contract),
+        ))
+    };
+    let go = CallConvention::GoInternalAmd64;
+    let now = profile::current();
+    let prior = profile::profile(now.id & !(1 << 111)).unwrap();
+    for (contract, expected) in [
+        (Contract::Unspill, "helper(6)"),
+        (Contract::CallRet, "helper(2, 3, 4, 5, 6)"),
+        (Contract::PanicIndex, "helper(1, 5)"),
+        (Contract::Nanotime, "helper()"),
+        (Contract::MapInitNoop, "helper()"),
+    ] {
+        let result = run(contract, "r12", go, now);
+        assert!(result.contains(expected), "{result}");
+        assert_ne!(result, run(contract, "r12", go, prior));
+        let other = CallConvention::SysvAmd64;
+        assert_eq!(
+            run(contract, "r12", other, now),
+            run(contract, "r12", other, prior)
+        );
+    }
+    let missing = run(Contract::CallRet, "r13", go, now);
+    assert!(missing.contains("unknown arguments"), "{missing}");
+    let stack = |contract: Contract, overlap: bool| {
+        // The pipeline consumes the stack stores and the transfer.
+        let mut instructions = Vec::new();
+        let mut pc = 0x1000;
+        for (value, &(offset, bits)) in (1..).zip(contract.stack()) {
+            instructions.push(instruction(
+                pc,
+                LiftStatus::Exact,
+                vec![Effect::Write {
+                    destination: memory(based("rsp", i64::from(offset)), bits),
+                    value: Value::Constant { value, bits },
+                    zero_extend_upper: false,
+                }],
+            ));
+            pc += 1;
+        }
+        if overlap {
+            instructions.push(instruction(
+                pc,
+                LiftStatus::Exact,
+                vec![store(based("rsp", 1), constant(7))],
+            ));
+            pc += 1;
+        }
+        let mut transfer = instruction(pc, LiftStatus::Partial, vec![call(go, None)]);
+        transfer.size = 5;
+        // Encode the synthetic relative call to the mocked callee.
+        transfer.bytes = format!(
+            "e8{:08x}",
+            u32::try_from(0x9000 - pc - 5).unwrap().swap_bytes()
+        )
+        .into();
+        instructions.push(transfer);
+        instructions.push(instruction(pc + 5, LiftStatus::Exact, vec![ret()]));
+        text(&pipeline::native(
+            straight_line(instructions),
+            Some(side("elf", "x86_64")),
+            now,
+            &BuildOptions::default(),
+            &Runtime(contract),
+        ))
+    };
+    for (contract, expected) in [
+        (Contract::Exit, "helper(1)"),
+        (Contract::RawSyscall, "helper(1, 2, 3, 4)"),
+        (Contract::Futex, "helper(1, 2, 3, 4, 5, 6)"),
+    ] {
+        let body = stack(contract, false);
+        assert!(body.contains(expected), "{body}");
+        let alias = stack(contract, true);
+        assert!(alias.contains("unknown arguments"), "{alias}");
+    }
+}
+
+#[test]
 fn go_bounds_operands_follow_the_call_pc() {
     use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
     struct Runtime(u16);

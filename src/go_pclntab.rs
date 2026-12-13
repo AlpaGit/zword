@@ -9,6 +9,7 @@ use std::ops::Range;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+pub mod assembly;
 pub(crate) mod bounds;
 pub(crate) mod methods;
 
@@ -147,6 +148,7 @@ impl GoPclnLayout {
 }
 
 pub(crate) struct GoTable {
+    pub assembly: assembly::Index,
     // The pinned image and concurrent call recovery share one sparse index.
     pub bounds: Option<std::sync::Arc<bounds::Index>>,
     pub layout: GoPclnLayout,
@@ -611,6 +613,7 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
         }
     }
     Ok(GoTable {
+        assembly: assembly::Index::default(),
         bounds: None,
         layout,
         entries,
@@ -726,6 +729,45 @@ fn read_name(names: &[u8], offset: u32) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn go_assembly_requires_a_unique_runtime_entry_and_a_known_release() {
+        use assembly::{Contract, Index};
+        let (mut bytes, second) = fixture(GoPclnLayout::Go120, 0, 8);
+        bytes[6] = 1;
+        bytes[78..86].copy_from_slice(b"callRet\0");
+        bytes[second + 41] = 4;
+        let mut info = [0; 41];
+        info[..16].copy_from_slice(b"\xff Go buildinf:\x08\x02");
+        info[32..].copy_from_slice(b"\x08go1.26.0");
+        let lookup = |bytes: &[u8], info: &[u8]| {
+            let parsed = parse(bytes, 0x1000..0x1030, 2).unwrap();
+            Index::read(&parsed, bytes, info)?.lookup(0x1010)
+        };
+        assert_eq!(lookup(&bytes, &info), Some(Contract::CallRet));
+        // A map stub and a spill entry may coexist even though their
+        // contract indices are eight positions apart.
+        let mut parsed = parse(&bytes, 0x1000..0x1030, 2).unwrap();
+        parsed.entries[0].flag = 4;
+        // Each entry owns its original name after parsing.
+        parsed.entries[0].name = Some("runtime.mapinitnoop".into());
+        parsed.entries[1].name = Some("runtime.spillArgs".into());
+        let index = Index::read(&parsed, &bytes, &info).unwrap();
+        assert_eq!(index.lookup(0x1000), Some(Contract::MapInitNoop));
+        assert_eq!(index.lookup(0x1010), Some(Contract::Spill));
+        info[40] = b'1';
+        assert_eq!(lookup(&bytes, &info), None);
+        info[33..].copy_from_slice(b"go1.24.4");
+        assert_eq!(lookup(&bytes, &info), Some(Contract::CallRet));
+        for offset in [8, 40, 41] {
+            bytes[second + offset] ^= 4;
+            assert_eq!(lookup(&bytes, &info), None);
+            bytes[second + offset] ^= 4;
+        }
+        put32(&mut bytes, FUNCTAB + 24 + 4, 6);
+        assert_eq!(lookup(&bytes, &info), None);
+        assert!(!Contract::Unspill.matches(&[0x49, 0x8b, 4, 0x24, 0xc3]));
+    }
+
     #[test]
     fn go_bounds_require_the_right_release_target_and_whole_stream() {
         let (mut bytes, second) = fixture(GoPclnLayout::Go120, 0, 8);

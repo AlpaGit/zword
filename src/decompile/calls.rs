@@ -176,6 +176,8 @@ pub enum SignatureEvidence {
     /// operands have SSA values in args. The encoding includes literal
     /// operands, the error code and signedness.
     GoPanicBounds { encoded: u16 },
+    /// A versioned Go assembler entry with its original register order.
+    GoAssembly,
 }
 
 /// What a callee is known by.
@@ -463,6 +465,11 @@ pub trait CalleeSource {
     /// Also accept declarations whose result needs no hidden argument.
     fn native_aot_no_inputs(&self, address: u64) -> bool {
         self.native_aot_empty(address)
+    }
+
+    /// Exact assembly identity, independent of the displayed identifier.
+    fn go_assembly(&self, _address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
+        None
     }
 
     /// Go 1.26 amd64 PCDATA at a direct panicBounds call, keyed by call PC.
@@ -4660,39 +4667,9 @@ fn arguments(
         shown_arity,
         ShownArity::CallProofs | ShownArity::InputProofs
     ) && let Some(n) = go_words
+        && let Some(args) = go_register_inputs(function, site, callees, &registers[..n])
     {
-        // Check the prefix on the stack. Do not construct heuristic state
-        // for unused registers or allocate an argument list on failure.
-        let inputs = &mut [None; 9][..n];
-        for (slot, root) in inputs.iter_mut().zip(registers) {
-            let Some(var) = register(function, root) else {
-                break;
-            };
-            let Some(arg) = site
-                .args
-                .iter()
-                .find(|arg| arg.loc == ArgLoc::Register(var))
-            else {
-                break;
-            };
-            if !input_reaches(function, arg.value, var, callees) {
-                break;
-            }
-            *slot = Some((var, arg.value));
-        }
-        if inputs.last().is_some_and(Option::is_some) {
-            // The recovered call owns the arguments after the SSA walk.
-            let mut args = Vec::with_capacity(inputs.len());
-            for &(var, value) in inputs.iter().flatten() {
-                args.push(RecoveredArg {
-                    place: ArgPlace::Register(var),
-                    value,
-                    confidence: Confidence::Medium,
-                    float: None,
-                });
-            }
-            return (args, Source::Summary);
-        }
+        return (args, Source::Summary);
     }
     // One entry per argument register: the value before the call, absent
     // when an earlier call or an unmodeled instruction left it unknown on
@@ -5814,6 +5791,112 @@ pub(super) fn bounds_target(insn: &crate::ir::InstructionIr) -> Option<u64> {
     (insn.size == 5).then_some(*raw)
 }
 
+/// A preservation pass may append self-copies to an otherwise direct call.
+pub(super) fn assembly_target(insn: &crate::ir::InstructionIr) -> Option<u64> {
+    let [
+        Effect::AbiCall {
+            target: ControlTarget::Direct { address },
+            convention: CallConvention::GoInternalAmd64,
+            ..
+        },
+        extra @ ..,
+    ] = insn.effects.as_slice()
+    else {
+        return None;
+    };
+    (insn.size == 5
+        && (extra.is_empty()
+            || crate::callee_effects::kept_call(&insn.effects)
+                == Some(CallConvention::GoInternalAmd64)))
+    .then_some(*address)
+}
+
+/// ABI0 offsets are relative to SP at the call. A join, a possible alias
+/// or a split write cannot establish the exact value of a missing slot.
+fn go_stack_inputs(
+    function: &Function,
+    site: &CallSite,
+    frame: &Frame,
+    layout: &[(u32, u16)],
+) -> Option<Vec<RecoveredArg>> {
+    let sp = site
+        .args
+        .iter()
+        .find(|arg| arg.loc == ArgLoc::Register(frame.sp))?;
+    let base = entry_stack_offset(function, sp.value, frame.sp)?;
+    let mut values = [None; 6];
+    let slots = values.get_mut(..layout.len())?;
+    let mut memory = site.mem;
+    for _ in 0..MAX_STORE_WALK {
+        let Op::Store { mem_in, addr, v } = function.value(memory).op else {
+            break;
+        };
+        let offset = entry_stack_offset(function, addr, frame.sp)?.checked_sub(base)?;
+        let bits = function.value(v).bits;
+        let end = offset.checked_add(i64::from(bits.div_ceil(8)))?;
+        for (&(at, width), slot) in layout.iter().zip(slots.iter_mut()) {
+            let start = i64::from(at);
+            if slot.is_some() || end <= start || offset >= start + i64::from(width / 8) {
+                continue;
+            }
+            if offset != start
+                || bits != width
+                || matches!(function.value(v).op, Op::Unknown { .. })
+            {
+                return None;
+            }
+            *slot = Some(RecoveredArg {
+                place: ArgPlace::Stack { offset: at },
+                value: v,
+                confidence: Confidence::Medium,
+                float: None,
+            });
+        }
+        if slots.iter().all(Option::is_some) {
+            // Only a complete list needs storage beyond this walk.
+            let mut args = Vec::with_capacity(slots.len());
+            args.extend(slots.iter().flatten().copied());
+            return Some(args);
+        }
+        memory = mem_in;
+    }
+    None
+}
+
+fn go_register_inputs(
+    function: &Function,
+    site: &CallSite,
+    callees: &dyn CalleeSource,
+    roots: &[&str],
+) -> Option<Vec<RecoveredArg>> {
+    // Check every definition before allocating a retained argument list.
+    let mut inputs = [None; 9];
+    let slots = inputs.get_mut(..roots.len())?;
+    for (slot, root) in slots.iter_mut().zip(roots) {
+        let var = register(function, root)?;
+        let value = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))?
+            .value;
+        if !input_reaches(function, value, var, callees) {
+            return None;
+        }
+        *slot = Some((var, value));
+    }
+    // The recovered call owns the inputs after the SSA walk.
+    let mut args = Vec::with_capacity(slots.len());
+    for &(var, value) in slots.iter().flatten() {
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value,
+            confidence: Confidence::Medium,
+            float: None,
+        });
+    }
+    Some(args)
+}
+
 fn panic_inputs(
     function: &Function,
     site: &CallSite,
@@ -6249,6 +6332,38 @@ fn describe(
         None
     };
     let bounds_code = bounds.as_ref().map(|(encoded, _)| *encoded);
+    let mut assembly = None;
+    let mut forwarded = None;
+    if profile.is_some_and(|p| p.has_go_contracts())
+        && prototype.is_none()
+        && site.convention == Some(CallConvention::GoInternalAmd64)
+        && let Target::Direct { address } = site.target
+        && let Some(ir) = call_ir
+    {
+        if tail {
+            if let Some(crate::go_pclntab::GoFrame::Spills(n @ 1..=9)) =
+                callees.go_bounded_frame(address)
+                && super::tailcall::forwards(ir, address, callees, true)
+            {
+                let roots = argument_registers(CallConvention::GoInternalAmd64);
+                forwarded = go_register_inputs(function, site, callees, &roots[..usize::from(n)]);
+            }
+        } else if super::original_instruction(ir, function, instruction).and_then(assembly_target)
+            == Some(address)
+        {
+            assembly = callees
+                .go_assembly(address)
+                .filter(|c| *c != crate::go_pclntab::assembly::Contract::Spill);
+        }
+    }
+    let assembly_args = assembly.and_then(|contract| {
+        if contract.stack().is_empty() {
+            go_register_inputs(function, site, callees, contract.registers())
+        } else {
+            go_stack_inputs(function, site, frame?, contract.stack())
+        }
+    });
+    let proved_assembly = assembly_args.is_some();
     let mut unplaced_sysv_slots = 0;
     let lookup = || stack_widths(site, prototype, declared, callees);
     let mut stack = StackEvidence::default();
@@ -6261,6 +6376,13 @@ fn describe(
         stack.lookup = Some(&lookup);
     }
     let (mut args, mut arity) = if let Some((_, inputs)) = bounds {
+        (inputs, Source::Summary)
+    } else if let Some(inputs) = assembly_args {
+        (inputs, Source::Prototype)
+    } else if assembly.is_some() {
+        // An ordinary register prefix would contradict the helper's contract.
+        (Vec::new(), Source::Unknown)
+    } else if let Some(inputs) = forwarded {
         (inputs, Source::Summary)
     } else if let Some(inputs) = managed {
         (inputs, Source::Prototype)
@@ -6507,6 +6629,8 @@ fn describe(
         inferred_arity,
         signature_evidence: if let Some(encoded) = bounds_code {
             Some(SignatureEvidence::GoPanicBounds { encoded })
+        } else if proved_assembly {
+            Some(SignatureEvidence::GoAssembly)
         } else if declared_managed {
             Some(SignatureEvidence::NativeAotSignature)
         } else {
