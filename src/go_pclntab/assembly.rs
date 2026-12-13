@@ -1,4 +1,4 @@
-//! Direct amd64 helper calls in the two audited Go releases.
+//! Direct amd64 helper calls from the Go120 pclntab family.
 //! The table layout alone cannot identify a toolchain release.
 
 use super::{GoPclnLayout, GoTable, inline_release};
@@ -57,7 +57,7 @@ impl Contract {
 
     // Check the machine convention as well as _func. In particular callRet
     // is a local assembler symbol with no package prefix.
-    pub(crate) fn matches(self, code: &[u8]) -> bool {
+    fn matches(self, code: &[u8], jump: Option<i32>) -> bool {
         match self {
             Self::MapInitNoop => code.starts_with(&[0xc3]),
             Self::Nanotime => code.starts_with(&[
@@ -72,7 +72,10 @@ impl Contract {
                     0x4c, 0x89, 0x64, 0x24, 32, 0xe8,
                 ]) && code.get(37..43) == Some(&[0x48, 0x83, 0xc4, 0x28, 0x5d, 0xc3])
             }
-            Self::PanicIndex => code.starts_with(&[0x48, 0x89, 0xcb, 0xe9]) && code.len() >= 8,
+            Self::PanicIndex => {
+                code.starts_with(&[0x48, 0x89, 0xcb, 0xe9])
+                    && jump.is_some_and(|rel| code.get(4..8) == Some(&rel.to_le_bytes()))
+            }
             Self::Exit => {
                 code.starts_with(&[0x8b, 0x7c, 0x24, 8, 0xb8, 0xe7, 0, 0, 0, 0x0f, 5, 0xc3])
             }
@@ -91,20 +94,31 @@ impl Contract {
 }
 
 #[derive(Default)]
-pub(crate) struct Index([Option<NonZeroU64>; 9]);
+pub(crate) struct Index {
+    helpers: [Option<NonZeroU64>; 9],
+    handler: Option<NonZeroU64>,
+    copy: Option<NonZeroU64>,
+    legacy_release: bool,
+}
 
 impl Index {
     pub(crate) fn read(table: &GoTable, bytes: &[u8], info: &[u8]) -> Option<Self> {
         if table.truncated || table.layout != GoPclnLayout::Go120 || bytes.get(6..8)? != [1, 8] {
             return None;
         }
-        let older = match inline_release(info, 8)?.0 {
-            "go1.24.4" => true,
-            "go1.26.0" => false,
-            _ => return None,
+        // Go 1.20 introduced this table layout. The register bank, callRet
+        // (runtime/asm_amd64.s), Linux runtime calls (sys_linux_amd64.s)
+        // and rawSyscallNoError (syscall/asm_linux_amd64.s) retain these
+        // conventions through 1.26. Check the actual code for every patch.
+        let (version, minor) = inline_release(info, 8)?;
+        if !(20..=26).contains(&minor) || (minor >= 21 && version.matches('.').count() != 2) {
+            return None;
+        }
+        let mut index = Self {
+            legacy_release: matches!(version, "go1.24.4" | "go1.26.0"),
+            ..Self::default()
         };
-        let mut index = Self::default();
-        // All nine identities must have independent duplicate bits.
+        // The handler needs an independent duplicate bit too.
         let mut seen = 0u16;
         // A long unrelated name can exhaust the name budget. Check even
         // omitted rows for aliases, without scanning unbounded strings.
@@ -130,12 +144,41 @@ impl Index {
             // asm.s, asm_amd64.s and sys_linux_amd64.s. Nanotime's eight
             // bytes are its result. It also has FuncFlagSPWrite.
             let (contract, flag, area) = match name {
-                "runtime.mapinitnoop" => (Contract::MapInitNoop, 4, 0),
+                "runtime.duffcopy" => {
+                    let size = usize::try_from(f.args_size_offset).ok()?;
+                    index.copy = NonZeroU64::new(f.address).filter(|_| {
+                        seen & (1 << 10) == 0
+                            && f.name.is_some()
+                            && f.flag == 4
+                            && f.func_id == 0
+                            && super::u32_at(bytes, size) == 0
+                            && f.end
+                                .checked_sub(f.address)
+                                .is_some_and(|len| len >= DuffCopy::SIZE as u64)
+                    });
+                    seen |= 1 << 10;
+                    continue;
+                }
+                // runtime/asm.s added this stub in Go 1.21.
+                "runtime.mapinitnoop" if minor >= 21 => (Contract::MapInitNoop, 4, 0),
                 "runtime.nanotime1" => (Contract::Nanotime, 6, 8),
                 "runtime.unspillArgs" => (Contract::Unspill, 4, 0),
                 "runtime.spillArgs" => (Contract::Spill, 4, 0),
                 "callRet" => (Contract::CallRet, 4, 0),
-                "runtime.panicIndex" if older => (Contract::PanicIndex, 4, 16),
+                // Go 1.26 replaced the 1.20 to 1.25 stubs with panicBounds.
+                "runtime.panicIndex" if minor <= 25 => (Contract::PanicIndex, 4, 16),
+                "runtime.goPanicIndex" if minor <= 25 => {
+                    let size = usize::try_from(f.args_size_offset).ok()?;
+                    index.handler = NonZeroU64::new(f.address).filter(|_| {
+                        seen & (1 << 9) == 0
+                            && f.name.is_some()
+                            && f.flag == 0
+                            && f.func_id == 0
+                            && super::u32_at(bytes, size) == 16
+                    });
+                    seen |= 1 << 9;
+                    continue;
+                }
                 "runtime.exit" => (Contract::Exit, 4, 4),
                 "syscall.rawSyscallNoError" => (Contract::RawSyscall, 4, 48),
                 // sys_linux_amd64.s omits the argument size. Require
@@ -147,7 +190,7 @@ impl Index {
             let size_offset = usize::try_from(f.args_size_offset).ok()?;
             let unique = seen & (1 << slot) == 0;
             seen |= 1 << slot;
-            index.0[slot] = NonZeroU64::new(f.address).filter(|_| {
+            index.helpers[slot] = NonZeroU64::new(f.address).filter(|_| {
                 unique
                     && f.name.is_some()
                     && f.flag == flag
@@ -158,11 +201,87 @@ impl Index {
         Some(index)
     }
 
+    pub(crate) fn copy_base(&self) -> Option<u64> {
+        self.copy.map(NonZeroU64::get)
+    }
+
     pub(crate) fn lookup(&self, address: u64) -> Option<Contract> {
         let address = NonZeroU64::new(address)?;
-        let slot = self.0.iter().position(|&a| a == Some(address))?;
+        let slot = self.helpers.iter().position(|&a| a == Some(address))?;
         Contract::decode(u32::try_from(slot + 1).ok()?)
     }
+
+    pub(crate) fn verified(&self, address: u64, code: &[u8]) -> Option<Contract> {
+        let contract = self.lookup(address)?;
+        let jump = if contract == Contract::PanicIndex {
+            let next = address.checked_add(8)?;
+            Some(i32::try_from(i128::from(self.handler?.get()) - i128::from(next)).ok()?)
+        } else {
+            None
+        };
+        contract.matches(code, jump).then_some(contract)
+    }
+
+    // Only plans sealed before the jump check used a prefix alone.
+    pub(crate) fn legacy(
+        &self,
+        address: u64,
+        code: &[u8],
+        current: Option<Contract>,
+    ) -> Option<Contract> {
+        if !self.legacy_release {
+            return None;
+        }
+        current.or_else(|| {
+            self.lookup(address).filter(|c| {
+                *c == Contract::PanicIndex
+                    && code.starts_with(&[0x48, 0x89, 0xcb, 0xe9])
+                    && code.len() >= 8
+            })
+        })
+    }
+}
+
+// runtime/mkduff.go emits 64 identical steps followed by RET. Calls may
+// enter at any step. Only SI, DI, X0, flags and memory can be changed.
+#[derive(Debug)]
+pub(crate) struct DuffCopy(u64);
+
+impl DuffCopy {
+    const STEP: [u8; 14] = [
+        0x0f, 0x10, 6, 0x48, 0x83, 0xc6, 16, 0x0f, 0x11, 7, 0x48, 0x83, 0xc7, 16,
+    ];
+    pub(crate) const SIZE: usize = Self::STEP.len() * 64 + 1;
+
+    pub(crate) fn verify(address: u64, body: &[u8]) -> Option<Self> {
+        let (&ret, steps) = body.split_last()?;
+        (body.len() == Self::SIZE
+            && ret == 0xc3
+            && steps
+                .chunks_exact(Self::STEP.len())
+                .all(|step| step == Self::STEP))
+        .then_some(Self(address))
+    }
+
+    pub(crate) fn contains(&self, target: u64) -> bool {
+        target.checked_sub(self.0).is_some_and(|offset| {
+            offset < (Self::SIZE - 1) as u64 && offset.is_multiple_of(Self::STEP.len() as u64)
+        })
+    }
+}
+
+#[test]
+fn go_copy_only_accepts_complete_steps_and_aligned_entries() {
+    let mut body = [0xc3; DuffCopy::SIZE];
+    for step in body.chunks_exact_mut(14) {
+        step.copy_from_slice(&DuffCopy::STEP);
+    }
+    let copy = DuffCopy::verify(0x1000, &body).unwrap();
+    assert!(copy.contains(0x1000 + 14 * 63));
+    assert!(!copy.contains(0x1001));
+    assert!(!copy.contains(0x1000 + 14 * 64));
+    body[31] ^= 1;
+    assert!(DuffCopy::verify(0x1000, &body).is_none());
 }
 
 // Both helpers move nine GPRs and fifteen low XMM lanes through R12.

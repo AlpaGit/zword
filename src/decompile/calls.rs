@@ -42,7 +42,7 @@ pub use managed::ManagedSignature;
 /// Most stack arguments one call shows.
 pub const MAX_STACK_ARGUMENTS: usize = 12;
 /// Stores walked back from a call while looking for its stack arguments.
-const MAX_STORE_WALK: usize = 256;
+pub(super) const MAX_STORE_WALK: usize = 256;
 /// Longest callee name printed.
 const MAX_NAME_BYTES: usize = 160;
 /// The MSVC runtime's frame cookie check, which a call of the shape
@@ -465,6 +465,20 @@ pub trait CalleeSource {
     /// Also accept declarations whose result needs no hidden argument.
     fn native_aot_no_inputs(&self, address: u64) -> bool {
         self.native_aot_empty(address)
+    }
+
+    /// A step in a verified Go amd64 register-preserving copy sequence.
+    fn go_copy_entry(&self, _address: u64) -> bool {
+        false
+    }
+
+    /// An ordinary compiled Go120 entry on ELF amd64, excluding ABI wrappers.
+    fn go_compiled_entry(&self, _address: u64) -> bool {
+        false
+    }
+
+    fn go_legacy_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
+        self.go_assembly(address)
     }
 
     /// Exact assembly identity, independent of the displayed identifier.
@@ -3667,9 +3681,35 @@ fn input_reaches(
     register: VarId,
     callees: &dyn CalleeSource,
 ) -> bool {
+    reaching_input(function, id, register, callees, None)
+}
+
+fn reaching_input(
+    function: &Function,
+    id: ValueId,
+    register: VarId,
+    callees: &dyn CalleeSource,
+    private_read: Option<&FunctionIr>,
+) -> bool {
+    // A verified physical read can cross wider joins than an ordinary
+    // speculative input. Keep historical limits on the latter.
+    if private_read.is_some() {
+        walk_input::<256>(function, id, register, callees, private_read)
+    } else {
+        walk_input::<64>(function, id, register, callees, None)
+    }
+}
+
+fn walk_input<const N: usize>(
+    function: &Function,
+    id: ValueId,
+    register: VarId,
+    callees: &dyn CalleeSource,
+    private_read: Option<&FunctionIr>,
+) -> bool {
     // Walk each reaching definition once, including loop entry edges.
     // Bound both the work and the stack even for a very wide join.
-    let mut work = [id; 64];
+    let mut work = [id; N];
     let (mut next, mut end) = (0, 1);
     let mut grounded = false;
     let mut edges = 0;
@@ -3679,6 +3719,23 @@ fn input_reaches(
         // Taint also follows every candidate operand of a call. Here we
         // need only the definition. Emission checks its dependencies.
         match &value.op {
+            // A merge may include a call-clobbered scratch register. Its
+            // value stays unknown, with the original register and PC. A
+            // private read proves the location only, never a return type.
+            Op::Unknown { var, cause }
+                if *var == register
+                    && function.origins.members(value.origin) == [*cause]
+                    && private_read
+                        .and_then(|ir| super::original_instruction(ir, function, *cause))
+                        .is_some_and(|insn| {
+                            matches!(
+                                insn.effects.first(),
+                                Some(Effect::AbiCall {
+                                    convention: CallConvention::GoInternalAmd64,
+                                    ..
+                                })
+                            )
+                        }) => {}
             Op::Unknown { .. } => return false,
             Op::Phi { inputs, .. } => {
                 if inputs.is_empty() || inputs.len() > work.len() - edges {
@@ -3703,9 +3760,12 @@ fn input_reaches(
                 let Op::Call(producer) = &function.value(*call).op else {
                     return false;
                 };
+                // Only a proved physical read can consume a live call output
+                // without identifying the producer or inferring its signature.
                 if producer.convention != Some(CallConvention::GoInternalAmd64)
-                    || !matches!(producer.target, Target::Direct { address }
-                        if callees.start(address) == Some(Start::Go))
+                    || (private_read.is_none()
+                        && !matches!(producer.target, Target::Direct { address }
+                        if callees.start(address) == Some(Start::Go)))
                 {
                     return false;
                 }
@@ -4667,7 +4727,7 @@ fn arguments(
         shown_arity,
         ShownArity::CallProofs | ShownArity::InputProofs
     ) && let Some(n) = go_words
-        && let Some(args) = go_register_inputs(function, site, callees, &registers[..n])
+        && let Some(args) = go_register_inputs(function, site, callees, &registers[..n], None)
     {
         return (args, Source::Summary);
     }
@@ -5863,11 +5923,26 @@ fn go_stack_inputs(
     None
 }
 
+pub(super) fn go_contract(
+    callees: &dyn CalleeSource,
+    address: u64,
+    profile: &super::profile::SemanticProfile,
+) -> Option<crate::go_pclntab::assembly::Contract> {
+    if profile.has_go_operands() {
+        callees.go_assembly(address)
+    } else if profile.has_go_contracts() {
+        callees.go_legacy_assembly(address)
+    } else {
+        None
+    }
+}
+
 fn go_register_inputs(
     function: &Function,
     site: &CallSite,
     callees: &dyn CalleeSource,
     roots: &[&str],
+    private_read: Option<&FunctionIr>,
 ) -> Option<Vec<RecoveredArg>> {
     // Check every definition before allocating a retained argument list.
     let mut inputs = [None; 9];
@@ -5879,7 +5954,7 @@ fn go_register_inputs(
             .iter()
             .find(|arg| arg.loc == ArgLoc::Register(var))?
             .value;
-        if !input_reaches(function, value, var, callees) {
+        if !reaching_input(function, value, var, callees, private_read) {
             return None;
         }
         *slot = Some((var, value));
@@ -5902,6 +5977,7 @@ fn panic_inputs(
     site: &CallSite,
     insn: &crate::ir::InstructionIr,
     callees: &dyn CalleeSource,
+    private_read: Option<&FunctionIr>,
 ) -> Option<(u16, Vec<RecoveredArg>)> {
     use crate::go_pclntab::bounds::{Operand, decode};
     let address = bounds_target(insn)?;
@@ -5923,7 +5999,7 @@ fn panic_inputs(
             .iter()
             .find(|arg| arg.loc == ArgLoc::Register(var))?
             .value;
-        if !input_reaches(function, value, var, callees) {
+        if !reaching_input(function, value, var, callees, private_read) {
             return None;
         }
         inputs[n] = Some(RecoveredArg {
@@ -6327,14 +6403,23 @@ fn describe(
     {
         call_ir
             .and_then(|ir| super::original_instruction(ir, function, instruction))
-            .and_then(|insn| panic_inputs(function, site, insn, callees))
+            .and_then(|insn| {
+                panic_inputs(
+                    function,
+                    site,
+                    insn,
+                    callees,
+                    call_ir.filter(|_| profile.is_some_and(|p| p.has_go_operands())),
+                )
+            })
     } else {
         None
     };
     let bounds_code = bounds.as_ref().map(|(encoded, _)| *encoded);
     let mut assembly = None;
     let mut forwarded = None;
-    if profile.is_some_and(|p| p.has_go_contracts())
+    let mut conflicting_frame = false;
+    if let Some(profile) = profile.filter(|p| p.has_go_contracts())
         && prototype.is_none()
         && site.convention == Some(CallConvention::GoInternalAmd64)
         && let Target::Direct { address } = site.target
@@ -6343,22 +6428,36 @@ fn describe(
         if tail {
             if let Some(crate::go_pclntab::GoFrame::Spills(n @ 1..=9)) =
                 callees.go_bounded_frame(address)
-                && super::tailcall::forwards(ir, address, callees, true)
             {
-                let roots = argument_registers(CallConvention::GoInternalAmd64);
-                forwarded = go_register_inputs(function, site, callees, &roots[..usize::from(n)]);
+                conflicting_frame = profile.has_go_operands()
+                    && callees
+                        .go_spilled_inputs(address)
+                        .is_some_and(|saved| saved != n);
+                if !conflicting_frame && super::tailcall::forwards(ir, address, callees, profile) {
+                    let roots = argument_registers(CallConvention::GoInternalAmd64);
+                    forwarded =
+                        go_register_inputs(function, site, callees, &roots[..usize::from(n)], None);
+                }
             }
         } else if super::original_instruction(ir, function, instruction).and_then(assembly_target)
             == Some(address)
         {
-            assembly = callees
-                .go_assembly(address)
+            assembly = go_contract(callees, address, profile)
                 .filter(|c| *c != crate::go_pclntab::assembly::Contract::Spill);
         }
     }
     let assembly_args = assembly.and_then(|contract| {
         if contract.stack().is_empty() {
-            go_register_inputs(function, site, callees, contract.registers())
+            go_register_inputs(
+                function,
+                site,
+                callees,
+                contract.registers(),
+                call_ir.filter(|_| {
+                    contract == crate::go_pclntab::assembly::Contract::PanicIndex
+                        && profile.is_some_and(|p| p.has_go_operands())
+                }),
+            )
         } else {
             go_stack_inputs(function, site, frame?, contract.stack())
         }
@@ -6379,7 +6478,7 @@ fn describe(
         (inputs, Source::Summary)
     } else if let Some(inputs) = assembly_args {
         (inputs, Source::Prototype)
-    } else if assembly.is_some() {
+    } else if assembly.is_some() || conflicting_frame {
         // An ordinary register prefix would contradict the helper's contract.
         (Vec::new(), Source::Unknown)
     } else if let Some(inputs) = forwarded {

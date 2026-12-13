@@ -1152,6 +1152,10 @@ impl SemanticProfile {
         self.id & REGISTER_RETURNS_PROFILE_OFFSET != 0
     }
 
+    pub(crate) const fn has_go_operands(&self) -> bool {
+        self.id & GO_OPERANDS_PROFILE_OFFSET != 0
+    }
+
     pub(crate) const fn has_go_contracts(&self) -> bool {
         self.id & GO_CONTRACTS_PROFILE_OFFSET != 0
     }
@@ -1830,6 +1834,7 @@ const REGISTER_RETURNS_PROFILE_OFFSET: ProfileId = 1 << 108;
 const BOUNDS_REGISTERS_PROFILE_OFFSET: ProfileId = 1 << 109;
 const MANAGED_ABI_PROFILE_OFFSET: ProfileId = 1 << 110;
 const GO_CONTRACTS_PROFILE_OFFSET: ProfileId = 1 << 111;
+const GO_OPERANDS_PROFILE_OFFSET: ProfileId = 1 << 112;
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
@@ -1911,8 +1916,8 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
     | NEXT_LAYER_OFFSETS;
 /// The lazy layers `for_graph` peels and restores as they are: every one but
 /// the Objective-C messages layer, which only a Mach-O graph keeps.
-const GENERATIONS: ProfileId = ((1 << 17) - 1) << 95;
-pub(crate) const EXTENDED_OFFSETS: ProfileId = ((1 << 35) - 1) << 77;
+const GENERATIONS: ProfileId = ((1 << 18) - 1) << 95;
+pub(crate) const EXTENDED_OFFSETS: ProfileId = ((1 << 36) - 1) << 77;
 // These passes survive graph selection on every architecture.
 const PLAIN_LAYER_OFFSETS: ProfileId = EXTENDED_OFFSETS
     | (LAZY_OFFSETS & ((1 << 58) - 1) & !(OBJC_MESSAGES_PROFILE_OFFSET | LEAVEW_PROFILE_OFFSET));
@@ -4145,9 +4150,16 @@ fn layered_profile() -> &'static SemanticProfile {
             frames,
         )))),
     )));
-    with_go_contracts(with_managed_abi(with_bounds_registers(
+    with_go_operands(with_go_contracts(with_managed_abi(with_bounds_registers(
         with_register_returns(bounds),
-    )))
+    ))))
+}
+
+pub(crate) fn with_go_operands(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    if !base.has_go_contracts() || base.has_go_operands() {
+        return base;
+    }
+    with_offsets(base, GO_OPERANDS_PROFILE_OFFSET, 0)
 }
 
 pub(crate) fn with_go_contracts(base: &'static SemanticProfile) -> &'static SemanticProfile {
@@ -6083,7 +6095,7 @@ mod tests {
         let wide = current().id;
         assert_eq!(before_x64_call_evidence().id >> 64, 4095);
         assert_eq!(upstream_profile().id >> 64, 8191);
-        assert_eq!(wide >> 64, (1 << 48) - 1);
+        assert_eq!(wide >> 64, (1 << 49) - 1);
         assert_eq!(id_json(wide), format!("\"{wide}\""));
         assert_eq!(id_json(ProfileId::MAX), format!("\"{}\"", ProfileId::MAX));
         assert_eq!(id_json(ProfileId::from(u64::MAX)), u64::MAX.to_string());
@@ -6119,9 +6131,9 @@ mod tests {
         // bit 72 the layer of callers' later calls and overwrites of X1,
         // bit 73 the guarded clamp layer and bit 74 the SIMD conversion
         // layer. Bit 75 covers full stack stores and bit 76 adds x86-64
-        // call evidence. The proof layers occupy bits 77 through 111.
+        // call evidence. The proof layers occupy bits 77 through 112.
         assert_eq!(profile(wide), Some(current()));
-        assert_eq!(profile(wide | 1 << 112), None);
+        assert_eq!(profile(wide | 1 << 113), None);
         assert_eq!(profile(1 << 111 | NATIVE_HIR_PROFILE), None);
     }
 
@@ -7816,7 +7828,10 @@ mod tests {
                 let registers = with_bounds_registers(returns);
                 let abi = with_managed_abi(registers);
                 let contracts = with_go_contracts(abi);
-                assert_eq!(profile(old | GENERATIONS), Some(contracts));
+                assert_eq!(
+                    profile(old | GENERATIONS),
+                    Some(with_go_operands(contracts))
+                );
                 assert!(contracts.has_go_contracts() && !abi.has_go_contracts());
                 assert_eq!(profile(old | (((1 << 16) - 1) << 95)), Some(abi));
                 assert!(abi.has_managed_abi() && !registers.has_managed_abi());

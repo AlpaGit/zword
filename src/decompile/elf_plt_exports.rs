@@ -255,6 +255,20 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs?.input_arity(address, convention)
     }
 
+    fn go_copy_entry(&self, address: u64) -> bool {
+        self.proofs
+            .is_some_and(|proofs| proofs.go_copy_entry(address))
+    }
+
+    fn go_compiled_entry(&self, address: u64) -> bool {
+        self.proofs
+            .is_some_and(|proofs| proofs.go_compiled_entry(address))
+    }
+
+    fn go_legacy_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
+        self.proofs?.go_legacy_assembly(address)
+    }
+
     fn go_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
         self.proofs?.go_assembly(address)
     }

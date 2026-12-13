@@ -59,19 +59,19 @@ pub(super) fn go_forwarder(
     ir: &FunctionIr,
     side: &super::pipeline::GraphSideInfo,
     callees: &dyn CalleeSource,
-    contracts: bool,
+    profile: &super::profile::SemanticProfile,
 ) -> bool {
     let [target] = side.go_tail_targets.as_slice() else {
         return false;
     };
-    side.architecture == "x86_64" && forwards(ir, *target, callees, contracts)
+    side.architecture == "x86_64" && forwards(ir, *target, callees, profile)
 }
 
 pub(super) fn forwards(
     ir: &FunctionIr,
     target: u64,
     callees: &dyn CalleeSource,
-    contracts: bool,
+    profile: &super::profile::SemanticProfile,
 ) -> bool {
     use crate::ir::{BinaryOp, CallConvention, EffectiveAddress, Location, RegisterSlice, Value};
     let [block] = ir.blocks.as_slice() else {
@@ -89,14 +89,19 @@ pub(super) fn forwards(
     {
         return false;
     }
-    let Some(words @ 1..=9) = callees.go_spilled_inputs(target).or_else(|| {
-        if contracts
-            && let Some(crate::go_pclntab::GoFrame::Spills(n)) = callees.go_bounded_frame(target)
-        {
-            return Some(n);
-        }
+    let saved = callees.go_spilled_inputs(target);
+    let bounded = if profile.has_go_contracts()
+        && (saved.is_none() || profile.has_go_operands())
+        && let Some(crate::go_pclntab::GoFrame::Spills(n)) = callees.go_bounded_frame(target)
+    {
+        Some(n)
+    } else {
         None
-    }) else {
+    };
+    if matches!((saved, bounded), (Some(a), Some(b)) if a != b) {
+        return false;
+    }
+    let Some(words @ 1..=9) = saved.or(bounded) else {
         return false;
     };
     if callees.go_area_words(ir.entry) != Some(words) {

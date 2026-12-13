@@ -2010,11 +2010,22 @@ fn with_go_contracts(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
+fn previous_go_key(key: ProfileKey) -> ProfileKey {
+    with_go_contracts(with_x64_call_evidence(key))
+}
+
+fn go_operand_key(mut key: ProfileKey) -> ProfileKey {
+    let semantic = semantic_profiles::with_go_operands(semantic_profile_of(Some(&key)));
+    key.semantic_profile = semantic.id;
+    // Reuse the plan's digest buffer.
+    let digest = crate::decompile::callees::source_digest_for_profile(semantic.id);
+    digest.clone_into(key.callee_sources.get_or_insert_with(String::new));
+    key
+}
+
 fn newest_key_for_snapshot(name: &str, x64: bool) -> ProfileKey {
     if x64 {
-        with_go_contracts(with_x64_call_evidence(stack_store_newest_key(profile(
-            name,
-        ))))
+        go_operand_key(previous_go_key(stack_store_newest_key(profile(name))))
     } else {
         newest_key(profile(name))
     }
@@ -3758,8 +3769,9 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         // Both keys must remain independently addressable after a cold open.
         stack_stores
             .clone()
-            .map(with_x64_call_evidence)
-            .map(with_go_contracts),
+            .map(previous_go_key)
+            .map(go_operand_key),
+        stack_stores.clone().map(previous_go_key),
         stack_stores.clone().map(with_x64_call_evidence),
         stack_stores,
         leavew,
@@ -7146,6 +7158,7 @@ impl SweepRunner {
                         || *key == leavew_newest_key(profile(&key.name))
                         || *key == stack_store_newest_key(profile(&key.name))
                         || *key == with_x64_call_evidence(stack_store_newest_key(profile(&key.name)))
+                        || *key == previous_go_key(stack_store_newest_key(profile(&key.name)))
                         || *key == newest_key_for_snapshot(&key.name, true)
                         || *key == newest_key(profile(&key.name)))
             });
@@ -10044,6 +10057,10 @@ mod tests {
                     assert!(
                         detached == super::newest_key_for_snapshot(&key.name, true)
                             || detached
+                                == super::previous_go_key(super::stack_store_newest_key(
+                                    key.clone()
+                                ))
+                            || detached
                                 == super::with_x64_call_evidence(super::stack_store_newest_key(
                                     key.clone()
                                 ))
@@ -10445,8 +10462,12 @@ user-definitions
                 } else {
                     assert!(keys.contains(&coverage));
                     let old = super::with_x64_call_evidence(coverage.clone());
-                    if key.semantic_profile & (1 << 111) != 0 {
+                    if key.semantic_profile & (1 << 112) != 0 {
                         assert_eq!(key, &super::newest_key_for_snapshot(&key.name, true));
+                        assert_eq!(key.semantic_profile, old.semantic_profile | (3 << 111));
+                        assert_ne!(key.callee_sources, old.callee_sources);
+                    } else if key.semantic_profile & (1 << 111) != 0 {
+                        assert_eq!(key, &super::previous_go_key(coverage.clone()));
                         assert_eq!(key.semantic_profile, old.semantic_profile | (1 << 111));
                         assert_ne!(key.callee_sources, old.callee_sources);
                     } else {
@@ -13662,12 +13683,13 @@ user-definitions
         let snapshot = open_snapshot(&fixture.root, &fixture.binary_id)?;
         let (name, _, cpu) = snapshot_sweep_profile(&snapshot);
         let stores = stack_store_newest_key(profile(name));
-        let old = with_x64_call_evidence(stores.clone());
+        let x64 = with_x64_call_evidence(stores.clone());
+        let old = with_go_contracts(x64.clone());
         let now = cpu.newest_key(name);
-        assert_eq!(now.semantic_profile, old.semantic_profile | (1 << 111));
+        assert_eq!(now.semantic_profile, old.semantic_profile | (1 << 112));
         assert_ne!(now.callee_sources, old.callee_sources);
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
-        assert!(keys.starts_with(&[now.clone(), old.clone(), stores]));
+        assert!(keys.starts_with(&[now.clone(), old.clone(), x64, stores]));
         let limits = DiscoveryLimits::default();
         let previous = prepare_sweep_profile(
             &fixture.root,
@@ -13698,7 +13720,7 @@ user-definitions
             graph.format = format.to_owned();
             let prior = semantics::for_graph(semantic_profile_of(Some(&old)), &graph);
             let fresh = semantics::for_graph(semantic_profile_of(Some(&now)), &graph);
-            assert_eq!(fresh.id, prior.id | (1 << 111));
+            assert_eq!(fresh.id, prior.id | (1 << 112));
             assert_ne!(
                 semantics::for_graph(semantics::current(), &graph).id & (1 << 76),
                 0

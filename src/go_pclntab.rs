@@ -728,7 +728,7 @@ fn read_name(names: &[u8], offset: u32) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn go_assembly_requires_a_unique_runtime_entry_and_a_known_release() {
         use assembly::{Contract, Index};
@@ -754,7 +754,11 @@ mod tests {
         let index = Index::read(&parsed, &bytes, &info).unwrap();
         assert_eq!(index.lookup(0x1000), Some(Contract::MapInitNoop));
         assert_eq!(index.lookup(0x1010), Some(Contract::Spill));
-        info[40] = b'1';
+        for release in [b"go1.26.1", b"go1.25.0"] {
+            info[33..].copy_from_slice(release);
+            assert_eq!(lookup(&bytes, &info), Some(Contract::CallRet));
+        }
+        info[33..].copy_from_slice(b"go1.27.0");
         assert_eq!(lookup(&bytes, &info), None);
         info[33..].copy_from_slice(b"go1.24.4");
         assert_eq!(lookup(&bytes, &info), Some(Contract::CallRet));
@@ -765,7 +769,32 @@ mod tests {
         }
         put32(&mut bytes, FUNCTAB + 24 + 4, 6);
         assert_eq!(lookup(&bytes, &info), None);
-        assert!(!Contract::Unspill.matches(&[0x49, 0x8b, 4, 0x24, 0xc3]));
+        assert_eq!(index.verified(0x1010, &[0x49, 0x89, 4, 0x24, 0xc3]), None);
+    }
+
+    #[test]
+    fn go_assembly_checks_the_panic_jump_against_the_unique_handler() {
+        use assembly::{Contract, Index};
+        let (mut bytes, second) = fixture(GoPclnLayout::Go120, 0, 8);
+        bytes[6] = 1;
+        bytes[second + 41] = 4;
+        put32(&mut bytes, second + 8, 16);
+        put32(&mut bytes, FUNCTAB + 24 + 8, 16);
+        let mut table = parse(&bytes, 0x1000..0x1030, 2).unwrap();
+        // The parsed rows own their raw names.
+        table.entries[0].name = Some("runtime.goPanicIndex".into());
+        table.entries[1].name = Some("runtime.panicIndex".into());
+        let mut info = [0; 41];
+        info[..16].copy_from_slice(b"\xff Go buildinf:\x08\x02");
+        info[32..].copy_from_slice(b"\x08go1.24.4");
+        let index = Index::read(&table, &bytes, &info).unwrap();
+        let matches = |offset: i32| {
+            let mut body = [0x48, 0x89, 0xcb, 0xe9, 0, 0, 0, 0];
+            body[4..].copy_from_slice(&offset.to_le_bytes());
+            index.verified(0x1010, &body) == Some(Contract::PanicIndex)
+        };
+        assert!(matches(-24));
+        assert!(!matches(-23));
     }
 
     #[test]
@@ -950,7 +979,11 @@ mod tests {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn fixture(layout: GoPclnLayout, text_base: u64, pointer_size: usize) -> (Vec<u8>, usize) {
+    pub(crate) fn fixture(
+        layout: GoPclnLayout,
+        text_base: u64,
+        pointer_size: usize,
+    ) -> (Vec<u8>, usize) {
         let first = 20_usize.next_multiple_of(pointer_size);
         let second = (first + layout.func_bytes()).next_multiple_of(pointer_size);
         let mut bytes = vec![0; FUNCTAB + second + layout.func_bytes()];

@@ -316,7 +316,10 @@ pub(super) fn build_with_float_sites_scratch(
     callee_overwrites_preserved: &[(u64, Vec<String>)],
     float_sites: &FloatSites,
     go_spills: Option<&dyn super::calls::CalleeSource>,
-    go_bounds: Option<(&dyn super::calls::CalleeSource, bool)>,
+    go_bounds: Option<(
+        &dyn super::calls::CalleeSource,
+        &super::profile::SemanticProfile,
+    )>,
     scratch: &mut SsaScratch,
 ) -> Result<Build, BuildError> {
     if !supports_schema(ir.schema_version) {
@@ -4037,13 +4040,54 @@ struct Plan {
     defs: VarList,
     /// Bounded opaque writes or observed additional call clobbers.
     bounded: Vec<VarId>,
-    /// Trailing PCDATA or helper reads in uses, outside the ABI argument bank.
-    bounds_reads: u8,
-    /// A verified spill routine only stores through this base register.
-    spill_base: Option<VarId>,
+    go: GoPlan,
     /// Go's stack-growth call, whose continuation restarts the function:
     /// what follows it keeps nothing the call could have changed.
     restarts: bool,
+}
+
+// A call can read at most two private PCDATA operands, or one bank base.
+// The renamer borrows the plan, so these small variable IDs are copied.
+#[derive(Clone, Copy, Debug, Default)]
+enum GoPlan {
+    #[default]
+    None,
+    Reads(VarId, Option<VarId>),
+    Spill(VarId),
+    CopyStep,
+    ClobberX15(VarId),
+    ZeroStore(VarId),
+}
+
+fn x15_store(instruction: &InstructionIr, layout: &[(u32, u16)]) -> bool {
+    let [
+        Effect::Write {
+            destination: Location::Memory { address, bits: 128 },
+            value: Value::Read { location },
+            zero_extend_upper: false,
+        },
+    ] = instruction.effects.as_slice()
+    else {
+        return false;
+    };
+    instruction.status == LiftStatus::Exact
+        && address.address_bits == 64
+        && address.absolute.is_none()
+        && address.index.is_none()
+        && address.segment.is_none()
+        && address.linear_bits.is_none()
+        && layout.windows(2).any(|slots| {
+            let [(low, 64), (high, 64)] = slots else {
+                return false;
+            };
+            address.displacement == i64::from(*low) && low.checked_add(8) == Some(*high)
+        })
+        && address
+            .base
+            .as_ref()
+            .is_some_and(|s| s.root == "rsp" && s.bits == 64 && s.low_bit == 0)
+        && matches!(location.as_ref(), Location::Register { slice }
+            if slice.root == "xmm15" && slice.bits == 128 && slice.low_bit == 0)
 }
 
 /// The variables one instruction reads or writes: almost always a few,
@@ -4518,10 +4562,15 @@ impl<'a> Builder<'a> {
     fn collect(
         &mut self,
         go_spills: Option<&dyn super::calls::CalleeSource>,
-        go_bounds: Option<(&dyn super::calls::CalleeSource, bool)>,
+        go_bounds: Option<(
+            &dyn super::calls::CalleeSource,
+            &super::profile::SemanticProfile,
+        )>,
     ) -> Result<(), Stop> {
         self.budget.enter(Stage::Liveness);
         let mut go_inputs = 0;
+        let mut stack_helper = false;
+        let mut private_index = false;
         for block in 0..self.cfg.nodes.len() {
             self.block_first.push(self.insns.len() as InsnIx);
             let node = &self.cfg.nodes[block];
@@ -4639,12 +4688,16 @@ impl<'a> Builder<'a> {
                         let address = super::calls::bounds_target(instruction)?;
                         source.go_panic_bounds(instruction.address, address)
                     });
-                    let assembly = go_bounds.and_then(|(source, contracts)| {
-                        if !contracts {
-                            return None;
-                        }
-                        source.go_assembly(super::calls::assembly_target(instruction)?)
+                    let assembly = go_bounds.and_then(|(source, profile)| {
+                        super::calls::go_contract(
+                            source,
+                            super::calls::assembly_target(instruction)?,
+                            profile,
+                        )
                     });
+                    stack_helper |= assembly.is_some_and(|c| !c.stack().is_empty());
+                    private_index |=
+                        assembly == Some(crate::go_pclntab::assembly::Contract::PanicIndex);
                     self.go_calls.push((index, convention, bounds, assembly));
                 }
                 plan.uses = std::mem::take(&mut recorder.uses);
@@ -4673,15 +4726,67 @@ impl<'a> Builder<'a> {
                 self.vars.intern_register(root, &self.budget)?;
             }
         }
-        self.resolve_late_reads()?;
+        let x15 = self.vars.lookup_register("xmm15").filter(|_| {
+            stack_helper
+                && go_bounds.is_some_and(|(source, p)| {
+                    p.has_go_operands() && source.go_compiled_entry(self.ir.entry)
+                })
+        });
+        let copies = go_bounds
+            .filter(|(_, p)| private_index && p.has_go_operands())
+            .map(|(src, _)| src);
+        self.resolve_late_reads(x15, copies)?;
         self.block_sets()
     }
 
     /// Reads and bounds that depend on the complete variable set.
-    fn resolve_late_reads(&mut self) -> Result<(), Stop> {
+    fn resolve_late_reads(
+        &mut self,
+        x15: Option<VarId>,
+        copies: Option<&dyn super::calls::CalleeSource>,
+    ) -> Result<(), Stop> {
         // Go internal calls read every tracked register the ABI may pass.
         for (index, convention, bounds, assembly) in std::mem::take(&mut self.go_calls) {
+            if let (Some(var), Some(contract)) = (x15, assembly)
+                && !contract.stack().is_empty()
+            {
+                // Only split stores preparing adjacent ABI0 words in this
+                // block. The ordinary memory walk still checks aliases and SP.
+                let call = &self.insns[index as usize];
+                let block = &self.ir.blocks[call.ir_block as usize];
+                let sp = self.vars.lookup_register("rsp");
+                for (location, prev) in self.insns[..index as usize]
+                    .iter()
+                    .zip(&mut self.plans[..index as usize])
+                    .rev()
+                    .take(super::calls::MAX_STORE_WALK)
+                {
+                    if location.ir_block != call.ir_block
+                        || prev.unknowns != Some(Unknowns::None)
+                        || sp.is_some_and(|id| prev.defs.contains(&id))
+                    {
+                        break;
+                    }
+                    let insn = &block.instructions[location.ir_index as usize];
+                    if x15_store(insn, contract.stack()) {
+                        prev.go = GoPlan::ZeroStore(var);
+                    }
+                }
+            }
             let plan = &mut self.plans[index as usize];
+            if let Some(source) = copies
+                && assembly.is_none()
+                && bounds.is_none()
+            {
+                let call = &self.insns[index as usize];
+                let insn =
+                    &self.ir.blocks[call.ir_block as usize].instructions[call.ir_index as usize];
+                if super::calls::assembly_target(insn)
+                    .is_some_and(|target| source.go_copy_entry(target))
+                {
+                    plan.go = GoPlan::CopyStep;
+                }
+            }
             for root in convention.input_registers() {
                 if let Some(var) = self.vars.lookup_register(root)
                     && !plan.uses.contains(&var)
@@ -4695,24 +4800,30 @@ impl<'a> Builder<'a> {
                 && contract.registers().contains(&"r12")
                 && let Some(var) = self.vars.lookup_register("r12")
             {
-                if let Some(pos) = plan.uses.iter().position(|&id| id == var) {
-                    plan.uses.remove(pos);
+                if !plan.uses.contains(&var) {
+                    plan.uses.push(var);
                 }
-                plan.uses.push(var);
                 if contract == crate::go_pclntab::assembly::Contract::Spill {
-                    plan.spill_base = Some(var);
+                    plan.go = GoPlan::Spill(var);
                 } else {
-                    plan.bounds_reads += 1;
+                    plan.go = GoPlan::Reads(var, None);
                 }
             }
             if let Some(pair) = bounds.and_then(crate::go_pclntab::bounds::decode) {
                 for operand in pair {
                     if let crate::go_pclntab::bounds::Operand::Register(root) = operand
+                        && !convention.input_registers().contains(&root)
                         && let Some(var) = self.vars.lookup_register(root)
-                        && !plan.uses.contains(&var)
                     {
-                        plan.uses.push(var);
-                        plan.bounds_reads += 1;
+                        if !plan.uses.contains(&var) {
+                            plan.uses.push(var);
+                        }
+                        plan.go = match plan.go {
+                            GoPlan::Reads(first, _) if first == var => plan.go,
+                            GoPlan::Reads(first, None) => GoPlan::Reads(first, Some(var)),
+                            GoPlan::None => GoPlan::Reads(var, None),
+                            _ => return Err(Stop::Internal("incompatible Go contract reads")),
+                        };
                     }
                 }
             }
@@ -4725,6 +4836,19 @@ impl<'a> Builder<'a> {
                 self.budget.spend(1)?;
                 let plan = &mut self.plans[index];
                 index += 1;
+                if let Some(var) = x15 {
+                    // A convention inferred for an unresolved Go call does
+                    // not prove that the target preserves the fixed zero.
+                    if plan.unknowns == Some(Unknowns::Call(CallConvention::GoInternalAmd64))
+                        && matches!(plan.go, GoPlan::None)
+                        && !matches!(instruction.effects.first(), Some(Effect::AbiCall {
+                            go_evidence: Some(e), ..
+                        }) if e.callee.as_ref().is_some_and(|row| row.function_flags == 0)
+                            || e.abi.as_ref().is_some_and(|abi| abi.compiled_caller.is_some()))
+                    {
+                        plan.go = GoPlan::ClobberX15(var);
+                    }
+                }
                 match plan.unknowns {
                     Some(Unknowns::Bounded) => {
                         plan.bounded.clear();
@@ -4876,6 +5000,9 @@ impl<'a> Builder<'a> {
                     }
                     Unknowns::Call(_) if plan.restarts => self.defs.fill_row(block),
                     Unknowns::Call(convention) => {
+                        if let GoPlan::ClobberX15(var) = plan.go {
+                            self.defs.set(block, usize::from(var));
+                        }
                         let stack_check = plan.darwin_stack_check.is_some();
                         if let Some((_, mask)) = self
                             .call_masks
@@ -5247,7 +5374,6 @@ impl<'a> Builder<'a> {
         keeps_unwritten: bool,
     ) -> Result<(), Stop> {
         let pending = std::mem::take(&mut self.pending);
-        let plan_bounded = self.plans[self.current as usize].bounded.clone();
         let restarts = self.plans[self.current as usize].restarts;
         let darwin_stack_check = self.plans[self.current as usize]
             .darwin_stack_check
@@ -5274,22 +5400,42 @@ impl<'a> Builder<'a> {
         }
         match unknowns {
             Unknowns::None => {}
-            Unknowns::Bounded => changed.extend(bounded_needed(&plan_bounded, &needed)),
+            Unknowns::Bounded => changed.extend(bounded_needed(
+                &self.plans[self.current as usize].bounded,
+                &needed,
+            )),
             Unknowns::Call(_) if restarts => changed.extend(iter_bits(&needed)),
             Unknowns::Call(convention) => {
                 // The bounded writes, chosen before the mask, follow the
                 // masked state.
-                changed.extend(bounded_needed(&plan_bounded, &needed));
+                let plan = &self.plans[self.current as usize];
+                changed.extend(bounded_needed(&plan.bounded, &needed));
+                let go = plan.go;
+                if let GoPlan::ClobberX15(var) = go {
+                    let bit = usize::from(var);
+                    if needed[bit / 64] >> (bit % 64) & 1 != 0 {
+                        changed.push(bit);
+                    }
+                }
                 let extra = changed.len();
                 let mask = self.call_mask(convention, darwin_stack_check);
                 for (slot, &word) in needed.iter_mut().zip(&self.call_masks[mask].1) {
                     *slot &= word;
                 }
-                if let Some(base) = self.plans[self.current as usize].spill_base {
+                if let GoPlan::Spill(base) = go {
                     // This call reads the base and only stores through it.
                     // It cannot supply a new definition to a later callRet.
                     let bit = usize::from(base);
                     needed[bit / 64] &= !(1 << (bit % 64));
+                } else if let GoPlan::CopyStep = go {
+                    // The complete body proves these scratch values survive.
+                    // Leave the actual SI and DI inputs and outputs alone.
+                    for root in ["rdx", "r12", "r13", "r15"] {
+                        if let Some(var) = self.vars.lookup_register(root) {
+                            let bit = usize::from(var);
+                            needed[bit / 64] &= !(1 << (bit % 64));
+                        }
+                    }
                 }
                 changed.extend(iter_bits(&needed));
                 changed.rotate_left(extra);
@@ -6442,6 +6588,24 @@ impl Sink for Builder<'_> {
     }
 
     fn defer_store(&mut self, _effect: usize, address: Val, value: Val) -> Result<(), Stop> {
+        // Check before simplification: even a self-copy or a phi is a
+        // definition. Only the untouched ABIInternal live-in is zero.
+        if let GoPlan::ZeroStore(var) = self.plans[self.current as usize].go
+            && self.stacks[usize::from(var)].is_empty()
+            && matches!(self.function.value(value.id).op, Op::LiveIn(id) if id == var)
+        {
+            let zero = self.constant(0, 64)?;
+            let eight = self.constant(8, 64)?;
+            let high = self.emit(
+                Op::Bin(BinaryOp::Add, address.id, eight.id),
+                64,
+                Class::Int,
+                Basis::Derived,
+            )?;
+            self.deferred.push((address.id, zero.id));
+            self.deferred.push((high.id, zero.id));
+            return Ok(());
+        }
         self.deferred.push((address.id, value.id));
         Ok(())
     }
@@ -6503,8 +6667,13 @@ impl Sink for Builder<'_> {
             .filter(|(index, _)| float_arguments & (1 << index) != 0)
             .map(|(_, root)| root);
         // At most one argument per register looked at.
+        let private = match self.plans[self.current as usize].go {
+            GoPlan::Reads(first, second) => [second, Some(first)],
+            _ => [None, None],
+        };
         let mut args = Vec::with_capacity(
             convention.input_registers().len()
+                + private.iter().flatten().count()
                 + usize::from(carried.is_some())
                 + float_arguments.count_ones() as usize,
         );
@@ -6583,8 +6752,7 @@ impl Sink for Builder<'_> {
         // Keep the value on the call so SSA rewrites also update this use.
         // An absent definition or a lazy clobber supplies no operand.
         if convention == CallConvention::GoInternalAmd64 {
-            let plan = &self.plans[self.current as usize];
-            for &var in plan.uses.iter().rev().take(usize::from(plan.bounds_reads)) {
+            for var in private.into_iter().flatten() {
                 if let Some(&Reach::Value(value)) = self.stacks[usize::from(var)].last() {
                     args.push(Arg {
                         loc: ArgLoc::Register(var),

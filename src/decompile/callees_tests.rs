@@ -1,6 +1,21 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use super::*;
 
+#[test]
+fn go_assembly_without_contract_keeps_the_legacy_stack_pair() {
+    use crate::go_pclntab::{self, GoPclnLayout};
+    // Image owns the fixture bytes for its lifetime.
+    let image = Image::open_snapshot_bytes(Path::new("go"), Arc::from(managed_fixture())).unwrap();
+    let (bytes, _) = go_pclntab::tests::fixture(GoPclnLayout::Go120, 0, 8);
+    let mut table = go_pclntab::parse(&bytes, 0x9000..0x9030, 2).unwrap();
+    table.entries[0].flag = 4;
+    table.entries[0].legacy_stack_pair = Some(8);
+    assert_eq!(
+        go_entry_proof(&image, &table, &table.entries[0]),
+        Some(go_spills::Proof::Stack(8))
+    );
+}
+
 // Two load segments, with file offsets distinct from virtual addresses.
 pub(super) fn managed_fixture() -> [u8; 0x1010] {
     let mut elf = [0; 0x1010];
@@ -520,6 +535,7 @@ fn observed_libobjc_arc_imports_have_fixed_signatures_only_at_their_binding() {
         library: library.map(Into::into),
         source,
         go_proof: None,
+        go_compiled: false,
         go_area_words: None,
         go_input_groups: None,
     };
@@ -660,6 +676,7 @@ fn darwin_runtime_declarations_require_exact_libsystem_imports() {
         library: Some("/usr/lib/libSystem.B.dylib".into()),
         source,
         go_proof: None,
+        go_compiled: false,
         go_area_words: None,
         go_input_groups: None,
     };
@@ -1046,6 +1063,7 @@ fn vtable_names_label_calls_only() {
             library: None,
             source: NameSource::VtableSlot,
             go_proof: None,
+            go_compiled: false,
             go_area_words: None,
             go_input_groups: None,
         },

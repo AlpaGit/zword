@@ -2119,7 +2119,7 @@ fn go_assembly_uses_the_original_direct_call_and_all_private_registers() {
     };
     let go = CallConvention::GoInternalAmd64;
     let now = profile::current();
-    let prior = profile::profile(now.id & !(1 << 111)).unwrap();
+    let prior = profile::profile(now.id & !(3 << 111)).unwrap();
     for (contract, expected) in [
         (Contract::Unspill, "helper(6)"),
         (Contract::CallRet, "helper(2, 3, 4, 5, 6)"),
@@ -2189,6 +2189,168 @@ fn go_assembly_uses_the_original_direct_call_and_all_private_registers() {
         assert!(body.contains(expected), "{body}");
         let alias = stack(contract, true);
         assert!(alias.contains("unknown arguments"), "{alias}");
+    }
+}
+
+#[test]
+fn go_private_reads_keep_indirect_bounds_outputs() {
+    indirect_panic(false);
+}
+
+#[test]
+fn go_private_reads_keep_indirect_index_outputs() {
+    indirect_panic(true);
+}
+
+fn indirect_panic(index: bool) {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+    use crate::go_pclntab::assembly::Contract;
+    struct Runtime(bool);
+    impl CalleeSource for Runtime {
+        fn go_assembly(&self, address: u64) -> Option<Contract> {
+            (self.0 && address == 0x9000).then_some(Contract::PanicIndex)
+        }
+        fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
+            (!self.0 && pc == 0x1003 && target == 0x9000).then_some((3 + 128) * 9)
+        }
+        fn name(&self, address: u64) -> Option<String> {
+            // The caller owns the name after lookup.
+            (address == 0x9000).then(|| {
+                if self.0 {
+                    "runtime_panicIndex"
+                } else {
+                    "runtime_panicBounds"
+                }
+                .into()
+            })
+        }
+    }
+    let go = CallConvention::GoInternalAmd64;
+    {
+        // The pipeline consumes the fixture for each contract.
+        let mut helper = instruction(0x1003, LiftStatus::Partial, vec![call(go, None)]);
+        helper.size = 5;
+        helper.bytes = "e8f87f0000".into();
+        let ir = straight_line(vec![
+            instruction(0x1000, LiftStatus::Exact, vec![set("rcx", 7)]),
+            instruction(
+                0x1001,
+                LiftStatus::Partial,
+                vec![Effect::AbiCall {
+                    target: ControlTarget::Indirect { value: read("rax") },
+                    convention: go,
+                    link_address: None,
+                    go_evidence: None,
+                }],
+            ),
+            helper,
+            instruction(0x1008, LiftStatus::Exact, vec![ret()]),
+        ]);
+        let body = text(&pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            profile::current(),
+            &BuildOptions {
+                call_results: true,
+                ..BuildOptions::default()
+            },
+            &Runtime(index),
+        ));
+        let args = body
+            .split(if index {
+                "runtime_panicIndex("
+            } else {
+                "runtime_panicBounds("
+            })
+            .nth(1)
+            .unwrap();
+        assert!(
+            args.contains(", ") && !args.contains("unknown") && !args.contains(" 7)"),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn go_assembly_splits_only_the_untouched_compiled_entry_x15() {
+    use crate::decompile::{pipeline, profile, ssa_build::BuildOptions};
+    use crate::go_pclntab::assembly::Contract;
+    struct Runtime(u8);
+    impl CalleeSource for Runtime {
+        fn go_compiled_entry(&self, address: u64) -> bool {
+            address == 0 && self.0 == 0
+        }
+        fn go_assembly(&self, address: u64) -> Option<Contract> {
+            (address == 0x9000).then_some(Contract::RawSyscall)
+        }
+        fn name(&self, address: u64) -> Option<String> {
+            // The caller owns the name after lookup.
+            (address == 0x9000).then(|| "raw_call".into())
+        }
+    }
+    let go = CallConvention::GoInternalAmd64;
+    let run = |flag, first, profile| {
+        // Each run consumes the IR with a store to two successive words.
+        let mut helper = instruction(0x1009, LiftStatus::Partial, vec![call(go, None)]);
+        helper.size = 5;
+        helper.bytes = "e8f27f0000".into();
+        let mut wide = instruction(
+            0x1002,
+            LiftStatus::Exact,
+            vec![Effect::Write {
+                destination: memory(based("rsp", 8), 128),
+                value: read_bits("xmm15", 128),
+                zero_extend_upper: false,
+            }],
+        );
+        wide.size = 6;
+        wide.bytes = "440f117c2408".into();
+        let ir = straight_line(vec![
+            instruction(0x1000, LiftStatus::Exact, vec![first]),
+            instruction(
+                0x1001,
+                LiftStatus::Exact,
+                vec![store(based("rsp", 0), constant(1))],
+            ),
+            wide,
+            instruction(
+                0x1008,
+                LiftStatus::Exact,
+                vec![store(based("rsp", 24), constant(4))],
+            ),
+            helper,
+            instruction(0x100e, LiftStatus::Exact, vec![ret()]),
+        ]);
+        text(&pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            profile,
+            &BuildOptions::default(),
+            &Runtime(flag),
+        ))
+    };
+    let now = profile::current();
+    let body = run(0, set("rax", 3), now);
+    assert!(body.contains("raw_call(1, 0, 0, 4)"), "{body}");
+    for body in [
+        run(4, set("rax", 3), now),
+        run(0, call(go, None), now),
+        run(
+            0,
+            Effect::Write {
+                destination: location("xmm15", 0, 128),
+                value: read_bits("xmm1", 128),
+                zero_extend_upper: false,
+            },
+            now,
+        ),
+        run(
+            0,
+            set("rax", 3),
+            profile::profile(now.id & !(1 << 112)).unwrap(),
+        ),
+    ] {
+        assert!(body.contains("raw_call(/* unknown arguments */"), "{body}");
     }
 }
 

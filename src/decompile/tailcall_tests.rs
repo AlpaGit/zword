@@ -295,7 +295,8 @@ impl CalleeSource for GoWrapper {
         (address == 0x100 && self.saved != 0).then_some(self.saved)
     }
     fn go_bounded_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
-        (address == 0x100 && self.saved == 0).then_some(crate::go_pclntab::GoFrame::Spills(3))
+        (address == 0x100 && (self.saved == 0 || self.area == Some(4)))
+            .then_some(crate::go_pclntab::GoFrame::Spills(3))
     }
     fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
         (address == 0).then(|| crate::go_pclntab::GoGroups::from_mask(0b1001011).unwrap())
@@ -323,6 +324,20 @@ impl GoWrapper {
 }
 
 #[test]
+fn go_forwarder_rejects_conflicting_spill_counts() {
+    use crate::decompile::ssa_build::tests::{based, load};
+    let wrapper = GoWrapper {
+        area: Some(4),
+        saved: 4,
+    };
+    let body = text(&wrapper.render(
+        vec![write("rax", load(based("rax", 16)))],
+        profile::current(),
+    ));
+    assert!(body.contains("unknown arguments"), "{body}");
+}
+
+#[test]
 fn go_forwarder_uses_the_full_restart_prefix_only_in_a_matching_wrapper() {
     use crate::decompile::ssa_build::tests::{based, load};
     let run = |area, profile| {
@@ -335,7 +350,7 @@ fn go_forwarder_uses_the_full_restart_prefix_only_in_a_matching_wrapper() {
         )
     };
     let now = profile::current();
-    let prior = profile::profile(now.id & !(1 << 111)).unwrap();
+    let prior = profile::profile(now.id & !(3 << 111)).unwrap();
     let body = run(3, now);
     assert!(body.contains("rbx, rcx)"), "{body}");
     assert_eq!(run(2, now), run(2, prior));

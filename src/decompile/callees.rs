@@ -244,6 +244,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_go_contracts() {
         hasher.update(b"\0go-amd64-contracts/v1");
     }
+    if semantic.has_go_operands() {
+        hasher.update(b"\0go-amd64-operands/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -1033,6 +1036,7 @@ struct Entry {
     library: Option<Box<str>>,
     source: NameSource,
     go_proof: Option<go_spills::Proof>,
+    go_compiled: bool,
     go_area_words: Option<u8>,
     go_input_groups: Option<crate::go_pclntab::GoGroups>,
 }
@@ -1048,6 +1052,7 @@ pub struct CalleeNames {
     functions: HashMap<u64, Entry>,
     // Sorted exceptions only. Normal images need no additional per-name storage.
     bounded_frames: Vec<(u64, Option<crate::go_pclntab::GoFrame>)>,
+    go_copy: Option<crate::go_pclntab::assembly::DuffCopy>,
     go_bounds: Option<Arc<crate::go_pclntab::bounds::Index>>,
     native_aot_empty: native_aot::Entries,
     slots: HashMap<u64, Entry>,
@@ -1945,6 +1950,7 @@ impl CalleeNames {
                     library: None,
                     source: NameSource::ImportStub,
                     go_proof: None,
+                    go_compiled: false,
                     go_area_words: None,
                     go_input_groups: None,
                 });
@@ -2557,9 +2563,28 @@ impl CalleeSource for CalleeNames {
         )
     }
 
+    fn go_copy_entry(&self, address: u64) -> bool {
+        self.go_copy
+            .as_ref()
+            .is_some_and(|copy| copy.contains(address))
+    }
+
+    fn go_compiled_entry(&self, address: u64) -> bool {
+        self.functions
+            .get(&address)
+            .is_some_and(|entry| entry.go_compiled)
+    }
+
+    fn go_legacy_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
+        match self.functions.get(&address)?.go_proof? {
+            go_spills::Proof::Assembly { legacy, .. } => legacy,
+            _ => None,
+        }
+    }
+
     fn go_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
         match self.functions.get(&address)?.go_proof? {
-            go_spills::Proof::Assembly(contract) => Some(contract),
+            go_spills::Proof::Assembly { current, .. } => current,
             _ => None,
         }
     }
@@ -3523,6 +3548,38 @@ fn verified_objc_arc_stub(image: &Image, address: u64, raw: &str) -> Option<Objc
         && import.addend == 0
         && !import.weak)
         .then_some(contract)
+}
+
+fn go_entry_proof(
+    image: &Image,
+    table: &crate::go_pclntab::GoTable,
+    function: &crate::go_pclntab::GoFunction,
+) -> Option<go_spills::Proof> {
+    use go_spills::Proof;
+    let address = function.address;
+    let amd64 = image.info.architecture == "x86_64";
+    let groups = function.input_groups.or(function.legacy_groups);
+    if function.empty_input_area() {
+        return Some(Proof::Physical(0));
+    }
+    if !amd64 {
+        return None;
+    }
+    let mut buf = [0; 174];
+    if function.flag & 4 != 0
+        && image.info.format == "elf"
+        && table.assembly.lookup(address).is_some()
+        && let Ok(len) = usize::try_from(function.end.saturating_sub(address))
+        && let Ok(code) = image.read_code_into(address, &mut buf[..len.min(174)])
+    {
+        let current = table.assembly.verified(address, code);
+        let legacy = table.assembly.legacy(address, code, current);
+        if current.is_some() || legacy.is_some() {
+            return Some(Proof::Assembly { current, legacy });
+        }
+    }
+    go_spills::count(image, table, function, groups)
+        .or_else(|| function.legacy_stack_pair.map(Proof::Stack))
 }
 
 struct Builder {
@@ -4897,6 +4954,7 @@ impl Builder {
             library: library.map(String::into_boxed_str),
             source,
             go_proof: None,
+            go_compiled: false,
             go_area_words: None,
             go_input_groups: None,
         };
@@ -4906,6 +4964,14 @@ impl Builder {
             .go_call_index()
             .filter(|index| index.table.layout == crate::go_pclntab::GoPclnLayout::Go120);
         let amd64 = image.info.architecture == "x86_64";
+        let go_copy = go
+            .filter(|_| amd64 && image.info.format == "elf")
+            .and_then(|go| {
+                use crate::go_pclntab::assembly::DuffCopy;
+                let base = go.table.assembly.copy_base()?;
+                let mut buf = [0; DuffCopy::SIZE];
+                DuffCopy::verify(base, image.read_code_into(base, &mut buf).ok()?)
+            });
         let go_bounds = go
             .filter(|_| amd64)
             .and_then(|index| index.table.bounds.as_ref().map(Arc::clone));
@@ -4933,23 +4999,11 @@ impl Builder {
             if let (Some(go), Some(function)) = (go, matching) {
                 use go_spills::Proof;
                 let groups = function.input_groups.or(function.legacy_groups);
-                let proof = if function.empty_input_area() {
-                    Some(Proof::Physical(0))
-                } else if amd64 && function.flag & 4 != 0 && image.info.format == "elf" {
-                    go.table.assembly.lookup(address).and_then(|contract| {
-                        let mut buf = [0; 174];
-                        let len = usize::try_from(function.end.checked_sub(address)?)
-                            .ok()?
-                            .min(buf.len());
-                        let code = image.read_code_into(address, &mut buf[..len]).ok()?;
-                        contract.matches(code).then_some(Proof::Assembly(contract))
-                    })
-                } else if amd64 {
-                    go_spills::count(image, &go.table, function, groups)
-                        .or_else(|| function.legacy_stack_pair.map(Proof::Stack))
-                } else {
-                    None
-                };
+                let proof = go_entry_proof(image, &go.table, function);
+                entry.go_compiled = amd64
+                    && image.info.format == "elf"
+                    && function.flag == 0
+                    && function.func_id == 0;
                 let area = if amd64 && function.flag == 0 && function.func_id == 0 {
                     function
                         .args_size
@@ -5017,6 +5071,7 @@ impl Builder {
             arm32_vfp_arguments: image.arm32_vfp_arguments(),
             functions,
             bounded_frames,
+            go_copy,
             go_bounds,
             native_aot_empty: self.native_aot_empty,
             slots,
@@ -5344,6 +5399,7 @@ pub(crate) fn prime_macho_arc_stub_for_tests(
             library: Some("/usr/lib/libobjc.A.dylib".into()),
             source: NameSource::ImportStub,
             go_proof: None,
+            go_compiled: false,
             go_area_words: None,
             go_input_groups: None,
         },
@@ -5443,6 +5499,7 @@ fn elf_local_plt_targets_map_unique_local_symbols_and_skip_ambiguous_or_external
         library: None,
         source,
         go_proof: None,
+        go_compiled: false,
         go_area_words: None,
         go_input_groups: None,
     };
