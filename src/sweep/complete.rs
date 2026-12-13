@@ -45,10 +45,12 @@ const PUBLISH_ATTEMPTS: u32 = 3;
 const MIN_CONSECUTIVE_TRANSIENT_ERRORS: usize = 8;
 /// One group being published and one group waiting for the publisher.
 const MAX_QUEUED_PUBLICATIONS: usize = 2;
-/// Bytes of staged packs that rows waiting for a full publication group may
-/// hold. Past it the whole batches among them are published as a smaller
-/// group: a group is bounded by what it holds in memory, not only by its
-/// row count, and is never smaller than one batch.
+/// Bytes that rows waiting for a full publication group may hold, in staged
+/// packs and buffered export text ([`retained_bytes`]). Past it the whole
+/// batches among them are published as a smaller group: a group is bounded
+/// first by what it holds in memory, and by its row count
+/// (`pack_group_batches`) only when its rows are small, and is never
+/// smaller than one batch.
 ///
 /// This bounds the rows the coordinator has received, and only while it can
 /// publish: not while both publication credits of a pipelined export are in
@@ -56,15 +58,18 @@ const MAX_QUEUED_PUBLICATIONS: usize = 2;
 /// most two full groups, which that producer needs in memory at once).
 /// [`MAX_PENDING_STAGED_BYTES`] bounds what is finished and not yet handed
 /// to publication in every other case.
-const MAX_GROUP_STAGED_BYTES: usize = 16 << 20;
-/// Bytes of staged packs that finished rows may hold, in the coordinator's
-/// inbox and waiting for their group together, before the run stops claiming
-/// candidates. Workers then finish what is claimed and wait for publication
-/// to catch up, so what a run holds in staged packs is at most this plus the
-/// packs of the candidates already claimed (at most `max(4 * workers, 128)`
-/// of them, each of unbounded size). A private bulk export is exempt: it
-/// publishes nothing until every row is ready.
-const MAX_PENDING_STAGED_BYTES: usize = 32 << 20;
+const MAX_GROUP_STAGED_BYTES: usize = 1 << 20;
+/// Bytes that finished rows may hold in staged packs and buffered export
+/// text ([`retained_bytes`]), in the coordinator's inbox and waiting for
+/// their group together, before the run stops claiming candidates and
+/// handing them to workers. Workers then finish the candidates they took and
+/// wait for publication to catch up, so what a run holds this way is at most
+/// this plus what the candidates already handed out retain (at most
+/// `max(workers + BACKLOG_FEED, PUBLICATION_FEED)` of them, each of
+/// unbounded size). Candidates claimed and not handed out hold nothing. A
+/// private bulk export is exempt: it publishes nothing until every row is
+/// ready.
+const MAX_PENDING_STAGED_BYTES: usize = 16 << 20;
 /// Abandoned analyses that may still be running while replacement workers
 /// are started, when the pool itself is smaller than this.
 const MIN_ABANDONED_ANALYSES: usize = 4;
@@ -350,8 +355,12 @@ impl Drop for WorkerExit {
     }
 }
 
-fn staged_bytes(packs: &StagedPacks) -> usize {
-    packs.iter().map(Staged::retained_bytes).sum()
+/// What a finished row keeps in memory until its group is published: its
+/// staged packs and its buffered export text. Both count against
+/// [`MAX_GROUP_STAGED_BYTES`] and [`MAX_PENDING_STAGED_BYTES`].
+fn retained_bytes(packs: &StagedPacks, text: Option<&FreshText>) -> usize {
+    packs.iter().map(Staged::retained_bytes).sum::<usize>()
+        + text.map_or(0, FreshText::retained_bytes)
 }
 
 #[cfg(test)]
@@ -360,6 +369,10 @@ thread_local! {
     static GROUP_STAGED_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// As above, for [`MAX_PENDING_STAGED_BYTES`].
     static PENDING_STAGED_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// When set, the most bytes the rows waiting for publication retained,
+    /// measured row by row, at a moment the coordinator handed a candidate
+    /// to a worker.
+    static DISPATCHED_RETAINED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 fn pending_staged_bytes() -> usize {
@@ -560,7 +573,7 @@ fn work(pool: Arc<Pool>, events: mpsc::Sender<Event>) -> bool {
             return true;
         }
         pool.inbox_staged
-            .fetch_add(staged_bytes(&packs), Ordering::Relaxed);
+            .fetch_add(retained_bytes(&packs, fresh.as_ref()), Ordering::Relaxed);
         if events
             .send(Event::Done(job.index, outcome, packs, fresh))
             .is_err()
@@ -1092,7 +1105,7 @@ impl SweepRunner {
             crate::fast_hash::FastHashMap::default();
         let mut waiting: Vec<(Instant, usize, Held<'_>)> = Vec::new();
         let mut ready: BTreeMap<usize, ReadyRow<'_>> = BTreeMap::new();
-        // Bytes of the packs staged in `ready`.
+        // Bytes the rows in `ready` retain (`retained_bytes`).
         let mut ready_bytes = 0_usize;
         let use_pipeline = scope.is_some();
         // Retained publication requires a complete roster. Keep ordinary
@@ -1312,9 +1325,9 @@ impl SweepRunner {
                     feed = feed.max(PUBLICATION_FEED);
                 }
                 // As claims are, the candidates handed out are bounded by the
-                // rows and packs waiting for publication.
+                // rows waiting for publication and what they retain.
                 let publication_open = (!use_pipeline
-                    || ready.len() < MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES)
+                    || ready.len() < self.pack_group_batches() * MAX_SWEEP_SLICE_CANDIDATES)
                     && (private_bulk
                         || ready_bytes + pool.inbox_staged.load(Ordering::Relaxed)
                             < pending_staged_bytes());
@@ -1323,6 +1336,16 @@ impl SweepRunner {
                     && in_flight.len() < feed
                     && let Some((index, held)) = backlog.pop()
                 {
+                    #[cfg(test)]
+                    DISPATCHED_RETAINED.with(|cell| {
+                        if let Some(most) = cell.get() {
+                            let waiting = ready
+                                .values()
+                                .map(|(_, _, packs, text)| retained_bytes(packs, text.as_ref()))
+                                .sum::<usize>();
+                            cell.set(Some(most.max(waiting)));
+                        }
+                    });
                     self.dispatch(&pool, &mut in_flight, index, held);
                     fed = true;
                 }
@@ -1510,7 +1533,7 @@ impl SweepRunner {
                 ready_bytes -= ready
                     .values()
                     .take(capacity)
-                    .map(|(_, _, packs, _)| staged_bytes(packs))
+                    .map(|(_, _, packs, text)| retained_bytes(packs, text.as_ref()))
                     .sum::<usize>();
                 let group = (0..capacity).map(|_| {
                     ready
@@ -1619,8 +1642,8 @@ impl SweepRunner {
             // a partial batch is noticed while no worker reports.
             match inbox.recv_timeout(POLL_INTERVAL) {
                 Ok(Event::Done(index, outcome, packs, fresh)) => {
-                    pool.inbox_staged
-                        .fetch_sub(staged_bytes(&packs), Ordering::Relaxed);
+                    let retained = retained_bytes(&packs, fresh.as_ref());
+                    pool.inbox_staged.fetch_sub(retained, Ordering::Relaxed);
                     // A missing entry was released at a stop or a deadline.
                     let Some(job) = in_flight.remove(&index) else {
                         continue;
@@ -1636,7 +1659,7 @@ impl SweepRunner {
                         }
                         CandidateOutcome::Row(row) => {
                             consecutive_transient = 0;
-                            ready_bytes += staged_bytes(&packs);
+                            ready_bytes += retained;
                             ready.insert(index, (row, job.held, packs, fresh));
                         }
                         CandidateOutcome::Panicked(row) => {
@@ -3024,6 +3047,9 @@ mod tests {
             None
         })));
         let mut checked = false;
+        // A full group by its row count: these rows would reach the byte
+        // bound of a group first.
+        GROUP_STAGED_BYTES.with(|cell| cell.set(Some(usize::MAX)));
         let report = runner.run_to_completion_from_store(
             &SweepRunOptions {
                 workers: Some(1),
@@ -3039,7 +3065,9 @@ mod tests {
                     checked = true;
                 }
             },
-        )?;
+        );
+        GROUP_STAGED_BYTES.with(|cell| cell.set(None));
+        let report = report?;
         assert!(checked);
         assert_eq!(report.published, store.candidates);
         assert_eq!(store.rows(), store.reference_rows());
@@ -4375,6 +4403,52 @@ mod tests {
             assert_eq!(store.rows(), store.reference_rows());
             store.assert_claims_released(&runner);
         }
+    }
+
+    #[test]
+    fn blocked_publication_hands_out_nothing_past_the_bound_text_included() -> Result<()> {
+        // No timed flush and no byte bound on a group: the 64 rows of a full
+        // export wait for a group of 128 rows or for the workers to go idle,
+        // so publication is blocked while candidates are handed out. A
+        // finished row retains its staged packs and its buffered export
+        // text. No candidate may be handed out once the rows waiting retain
+        // the pending bound, whatever part of it is text. Grouping changes no
+        // exported byte.
+        let mut exported: Option<Vec<u8>> = None;
+        let mut observed = 0;
+        for bound in [256, 1024, 4096, 16384] {
+            let store = Store::new(63);
+            let runner = store.runner(None);
+            let output = store.root.join("fresh.tsv");
+            GROUP_STAGED_BYTES.with(|cell| cell.set(Some(usize::MAX)));
+            PENDING_STAGED_BYTES.with(|cell| cell.set(Some(bound)));
+            DISPATCHED_RETAINED.with(|cell| cell.set(Some(0)));
+            let run = runner.run_to_completion_with_export(
+                &SweepRunOptions {
+                    workers: Some(1),
+                    progress_interval: Duration::from_secs(3600),
+                    ..SweepRunOptions::default()
+                },
+                &mut |_| {},
+                &output,
+            );
+            let most = DISPATCHED_RETAINED.with(|cell| cell.replace(None));
+            PENDING_STAGED_BYTES.with(|cell| cell.set(None));
+            GROUP_STAGED_BYTES.with(|cell| cell.set(None));
+            let (report, staged) = run?;
+            assert_eq!(report.stop_reason, SweepStopReason::Finished);
+            assert_eq!(report.published, 64);
+            assert_eq!(staged.context("fresh archive")?.publish()?, Some(64));
+            let most = most.context("probe")?;
+            assert!(most < bound, "{most} retained, bound {bound}");
+            observed = observed.max(most);
+            let text = fs::read(&output)?;
+            assert_eq!(exported.get_or_insert_with(|| text.clone()), &text);
+            store.assert_claims_released(&runner);
+        }
+        // Some candidate was handed out while rows waited for publication.
+        assert!(observed > 0);
+        Ok(())
     }
 
     #[test]

@@ -85,7 +85,9 @@ pub const MAX_SWEEP_SLICE_CANDIDATES: usize = sweep_results::MAX_BATCH_ROWS;
 /// Pack group size (in 32-row batch units) for small sweeps (< 1,024 candidates).
 const SMALL_PACK_GROUP_BATCHES: usize = 4;
 /// Maximum number of result batches that can share a pack and directory barrier
-/// on medium and large sweeps, reducing per-group fsyncs by 4x to 10x.
+/// on sweeps of at least 1,024 candidates. A row bound only: a full run
+/// publishes a group once its rows retain `MAX_GROUP_STAGED_BYTES` (1 MiB) of
+/// packs and export text, which decides first unless the rows are small.
 const MAX_PACK_GROUP_BATCHES: usize = 32;
 pub const MAX_SWEEP_PAGE_ENTRIES: usize = 128;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
@@ -6666,8 +6668,8 @@ const SMALL_CLAIM_CHUNK: usize = sweep_results::MAX_BATCH_ROWS;
 /// candidates): aligned with one contiguous run file (`MAX_RUN_ROWS = 256`)
 /// to cut `claims/chunk-*.lock` files and directory scans by 8x.
 const LARGE_CLAIM_CHUNK: usize = sweep_results::MAX_RUN_ROWS;
-/// Candidate threshold at which large-sweep claim chunks and publication
-/// groups activate.
+/// Candidate threshold at which large-sweep claim chunks activate. The
+/// larger publication groups (`MAX_PACK_GROUP_BATCHES`) start at 1,024.
 const LARGE_SWEEP_CANDIDATES: usize = 2048;
 
 /// Deterministic claim-chunk size for a sweep with `candidate_count` rows, so

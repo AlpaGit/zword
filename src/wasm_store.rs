@@ -650,6 +650,9 @@ fn open_artifact(
         cache.retain(|entry| entry.path != path);
         let mut retained: u64 = cache.iter().map(|entry| entry.manifest_size).sum();
         while cache.len() >= MAX_CACHED_MANIFESTS || retained + length > MAX_CACHED_MANIFEST_BYTES {
+            // INVARIANT: an empty cache has `len() == 0 < MAX_CACHED_MANIFESTS`
+            // and `retained == 0`, and `length <= MAX_CACHED_MANIFEST_BYTES` was
+            // checked above, so the loop runs only while an entry is left.
             let expired = cache.pop_front().expect("cache exceeds budget");
             retained -= expired.manifest_size;
         }
@@ -657,7 +660,7 @@ fn open_artifact(
             path,
             file_size: size,
             manifest_size: length,
-            manifest: manifest.clone(),
+            manifest: Arc::clone(&manifest),
         });
     }
     Ok((input, manifest))

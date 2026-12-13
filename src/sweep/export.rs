@@ -1095,6 +1095,14 @@ impl FreshText {
         self.body.is_some()
     }
 
+    /// Heap bytes this row keeps until the export writes it: the buffered
+    /// body and the two artifact IDs.
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.body.as_ref().map_or(0, Vec::capacity)
+            + self.artifact_id.capacity()
+            + self.graph_artifact_id.capacity()
+    }
+
     #[cfg(test)]
     pub(super) fn defer_text(&mut self) {
         self.body = None;
