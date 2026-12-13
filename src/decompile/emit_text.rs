@@ -7788,6 +7788,13 @@ impl Printer<'_> {
                 .as_deref()
                 .or(struct_spelling.as_deref())
                 .unwrap_or(scalar_type),
+            // A method with no returning path can still declare a result.
+            // No return expression or extra operand is needed in its body.
+            Returns::NoReturn if let Some(sig) = self.calls.managed => match sig.result() {
+                super::calls::managed::Class::Void => "void",
+                super::calls::managed::Class::Single => "uint32_t",
+                _ => scalar_type,
+            },
             Returns::Nothing | Returns::NoReturn => "void",
         };
         // Returns that show XMM0: the function returns its lane when every
@@ -8900,7 +8907,7 @@ fn emit_with(
         profile.has_loads_read_once(),
     )?;
     let void_return = types
-        .filter(|_| profile.has_readable_declarations())
+        .filter(|_| profile.has_readable_declarations() && calls.managed.is_none())
         .and_then(|types| {
             super::readable_declarations::void_return(function, summary, types.void_exits())
         });

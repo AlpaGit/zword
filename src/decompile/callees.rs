@@ -237,6 +237,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_bounds_registers() {
         hasher.update(b"\0go-panic-bounds/v2");
     }
+    if semantic.has_managed_abi() {
+        hasher.update(b"\0native-aot-sysv/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -1972,6 +1975,10 @@ impl std::fmt::Debug for DyldView {
 }
 
 impl CalleeSource for CalleeNames {
+    fn native_aot_signature(&self, address: u64) -> Option<calls::ManagedSignature> {
+        self.native_aot_empty.signature(address)
+    }
+
     fn native_aot_empty(&self, address: u64) -> bool {
         self.native_aot_empty.void(address)
     }

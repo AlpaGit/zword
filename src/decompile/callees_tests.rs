@@ -1,7 +1,7 @@
 use super::*;
 
 // Two load segments, with file offsets distinct from virtual addresses.
-fn managed_fixture() -> [u8; 0x1010] {
+pub(super) fn managed_fixture() -> [u8; 0x1010] {
     let mut elf = [0; 0x1010];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     for (at, word) in [
@@ -91,6 +91,44 @@ fn managed_fixture() -> [u8; 0x1010] {
 }
 
 #[test]
+fn native_aot_declared_entry_keeps_unused_inputs_and_discards_void_residue() {
+    use crate::decompile::calls::{ManagedSignature, managed::Class};
+    use crate::decompile::emit::tests::{side, text};
+    use crate::decompile::ssa_build::tests::{constant, instruction, straight_line, write};
+    use crate::decompile::{pipeline, profile, ssa_build};
+    use crate::ir::{Effect, LiftStatus};
+
+    struct Declaration;
+    impl CalleeSource for Declaration {
+        fn native_aot_signature(&self, address: u64) -> Option<ManagedSignature> {
+            assert_eq!(address, 0);
+            ManagedSignature::new(Class::Void, true, &[Class::Double, Class::Integer])
+        }
+    }
+    let ir = straight_line(vec![
+        instruction(0, LiftStatus::Exact, vec![write("rax", constant(9))]),
+        instruction(
+            1,
+            LiftStatus::Exact,
+            vec![Effect::Return { stack_pop_bytes: 0 }],
+        ),
+    ]);
+    let output = pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        profile::current(),
+        &ssa_build::BuildOptions::default(),
+        &Declaration,
+    );
+    let rendered = text(&output);
+    assert!(
+        rendered.contains("void sub_0(uint64_t rdi, uint128_t xmm0, uint64_t rsi)"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("return 9"), "{rendered}");
+}
+
+#[test]
 fn native_aot_terminal_transfer_preserves_wrapper_inputs() {
     use crate::decompile::emit::tests::{side, text};
     use crate::decompile::ssa_build::tests::{block, branch, function, read, write};
@@ -131,6 +169,60 @@ fn native_aot_terminal_transfer_preserves_wrapper_inputs() {
         "{before}"
     );
     assert_eq!(render(profile::current()), before);
+}
+
+#[test]
+fn native_aot_direct_call_survives_only_identity_writes() {
+    use crate::decompile::emit::tests::side;
+    use crate::decompile::ssa_build::tests::{
+        call, constant, instruction, read, straight_line, write,
+    };
+    use crate::decompile::{pipeline, profile, ssa_build};
+    use crate::ir::{CallConvention, Effect, LiftStatus};
+
+    // Share the fixture between the image and the source of declarations.
+    let bytes: Arc<[u8]> = Arc::from(managed_fixture());
+    let image = Image::open_snapshot_bytes(Path::new("managed"), Arc::clone(&bytes)).unwrap();
+    let names = CalleeNames::build_with_tables(&image, Some(CalleeTables::Compact(&bytes)));
+    let render = |source, layer| {
+        let ir = straight_line(vec![
+            instruction(0, LiftStatus::Exact, vec![write("rdi", constant(9))]),
+            instruction(
+                1,
+                LiftStatus::Partial,
+                vec![
+                    call(CallConvention::SysvAmd64, None),
+                    write("rdi", read(source)),
+                ],
+            ),
+            instruction(
+                6,
+                LiftStatus::Exact,
+                vec![Effect::Return { stack_pop_bytes: 0 }],
+            ),
+        ]);
+        let output = pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            layer,
+            &ssa_build::BuildOptions::default(),
+            &names,
+        );
+        let call = &output.emitted.as_ref().unwrap().calls.calls[0];
+        (call.arity, call.args.len())
+    };
+    assert_eq!(
+        render("rdi", profile::current()),
+        (calls::Source::Prototype, 0)
+    );
+    assert_eq!(
+        render("rsi", profile::current()),
+        (calls::Source::Heuristic, 1)
+    );
+    assert_eq!(
+        render("rdi", profile::profile(0xffff_ffff_ffff_b631).unwrap()),
+        (calls::Source::Heuristic, 1)
+    );
 }
 
 #[test]
@@ -208,14 +300,23 @@ fn native_aot_declaration_distinguishes_empty_from_unused() {
     assert_eq!(render(value, profile::current(), true).2, rendered);
     value[0x335] = b'X';
     assert_eq!(render(value, profile::current(), true), old);
-    for (at, byte) in [(0x350, 0), (0x381, 2), (0x375, 2), (0x374, 2), (0x370, 64)] {
+    for (at, byte) in [(0x350, 0), (0x381, 2), (0x375, 2), (0x374, 2), (0x370, 128)] {
         let mut bad = reference;
         bad[at] = byte;
         assert_eq!(render(bad, profile::current(), true), old, "at {at:x}");
     }
+    let mut instance = elf;
+    instance[0x370] = 64; // compressed HasThis
+    for id in [0xb505, 0xb5cd, 0xb631] {
+        let p = profile::profile(0xffff_ffff_ffff_0000 | id).unwrap();
+        assert_eq!(render(instance, p, true), old);
+    }
+    let (arity, count, text) = render(instance, profile::current(), true);
+    assert_eq!((arity, count), (calls::Source::Prototype, 1));
+    assert!(text.contains("sub_9000(9)"), "{text}");
     for (at, byte) in [
         (0x40a, 240),
-        (0x370, 64),
+        (0x370, 128),
         (0x371, 2),
         (0x375, 2),
         (0x329, b'X'),
