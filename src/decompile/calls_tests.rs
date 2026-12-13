@@ -2119,7 +2119,7 @@ fn go_assembly_uses_the_original_direct_call_and_all_private_registers() {
     };
     let go = CallConvention::GoInternalAmd64;
     let now = profile::current();
-    let prior = profile::profile(now.id & !(3 << 111)).unwrap();
+    let prior = profile::profile(now.id & ((1 << 111) - 1)).unwrap();
     for (contract, expected) in [
         (Contract::Unspill, "helper(6)"),
         (Contract::CallRet, "helper(2, 3, 4, 5, 6)"),
@@ -2347,7 +2347,7 @@ fn go_assembly_splits_only_the_untouched_compiled_entry_x15() {
         run(
             0,
             set("rax", 3),
-            profile::profile(now.id & !(1 << 112)).unwrap(),
+            profile::profile(now.id & ((1 << 112) - 1)).unwrap(),
         ),
     ] {
         assert!(body.contains("raw_call(/* unknown arguments */"), "{body}");

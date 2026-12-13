@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go amd64 headers (iteration 56).** On ELF, bounded compiler traces can group live inputs even without a stack guard. A partial write keeps its incoming register when a later use may read preserved bits. Method metadata and bounded stack reads can identify a stack receiver. Earlier stores retain their original semantics.
+- **Blind comparison.** From `d1efe05` to `8ddd1bd`, input counts gained 7,652 matches in Caddy and 512 in esbuild. No earlier match was lost. Strict completion stayed at 133,392 of 154,574 candidates.
+
 - **Go amd64 operands (iteration 55).** Verified bounds checks can read live outputs of indirect calls. Assembly contracts check the supported Go release range and the panicIndex jump target. An untouched X15 entry value can supply two adjacent ABI0 stack words. Conflicting tail input counts leave the arguments unknown. A separate profile keeps earlier stores readable.
 - **Blind comparison.** From `0ae2e9e` to `63c40d9`, Caddy bounds checks gained 100 matches for a total of 25,497. Direct helper calls gained 32 matches for a total of 4,585 of 4,591. Prior writes to X15 prevented an entry-value proof at six sites. Unknown named calls fell from 3,585 to 3,549 occurrences across 17 images.
 

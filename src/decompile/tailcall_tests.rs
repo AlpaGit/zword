@@ -350,7 +350,7 @@ fn go_forwarder_uses_the_full_restart_prefix_only_in_a_matching_wrapper() {
         )
     };
     let now = profile::current();
-    let prior = profile::profile(now.id & !(3 << 111)).unwrap();
+    let prior = profile::profile(now.id & ((1 << 111) - 1)).unwrap();
     let body = run(3, now);
     assert!(body.contains("rbx, rcx)"), "{body}");
     assert_eq!(run(2, now), run(2, prior));
