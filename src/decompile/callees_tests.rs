@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use super::*;
 
 // Two load segments, with file offsets distinct from virtual addresses.
@@ -163,7 +164,7 @@ fn native_aot_terminal_transfer_preserves_wrapper_inputs() {
         );
         text(&result)
     };
-    let before = render(profile::profile(0xffff_ffff_ffff_b4a1).unwrap());
+    let before = render(profile::profile((1_u128 << 106) - 0x4fab - (1 << 60)).unwrap());
     assert!(
         before.contains("rsi") && before.contains("sub_9000("),
         "{before}"
@@ -220,7 +221,10 @@ fn native_aot_direct_call_survives_only_identity_writes() {
         (calls::Source::Heuristic, 1)
     );
     assert_eq!(
-        render("rdi", profile::profile(0xffff_ffff_ffff_b631).unwrap()),
+        render(
+            "rdi",
+            profile::profile((1_u128 << 110) - 0x4fab - (1 << 60)).unwrap()
+        ),
         (calls::Source::Heuristic, 1)
     );
 }
@@ -269,7 +273,7 @@ fn native_aot_declaration_distinguishes_empty_from_unused() {
     let (arity, count, rendered) = render(elf, profile::current(), true);
     assert_eq!((arity, count), (calls::Source::Prototype, 0), "{rendered}");
     assert!(rendered.contains("sub_9000()"), "{rendered}");
-    let historic = profile::profile(0xffff_ffff_ffff_b4a1).unwrap();
+    let historic = profile::profile((1_u128 << 106) - 0x4fab - (1 << 60)).unwrap();
     let old = render(elf, historic, true);
     assert_eq!((old.0, old.1), (calls::Source::Heuristic, 1));
     let mut hidden = elf;
@@ -289,7 +293,7 @@ fn native_aot_declaration_distinguishes_empty_from_unused() {
     reference[0x329..0x32e].copy_from_slice(b"\x08Item");
     reference[0x380..0x385].copy_from_slice(&[2, 0, 96, 0x29, 2]);
     reference[0x38a..0x391].copy_from_slice(b"\x0cObject");
-    let prior = profile::profile(0xffff_ffff_ffff_b569).unwrap();
+    let prior = profile::profile((1_u128 << 108) - 0x4fab - (1 << 60)).unwrap();
     assert_eq!(render(reference, prior, true), old);
     assert_eq!(render(reference, profile::current(), false).2, empty);
     assert_eq!(render(reference, profile::current(), true).2, rendered);
@@ -307,8 +311,8 @@ fn native_aot_declaration_distinguishes_empty_from_unused() {
     }
     let mut instance = elf;
     instance[0x370] = 64; // compressed HasThis
-    for id in [0xb505, 0xb5cd, 0xb631] {
-        let p = profile::profile(0xffff_ffff_ffff_0000 | id).unwrap();
+    for id in [12, 14, 15] {
+        let p = profile::profile((1_u128 << (95 + id)) - 0x4fab - (1 << 60)).unwrap();
         assert_eq!(render(instance, p, true), old);
     }
     let (arity, count, text) = render(instance, profile::current(), true);

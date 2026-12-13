@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! ARM32 decompilation of GCC-built Cortex-M4F code from stripped ELF
 //! images (semantic row 85, IR schema 61), through the CLI.
 //!

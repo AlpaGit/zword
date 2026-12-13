@@ -134,7 +134,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     {
         return known;
     }
-    let digest = layered_source_digest(profile);
+    let digest = extended_source_digest(profile);
     digests
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -144,7 +144,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
 
 /// [`source_digest_for_profile`] computed through every layer.
 fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
-    let digest = source_digest_before_literal_answers(profile);
+    let digest = source_digest_before_stack_store_coverage(profile);
     let Some(semantic) =
         super::profile::profile(profile).filter(|semantic| records_every_answer(semantic))
     else {
@@ -367,16 +367,16 @@ fn recorded_answers_digest(base: &'static str) -> &'static str {
 
 /// Whether a recorded run under `profile` gives and keeps every answer the
 /// direct decompile reads, as the `recorded-answers/v1` digest says: the
-/// recorded-answers layer (profile bit 53). An earlier profile's runs leave
+/// recorded-answers layer (profile bit 84). An earlier profile's runs leave
 /// those answers unasked, as they always did.
 pub(crate) fn records_every_answer(profile: &super::profile::SemanticProfile) -> bool {
     profile.has_recorded_answers()
 }
 
 /// The callee digest Iteration 23D (`c2cda87`) gave a profile of the AAPCS64
-/// floating-point results layer (bit 52) without the recorded-answers layer
-/// (bit 53), when it kept the recorded answers and the review's corrections
-/// under bit 52 itself: the digest of that profile's recorded-answers twin.
+/// floating-point results layer (bit 83) without the recorded-answers layer
+/// (bit 84), when it kept the recorded answers and the review's corrections
+/// under bit 83 itself: the digest of that profile's recorded-answers twin.
 /// `None` for any other profile.
 pub(crate) fn recorded_answers_digest_on_float_results(
     profile: &super::profile::SemanticProfile,
@@ -387,7 +387,7 @@ pub(crate) fn recorded_answers_digest_on_float_results(
 
 /// The profile whose rules rendered the output of a sweep plan or a stored
 /// artifact of `profile` with callee digest `callee_sources`: the
-/// recorded-answers twin for a bit-52 profile with the digest Iteration 23D
+/// recorded-answers twin for a bit-83 profile with the digest Iteration 23D
 /// gave it (`recorded_answers_digest_on_float_results`), so what that build
 /// wrote reads and resumes as it was written; `profile` itself otherwise.
 pub(crate) fn rendering_profile(
@@ -453,6 +453,200 @@ fn source_digest_before_use_types(profile: super::profile::ProfileId) -> &'stati
     })
 }
 
+fn extended_source_digest(profile: super::profile::ProfileId) -> &'static str {
+    let digest = layered_source_digest(profile);
+    let Some(semantic) = super::profile::profile(profile) else {
+        return digest;
+    };
+    let coverage = semantic.has_stack_store_coverage();
+    let evidence = semantic.has_x64_call_evidence();
+    if !coverage && !evidence {
+        return digest;
+    }
+    // New width and unwind answers require a distinct digest even on
+    // graphs for which the earlier stack-store layer was not selected.
+    type X64Digests = HashMap<(&'static str, bool, bool), &'static str>;
+    static X64_DIGESTS: OnceLock<Mutex<X64Digests>> = OnceLock::new();
+    let mut digests = X64_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests
+        .entry((digest, coverage, evidence))
+        .or_insert_with(|| {
+            let mut value = digest.to_owned();
+            for (enabled, suffix) in [
+                (coverage, "\0stack-store-coverage/v1"),
+                (evidence, "\0x64-call-evidence/v1"),
+            ] {
+                if enabled {
+                    let mut hasher = Sha256::new();
+                    hasher.update(value.as_bytes());
+                    hasher.update(suffix.as_bytes());
+                    value = format!("sha256:{:x}", hasher.finalize());
+                }
+            }
+            Box::leak(value.into_boxed_str())
+        })
+}
+
+fn source_digest_before_stack_store_coverage(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_arm32_tail_entries(profile);
+    if !super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::has_arm32_tail_entries)
+    {
+        return digest;
+    }
+    static ARM32_TAIL_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = ARM32_TAIL_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0arm32-tail-entries/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+fn source_digest_before_arm32_tail_entries(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_floats_and_saves(profile);
+    if !super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::has_floats_and_saves)
+    {
+        return digest;
+    }
+    // The floats-and-saves layer also asks which XMM argument registers a
+    // callee reads (`CalleeSource::float_argument_reads`) and which XMM
+    // registers a function's unwind codes save
+    // (`CalleeSource::saved_vector_registers`).
+    static FLOATS_AND_SAVES_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = FLOATS_AND_SAVES_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0floats-and-saves/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// The digest before the floats-and-saves layer: the
+/// current-signature-reads layer's sources and those before it.
+fn source_digest_before_floats_and_saves(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_current_signature_reads(profile);
+    if !super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::has_current_signature_reads)
+    {
+        return digest;
+    }
+    // The current-signature-reads layer answers the callee-types layer's
+    // question (`CalleeSource::body_signature`) from the callee's graph
+    // under the sweep plan's own analyzer (`Current` for one-function
+    // commands) instead of the pinned analyzer's.
+    static CURRENT_READS_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = CURRENT_READS_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0current-signature-reads/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// The digest before the current-signature-reads layer: the
+/// call-boundaries layer's sources and those before it.
+fn source_digest_before_current_signature_reads(
+    profile: super::profile::ProfileId,
+) -> &'static str {
+    let digest = source_digest_before_call_boundaries(profile);
+    if !super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::has_call_boundaries)
+    {
+        return digest;
+    }
+    // The call-boundaries layer also asks whether a loader table exports a
+    // function (`CalleeSource::exported_entry`) and which stack parameters
+    // a callee reads (`CalleeSource::stack_argument_reads`).
+    static CALL_BOUNDARIES_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = CALL_BOUNDARIES_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0call-boundaries/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// The digest before the call-boundaries layer: the unwind-parts layer's
+/// sources and those before it.
+fn source_digest_before_call_boundaries(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_unwind_parts(profile);
+    if !super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::has_unwind_parts)
+    {
+        return digest;
+    }
+    // The unwind-parts layer also asks what the unwind tables say about a
+    // function's start and about the row a part continues in
+    // (`CalleeSource::unwind_entry`, `CalleeSource::unwind_owner`).
+    static UNWIND_PARTS_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = UNWIND_PARTS_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0unwind-parts/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// The digest before the unwind-parts layer: the called-starts layer's
+/// sources and those before it.
+fn source_digest_before_unwind_parts(profile: super::profile::ProfileId) -> &'static str {
+    let digest = source_digest_before_called_starts(profile);
+    if !super::profile::profile(profile)
+        .is_some_and(super::profile::SemanticProfile::has_called_starts)
+    {
+        return digest;
+    }
+    // The called-starts layer also asks whether a direct call of the image
+    // enters a start (`CalleeSource::called_start`).
+    static CALLED_STARTS_DIGESTS: OnceLock<Mutex<HashMap<&'static str, &'static str>>> =
+        OnceLock::new();
+    let mut digests = CALLED_STARTS_DIGESTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    digests.entry(digest).or_insert_with(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0called-starts/v1");
+        Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
+    })
+}
+
+/// The digest before the called-starts layer: the source-structure layer's
+/// sources and those before it.
+fn source_digest_before_called_starts(profile: super::profile::ProfileId) -> &'static str {
+    source_digest_before_literal_answers(profile)
+}
 fn source_digest_before_callee_arity(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_source_structure(profile);
     if !super::profile::profile(profile)
@@ -830,7 +1024,8 @@ impl NameSource {
 struct Entry {
     /// The name as printed.
     name: Box<str>,
-    /// The name as the table spells it, for the prototype lookup.
+    /// The table spelling for non-Go prototype and fragment checks.
+    /// Go entries use their display name and leave this empty.
     raw: Box<str>,
     library: Option<Box<str>>,
     source: NameSource,
@@ -2107,6 +2302,89 @@ impl CalleeSource for CalleeNames {
         self.data_slots.get(&slot).map(|name| name.to_string())
     }
 
+    fn called_start(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.called_start(address, mode))
+    }
+
+    fn discovered_arm32_tail_entry(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.discovered_arm32_tail_entry(address, mode))
+    }
+
+    fn unwind_entry(&self, entry: u64) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
+        self.unwind_entry_for(entry, false)
+    }
+
+    fn unwind_entry_for(
+        &self,
+        entry: u64,
+        x64_evidence: bool,
+    ) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
+        self.reads.as_ref()?.unwind_entry_for(entry, x64_evidence)
+    }
+
+    fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
+        self.reads.as_ref()?.unwind_owner(address)
+    }
+
+    fn exported_entry(&self, entry: u64) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.exported_entry(entry))
+    }
+
+    fn stack_argument_reads(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::stack_arguments::StackReads> {
+        self.reads
+            .as_ref()?
+            .stack_argument_reads(address, convention)
+    }
+
+    fn stack_argument_reads_for(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+        cover_stores: bool,
+    ) -> Option<super::stack_arguments::StackReads> {
+        self.reads
+            .as_ref()?
+            .stack_argument_reads_for(address, convention, cover_stores)
+    }
+
+    fn stack_argument_widths(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::stack_arguments::StackWidths> {
+        self.reads
+            .as_ref()?
+            .stack_argument_widths(address, convention)
+    }
+
+    fn float_argument_reads(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<u8> {
+        self.reads
+            .as_ref()?
+            .float_argument_reads(address, convention)
+    }
+
+    fn saved_vector_registers(&self, entry: u64) -> Option<u16> {
+        self.reads.as_ref()?.saved_vector_registers(entry)
+    }
+
+    fn landing_pad_graph(&self, pad: u64) -> Option<Arc<crate::analysis::FunctionGraph>> {
+        self.reads.as_ref()?.landing_pad_graph(pad)
+    }
+
     fn start(&self, address: u64) -> Option<calls::Start> {
         let Some(entry) = self.functions.get(&address) else {
             // A stub or function of another image of a dyld cache.
@@ -2434,8 +2712,12 @@ impl CalleeSource for CalleeNames {
     fn second_result(
         &self,
         address: u64,
+        view: super::pair_results::SecondResultView,
     ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
-        self.reads.as_ref()?.second_result(address)
+        super::pair_results::visible_second_result(
+            self.reads.as_ref()?.second_result(address),
+            view,
+        )
     }
 
     fn unread_result_handed_on(
@@ -4597,7 +4879,11 @@ impl Builder {
                 _ => display_name(&raw, &format),
             }
             .into_boxed_str(),
-            raw: raw.into_boxed_str(),
+            raw: if source == NameSource::GoRuntime {
+                Box::default()
+            } else {
+                raw.into_boxed_str()
+            },
             library: library.map(String::into_boxed_str),
             source,
             go_proof: None,
@@ -4756,6 +5042,16 @@ impl Builder {
     }
 }
 
+/// Functions and profiles with a callee signature a sweep's reader keeps
+/// before it forgets those no caller still to be analyzed asks for
+/// (`SweepCalleeNames::forget_settled_signatures`): a smaller sweep keeps
+/// every answer, so a caller the call order does not know of reads none
+/// again.
+const KEPT_SIGNATURES: usize = 8192;
+// AArch64 has a call order only when separate reads agree with sweep
+// answers. Keep a smaller cache once the known callers have started.
+const KEPT_AARCH64_SIGNATURES: usize = 2048;
+
 type Slot = Arc<OnceLock<Arc<CalleeNames>>>;
 
 /// Names and body reads retained by one complete sweep run.
@@ -4774,6 +5070,7 @@ impl SweepCalleeNames {
     /// the candidates' entries by index.
     pub(crate) fn call_order(
         &self,
+        image: &Image,
         entries: &[u64],
         wanted: impl FnOnce() -> bool,
     ) -> Option<&super::return_uses::CallOrder> {
@@ -4790,7 +5087,11 @@ impl SweepCalleeNames {
             .clone()?;
         self.1
             .get_or_init(|| {
-                let index = names.reads.as_ref()?.caller_index()?;
+                let reads = names.reads.as_ref()?;
+                if image.info.architecture == "aarch64" {
+                    return super::return_uses::CallOrder::for_aarch64_image(image, entries);
+                }
+                let index = reads.caller_index()?;
                 Some(index.call_order(entries))
             })
             .as_ref()
@@ -4799,6 +5100,40 @@ impl SweepCalleeNames {
     /// The order, if a candidate has already computed it.
     pub(crate) fn known_call_order(&self) -> Option<&super::return_uses::CallOrder> {
         self.1.get()?.as_ref()
+    }
+
+    /// Forget the callee signatures of the run's candidates whose callers
+    /// have all been started (`CallOrder::callers_started`), once the reader
+    /// holds more than its working set: a large sweep's reader then
+    /// keeps the answers of the functions still to be asked for, not every
+    /// answer of the sweep. `entries` are the candidates' entries by index,
+    /// in ascending order. Only the work a later read might repeat depends
+    /// on it, never an answer.
+    pub(crate) fn forget_settled_signatures(&self, image: &Image, entries: &[u64]) {
+        let Some(order) = self.known_call_order() else {
+            return;
+        };
+        let Some(names) = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let Some(reads) = names.reads.as_ref() else {
+            return;
+        };
+        let kept = if image.info.architecture == "aarch64" {
+            KEPT_AARCH64_SIGNATURES
+        } else {
+            KEPT_SIGNATURES
+        };
+        reads.forget_signatures(kept, |entry| {
+            entries
+                .binary_search(&entry)
+                .is_ok_and(|index| order.callers_started(index))
+        });
     }
 }
 

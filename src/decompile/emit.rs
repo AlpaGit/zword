@@ -50,6 +50,7 @@ use super::hir::{
 };
 use super::limits::{Budget, LimitHit, Stage};
 use super::liveness::{self, BitMatrix};
+use super::origin::InsnIx;
 use super::summary::returned_value;
 use super::switch::Switches;
 
@@ -288,6 +289,9 @@ pub struct Tree {
     /// Preserved registers whose saves to the frame are not printed, in
     /// the order of their saves.
     pub hidden_saves: Vec<String>,
+    /// The floats-and-saves layer: registers whose alignment pushes are
+    /// not printed (`float_calls`), in the order of the pushes.
+    pub hidden_pushes: Vec<String>,
     pub stats: TreeStats,
     /// Jump table bytes the switches of the tree take as the image's
     /// read-only memory, by address.
@@ -846,8 +850,8 @@ fn post_dominators(
 ) -> Result<Vec<u32>, LimitHit> {
     let count = function.blocks.len();
     let exit = count as u32;
-    let mut reversed_succs: Vec<Vec<u32>> = vec![Vec::new(); count + 1];
-    let mut reversed_preds: Vec<Vec<u32>> = vec![Vec::new(); count + 1];
+    let mut reversed_succs: Vec<dom::Edges> = vec![dom::Edges::new(); count + 1];
+    let mut reversed_preds: Vec<dom::Edges> = vec![dom::Edges::new(); count + 1];
     for (index, block) in function.blocks.iter().enumerate() {
         let mut kept = 0;
         for &target in &block.succs {
@@ -882,7 +886,7 @@ fn post_dominators(
         fn spread(
             work: &mut Vec<u32>,
             reached: &mut [bool],
-            reversed_succs: &[Vec<u32>],
+            reversed_succs: &[dom::Edges],
             budget: &mut Budget,
         ) -> Result<(), LimitHit> {
             while let Some(node) = work.pop() {
@@ -931,7 +935,7 @@ fn post_dominators(
             }
         }
     }
-    let post = dom::dominators(&reversed_succs, &reversed_preds, exit, budget)?;
+    let post = dom::dominators_from(&reversed_succs, &reversed_preds, exit, budget)?;
     Ok((0..count)
         .map(|index| match post.idom[index] {
             parent if parent == exit => NONE,
@@ -952,8 +956,8 @@ fn post_dominators(
 /// what follows the enclosing construct, or by a `goto` as before. Running
 /// the tree runs the same blocks in the same order either way.
 fn irreducible_loops(
-    succs: &[Vec<u32>],
-    preds: &[Vec<u32>],
+    succs: &[&[u32]],
+    preds: &[&[u32]],
     dom: &DomTree,
     loops: &mut [Option<LoopInfo>],
     mut total: usize,
@@ -963,7 +967,7 @@ fn irreducible_loops(
     let mut forward = vec![NONE; count];
     let mut backward = vec![NONE; count];
     let mut tried = vec![false; count];
-    for (index, block) in succs.iter().enumerate() {
+    for (index, &block) in succs.iter().enumerate() {
         if dom.idom[index] == NONE {
             continue;
         }
@@ -983,7 +987,7 @@ fn irreducible_loops(
             let mut work = vec![target];
             forward[head] = stamp;
             while let Some(node) = work.pop() {
-                for &next in &succs[node as usize] {
+                for &next in succs[node as usize] {
                     budget.spend(1)?;
                     if forward[next as usize] != stamp && dom.idom[next as usize] != NONE {
                         forward[next as usize] = stamp;
@@ -995,7 +999,7 @@ fn irreducible_loops(
             backward[head] = stamp;
             work.push(target);
             while let Some(node) = work.pop() {
-                for &prev in &preds[node as usize] {
+                for &prev in preds[node as usize] {
                     budget.spend(1)?;
                     if backward[prev as usize] != stamp
                         && forward[prev as usize] == stamp
@@ -1043,17 +1047,17 @@ fn irreducible_loops(
 impl Graph {
     fn new(function: &Function, budget: &mut Budget, readable: bool) -> Result<Self, LimitHit> {
         let count = function.blocks.len();
-        let succs: Vec<Vec<u32>> = function
+        let succs: Vec<&[u32]> = function
             .blocks
             .iter()
-            .map(|block| block.succs.clone())
+            .map(|block| block.succs.as_slice())
             .collect();
-        let preds: Vec<Vec<u32>> = function
+        let preds: Vec<&[u32]> = function
             .blocks
             .iter()
-            .map(|block| block.preds.clone())
+            .map(|block| block.preds.as_slice())
             .collect();
-        let dom = dom::dominators(&succs, &preds, 0, budget)?;
+        let dom = dom::dominators_from(&succs, &preds, 0, budget)?;
         // Filled in once the blocks that only leave are known.
         let ipdom = Vec::new();
         let mut subtree = vec![1u32; count];
@@ -1065,7 +1069,7 @@ impl Graph {
         }
         // Natural loops: every edge to a block that dominates its source.
         let mut latches: Vec<Vec<u32>> = vec![Vec::new(); count];
-        for (index, block) in succs.iter().enumerate() {
+        for (index, &block) in succs.iter().enumerate() {
             for &target in block {
                 budget.spend(1)?;
                 if dom.dominates(target, index as u32) {
@@ -1091,7 +1095,7 @@ impl Graph {
                 }
             }
             while let Some(block) = work.pop() {
-                for &pred in &preds[block as usize] {
+                for &pred in preds[block as usize] {
                     budget.spend(1)?;
                     // A predecessor the header does not dominate is not
                     // reachable from the entry.
@@ -1158,6 +1162,7 @@ struct Plan {
     /// Results of each effect statement, in definition order.
     binds: FastHashMap<ValueId, Vec<ValueId>>,
     hidden_saves: Vec<String>,
+    hidden_pushes: Vec<String>,
 }
 
 /// The operand of a byte swap of a whole value (`Value::ByteSwap` with one
@@ -1218,6 +1223,22 @@ fn passes_on_entry_value(function: &Function, var: VarId) -> bool {
     })
 }
 
+/// The floats-and-saves layer's evidence for the saves `hide_saves` also
+/// hides (`float_calls`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameSaves {
+    /// The XMM registers the function's x64 unwind codes save
+    /// (`CalleeSource::saved_vector_registers`), when an exception
+    /// directory entry starts at the function.
+    pub unwound: Option<u16>,
+    /// The instructions that push a 64-bit general register, with the
+    /// register (`float_calls::pushes`).
+    pub pushes: Vec<(InsnIx, &'static str)>,
+    /// The values recovered calls take as stack arguments: a push of one
+    /// of them may pass it, and is no alignment push.
+    pub stack_arguments: Vec<ValueId>,
+}
+
 /// `home_spills` is the use-types layer: under Microsoft x64 a spill of a
 /// register's entry value to the function's own home space (entry offsets
 /// 8 to 0x28, which the convention gives the callee and no caller reads)
@@ -1228,24 +1249,28 @@ fn passes_on_entry_value(function: &Function, var: VarId) -> bool {
 /// rule proved reloaded unchanged (`structure_tail::resolver_arguments`).
 fn hide_saves(
     function: &Function,
+    calls: &CallTable,
     convention: Option<CallConvention>,
     marked: &[bool],
     kind: &mut [Kind],
     home_spills: bool,
-) -> Vec<String> {
+    saves: Option<&FrameSaves>,
+) -> (Vec<String>, Vec<String>) {
     let Some(convention) = convention else {
-        return Vec::new();
+        return Default::default();
     };
     let Some(sp) = stack_pointer(convention).and_then(|root| {
         function.vars.iter().position(
             |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
         )
     }) else {
-        return Vec::new();
+        return Default::default();
     };
     let sp = sp as VarId;
     let frame = Frame::new(function, sp);
-    // Slots something printed loads from.
+    // Slots something printed loads from, including a callee's own reads
+    // when mixed System V arguments left a stack argument unplaced.
+    let mut pushes = saves.filter(|saves| !saves.pushes.is_empty());
     let mut read: Vec<(i64, i64)> = Vec::new();
     for (slot, value) in function.values.iter().enumerate() {
         if marked[slot]
@@ -1253,9 +1278,33 @@ fn hide_saves(
             && let Some(offset) = entry_stack_offset(function, addr, sp)
         {
             read.push((offset, i64::from(value.bits.div_ceil(8))));
+        } else if pushes.is_some()
+            && let Op::Call(site) = &value.op
+            && let Some(call) = calls.of_value(slot as ValueId)
+            && call.unplaced_sysv_slots != 0
+        {
+            let Some(base) = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == super::hir::ArgLoc::Register(sp))
+                .and_then(|arg| super::stack_arguments::deep_stack_offset(function, arg.value, sp))
+            else {
+                // An unknown stack pointer cannot rule out any push.
+                pushes = None;
+                continue;
+            };
+            let mut slots = call.unplaced_sysv_slots;
+            while slots != 0 {
+                read.push((
+                    base.saturating_add(8 * i64::from(slots.trailing_zeros())),
+                    8,
+                ));
+                slots &= slots - 1;
+            }
         }
     }
     let mut hidden = Vec::new();
+    let mut pushed = Vec::new();
     for block in &function.blocks {
         for &id in &block.body {
             let Op::Store { addr, v, .. } = function.value(id).op else {
@@ -1334,6 +1383,57 @@ fn hide_saves(
                 && spill_end <= 0
                 && passes_on_entry_value(function, var);
             let end = if frame_spill { spill_end } else { end };
+            // The floats-and-saves layer (`float_calls`): a prologue's save
+            // of XMM6-XMM15 under Microsoft x64, the whole register, which
+            // the unwind codes name where the function has them, or which
+            // the function loads back whole where it has none.
+            if let Some(saves) = saves
+                && convention == CallConvention::MicrosoftX64
+                && bits == 128
+                && let Some(number) = root
+                    .strip_prefix("xmm")
+                    .and_then(|number| number.parse::<u8>().ok())
+                    .filter(|number| (6..16).contains(number))
+                && convention.preserves_register(root)
+                && function
+                    .blocks
+                    .first()
+                    .is_some_and(|entry| entry.body.contains(&id))
+                && spill_end <= 0
+                && !frame.escapes(offset)
+                && !frame.escapes(offset.saturating_add(8))
+                && !read.iter().any(|&(start, bytes)| {
+                    start < spill_end && offset < start.saturating_add(bytes)
+                })
+                && match saves.unwound {
+                    Some(mask) => mask & (1 << number) != 0,
+                    None => restored_whole(function, sp, offset),
+                }
+            {
+                kind[id as usize] = Kind::HiddenSave;
+                if !hidden.contains(root) {
+                    hidden.push(root.clone());
+                }
+                continue;
+            }
+            // The floats-and-saves layer: an alignment push of a register
+            // the convention does not preserve, whose slot nothing printed
+            // reads.
+            if let Some(saves) = pushes
+                && let Some(register) =
+                    super::float_calls::alignment_push(function, id, convention, &saves.pushes)
+                && !frame.escapes(offset)
+                && !read
+                    .iter()
+                    .any(|&(start, bytes)| start < end && offset < start.saturating_add(bytes))
+                && !saves.stack_arguments.contains(&v)
+            {
+                kind[id as usize] = Kind::HiddenSave;
+                if !pushed.contains(&register) {
+                    pushed.push(register);
+                }
+                continue;
+            }
             if (var == sp && !back_chain)
                 || (bits != width && !frame_spill)
                 || !(convention.preserves_register(root) || link || home_spill || frame_spill)
@@ -1365,7 +1465,16 @@ fn hide_saves(
             }
         }
     }
-    hidden
+    (hidden, pushed)
+}
+
+/// Whether the function loads the 16 bytes at entry offset `offset` back
+/// whole: the restore of an XMM save (`hide_saves`).
+fn restored_whole(function: &Function, sp: VarId, offset: i64) -> bool {
+    function.values.iter().any(|value| {
+        matches!(value.op, Op::Load { addr, .. }
+            if value.bits == 128 && entry_stack_offset(function, addr, sp) == Some(offset))
+    })
 }
 
 const LAST: i64 = i64::MAX;
@@ -1380,6 +1489,7 @@ fn plan(
     aliasing: Option<&super::condense_alias::Aliasing>,
     home_spills: bool,
     read_once: bool,
+    saves: Option<&FrameSaves>,
     budget: &mut Budget,
 ) -> Result<Plan, LimitHit> {
     let count = function.values.len();
@@ -1566,7 +1676,15 @@ fn plan(
         aliasing.is_some(),
         budget,
     )?;
-    let hidden_saves = hide_saves(function, convention, &marked, &mut kind, home_spills);
+    let (hidden_saves, hidden_pushes) = hide_saves(
+        function,
+        calls,
+        convention,
+        &marked,
+        &mut kind,
+        home_spills,
+        saves,
+    );
     super::condense_loads::rematerialize(
         function,
         calls,
@@ -1584,6 +1702,7 @@ fn plan(
         vars,
         binds,
         hidden_saves,
+        hidden_pushes,
     })
 }
 
@@ -1766,17 +1885,17 @@ fn coalesce(
             }
         }
     }
-    let succs: Vec<Vec<u32>> = function
+    let succs: Vec<&[u32]> = function
         .blocks
         .iter()
-        .map(|block| block.succs.clone())
+        .map(|block| block.succs.as_slice())
         .collect();
-    let preds: Vec<Vec<u32>> = function
+    let preds: Vec<&[u32]> = function
         .blocks
         .iter()
-        .map(|block| block.preds.clone())
+        .map(|block| block.preds.as_slice())
         .collect();
-    let live = liveness::solve(&succs, &preds, &uses, &defs, &exit_uses, budget)?;
+    let live = liveness::solve_from(&succs, &preds, &uses, &defs, &exit_uses, budget)?;
 
     // Whether `a` is still needed just after `b` is defined.
     let live_after = |a: ValueId, b: ValueId| {
@@ -1881,10 +2000,15 @@ struct Pending {
     value: ValueId,
     size: u32,
     /// Loads the folded tree evaluates where it is read.
-    loads: Vec<ValueId>,
+    loads: TreeLoads,
     /// Join variables the folded tree reads.
-    reads: Vec<VarIx>,
+    reads: TreeVars,
 }
+
+/// The loads and join variables of one folded tree: most trees read a
+/// few, held inline.
+type TreeLoads = smallvec::SmallVec<[ValueId; 4]>;
+type TreeVars = smallvec::SmallVec<[VarIx; 4]>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -1925,7 +2049,7 @@ thread_local! {
 
 /// One waiting copy of an edge: the variable written, the value copied and
 /// the variables that value reads.
-type EdgeCopy = (VarIx, ValueId, Vec<VarIx>);
+type EdgeCopy = (VarIx, ValueId, TreeVars);
 
 /// Put the copies of one edge in an order that acts as one parallel
 /// assignment. A copy may run once no other waiting copy reads what it
@@ -2048,7 +2172,13 @@ mod order_tests {
         const COPIES: u32 = 256;
         // Copy `i` writes variable `i`, which copy `i + 1` reads.
         let chain: Vec<EdgeCopy> = (0..COPIES)
-            .map(|index| (index, 1000 + index, vec![index.wrapping_sub(1)]))
+            .map(|index| {
+                (
+                    index,
+                    1000 + index,
+                    smallvec::smallvec![index.wrapping_sub(1)],
+                )
+            })
             .collect();
         ORDER_STEPS.with(|steps| steps.set(0));
         let (ordered, cyclic) = order_copies(chain.clone());
@@ -2093,8 +2223,8 @@ mod order_tests {
 #[derive(Default)]
 struct Reads {
     size: u32,
-    loads: Vec<ValueId>,
-    vars: Vec<VarIx>,
+    loads: TreeLoads,
+    vars: TreeVars,
 }
 
 struct Builder<'a> {
@@ -2335,8 +2465,8 @@ impl Builder<'_> {
             printed_operands(function, self.calls, id, &mut operands);
             let mut reads = Reads {
                 size: 1,
-                loads: Vec::new(),
-                vars: Vec::new(),
+                loads: TreeLoads::new(),
+                vars: TreeVars::new(),
             };
             if matches!(function.value(id).op, Op::Load { .. }) {
                 reads.loads.push(id);
@@ -2396,7 +2526,7 @@ impl Builder<'_> {
     /// from `from`, ordered so that they act as one parallel assignment.
     fn edge_copies(&mut self, from: BlockId, to: BlockId) -> Result<Vec<Node>, EmitError> {
         let function = self.function;
-        let mut copies: Vec<(VarIx, ValueId, Vec<VarIx>)> = Vec::new();
+        let mut copies: Vec<EdgeCopy> = Vec::new();
         let mut out = Vec::new();
         for &phi in &function.blocks[to as usize].phis {
             if self.plan.kind[phi as usize] != Kind::Phi {
@@ -5125,8 +5255,8 @@ fn loop_post_dominators(
         let count = info.members.len();
         let exit = count as u32;
         let local = |block: u32| info.members.binary_search(&block).ok().map(|i| i as u32);
-        let mut reversed_succs: Vec<Vec<u32>> = vec![Vec::new(); count + 1];
-        let mut reversed_preds: Vec<Vec<u32>> = vec![Vec::new(); count + 1];
+        let mut reversed_succs: Vec<dom::Edges> = vec![dom::Edges::new(); count + 1];
+        let mut reversed_preds: Vec<dom::Edges> = vec![dom::Edges::new(); count + 1];
         for (index, &member) in info.members.iter().enumerate() {
             let mut kept = 0;
             for &target in &function.blocks[member as usize].succs {
@@ -5145,7 +5275,7 @@ fn loop_post_dominators(
                 reversed_preds[index].push(exit);
             }
         }
-        let post = dom::dominators(&reversed_succs, &reversed_preds, exit, budget)?;
+        let post = dom::dominators_from(&reversed_succs, &reversed_preds, exit, budget)?;
         for (index, &member) in info.members.iter().enumerate() {
             if innermost[member as usize] != header {
                 continue;
@@ -5298,6 +5428,7 @@ pub fn build_with_layout_options(
         false,
         false,
         false,
+        None,
     )
 }
 
@@ -5340,6 +5471,7 @@ pub fn build_shaped(
     source: bool,
     source_returns: bool,
     read_once: bool,
+    saves: Option<&FrameSaves>,
 ) -> Result<Tree, EmitError> {
     let structured = structured && readable;
     if !readable {
@@ -5359,6 +5491,7 @@ pub fn build_shaped(
             false,
             false,
             read_once,
+            saves,
         );
     }
     if source_returns {
@@ -5378,6 +5511,7 @@ pub fn build_shaped(
             structured && source,
             true,
             read_once,
+            saves,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5402,6 +5536,7 @@ pub fn build_shaped(
             true,
             false,
             read_once,
+            saves,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5426,6 +5561,7 @@ pub fn build_shaped(
             false,
             false,
             read_once,
+            saves,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5451,6 +5587,7 @@ pub fn build_shaped(
         false,
         false,
         read_once,
+        saves,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5471,6 +5608,7 @@ pub fn build_shaped(
         false,
         false,
         read_once,
+        saves,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5491,6 +5629,7 @@ pub fn build_shaped(
         false,
         false,
         read_once,
+        saves,
     )
 }
 
@@ -5511,6 +5650,7 @@ fn build_inner(
     source: bool,
     source_returns: bool,
     read_once: bool,
+    saves: Option<&FrameSaves>,
 ) -> Result<Tree, EmitError> {
     let source = source && structured;
     let mut budget = budget;
@@ -5529,6 +5669,7 @@ fn build_inner(
         declared.then_some(&aliasing),
         use_types,
         read_once,
+        saves,
         &mut budget,
     )?;
     let blocks = function.blocks.len();
@@ -5780,6 +5921,7 @@ fn build_inner(
         vars: builder.plan.vars,
         label_used,
         hidden_saves: builder.plan.hidden_saves,
+        hidden_pushes: builder.plan.hidden_pushes,
         stats,
         source_returns,
     })

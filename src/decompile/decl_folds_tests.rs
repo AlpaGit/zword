@@ -2,9 +2,10 @@
 //! Declaration typing and expression folds of the use-types layer
 //! (`PassSet::USE_TYPES`, profile bit 37): each case is an ELF x86-64
 //! function given by its instruction bytes, printed under the dispatcher
-//! before the layer and under `current()`. The expected text is worked out
-//! from the listing beside the case: what C computes from the new text is
-//! the value the old text states.
+//! before the layer and under the one before the source-expressions
+//! layer. The expected text is worked out from the listing beside the
+//! case: what C computes from the new text is the value the old text
+//! states.
 
 use super::calls::CalleeSource;
 use super::literals::{LiteralSource, StringWindow};

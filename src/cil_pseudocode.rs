@@ -1,4 +1,3 @@
-// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use std::{collections::VecDeque, fmt::Write};
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +12,7 @@ const MAX_SWITCH_TARGETS: usize = 96;
 const MAX_CALL_OPERANDS: usize = 96;
 // Leave room for the loader's body diagnostic in the persisted summary.
 const MAX_DIAGNOSTICS: usize = 15;
+pub(crate) const SIGNATURE_LIMIT: &str = "CIL signature walk or custom modifier budget reached";
 
 pub(crate) struct CilPseudocode {
     pub status: &'static str,
@@ -474,6 +474,18 @@ pub(crate) fn render(
             stack_before,
             stack_after,
         });
+    }
+    if input.is_some_and(PseudocodeInput::take_signature_limit) {
+        // A name that did not fit falls back to its token. Keep the limit
+        // reason visible even after many opaque-instruction diagnostics.
+        if result.status == "complete" {
+            result.status = "partial";
+        }
+        if result.diagnostics.len() == MAX_DIAGNOSTICS {
+            // The final slot may contain the first failure.
+            result.diagnostics.remove(MAX_DIAGNOSTICS - 2);
+        }
+        result.diagnostics.insert(0, SIGNATURE_LIMIT.into());
     }
     result
 }
@@ -1764,7 +1776,7 @@ mod tests {
             "expected truncation marker in bounded EH annotations: {handler_line}"
         );
 
-        // M8: localloc with resolve_names=true renders `stackalloc(...)` even without metadata input.
+        // localloc with resolve_names=true renders `stackalloc(...)` even without metadata input.
         let localloc_code = [0x17, 0xfe, 0x0f, 0x2a]; // ldc.i4.1; localloc; ret
         let localloc_body = make_body(localloc_code.len(), "absent", None, vec![]);
         let res_localloc = render(&localloc_code, &localloc_body, sig, None, true, true);

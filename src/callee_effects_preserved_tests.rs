@@ -270,8 +270,8 @@ fn vex_callee_preserves_gpr_and_vector_regs_and_completes_caller_under_bit_57() 
         "VEX.128 vmovdqu xmm0 must zero/clobber ymmh0"
     );
 
-    // End-to-end check: caller fails with unknown_r9 / unknown_xmm1 before bit 57,
-    // and completes cleanly with bit 57 enabled.
+    // End-to-end check: caller fails with unknown_r9 / unknown_xmm1 before bit 88,
+    // and completes cleanly with bit 88 enabled.
     let graph = crate::analysis::analyze_function(
         &image,
         0x1000,

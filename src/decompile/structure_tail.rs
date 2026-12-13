@@ -94,6 +94,34 @@ pub(crate) fn constant(function: &Function, id: ValueId, depth: u32) -> Option<u
 
 /// The value as the entry value of `sp` plus a constant offset.
 fn entry_offset(function: &Function, id: ValueId, sp: VarId, depth: u32) -> Option<i128> {
+    entry_offset_with(function, id, sp, depth, None)
+}
+
+/// The joins [`entry_offset_with`] reads: those it assumes an offset for
+/// while it reads the paths that come back into them, and how many more it
+/// may read.
+struct Joins {
+    assumed: Vec<(ValueId, i128)>,
+    budget: u32,
+}
+
+/// Most joins one reading of the stack pointer at a jump reads.
+const MAX_STACK_JOINS: u32 = 64;
+
+/// [`entry_offset`], and with `joins` (semantic profile bit 70) also a
+/// join at one offset: the stack pointer where paths that popped the same
+/// frame meet. The inputs that do not come back through the join itself
+/// must agree on the offset; then, with the join assumed at it, so must
+/// the inputs that do (a path that jumps back to the function's start
+/// with the caller's frame, as a tail jump of a function the graph merged
+/// into this one does).
+fn entry_offset_with(
+    function: &Function,
+    id: ValueId,
+    sp: VarId,
+    depth: u32,
+    mut joins: Option<&mut Joins>,
+) -> Option<i128> {
     if depth > MAX_FOLD_DEPTH {
         return None;
     }
@@ -106,19 +134,52 @@ fn entry_offset(function: &Function, id: ValueId, sp: VarId, depth: u32) -> Opti
         Op::LiveIn(var) if *var == sp => Some(0),
         Op::Bin(BinaryOp::Add, a, b) => {
             match (
-                entry_offset(function, *a, sp, depth + 1),
+                entry_offset_with(function, *a, sp, depth + 1, joins.as_deref_mut()),
                 constant(function, *b, depth + 1),
             ) {
                 (Some(offset), Some(constant)) => Some(offset + signed(constant)),
                 _ => Some(
-                    entry_offset(function, *b, sp, depth + 1)?
+                    entry_offset_with(function, *b, sp, depth + 1, joins)?
                         + signed(constant(function, *a, depth + 1)?),
                 ),
             }
         }
         Op::Bin(BinaryOp::Subtract, a, b) => Some(
-            entry_offset(function, *a, sp, depth + 1)? - signed(constant(function, *b, depth + 1)?),
+            entry_offset_with(function, *a, sp, depth + 1, joins)?
+                - signed(constant(function, *b, depth + 1)?),
         ),
+        Op::Phi { inputs, .. } => {
+            let joins = joins?;
+            if let Some(&(_, offset)) = joins.assumed.iter().find(|(join, _)| *join == id) {
+                return Some(offset);
+            }
+            if joins.budget == 0 {
+                return None;
+            }
+            joins.budget -= 1;
+            let mut agreed = None;
+            let mut back = Vec::new();
+            for &(_, input) in inputs.iter().filter(|&&(_, input)| input != id) {
+                match entry_offset_with(function, input, sp, depth + 1, Some(&mut *joins)) {
+                    Some(offset) if agreed.is_some_and(|seen| seen != offset) => return None,
+                    Some(offset) => agreed = Some(offset),
+                    None => back.push(input),
+                }
+            }
+            let offset = agreed?;
+            if !back.is_empty() {
+                joins.assumed.push((id, offset));
+                let agree = back.iter().all(|&input| {
+                    entry_offset_with(function, input, sp, depth + 1, Some(&mut *joins))
+                        == Some(offset)
+                });
+                joins.assumed.pop();
+                if !agree {
+                    return None;
+                }
+            }
+            Some(offset)
+        }
         _ => None,
     }
 }
@@ -127,7 +188,7 @@ fn entry_offset(function: &Function, id: ValueId, sp: VarId, depth: u32) -> Opti
 /// address of a table entry does: a product or left shift of a variable by
 /// a constant. A computation too large to walk counts as one.
 ///
-/// Under the indirect-tail-targets layer (`call_results`, profile bit 60)
+/// Under the indirect-tail-targets layer (`call_results`, profile bit 91)
 /// the value a call returned is no index, whatever the call was given: a
 /// pointer read from what a call returned (`call f; jmp [rax + 8]`) is not
 /// an entry of a table this function indexes, even when an argument of the
@@ -243,6 +304,132 @@ fn is_dynamic_vtable_slot(function: &Function, mut addr: ValueId) -> bool {
     (is_scaled(a) && has_dynamic_base(function, b, 0))
         || (is_scaled(b) && has_dynamic_base(function, a, 0))
 }
+/// Semantic profile bit 70's judgement of whether a jump target's
+/// computation scales an index (`PassSet::TAIL_POINTERS`). Three shapes
+/// [`scales_an_index`] took for an index are none:
+///
+/// - a value a call returned, and the call's own arguments: the address
+///   of a table entry is computed in the function, not by its callees;
+/// - below a target read from memory, a pointer itself read from memory:
+///   `*(*(object + 0x30) + 0x18)` is a method slot of an object, which may
+///   be an element of an array (`base + i * 744`); a table of code
+///   pointers is indexed in the address of the target's own load;
+/// - a join no input of which steps back to it arithmetically (through a
+///   computation other than a copy, `x | 0` or `x + 0`): the paths' values
+///   meet there, and no loop counts through it. A join a loop's step
+///   reaches is judged as before.
+///
+/// A value used twice in the computation is walked once, so the walk's
+/// budget counts the distinct values it reads.
+struct IndexWalk<'a> {
+    function: &'a Function,
+    visited: usize,
+    seen: [ValueId; 32],
+}
+
+impl IndexWalk<'_> {
+    fn scales(&mut self, id: ValueId, root: bool, objects: bool) -> bool {
+        if self.seen[..self.visited].contains(&id) {
+            return false;
+        }
+        if self.visited == self.seen.len() {
+            return true;
+        }
+        self.seen[self.visited] = id;
+        self.visited += 1;
+        let function = self.function;
+        let Some(value) = function.values.get(id as usize) else {
+            return true;
+        };
+        if value.class == super::hir::Class::Mem {
+            return false;
+        }
+        match &value.op {
+            Op::CallResult { .. } | Op::Call(_) => false,
+            Op::Load { .. } if objects && !root => false,
+            Op::Bin(BinaryOp::Multiply | BinaryOp::ShiftLeft, a, b)
+                if matches!(function.value(*a).op, Op::Const(_))
+                    != matches!(function.value(*b).op, Op::Const(_)) =>
+            {
+                true
+            }
+            Op::Phi { inputs, .. }
+                if !inputs
+                    .iter()
+                    .any(|&(_, input)| steps_back(function, input, id, &mut 64, false)) =>
+            {
+                inputs
+                    .iter()
+                    .any(|&(_, input)| self.scales(input, false, objects))
+            }
+            Op::Phi { inputs, .. } => inputs.iter().any(|&(_, input)| {
+                !matches!(function.value(input).op, Op::Load { .. })
+                    || self.scales(input, false, objects)
+            }),
+            op => {
+                let mut scaled = false;
+                op.for_each_operand(|operand| {
+                    if !scaled && self.scales(operand, false, objects) {
+                        scaled = true;
+                    }
+                });
+                scaled
+            }
+        }
+    }
+}
+
+/// Whether `from` is computed from the join `to` through an arithmetic
+/// step (`stepped`: some operation on the way other than a copy). A load,
+/// a call's result and memory end the walk; a walk past its budget counts
+/// as a step back.
+fn steps_back(
+    function: &Function,
+    from: ValueId,
+    to: ValueId,
+    budget: &mut u32,
+    stepped: bool,
+) -> bool {
+    if from == to {
+        return stepped;
+    }
+    if *budget == 0 {
+        return true;
+    }
+    *budget -= 1;
+    let Some(value) = function.values.get(from as usize) else {
+        return true;
+    };
+    if value.class == super::hir::Class::Mem
+        || matches!(
+            value.op,
+            Op::CallResult { .. } | Op::Call(_) | Op::Load { .. }
+        )
+    {
+        return false;
+    }
+    let zero = |id: ValueId| matches!(&function.value(id).op, Op::Const(c) if c.get() == 0);
+    match &value.op {
+        Op::Bin(BinaryOp::Or | BinaryOp::Xor | BinaryOp::Add, a, b) if zero(*a) => {
+            steps_back(function, *b, to, budget, stepped)
+        }
+        Op::Bin(BinaryOp::Or | BinaryOp::Xor | BinaryOp::Add, a, b) if zero(*b) => {
+            steps_back(function, *a, to, budget, stepped)
+        }
+        Op::Phi { inputs, .. } => inputs
+            .iter()
+            .any(|&(_, input)| steps_back(function, input, to, budget, stepped)),
+        op => {
+            let mut back = false;
+            op.for_each_operand(|operand| {
+                if !back && steps_back(function, operand, to, budget, true) {
+                    back = true;
+                }
+            });
+            back
+        }
+    }
+}
 
 /// Whether the target of a jump has a tail jump's shape: a load from a
 /// fixed address, a dynamic vtable/interface dispatch slot, a pointer
@@ -251,11 +438,17 @@ fn is_dynamic_vtable_slot(function: &Function, mut addr: ValueId) -> bool {
 /// A jump through a static table entry (`[0x5000 + idx * 8]`) may be a
 /// switch whose table was not recovered; it stays as it is.
 ///
-/// `known` is the indirect-tail-targets layer (profile bit 60): with it, a
+/// `known` is the indirect-tail-targets layer (profile bit 91): with it, a
 /// target that can only be constants at which the tables declare another
 /// function (`only_function_starts`) leaves the function, and a call's
 /// result is no table index (`scales_an_index`).
-fn tail_target(function: &Function, mut target: ValueId, known: Option<&dyn CalleeSource>) -> bool {
+fn tail_target(
+    function: &Function,
+    mut target: ValueId,
+    known: Option<&dyn CalleeSource>,
+    pointers: bool,
+    dynamic_slot: bool,
+) -> bool {
     if let Some(callees) = known
         && only_function_starts(function, target, callees)
     {
@@ -270,7 +463,7 @@ fn tail_target(function: &Function, mut target: ValueId, known: Option<&dyn Call
         match function.values.get(target as usize).map(|value| &value.op) {
             Some(Op::Load { addr, .. })
                 if constant(function, *addr, 0).is_some()
-                    || is_dynamic_vtable_slot(function, *addr) =>
+                    || (dynamic_slot && is_dynamic_vtable_slot(function, *addr)) =>
             {
                 return true;
             }
@@ -286,6 +479,25 @@ fn tail_target(function: &Function, mut target: ValueId, known: Option<&dyn Call
                 None => return false,
             },
             Some(Op::Const(_) | Op::Result { .. }) | None => return false,
+            // A join of constants can also branch within this function.
+            // Only the declaration check above can certify every destination.
+            Some(Op::Phi { inputs, .. })
+                if known.is_some()
+                    && inputs
+                        .iter()
+                        .any(|&(_, v)| matches!(function.value(v).op, Op::Const(_))) =>
+            {
+                return false;
+            }
+            Some(op) if pointers => {
+                let mut walk = IndexWalk {
+                    function,
+                    visited: 0,
+                    seen: [0; 32],
+                };
+                let objects = matches!(op, Op::Load { .. });
+                return !walk.scales(target, true, objects);
+            }
             Some(_) => return !scales_an_index(function, target, &mut 32, known.is_some()),
         }
     }
@@ -295,7 +507,7 @@ fn tail_target(function: &Function, mut target: ValueId, known: Option<&dyn Call
     false
 }
 
-/// The callees of the static-jump-targets layer (profile bit 61) for
+/// The callees of the static-jump-targets layer (profile bit 92) for
 /// `only_function_starts`: a start the image's function table declares
 /// (`CalleeSource::declared_start`) is a function even without a name. Only
 /// `start` is asked of it.
@@ -584,15 +796,17 @@ fn resolver_arguments(
 /// returned that forwards its entry arguments (`resolver_arguments`) passes
 /// them as the caller's own; one whose arguments are not proved stays the
 /// tail call `tail_target` makes of it, with the registers it jumps with.
-/// `known` is the indirect-tail-targets layer (profile bit 60, see
+/// `known` is the indirect-tail-targets layer (profile bit 91, see
 /// `tail_target`).
 pub fn indirect_tail_calls(
     function: &mut Function,
     side: Option<&GraphSideInfo>,
     resolvers: bool,
     known: Option<&dyn CalleeSource>,
+    pointers: bool,
     schema: u32,
 ) -> u32 {
+    let dynamic_slot = side.is_some_and(|info| info.architecture == "x86_64");
     let Some(image_convention) = side.and_then(|side| super::calls::image_convention(schema, side))
     else {
         return 0;
@@ -636,7 +850,7 @@ pub fn indirect_tail_calls(
             && convention == CallConvention::MicrosoftX64
             && sp.is_some()
             && matches!(function.value(*target).op, Op::CallResult { .. });
-        if !resolver && !tail_target(function, *target, known) {
+        if !resolver && !tail_target(function, *target, known, pointers, dynamic_slot) {
             continue;
         }
         let last = block.first_insn + block.insn_count - 1;
@@ -655,7 +869,12 @@ pub fn indirect_tail_calls(
             let Some(&(_, stack)) = values.iter().find(|(loc, _)| loc.var() == sp) else {
                 continue;
             };
-            if entry_offset(function, stack, sp, 0) != Some(0) {
+            let mut joins = Joins {
+                assumed: Vec::new(),
+                budget: MAX_STACK_JOINS,
+            };
+            if entry_offset_with(function, stack, sp, 0, pointers.then_some(&mut joins)) != Some(0)
+            {
                 continue;
             }
         }
@@ -692,7 +911,10 @@ pub fn indirect_tail_calls(
         // returned is one (`tail_target`): the callee returns to this
         // function's caller, and its arguments are the registers as they
         // hold at the jump, a reload shown as the load it is.
-        if resolver && proven.is_none() && !tail_target(function, *target, known) {
+        if resolver
+            && proven.is_none()
+            && !tail_target(function, *target, known, pointers, dynamic_slot)
+        {
             continue;
         }
         let args: Vec<Arg> = if let Some(args) = proven {

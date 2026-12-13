@@ -2462,7 +2462,7 @@ fn f80_to_f64_bits(significand: u64, sign_exp: u16) -> u64 {
         return sign;
     }
     if exp == 0x7fff {
-        // Pseudo-infinity / unsupported encoding (explicit integer bit 63 == 0)
+        // Pseudo-infinity / unsupported encoding (explicit integer bit 94 == 0)
         // is an invalid NaN on x87, never a real infinity.
         if (significand >> 63) == 0 {
             return sign | (0x7ff_u64 << 52) | (1_u64 << 51);

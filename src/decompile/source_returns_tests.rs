@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Tests of the source-returns layer (`PassSet::SOURCE_RETURNS`) on
 //! hand-written x86-64 System V code shaped as GCC builds it without
 //! optimization: a frame-pointer prologue, every variable in the frame, one
@@ -110,7 +111,7 @@ fn before(ir: &FunctionIr) -> String {
     let output = run_profile(
         ir,
         Some(side("elf", "x86_64")),
-        profile::before_source_returns(),
+        profile::with_var_storage(profile::before_source_returns()),
     );
     text(&output)
 }

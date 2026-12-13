@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The second status axis of a native decompilation: how much of the output
 //! rests on assumptions or unknown values. Types only at this stage; the
 //! stages that recover calls, memory and structure fill the counts in.

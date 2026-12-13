@@ -367,11 +367,17 @@ pub(crate) fn socket_dir(dir: &Path) -> Result<PathBuf> {
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn trusted_debug_path(path: &Path, directory: bool) -> Result<()> {
+pub(super) fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and always succeeds.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+pub(super) fn trusted_debug_path(path: &Path, directory: bool) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     use std::path::Component;
 
-    let uid = unsafe { libc::geteuid() };
+    let uid = effective_uid();
     let mut current = PathBuf::new();
     let mut parent: Option<std::fs::Metadata> = None;
     let mut leaf = None;
@@ -504,7 +510,7 @@ pub(crate) fn patch_write_off() -> &'static str {
 }
 
 // One of the two foreign calls in the server binary (the other is geteuid in
-// `trusted_debug_path`): the Windows system random generator for the HTTP
+// `effective_uid`): the Windows system random generator for the HTTP
 // bearer token. The package denies unsafe code elsewhere (SUP-A1).
 #[cfg(windows)]
 #[allow(unsafe_code)]

@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Verify the text anchor in a linked Go runtime module record.
 //!
 //! In recent Go executables the pcHeader's former textStart field is zero.

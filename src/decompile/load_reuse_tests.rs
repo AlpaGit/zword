@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The loads-read-once layer (`PassSet::LOADS_READ_ONCE`, profile bit 45,
 //! issue #46): a load whose value the text writes out to a temporary is
 //! read once, and every reader reads the variable. Each case is a PE or ELF
@@ -56,15 +57,24 @@ fn texts(format: &str, instructions: &[&[u8]]) -> (String, String) {
     let graph = block(format, instructions);
     let before = pipeline::run(
         &graph,
-        &pipeline::Context::for_profile(profile::before_loads_read_once()),
+        &pipeline::Context::for_profile(profile::with_var_storage(
+            profile::before_loads_read_once(),
+        )),
     );
-    let after = pipeline::run(&graph, &pipeline::Context::current());
+    let after = pipeline::run(
+        &graph,
+        &pipeline::Context::for_profile(profile::with_var_storage(
+            profile::before_explicit_operands(),
+        )),
+    );
     assert!(after.profile.has_loads_read_once(), "{:?}", after.profile);
     assert!(
         !before.profile.has_loads_read_once(),
         "{:?}",
         before.profile
     );
+    // Today's profile also reads callee signatures from its analyzer's graphs,
+    // which a function without callees does not ask.
     assert_eq!(
         profile::without_loads_read_once(profile::without_strict_tables(
             profile::without_argument_evidence(after.profile)

@@ -16,7 +16,7 @@ use crate::analysis::{
     AnalysisStatus, BoundaryConfidence, FunctionGraph, TAIL_JUMP_WARNING_PREFIX,
 };
 use crate::arm32::ArmMode;
-use crate::ir::{CallConvention, Effect, FunctionIr, LiftStatus, lift_function_for_schema};
+use crate::ir::{CallConvention, Effect, FunctionIr, LiftStatus, lift_function_for_profile};
 use crate::jump_table::JumpTableEvidence;
 use crate::ssa::{FunctionSsa, SsaStatus, build_ssa};
 
@@ -91,6 +91,11 @@ pub struct GraphSideInfo {
     /// Direct callees with a witnessed overwrite of an ABI-preserved register.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callee_overwrites_preserved: Vec<(u64, Vec<String>)>,
+    /// Calls through a pointer slot whose chained fixup rebases it to the
+    /// image's own code, with that code's address (`profile::slot_calls_of`):
+    /// direct calls under semantic profile bit 68.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slot_calls: Vec<(u64, u64)>,
     /// Jumps by which a compiler-split part continues in the function it
     /// belongs to, by jump address (see `analysis::fragment_exits`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -122,7 +127,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 12] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 14] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -135,6 +140,9 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 12] = [
     crate::callee_effects::CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX,
     crate::x86_32_abi::CALLEE_STACK_WARNING_PREFIX,
     crate::analysis::PLT_EXPORT_WARNING_PREFIX,
+    // Transfers resolved from the image's own encodings and fixups.
+    crate::analysis::REGISTER_BRANCH_WARNING_PREFIX,
+    crate::analysis::SLOT_CALL_WARNING_PREFIX,
     // Evidence about the function's language handler, not a gap.
     crate::analysis::HANDLER_PROVENANCE_PREFIX,
 ];
@@ -240,6 +248,7 @@ impl GraphSideInfo {
                     )
                 })
                 .collect(),
+            slot_calls: profile::slot_calls_of(graph),
             float_sites: Default::default(),
             arm32_vfp_arguments: false,
         }
@@ -272,6 +281,12 @@ impl GraphSideInfo {
                 // (`with_exception_continuations`), each with the warnings
                 // of its own traversal; one that is not is reported there.
                 side.graph_partial = warnings_leave_gaps(graph.status, &pe_catch::warnings(graph));
+            }
+            if profile.has_landing_pads() && pe_catch::has_landing_pads(graph) {
+                // The landing pads are rendered after the body, each with
+                // the warnings of its own traversal (bit 71).
+                side.graph_partial =
+                    warnings_leave_gaps(graph.status, &pe_catch::pad_warnings(graph));
             }
             side
         })
@@ -544,6 +559,10 @@ pub struct Output {
     pub provenance: Option<Box<Provenance>>,
     pub go_recovery: Option<Box<GoRecoveryDocument>>,
     pub macho_cleanup: Option<Box<MachoCleanupDocument>>,
+    /// The decompilation's status, unknown count and omitted unknowns
+    /// before the unwind-parts layer added its header, routines and
+    /// reasons (`with_unwind_parts`); `None` where it added none.
+    pub before_unwind_parts: Option<(DecompilationStatus, usize, usize)>,
 }
 
 impl Output {
@@ -590,25 +609,155 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
             Some(exports) => exports,
             None => callees,
         };
-        let ir = lift_function_for_schema(graph, profile.ir_schema);
+        let ir = lift_function_for_profile(graph, profile);
         let side = GraphSideInfo::for_semantics(graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(graph);
         let recovery = recovery_document(graph, profile, expected);
         let cleanup = cleanup_document(graph, profile);
         let continuations = exception_continuations(graph, profile);
-        with_detached_documents(
-            with_exception_continuations(
-                run_lifted(ir, side, profile, callees),
-                continuations,
-                profile,
-                callees,
+        let parts = super::unwind_parts::report(graph, profile, callees);
+        with_unwind_parts(
+            with_detached_documents(
+                with_exception_continuations(
+                    run_lifted(ir, side, profile, callees),
+                    continuations,
+                    profile,
+                    callees,
+                ),
+                recovery,
+                expected,
+                cleanup,
             ),
-            recovery,
-            expected,
-            cleanup,
+            parts,
+            profile,
+            callees,
         )
     })
+}
+
+/// On x86-64 ELF the personality sets RAX and RDX. The unwinder restores
+/// the stack pointer and the callee-saved registers at the guarded call.
+/// System V preserves the MXCSR controls (`mxcsr`). The cumulative flags
+/// have their own volatile root (`mxcsr_status`).
+fn elf_pad_live_ins(profile: &SemanticProfile) -> &'static [&'static str] {
+    const DEFINED: [&str; 10] = [
+        "rax", "rdx", "rsp", "rbx", "rbp", "r12", "r13", "r14", "r15", "mxcsr",
+    ];
+    if profile.has_x64_call_evidence() {
+        &DEFINED
+    } else {
+        // Older plans diagnosed an undefined read of the control fields.
+        &DEFINED[..DEFINED.len() - 1]
+    }
+}
+
+/// Check the routine while its simplified function and call table are
+/// available. These entry-state gaps belong to the enclosing function.
+fn check_pad_live_ins(owner: &mut Decompilation, address: u64, routine: &Output, defined: &[&str]) {
+    match pe_catch::undefined_live_ins(
+        routine.hir.as_ref().or_else(|| routine.ssa.hir()),
+        routine.emitted.as_deref(),
+        routine.profile.has_call_boundaries(),
+        defined,
+    ) {
+        None => owner.unknown(
+            Some(address),
+            "the registers a landing pad reads at its entry are not known",
+        ),
+        Some(names) => {
+            for name in names {
+                owner.unknown(
+                    Some(address),
+                    format!(
+                        "a landing pad reads {name} before writing it; the unwinder leaves it undefined"
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// The unwind-parts layer (`unwind_parts`), put into the finished output:
+/// each landing pad of the function's exception table decompiled as a
+/// routine of its own after the body, the header, and the reasons for what
+/// the text still does not show (a pad that could not be shown, the
+/// function a part of it belongs to). The function's IR, SSA and provenance
+/// documents stay those of the ordinary body; the lines of a routine carry
+/// their source spans and call sites and no tokens, as an exception
+/// continuation's do. The status before the layer is kept for the
+/// function's signature (`callee_reads::signature_of_output`).
+fn with_unwind_parts(
+    mut output: Output,
+    parts: Option<super::unwind_parts::Report>,
+    profile: &'static SemanticProfile,
+    callees: &dyn CalleeSource,
+) -> Output {
+    let Some(parts) = parts else {
+        return output;
+    };
+    output.before_unwind_parts = Some((
+        output.decompilation.status,
+        output.decompilation.unknowns.len(),
+        output.decompilation.omitted_unknowns,
+    ));
+    let mut routines = std::collections::BTreeMap::new();
+    if let Some(pads) = &parts.pads {
+        let renders = profile.passes.contains(PassSet::EMIT) && output.fallback.is_none();
+        // The routines repeat the body's blocks they reach, as exception
+        // continuations do: their instructions together are bounded.
+        let own: usize = output
+            .ir
+            .blocks
+            .iter()
+            .map(|block| block.instructions.len())
+            .sum();
+        let budget = own.saturating_mul(4).max(8192);
+        let mut spent = 0_usize;
+        for pad in pads.to_show() {
+            let routine = if !renders {
+                Err("the function's own text is a fallback".to_owned())
+            } else if super::cancel::ambient_cancelled() {
+                Err("cancelled at a stage boundary".to_owned())
+            } else {
+                match callees.landing_pad_graph(pad) {
+                    None => Err("its code could not be decoded".to_owned()),
+                    Some(graph) => {
+                        spent = spent.saturating_add(graph.instruction_count);
+                        if spent > budget {
+                            Err(format!(
+                                "the landing pads together repeat more than {budget} instructions"
+                            ))
+                        } else {
+                            let ir = lift_function_for_profile(&graph, profile);
+                            let side = GraphSideInfo::for_semantics(&graph, profile, callees);
+                            drop(graph);
+                            let routine = run_lifted(ir, side, profile, callees);
+                            if routine.fallback.is_some()
+                                || matches!(
+                                    routine.decompilation.status,
+                                    DecompilationStatus::Unsupported | DecompilationStatus::Failed
+                                )
+                            {
+                                Err("its routine has no structured text".to_owned())
+                            } else {
+                                check_pad_live_ins(
+                                    &mut output.decompilation,
+                                    pad,
+                                    &routine,
+                                    elf_pad_live_ins(profile),
+                                );
+                                Ok(routine.decompilation)
+                            }
+                        }
+                    }
+                }
+            };
+            routines.insert(pad, routine);
+        }
+    }
+    super::unwind_parts::apply(&mut output.decompilation, parts, routines);
+    output
 }
 
 /// As `run`, releasing the graph before SSA construction.
@@ -684,6 +833,20 @@ impl<'a> SignatureFork<'a> {
         self.answer
     }
 
+    /// The same fork, typing its text with `callees` (the same source with
+    /// the graph's PLT export names, see [`run_owned_with_signature`]).
+    fn with_callees<'b>(&self, callees: &'b dyn CalleeSource) -> SignatureFork<'b> {
+        SignatureFork {
+            profile: self.profile,
+            callees,
+            format: self.format.clone(),
+            architecture: self.architecture.clone(),
+            entry: self.entry,
+            only: self.only,
+            answer: None,
+        }
+    }
+
     /// What the read finds in the second text: the steps of [`native`]
     /// after the typed text that decide its status, then
     /// `callee_reads::signature_of_output`.
@@ -715,6 +878,7 @@ impl<'a> SignatureFork<'a> {
 /// unchanged; no stage after [`native`] can change the second text's
 /// status (no exception continuation, Go recovery document or PE resource
 /// note); and the run reaches the typed text.
+#[cfg(test)]
 pub(crate) fn run_owned_with_signature(
     graph: FunctionGraph,
     context: &Context,
@@ -752,16 +916,21 @@ pub(crate) fn run_owned_with_signature_scratch(
             Some(exports) => exports,
             None => callees,
         };
-        let ir = lift_function_for_schema(&graph, profile.ir_schema);
+        let ir = lift_function_for_profile(&graph, profile);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(&graph);
         let recovery = recovery_document(&graph, profile, expected);
         let cleanup = cleanup_document(&graph, profile);
         let continuations = exception_continuations(&graph, profile);
-        // A read sees the fork's own source: it answers only where the
-        // graph names no PLT stub of the image's own exports, so that a read
-        // would not name one either.
+        let parts = super::unwind_parts::report(&graph, profile, callees);
+        // A read sees the fork's own source. Under the
+        // current-signature-reads layer the read analyzes the function as
+        // the run did, so its graph names the same PLT stubs of the image's
+        // own exports and its text names them as the run's does: the fork
+        // types its text with the same names. Before that layer the read's
+        // graph names none, and the fork answers only where the run's names
+        // none either.
         let fork = fork.as_deref_mut().filter(|fork| {
             profile.has_callee_types()
                 && !profile.is_legacy()
@@ -769,7 +938,7 @@ pub(crate) fn run_owned_with_signature_scratch(
                 && profile::for_graph_with_callees(fork.profile, &graph, fork.callees).id
                     == fork.profile.id
                 && thunks.is_none()
-                && exports.is_none()
+                && (exports.is_none() || fork.profile.has_current_signature_reads())
                 && super::pe32_thunks::Pe32ImportThunks::for_profile(fork.profile, fork.callees)
                     .is_none()
                 && continuations.is_empty()
@@ -783,18 +952,40 @@ pub(crate) fn run_owned_with_signature_scratch(
             fork.entry = graph.entry;
             fork
         });
+        let fork_exports = fork
+            .as_ref()
+            .map(|fork| fork.callees)
+            .filter(|_| exports.is_some())
+            .and_then(|inner| {
+                super::elf_plt_exports::ElfPltExports::for_profile(&graph, inner, profile)
+            });
         drop(graph);
-        with_detached_documents(
-            with_exception_continuations_scratch(
-                run_lifted_with_scratch(ir, side, profile, callees, scratch, fork),
-                continuations,
-                profile,
-                callees,
-                scratch,
+        let output = match (fork, fork_exports.as_ref()) {
+            (Some(fork), Some(named)) => {
+                let mut named_fork = fork.with_callees(named);
+                let output = run_lifted_with_scratch(
+                    ir,
+                    side,
+                    profile,
+                    callees,
+                    scratch,
+                    Some(&mut named_fork),
+                );
+                fork.answer = named_fork.answer;
+                output
+            }
+            (fork, _) => run_lifted_with_scratch(ir, side, profile, callees, scratch, fork),
+        };
+        with_unwind_parts(
+            with_detached_documents(
+                with_exception_continuations(output, continuations, profile, callees),
+                recovery,
+                expected,
+                cleanup,
             ),
-            recovery,
-            expected,
-            cleanup,
+            parts,
+            profile,
+            callees,
         )
     })
 }
@@ -808,7 +999,8 @@ pub(crate) fn run_owned_with_signature_scratch(
 /// there is no signature (`signature_needs_text`). Where a stage after the
 /// text may change its status (an exception continuation, a Go recovery
 /// document, a PE resource note, PE32 import thunks), the whole run is
-/// made.
+/// made. The unwind-parts layer changes no signature: the status it read
+/// before the layer is the one the signature reads.
 pub(crate) fn read_signature(
     graph: FunctionGraph,
     requested: &'static SemanticProfile,
@@ -854,7 +1046,7 @@ pub(crate) fn read_signature(
             only: true,
             answer: None,
         };
-        let ir = lift_function_for_schema(&graph, profile.ir_schema);
+        let ir = lift_function_for_profile(&graph, profile);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         drop(graph);
         drop(run_lifted_with_scratch(
@@ -900,6 +1092,8 @@ fn exception_continuations(
 ) -> Vec<pe_catch::Section> {
     if profile.renders_pe_catch_continuations() {
         pe_catch::sections(graph)
+    } else if profile.has_landing_pads() {
+        pe_catch::pad_sections(graph)
     } else {
         Vec::new()
     }
@@ -949,26 +1143,27 @@ fn with_exception_continuations_scratch(
         .sum();
     for section in sections {
         let address = section.address;
+        let kind = section.kind;
+        let label = kind.label();
         for reason in section.open {
             output.decompilation.unknown(Some(address), reason);
         }
         if super::cancel::ambient_cancelled() {
             output.decompilation.unknown(
                 Some(address),
-                "exception continuation is not rendered: cancelled at a stage boundary",
+                format!("{label} is not rendered: cancelled at a stage boundary"),
             );
             continue;
         }
         let not_rendered = |output: &mut Output, reason: &str| {
             if output.decompilation.lines.len() + 1 < super::MAX_LINES {
                 output.decompilation.lines.push(pe_catch::comment(format!(
-                    "// exception continuation 0x{address:x}: code of this function that only an exception reaches; not rendered: {reason}"
+                    "// {label} 0x{address:x}: code of this function that only an exception reaches; not rendered: {reason}"
                 )));
             }
-            output.decompilation.unknown(
-                Some(address),
-                format!("exception continuation is not rendered: {reason}"),
-            );
+            output
+                .decompilation
+                .unknown(Some(address), format!("{label} is not rendered: {reason}"));
         };
         let graph = match section.graph {
             Ok(graph) => graph,
@@ -977,7 +1172,14 @@ fn with_exception_continuations_scratch(
                 continue;
             }
         };
-        let ir = lift_function_for_schema(&graph, profile.ir_schema);
+        // The owner's ordinary blocks can all return while a detached
+        // cleanup ends in _Unwind_Resume. Select the synthetic terminator
+        // from that routine's own calls only for the bit 71 pad renderer.
+        let profile = match kind {
+            pe_catch::Kind::LandingPad => profile::with_precise_noreturn_for_graph(profile, &graph),
+            pe_catch::Kind::Continuation => profile,
+        };
+        let ir = lift_function_for_profile(&graph, profile);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         drop(graph);
         let routine = run_lifted_with_scratch(ir, side, profile, callees, scratch, None);
@@ -989,6 +1191,9 @@ fn with_exception_continuations_scratch(
         {
             not_rendered(&mut output, "its routine has no structured text");
             continue;
+        }
+        if let Some(defined) = kind.defined_live_ins() {
+            check_pad_live_ins(&mut output.decompilation, address, &routine, defined);
         }
         let routine = routine.decompilation;
         let added: usize = section
@@ -1007,7 +1212,7 @@ fn with_exception_continuations_scratch(
             .decompilation
             .lines
             .extend(section.notes.into_iter().map(pe_catch::comment));
-        let (from, to) = pe_catch::routine_names(address);
+        let (from, to) = pe_catch::routine_names_of(kind, address);
         output
             .decompilation
             .lines
@@ -1023,12 +1228,17 @@ fn with_exception_continuations_scratch(
         if routine.status != DecompilationStatus::Complete && routine.unknowns.is_empty() {
             output
                 .decompilation
-                .unknown(Some(address), "exception continuation is partial");
+                .unknown(Some(address), format!("{label} is partial"));
         }
         for unknown in routine.unknowns {
+            let article = if kind == pe_catch::Kind::Continuation {
+                "an"
+            } else {
+                "a"
+            };
             output.decompilation.unknown(
                 unknown.address.or(Some(address)),
-                format!("in an exception continuation: {}", unknown.reason),
+                format!("in {article} {label}: {}", unknown.reason),
             );
         }
         output.decompilation.omitted_unknowns += routine.omitted_unknowns;
@@ -1067,6 +1277,23 @@ fn with_detached_documents(
     output
 }
 
+/// Select the full cache key for a pinned or freshly staged graph through
+/// the same dispatcher as `run_with`. Only Mach-O ARC and Darwin stack-check
+/// candidates need the image's callee evidence to select a profile.
+pub(crate) fn current_profile_for_graph(
+    root: &std::path::Path,
+    binary_id: &str,
+    graph: &FunctionGraph,
+) -> &'static SemanticProfile {
+    let requested = profile::current();
+    if profile::has_macho_callee_candidates(graph) {
+        let callees = super::callees::for_binary(root, binary_id, None);
+        profile::for_graph_with_callees(requested, graph, callees.as_ref())
+    } else {
+        profile::for_graph_with_callees(requested, graph, &NoCallees)
+    }
+}
+
 /// Look up today's semantic profile for a pinned graph. An older base
 /// artifact may predate a supported call or detached continuation.
 pub fn cached_current_for_pin(
@@ -1075,128 +1302,33 @@ pub fn cached_current_for_pin(
     address: u64,
     graph_id: &str,
 ) -> anyhow::Result<Option<crate::decomp_store::SavedDecompilation>> {
-    cached_current_for_graph(root, binary_id, address, graph_id, |complete_base| {
-        // The store selects the lift and call contract; current text uses
-        // the readable twin with explicit call argument uncertainty.
-        crate::store::pinned_graph_semantic_profile(
-            root,
-            binary_id,
-            address,
-            graph_id,
-            complete_base,
-        )
-        .map(profile::with_readable)
-        .map(profile::with_explicit_call_arguments)
-        .map(profile::with_objc_arc_contracts)
-        .map(profile::with_terminal_noreturn_abi)
-        .map(profile::with_qualified_abi_header)
-        .map(profile::with_constant_literals)
-        .map(profile::with_library_types)
-        .map(profile::with_readable_text)
-        .map(profile::with_inferred_types)
-        .map(profile::with_readable_structure)
-        .map(profile::with_readable_declarations)
-        .map(profile::with_named_types)
-        .map(profile::with_exact_casts)
-        .map(profile::with_struct_types)
-        .map(profile::with_propagated_types)
-        .map(profile::with_callee_types)
-        .map(profile::with_array_types)
-        .map(profile::with_cast_types)
-        .map(profile::with_names)
-        .map(profile::with_return_types)
-        .map(profile::with_field_types)
-        .map(profile::with_callee_arity)
-        .map(profile::with_sliced_strings)
-        .map(profile::with_merged_exits)
-        .map(profile::with_var_storage)
-        .map(profile::with_extended_abi_arity)
-        .map(profile::with_use_types)
-        .map(profile::with_mba_add)
-        .map(profile::with_aapcs64_float_results)
-        .map(profile::with_recorded_answers)
-        .map(profile::with_shown_arity)
-        .map(profile::with_strict_shown_arity)
-        .map(profile::with_unread_unknown_bits)
-        .map(profile::with_callee_preserved_regs)
-        .map(profile::with_callee_saved_table_bases)
-        .map(profile::with_strict_callee_proofs)
-        .map(profile::with_indirect_tail_targets)
-        .map(profile::with_static_jump_targets)
-        .map(profile::with_pair_results)
-        .map(profile::with_valid_c)
-        .map(profile::with_source_structure)
-        .map(profile::with_source_returns)
-        .map(profile::with_unoptimized_switches)
-        .map(profile::with_mba_carry_add)
-        .map(profile::with_loads_read_once)
-        .map(profile::with_strict_tables)
-        .map(profile::with_argument_evidence)
-        .map(profile::with_go_inputs)
-        .map(profile::with_go_spills)
-        .map(profile::with_call_proofs)
-        .map(profile::with_go_tail_inputs)
-        .map(profile::with_input_proofs)
-        .map(profile::with_go_frames)
-        .map(profile::with_padded_spills)
-        .map(profile::with_aligned_restarts)
-        .map(profile::with_flat_traces)
-        .map(profile::with_frame_provenance)
-        .map(profile::with_frame_bounds)
-        .map(profile::with_native_aot_signatures)
-        .map(profile::with_go_bounds)
-        .map(profile::with_register_returns)
-        .map(profile::with_bounds_registers)
-        .map(profile::with_managed_abi)
-    })
+    let selected = crate::store::pinned_graph_semantic_profile(root, binary_id, address, graph_id)?;
+    cached_current_for_graph(root, binary_id, address, graph_id, selected)
 }
 
-/// Select the profile using the verified pin or the graph staged under that ID.
+/// Look up the profile selected from the verified pin or staged graph.
 pub(crate) fn cached_current_for_graph(
     root: &std::path::Path,
     binary_id: &str,
     address: u64,
     graph_id: &str,
-    selected: impl FnOnce(bool) -> anyhow::Result<&'static SemanticProfile>,
+    selected: &'static SemanticProfile,
 ) -> anyhow::Result<Option<crate::decomp_store::SavedDecompilation>> {
     let cached = |profile| {
         crate::decomp_store::cached_decompilation_for_profile(
             root, binary_id, address, graph_id, profile,
         )
     };
-    let native = profile::with_call_site_evidence(profile::native());
-    let base = cached(native);
-    let old = if matches!(&base, Ok(None)) {
-        cached(profile::native())
-    } else {
-        Ok(None)
-    };
-    let complete = |result: &anyhow::Result<Option<crate::decomp_store::SavedDecompilation>>| matches!(result, Ok(Some(saved)) if saved.ir_status == AnalysisStatus::Complete);
-    let selected = selected(complete(&base) || complete(&old))?;
-    if selected == native {
-        return if matches!(&base, Ok(None)) { old } else { base };
-    }
-
-    let mut hit = cached(selected);
-    if matches!(&hit, Ok(None))
+    let hit = cached(selected)?;
+    if hit.is_none()
         && selected.has_call_site_evidence()
         && let Some(previous) = profile::profile(profile::evidence_base_id(selected.id))
     {
-        // A sweep may already have published a verified answer under the
-        // same lift and call contract. Keep its pin rather than rendering a
-        // second copy on a warm request.
-        hit = cached(previous);
+        // A sweep may have published the same lift and call contract
+        // without site evidence. Unrelated native hints cannot serve it.
+        return cached(previous);
     }
-
-    // A damaged base hint cannot hide a verified hit for the selected profile.
-    let base_error = base.err().or_else(|| old.err());
-    match (base_error, hit) {
-        (None, result) | (Some(_), result @ Ok(Some(_))) => result,
-        (Some(base), Ok(None)) => Err(base),
-        (Some(base), Err(extended)) => Err(base.context(format!(
-            "current semantic cache lookup failed: {extended:#}"
-        ))),
-    }
+    Ok(hit)
 }
 
 fn run_lifted(
@@ -1234,12 +1366,15 @@ fn run_lifted_with_scratch(
             provenance: None,
             go_recovery: None,
             macho_cleanup: None,
+            before_unwind_parts: None,
         };
     }
     debug_assert!(profile.passes.contains(PassSet::PRUNED_SSA));
     let options = BuildOptions {
         call_results: profile.passes.contains(PassSet::CALLS),
         aarch64_ccmp_flags: profile.has_readable_structure(),
+        aarch64_fp_slices: profile.has_float_slices()
+            || side.as_ref().is_none_or(|graph| graph.format != "macho"),
         ..BuildOptions::default()
     };
     let mut output = native_with_scratch(ir, side, profile, &options, callees, scratch, fork);
@@ -1370,6 +1505,7 @@ fn go_tail_targets(ir: &FunctionIr, side: &GraphSideInfo, callees: &dyn CalleeSo
 /// The call passes run on a built function before simplification, so that
 /// state only an unknown continuation could observe is free to be removed:
 /// tail calls, direct and indirect, and Go runtime routines' contracts.
+#[allow(clippy::too_many_arguments)]
 fn call_shapes(
     function: &mut hir::Function,
     side: Option<&GraphSideInfo>,
@@ -1377,7 +1513,7 @@ fn call_shapes(
     objc_arc_calls: &std::collections::BTreeMap<u64, calls::ObjcArcRegister>,
     arc_contracts: bool,
     use_types: bool,
-    (tail_targets, static_targets): (bool, bool),
+    (tail_targets, static_targets, pointers): (bool, bool, bool),
     schema: u32,
 ) {
     calls::prepare(function, side, schema);
@@ -1389,7 +1525,7 @@ fn call_shapes(
         (true, false) => Some(callees),
         (false, _) => None,
     };
-    super::structure_tail::indirect_tail_calls(function, side, use_types, known, schema);
+    super::structure_tail::indirect_tail_calls(function, side, use_types, known, pointers, schema);
     super::structure_tail::fragment_exits(function, side);
     super::structure_tail::function_ends(function, side);
     calls::complete_tail_inputs(function);
@@ -1439,6 +1575,22 @@ pub(crate) fn native(
     native_with_scratch(ir, side, profile, options, callees, &mut scratch, None)
 }
 
+/// The mode and enabled evidence for tail-call boundaries of an ARM32 graph.
+fn arm_starts(
+    profile: &SemanticProfile,
+    side: Option<&GraphSideInfo>,
+) -> Option<super::tailcall::ArmStarts> {
+    let side = side?;
+    (profile.has_called_starts() && side.architecture == "arm").then_some(
+        super::tailcall::ArmStarts {
+            mode: side.arm_mode?,
+            frame_entries: profile.has_arm32_tail_entries() && side.format == "elf",
+        },
+    )
+}
+
+/// [`native`], answering `fork` from the same recovered function when the
+/// run reaches the typed-text stage.
 fn native_with_scratch(
     mut ir: FunctionIr,
     mut side: Option<GraphSideInfo>,
@@ -1458,6 +1610,14 @@ fn native_with_scratch(
     {
         super::x87::model_clearing(&mut ir);
     }
+    // The slot-call layer: a call through a slot its chained fixup rebases
+    // to the image's own code calls that code, before anything reads the
+    // calls (`calls::resolve_slot_calls`).
+    if profile.has_slot_calls()
+        && let Some(side) = side.as_ref()
+    {
+        calls::resolve_slot_calls(&mut ir, &side.slot_calls);
+    }
     let calls_pass = profile.passes.contains(PassSet::CALLS);
     let objc_arc_calls = if profile::has_objc_arc_register_profile(profile.id) {
         calls::objc_arc_calls(&ir, callees)
@@ -1466,11 +1626,15 @@ fn native_with_scratch(
     };
     // The IR before any start was left out, kept while some was.
     let mut untrimmed = None;
+    // The called-starts layer: an ARM32 function's jump to a start a direct
+    // call of the image enters, in the function's own instruction set, may
+    // be a tail call (`tailcall`).
+    let arm_starts = arm_starts(profile, side.as_ref());
     if calls_pass {
         // Before construction, so that the stored IR is the one the HIR
         // was built from.
         if let Some(side) = side.as_mut() {
-            let starts = super::tailcall::tail_starts(&ir, callees, &[]);
+            let starts = super::tailcall::tail_starts(&ir, callees, &[], arm_starts);
             if !starts.is_empty() {
                 untrimmed = Some(ir.clone());
                 super::tailcall::leave_out(&mut ir, &starts);
@@ -1531,17 +1695,30 @@ fn native_with_scratch(
             // would use does not hold for these conventions. The values are
             // reported instead (see `xmm_results::report`). The places
             // observe the entry value and call results even where the
-            // report falls back to definitions for an older IR.
+            // report falls back to definitions for an older IR. The
+            // floats-and-saves layer lists a System V AMD64 call's XMM
+            // registers too where the function wrote one of them for it,
+            // and call recovery places them by the callee's evidence
+            // (`calls::sysv_float_arguments`).
             Some(convention) if renders_float_returns => {
-                if observed == super::xmm_results::Observed::EntryAndResults {
-                    super::xmm_results::return_sites_from(entries)
+                let observed_entries;
+                let entries = if observed == super::xmm_results::Observed::EntryAndResults {
+                    entries
                 } else {
-                    super::xmm_results::return_sites_from(&super::xmm_results::hidden(
+                    observed_entries = super::xmm_results::hidden(
                         ir,
                         &super::xmm_results::Sites::NONE,
                         convention,
                         super::xmm_results::Observed::EntryAndResults,
-                    ))
+                    );
+                    &observed_entries[..]
+                };
+                if profile.has_floats_and_saves()
+                    && convention == super::xmm_results::FloatConvention::SysVAmd64
+                {
+                    super::float_calls::written_sites(entries)
+                } else {
+                    super::xmm_results::return_sites_from(entries)
                 }
             }
             _ => super::xmm_results::Sites::default(),
@@ -1561,7 +1738,15 @@ fn native_with_scratch(
             return None;
         }
         let convention = calls::function_convention(ir, Some(side?))?;
-        super::pair_results::plan(ir, convention, callees)
+        super::pair_results::plan(
+            ir,
+            convention,
+            callees,
+            profile.has_call_boundaries(),
+            profile.has_x1_past_branches(),
+            profile.has_a64_gaps(),
+            profile.has_call_reads(),
+        )
     };
     let mut pair_plan = pair_plan_of(&ir, side.as_ref());
     let mut sites = float_sites_from(&ir, &float_hidden);
@@ -1604,6 +1789,7 @@ fn native_with_scratch(
             (
                 profile.has_indirect_tail_targets(),
                 profile.has_static_jump_targets(),
+                profile.has_tail_pointers(),
             ),
             ir.schema_version,
         );
@@ -1655,7 +1841,7 @@ fn native_with_scratch(
                 let mut again = untrimmed.clone();
                 let mut trimmed_side = side.clone();
                 trimmed_side.tail_targets =
-                    super::tailcall::trim_except(&mut again, callees, &kept);
+                    super::tailcall::trim_except(&mut again, callees, &kept, arm_starts);
                 trimmed_side.go_tail_targets = go_tail_targets(&again, &trimmed_side, callees);
                 trimmed_side.go_forwarder = profile.has_go_tail_inputs()
                     && super::tailcall::go_forwarder(&again, &trimmed_side, callees);
@@ -1718,6 +1904,7 @@ fn native_with_scratch(
                     (
                         profile.has_indirect_tail_targets(),
                         profile.has_static_jump_targets(),
+                        profile.has_tail_pointers(),
                     ),
                     again.schema_version,
                 );
@@ -1775,6 +1962,8 @@ fn native_with_scratch(
                     mba_add: profile.has_mba_add(),
                     unread_unknown_bits: profile.has_unread_unknown_bits(),
                     mba_carry_add: profile.has_mba_carry_add(),
+                    arm_predicated_selects: profile.has_arm_predicated_selects(),
+                    arm_subtract_zero_selects: profile.has_arm_subtract_zero_selects(),
                 };
                 let mut stats =
                     simplify::run_with_scratch(function, &simplify_options, &mut scratch.simplify);
@@ -1806,6 +1995,7 @@ fn native_with_scratch(
                     &simplify_options,
                     stats,
                     pending,
+                    profile.has_float_slices(),
                 )
             };
             let mut cancelled = super::cancel::requested();
@@ -1879,6 +2069,10 @@ fn native_with_scratch(
                             (profile.has_native_aot_signatures() || profile.has_go_bounds())
                                 .then_some(ir),
                             Some(profile),
+                            profile.has_call_boundaries(),
+                            profile.has_floats_and_saves(),
+                            profile.has_stack_store_coverage(),
+                            profile.has_x64_call_evidence(),
                         )
                     };
                 let finish_recovery = |ir: &FunctionIr,
@@ -1894,6 +2088,11 @@ fn native_with_scratch(
                         discharge_terminal_noreturn_abi(function, side);
                     }
                     calls::keep_checked_results(function);
+                    if profile.has_floats_and_saves()
+                        && let Some(convention) = calls::function_convention(ir, side)
+                    {
+                        super::float_calls::restore_popped_returns(ir, function, convention);
+                    }
                     // The arena still has the room construction and rewriting
                     // needed; most of those values are gone, and nothing from
                     // here on adds one.
@@ -1928,6 +2127,9 @@ fn native_with_scratch(
                                         .contains(PassSet::AARCH64_SIGNED_ADD),
                                     mba_add: profile.has_mba_add(),
                                     unread_unknown_bits: true,
+                                    arm_predicated_selects: profile.has_arm_predicated_selects(),
+                                    arm_subtract_zero_selects: profile
+                                        .has_arm_subtract_zero_selects(),
                                     mba_carry_add: profile.has_mba_carry_add(),
                                 },
                             );
@@ -1956,7 +2158,7 @@ fn native_with_scratch(
                     build_stats.work,
                 );
                 // Demand-driven callee-preserved register resolution (profile
-                // bit 57): only functions with a shown-live call-clobbered
+                // bit 88): only functions with a shown-live call-clobbered
                 // unknown, vector/extra call result, or undischarged float
                 // issue query `callee_preserved` and rebuild SSA.
                 if profile.has_callee_preserved_regs()
@@ -1970,7 +2172,7 @@ fn native_with_scratch(
                         )?;
                         // Bit 58 proves from the callee's entry block
                         // (`PreservedAbi::entry_proved`), under answers of its
-                        // own; bit 57 keeps its answers and its text.
+                        // own; bit 88 keeps its answers and its text.
                         Some(if profile.has_strict_callee_proofs() {
                             abi.strict()
                         } else if profile.has_callee_saved_table_bases() {
@@ -2045,6 +2247,7 @@ fn native_with_scratch(
                             (
                                 profile.has_indirect_tail_targets(),
                                 profile.has_static_jump_targets(),
+                                profile.has_tail_pointers(),
                             ),
                             ir.schema_version,
                         );
@@ -2215,6 +2418,7 @@ fn native_with_scratch(
                 provenance,
                 go_recovery: None,
                 macho_cleanup: None,
+                before_unwind_parts: None,
             }
         }
         Err(error) => {
@@ -2254,6 +2458,7 @@ fn native_with_scratch(
                 provenance: None,
                 go_recovery: None,
                 macho_cleanup: None,
+                before_unwind_parts: None,
             }
         }
     }
@@ -2469,6 +2674,7 @@ fn typed_text(
                     function,
                     callees,
                     profile.has_source_structure(),
+                    profile.has_call_boundaries(),
                 )
             })
             .flatten();
@@ -2514,6 +2720,7 @@ fn typed_text(
         profile.has_extended_abi_arity(),
         profile.has_use_types(),
         leaf_groups.map(|g| g.words()),
+        profile.has_call_boundaries(),
     );
     let frame = if profile.has_go_frames() && convention == Some(GoInternalAmd64) {
         if profile.has_frame_provenance() {
@@ -2571,6 +2778,14 @@ fn typed_text(
     summary.name = callees
         .name(function.entry)
         .map(|name| super::callees::c_identifier(&name));
+    // The floats-and-saves layer: what the unwind codes of a Microsoft x64
+    // function that saves one of XMM6-XMM15 say it saves (`float_calls`).
+    if profile.has_floats_and_saves()
+        && convention == Some(crate::ir::CallConvention::MicrosoftX64)
+        && super::float_calls::saves_vector_registers(function)
+    {
+        summary.saved_vectors = callees.saved_vector_registers(function.entry);
+    }
     // Row 83: a floating-point argument register that only a
     // variadic prologue's save-area store reads is spilled for
     // `va_arg`, not a parameter the body uses
@@ -2637,6 +2852,7 @@ fn typed_text(
             callee_types,
             profile.has_array_types(),
             profile.has_use_types(),
+            profile.has_entry_spill_types(),
         );
         typing.forgot_void_results(forgotten.clone());
         typing.unread_by_callers(unread.clone());

@@ -27,7 +27,6 @@
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 
-use crate::fast_hash::{FastHashMap, FastHashSet as HashSet};
 use std::collections::HashMap;
 
 use crate::ir::{BinaryOp, FlagRule};
@@ -38,7 +37,7 @@ use super::hir::{
     Class, CondCode, Flag, FloatPred, Function, IntrinsicDef, IntrinsicId, Issue, IssueKind,
     MAX_ISSUES, Op, Pred, Status, Terminator, Value, ValueId, ValueOp, VarId,
 };
-use super::id_hash::IdMap;
+use super::id_hash::{IdMap, IdSet};
 use super::limits::{
     Budget, LimitHit, MAX_FIXPOINT_ROUNDS, MAX_REWRITES_PER_VALUE, MAX_VALUES, Stage, WORK_BUDGET,
 };
@@ -110,6 +109,8 @@ pub struct Options {
     /// Unknown bits nothing reads leave the text
     /// (`PassSet::UNREAD_UNKNOWN_BITS`, see `condense_demand`).
     pub unread_unknown_bits: bool,
+    pub arm_predicated_selects: bool,
+    pub arm_subtract_zero_selects: bool,
 }
 
 impl Stats {
@@ -150,6 +151,8 @@ impl Default for Options {
             mba_add: false,
             unread_unknown_bits: false,
             mba_carry_add: false,
+            arm_predicated_selects: false,
+            arm_subtract_zero_selects: false,
         }
     }
 }
@@ -264,7 +267,8 @@ struct CxScratch {
     user_offsets: Vec<u32>,
     users: Vec<u32>,
     user_cursor: Vec<u32>,
-    extra_users: FastHashMap<ValueId, Vec<ValueId>>,
+    extra_users: IdMap<ValueId, smallvec::SmallVec<[ValueId; 4]>>,
+    found_users: Vec<ValueId>,
     queue: VecDeque<ValueId>,
     queued: Vec<bool>,
     rewrites: Vec<u8>,
@@ -350,7 +354,10 @@ pub struct Cx<'a> {
     user_offsets: Vec<u32>,
     users: Vec<u32>,
     /// Users gained since the user lists were built.
-    extra_users: IdMap<ValueId, Vec<ValueId>>,
+    /// Most values gain one or two: those stay inline.
+    extra_users: IdMap<ValueId, smallvec::SmallVec<[ValueId; 4]>>,
+    /// The users `requeue_users` gathers, kept between calls.
+    found_users: Vec<ValueId>,
     queue: VecDeque<ValueId>,
     queued: Vec<bool>,
     rewrites: Vec<u8>,
@@ -389,13 +396,15 @@ fn kind_index(kind: Kind) -> usize {
 type RuleBuckets = [Vec<&'static Rule>; rules::KIND_COUNT];
 
 fn rule_buckets(options: &Options) -> &'static RuleBuckets {
-    static BUCKETS: [OnceLock<RuleBuckets>; 12] = [const { OnceLock::new() }; 12];
+    static BUCKETS: [OnceLock<RuleBuckets>; 48] = [const { OnceLock::new() }; 48];
     let conditions = options.conditions;
     let signed_add = conditions && options.aarch64_signed_add;
     let index = usize::from(conditions)
         + usize::from(signed_add)
         + 3 * usize::from(options.mba_add)
-        + 6 * usize::from(options.mba_carry_add);
+        + 6 * usize::from(options.mba_carry_add)
+        + 12 * usize::from(options.arm_predicated_selects)
+        + 24 * usize::from(options.arm_subtract_zero_selects);
     BUCKETS[index].get_or_init(|| {
         let mut buckets = std::array::from_fn(|_| Vec::new());
         for rule in RULES {
@@ -403,6 +412,13 @@ fn rule_buckets(options: &Options) -> &'static RuleBuckets {
                 && (rule.id != rules::COND_AARCH64_SIGNED_ADD || signed_add)
                 && (rule.id != rules::MBA_ADD || options.mba_add)
                 && (rule.id != rules::MBA_CARRY_ADD || options.mba_carry_add)
+                && (options.arm_predicated_selects
+                    || !matches!(
+                        rule.id,
+                        rules::SELECT_REPEATED_INTEGER_COMPARE | rules::SELECT_EQUAL_ZERO
+                    ))
+                && (rule.id != rules::SELECT_EQUAL_SUBTRACT_ZERO
+                    || options.arm_subtract_zero_selects)
             {
                 buckets[kind_index(rule.kind)].push(rule);
                 if rule.kind == Kind::Bin {
@@ -548,6 +564,7 @@ impl<'a> Cx<'a> {
             user_offsets: std::mem::take(&mut scratch.user_offsets),
             users: std::mem::take(&mut scratch.users),
             extra_users: std::mem::take(&mut scratch.extra_users),
+            found_users: std::mem::take(&mut scratch.found_users),
             queue: std::mem::take(&mut scratch.queue),
             queued: std::mem::take(&mut scratch.queued),
             rewrites: std::mem::take(&mut scratch.rewrites),
@@ -1118,7 +1135,8 @@ impl<'a> Cx<'a> {
 
     /// Queue everything that reads `v` or a value `v` stands for.
     fn requeue_users(&mut self, v: ValueId) {
-        let mut found = Vec::new();
+        let mut found = std::mem::take(&mut self.found_users);
+        found.clear();
         let mut member = v;
         let mut members = 0u64;
         loop {
@@ -1136,14 +1154,14 @@ impl<'a> Cx<'a> {
                 break;
             }
         }
-        if !self.spend(found.len() as u64 + members) {
-            return;
-        }
-        for user in found {
-            if self.forward[user as usize] == user && self.block_of[user as usize] != NONE {
-                self.enqueue(user);
+        if self.spend(found.len() as u64 + members) {
+            for &user in &found {
+                if self.forward[user as usize] == user && self.block_of[user as usize] != NONE {
+                    self.enqueue(user);
+                }
             }
         }
+        self.found_users = found;
     }
 
     fn note_fired(&mut self, rule: RuleId) {
@@ -1303,11 +1321,13 @@ impl<'a> Cx<'a> {
             .iter()
             .flat_map(|block| block.phis.iter().copied())
             .collect();
+        // Empty again after each root: one list serves them all.
+        let mut frames: Vec<(ValueId, smallvec::SmallVec<[ValueId; 4]>, usize)> = Vec::new();
+        let mut members: smallvec::SmallVec<[ValueId; 4]> = smallvec::SmallVec::new();
         for root in phis {
             if index[root as usize] != NONE {
                 continue;
             }
-            let mut frames: Vec<(ValueId, smallvec::SmallVec<[ValueId; 4]>, usize)> = Vec::new();
             let Some(inputs) = self.phi_inputs(root) else {
                 continue;
             };
@@ -1351,7 +1371,7 @@ impl<'a> Cx<'a> {
                 if low[node as usize] != index[node as usize] {
                     continue;
                 }
-                let mut members = Vec::new();
+                members.clear();
                 while let Some(member) = stack.pop() {
                     on_stack[member as usize] = false;
                     members.push(member);
@@ -1366,13 +1386,25 @@ impl<'a> Cx<'a> {
 
     fn collapse_group(&mut self, members: &[ValueId]) {
         let mut outside = None;
-        let group: HashSet<ValueId> = members.iter().copied().collect();
+        // Most groups are one phi: a set only for the larger ones.
+        let group: IdSet<ValueId> = if members.len() > 8 {
+            members.iter().copied().collect()
+        } else {
+            IdSet::default()
+        };
+        let in_group = |input: &ValueId| {
+            if members.len() > 8 {
+                group.contains(input)
+            } else {
+                members.contains(input)
+            }
+        };
         for &member in members {
             let Some(inputs) = self.phi_inputs(member) else {
                 return;
             };
             for input in inputs {
-                if group.contains(&input) {
+                if in_group(&input) {
                     continue;
                 }
                 match outside {
@@ -1462,6 +1494,7 @@ impl<'a> Cx<'a> {
         scratch.user_offsets = self.user_offsets;
         scratch.users = self.users;
         scratch.extra_users = self.extra_users;
+        scratch.found_users = self.found_users;
         scratch.queue = self.queue;
         scratch.queued = self.queued;
         scratch.rewrites = self.rewrites;

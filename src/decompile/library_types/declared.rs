@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Documented declarations of system library functions the prototype
 //! database has no row for, read by the use-types layer
 //! (`PassSet::USE_TYPES`) only: their parameter count fixes a call's

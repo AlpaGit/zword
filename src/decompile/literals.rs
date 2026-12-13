@@ -387,9 +387,8 @@ pub(crate) struct Uses {
 /// used, and the names the text already gives a meaning.
 pub(crate) type Hook<'a> = &'a dyn Fn(ValueId, u64, u16, Uses, &Reserved<'_>) -> Option<Shown>;
 
-/// The names the text of a function already gives a meaning
-/// (`reserved_names`), worked out the first time a name is checked: most
-/// functions print no name that needs the check.
+/// The names the text of a function already gives a meaning: the C words of
+/// [`ReservedNames::WORDS`] and the names of the function's variables.
 pub(crate) struct Reserved<'f> {
     function: &'f Function,
     names: OnceCell<ReservedNames>,

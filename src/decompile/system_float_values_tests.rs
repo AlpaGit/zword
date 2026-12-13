@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Floating-point return values and call arguments of the System V AMD64
 //! and AAPCS64 conventions in the pseudocode (semantic row 83).
 //!
@@ -28,7 +29,7 @@ const CALL: &[u8] = &[0xe8, 0x00, 0x10, 0x00, 0x00];
 /// A graph of `format` and `architecture`: blocks of instruction bytes laid
 /// out one after another from `entry`, each with the indexes of its
 /// successor blocks.
-fn graph(
+pub(super) fn graph(
     format: &str,
     architecture: &str,
     entry: u64,

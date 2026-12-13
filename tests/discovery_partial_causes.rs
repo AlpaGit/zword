@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Measurement harness, not a correctness test: for each binary named in
 //! `ZWORD_CAUSES_PATHS` (separated by `;`), discover its functions with the
 //! limits the Borer gate gives `sweep-prepare`, analyze and decompile every
@@ -462,6 +463,7 @@ fn measure(path: &Path, trace_check: bool) -> serde_json::Value {
                 output.side.as_ref(),
                 false,
                 None,
+                false,
                 output.ir.schema_version,
             );
             trace_functions += 1;
