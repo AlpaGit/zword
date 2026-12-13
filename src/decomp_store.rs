@@ -7192,6 +7192,19 @@ mod callee_log {
     }
 
     impl<'a> Recording<'a> {
+        // The profile pins which question was asked. The recorded answer
+        // says only that the physical input list is empty. Neither query
+        // runs when there is a library prototype at this address.
+        fn record_empty(&self, address: u64, empty: bool) -> bool {
+            if empty {
+                self.log
+                    .borrow_mut()
+                    .address_prototypes
+                    .insert(address, NATIVE_AOT_EMPTY);
+            }
+            empty
+        }
+
         fn record_groups(
             &self,
             address: u64,
@@ -7719,15 +7732,11 @@ mod callee_log {
         }
 
         fn native_aot_empty(&self, address: u64) -> bool {
-            if !self.inner.native_aot_empty(address) {
-                return false;
-            }
-            // Only queried when there is no library prototype at this address.
-            self.log
-                .borrow_mut()
-                .address_prototypes
-                .insert(address, NATIVE_AOT_EMPTY);
-            true
+            self.record_empty(address, self.inner.native_aot_empty(address))
+        }
+
+        fn native_aot_no_inputs(&self, address: u64) -> bool {
+            self.record_empty(address, self.inner.native_aot_no_inputs(address))
         }
 
         fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {

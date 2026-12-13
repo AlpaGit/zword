@@ -451,6 +451,11 @@ pub trait CalleeSource {
         false
     }
 
+    /// Also accept declarations whose result needs no hidden argument.
+    fn native_aot_no_inputs(&self, address: u64) -> bool {
+        self.native_aot_empty(address)
+    }
+
     /// Go 1.26 amd64 PCDATA at a direct panicBounds call, keyed by call PC.
     fn go_panic_bounds(&self, _pc: u64, _target: u64) -> Option<u16> {
         None
@@ -5066,7 +5071,7 @@ fn describe(
     declared_format: Option<&str>,
     valid_c: bool,
     call_ir: Option<&crate::ir::FunctionIr>,
-    go_bounds: bool,
+    profile: Option<&super::profile::SemanticProfile>,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -5384,14 +5389,18 @@ fn describe(
                 return false;
             };
             address == entry
-                && callees.native_aot_empty(entry)
+                && (if profile.is_some_and(|p| p.has_register_returns()) {
+                    callees.native_aot_no_inputs(entry)
+                } else {
+                    callees.native_aot_empty(entry)
+                })
                 && super::original_instruction(ir, function, instruction).is_some_and(|insn| {
                     matches!(insn.effects.as_slice(), [crate::ir::Effect::AbiCall {
                         target: crate::ir::ControlTarget::Direct { address: raw }, ..
                     }] if *raw == entry)
                 })
         });
-    let bounds = if go_bounds
+    let bounds = if profile.is_some_and(|p| p.has_go_bounds())
         && !tail
         && prototype.is_none()
         && site.convention == Some(CallConvention::GoInternalAmd64)
@@ -6077,7 +6086,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         None,
         false,
         None,
-        false,
+        None,
     )
 }
 
@@ -6105,7 +6114,7 @@ pub(super) fn recover_with_objc_arc(
     declared_format: Option<&str>,
     valid_c: bool,
     call_ir: Option<&crate::ir::FunctionIr>,
-    go_bounds: bool,
+    profile: Option<&super::profile::SemanticProfile>,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -6181,7 +6190,7 @@ pub(super) fn recover_with_objc_arc(
             declared_format,
             valid_c,
             call_ir,
-            go_bounds,
+            profile,
         );
         let index = table.calls.len() as u32;
         match value {

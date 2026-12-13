@@ -23,7 +23,25 @@ fn offset(region: &Region, address: u64, size: u64) -> Option<u64> {
     region.file_offset.checked_add(delta)
 }
 
-pub(super) fn entries(layout: &Layout, source: &mut Source) -> Option<Vec<u64>> {
+// The two groups share one allocation. Earlier profiles only search the
+// void prefix. Neither lookup needs the metadata snapshot after loading.
+#[derive(Debug, Default)]
+pub(super) struct Entries {
+    pcs: Vec<u64>,
+    void: usize,
+}
+
+impl Entries {
+    pub(super) fn void(&self, pc: u64) -> bool {
+        self.pcs[..self.void].binary_search(&pc).is_ok()
+    }
+
+    pub(super) fn no_inputs(&self, pc: u64) -> bool {
+        self.void(pc) || self.pcs[self.void..].binary_search(&pc).is_ok()
+    }
+}
+
+pub(super) fn entries(layout: &Layout, source: &mut Source) -> Option<Entries> {
     let Details::Elf(elf) = &layout.details else {
         return None;
     };
@@ -151,17 +169,18 @@ fn string(data: &[u8], at: u32) -> Option<&[u8]> {
     s.get(..len)
 }
 
-fn is_void(data: &[u8], handle: u32) -> Option<bool> {
-    // A struct return might require a hidden buffer. Require the actual
-    // top-level System.Void definition from the core library.
+fn core_type(data: &[u8], handle: u32, name: &[u8]) -> Option<bool> {
     if handle & 127 != TYPE_DEFINITION {
         return Some(false);
     }
     let mut ty = record(data, handle >> 7)?;
     number(&mut ty)?; // flags
-    number(&mut ty)?; // base
+    let base = number(&mut ty)?;
+    if name == b"Object" && base != 0 {
+        return Some(false);
+    }
     let mut ns = record(data, number(&mut ty)?)?;
-    if string(data, number(&mut ty)?)? != b"Void" {
+    if string(data, number(&mut ty)?)? != name {
         return Some(false);
     }
     number(&mut ty)?; // size
@@ -178,6 +197,44 @@ fn is_void(data: &[u8], handle: u32) -> Option<bool> {
     let mut assembly = record(data, scope >> 7)?;
     number(&mut assembly)?;
     Some(string(data, number(&mut assembly)?)? == b"System.Private.CoreLib")
+}
+
+// On AMD64 a managed reference or primitive integer fits one register.
+// Follow only resolved definitions. In particular ValueType itself derives
+// from Object, so walking an arbitrary chain to Object would admit structs.
+fn register_result(data: &[u8], handle: u32) -> Option<bool> {
+    if handle & 127 != TYPE_DEFINITION {
+        return None;
+    }
+    let mut ty = record(data, handle >> 7)?;
+    number(&mut ty)?;
+    let base = number(&mut ty)?;
+    number(&mut ty)?;
+    let name = string(data, number(&mut ty)?)?;
+    if name.is_empty() || base == handle {
+        return None;
+    }
+    if core_type(data, base, b"Object")? {
+        return Some(true);
+    }
+    Some(
+        matches!(
+            name,
+            b"Boolean"
+                | b"Char"
+                | b"Byte"
+                | b"SByte"
+                | b"Int16"
+                | b"UInt16"
+                | b"Int32"
+                | b"UInt32"
+                | b"Int64"
+                | b"UInt64"
+                | b"IntPtr"
+                | b"UIntPtr"
+        ) && core_type(data, handle, name)?
+            && core_type(data, base, b"ValueType")?,
+    )
 }
 
 fn simple_owner(data: &[u8], owner: u32, budget: &mut usize) -> Option<bool> {
@@ -218,7 +275,7 @@ fn simple_owner(data: &[u8], owner: u32, budget: &mut usize) -> Option<bool> {
     }
 }
 
-fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Vec<u64>> {
+fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Entries> {
     let mut bytes = map;
     let count = usize::try_from(word(&mut bytes)?).ok()?;
     if count > MAX_ENTRIES || count > bytes.len() / 5 {
@@ -228,7 +285,9 @@ fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Vec<u6
     // signatures so a conflicting or hidden alias cannot win by order.
     let mut rows = Vec::with_capacity(count);
     let mut budget = MAX_BLOB as usize;
-    let (mut owner, mut name, mut empty) = (0, 0, false);
+    // New declarations cannot consume the old profile's owner walk budget.
+    let mut register_budget = budget;
+    let (mut owner, mut name, mut void, mut register) = (0, 0, false, false);
     for _ in 0..count {
         let flags = *bytes.split_off_first()?;
         if flags & !31 != 0 || flags & 12 == 12 {
@@ -242,17 +301,21 @@ fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Vec<u6
         }
         if flags & 12 != 0 {
             let mut sig = record(data, number(&mut bytes)?)?;
+            void = false;
+            register = false;
             if flags & 8 != 0 {
                 number(&mut bytes)?; // method instantiation
-                empty = false;
-            } else {
-                // Default static convention, zero generic arity, void,
-                // empty parameter and vararg collections.
-                empty = number(&mut sig)? == 0
-                    && number(&mut sig)? == 0
-                    && is_void(data, number(&mut sig)?)?
-                    && number(&mut sig)? == 0
-                    && number(&mut sig)? == 0;
+            } else if number(&mut sig)? == 0 && number(&mut sig)? == 0 {
+                let result = number(&mut sig)?;
+                if core_type(data, result, b"Void")? {
+                    void = number(&mut sig)? == 0 && number(&mut sig)? == 0;
+                } else {
+                    // A malformed additional candidate cannot discard an
+                    // existing void proof elsewhere in the module.
+                    register = number(&mut sig) == Some(0)
+                        && number(&mut sig) == Some(0)
+                        && register_result(data, result) == Some(true);
+                }
             }
         }
         let base = address.checked_add(u64::try_from(map.len() - bytes.len()).ok()?)?;
@@ -261,9 +324,12 @@ fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Vec<u6
         offset(code, pc, 1)?;
         // StackTraceHidden (bit 4) governs presentation only. A hidden
         // frame with no metadata carries no declaration to begin with.
-        let eligible =
-            empty && !string(data, name)?.is_empty() && simple_owner(data, owner, &mut budget)?;
-        rows.push((pc, eligible));
+        let empty =
+            void && !string(data, name)?.is_empty() && simple_owner(data, owner, &mut budget)?;
+        let scalar = register
+            && string(data, name).is_some_and(|s| !s.is_empty())
+            && simple_owner(data, owner, &mut register_budget) == Some(true);
+        rows.push((pc, empty, scalar));
     }
     if !bytes.is_empty() {
         return None;
@@ -272,10 +338,10 @@ fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Vec<u6
     if rows.windows(2).any(|w| w[0].0 == w[1].0) {
         return None;
     }
-    // Keep only the sorted positive PCs after the snapshot is released.
-    Some(
-        rows.iter()
-            .filter_map(|&(pc, ok)| ok.then_some(pc))
-            .collect(),
-    )
+    let count = rows.iter().filter(|r| r.1 || r.2).count();
+    let mut pcs = Vec::with_capacity(count);
+    pcs.extend(rows.iter().filter_map(|r| r.1.then_some(r.0)));
+    let void = pcs.len();
+    pcs.extend(rows.iter().filter_map(|r| r.2.then_some(r.0)));
+    Some(Entries { pcs, void })
 }
