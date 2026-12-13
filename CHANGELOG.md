@@ -2,6 +2,9 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Go amd64 assembly and wrappers (iteration 54).** On ELF, direct calls to selected Go 1.24.4 and 1.26.0 helpers use checked register or stack inputs. A missing input keeps the whole list unknown. Go tail wrappers can use a verified stack restart to recover forwarded words. The new semantic profile preserves earlier plans.
+- **Blind comparison.** From `427a22f` to `1852010`, 4,553 of 4,591 direct helper calls matched the expected input locations, up from zero. The other 38 remained unresolved or lost a contradictory list. All 157 previously unresolved transfers in six wrapper families matched their expected register prefixes. Unknown named calls across the panel fell from 3,902 to 3,585 occurrences.
+
 - **Zword 0.2.2 integration (iteration 53).** Native sweeps use the 0.2.2 discovery profiles and 128-bit semantic IDs. Go and NativeAOT evidence occupies separate high bits. A new plan can reuse an existing import, while incompatible plans retain their producer version. CIL rendering follows upstream v5. Uncertain exception paths remain partial.
 
 - **Call recovery.** Check Go names before discarding the raw spelling. On Windows x64, distinguish a preserved register from an explicit reload. On System V AMD64, keep a forwarded XMM prefix when a higher slot was written locally.
