@@ -4,6 +4,9 @@
 
 - **Zword 0.2.2 integration (iteration 53).** Native sweeps use the 0.2.2 discovery profiles and 128-bit semantic IDs. Go and NativeAOT evidence occupies separate high bits. A new plan can reuse an existing import, while incompatible plans retain their producer version. CIL rendering follows upstream v5. Uncertain exception paths remain partial.
 
+- **Call recovery.** Check Go names before discarding the raw spelling. On Windows x64, distinguish a preserved register from an explicit reload. On System V AMD64, keep a forwarded XMM prefix when a higher slot was written locally.
+- **Blind comparison.** From `198820b` to `ac1f026`, 17 more parameter counts matched. NativeAOT return presence gained 24 matches and lost 10. Unknown named calls rose from 3,792 to 3,902 occurrences. The stricter completion rules left 21,212 partial functions, up from 12,951. The direct Go bounds and NativeAOT call checks retained all prior matches.
+
 - **NativeAOT register signatures (iteration 52).** On ELF AMD64, direct calls and function headers can use the image's declared receiver, arguments and result when the entire signature fits in registers. Conflicting rows affect only their shared address. Previous profiles keep their original rules.
 - **Blind comparison.** From `db3a1d4` to `62df7bd`, register lists matched 11,161 of 11,161 comparable direct calls, up from 10,038. Header counts matched 5,606 of 7,012 functions, up from 5,135. Return presence matched 5,909 of 6,414, up from 5,523. Strict completion rose from 8,751 to 8,752 of 9,044 functions.
 
