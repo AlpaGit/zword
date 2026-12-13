@@ -2008,14 +2008,14 @@ fn go_bounds_operands_follow_the_call_pc() {
             (pc == 0x1002 && target == 0x9000).then_some(self.0)
         }
     }
-    let render = |code, profile, convention| {
+    let run = |code, profile, convention, root| {
         // Each run consumes the IR. RAX is live but unrelated to the check.
         let mut transfer = instruction(0x1002, LiftStatus::Partial, vec![call(convention, None)]);
         transfer.size = 5;
         transfer.bytes = "e8f97f0000".into();
         let ir = straight_line(vec![
             instruction(0x1000, LiftStatus::Exact, vec![set("rax", 9)]),
-            instruction(0x1001, LiftStatus::Exact, vec![set("rcx", 3)]),
+            instruction(0x1001, LiftStatus::Exact, vec![set(root, 3)]),
             transfer,
             instruction(0x1007, LiftStatus::Exact, vec![ret()]),
         ]);
@@ -2027,8 +2027,29 @@ fn go_bounds_operands_follow_the_call_pc() {
             &Runtime(code),
         ))
     };
+    let render = |code, profile, convention| run(code, profile, convention, "rcx");
     let go = CallConvention::GoInternalAmd64;
     let now = profile::current();
+    for (number, root) in [(2, "rdx"), (12, "r12"), (13, "r13"), (15, "r15")] {
+        let pair = (3 + 8 * number + 128 * number) * 9;
+        let current = run(pair, now, go, root);
+        assert!(
+            current.contains("runtime_panicBounds(3, 3)"),
+            "{root}: {current}"
+        );
+        let fallback = run(u16::MAX, now, go, root);
+        for id in [0xffff_ffff_ffff_b569, 0xffff_ffff_ffff_b5cd] {
+            // The closure context RDX was already an SSA candidate.
+            let expected = if root == "rdx" { &current } else { &fallback };
+            assert_eq!(
+                &run(pair, profile::profile(id).unwrap(), go, root),
+                expected
+            );
+        }
+        // A missing second definition must discard the entire proof.
+        let missing = (3 + 8 * number + 128) * 9;
+        assert_eq!(run(missing, now, go, root), fallback);
+    }
     // BoundsIndex, constant 5 and register CX. No prefix inference.
     let code = (5 * 4 + 2 + 128) * 9;
     let current = render(code, now, go);

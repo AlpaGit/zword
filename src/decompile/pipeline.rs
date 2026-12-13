@@ -1145,6 +1145,7 @@ pub fn cached_current_for_pin(
         .map(profile::with_native_aot_signatures)
         .map(profile::with_go_bounds)
         .map(profile::with_register_returns)
+        .map(profile::with_bounds_registers)
     })
 }
 
@@ -1573,6 +1574,7 @@ fn native_with_scratch(
         side.float_sites = sites.clone();
     }
     let go_spills = (calls_pass && profile.has_go_spills()).then_some(callees);
+    let go_bounds = (calls_pass && profile.has_bounds_registers()).then_some(callees);
     let mut built = ssa_build::build_with_float_sites_scratch(
         &ir,
         options,
@@ -1583,6 +1585,7 @@ fn native_with_scratch(
             .map_or(&[][..], |side| &side.callee_overwrites_preserved),
         &sites,
         go_spills,
+        go_bounds,
         &mut scratch.ssa,
     );
     // Construction work spent on builds that were discarded for a retry,
@@ -1695,6 +1698,7 @@ fn native_with_scratch(
                     &trimmed_side.callee_overwrites_preserved,
                     &retry_sites,
                     go_spills,
+                    go_bounds,
                     &mut scratch.ssa,
                 ) else {
                     // Out of budget (or otherwise failed): keep the build
@@ -1870,7 +1874,8 @@ fn native_with_scratch(
                             side.filter(|_| profile.has_use_types())
                                 .map(|side| side.format.as_str()),
                             profile.has_valid_c(),
-                            profile.has_native_aot_signatures().then_some(ir),
+                            (profile.has_native_aot_signatures() || profile.has_go_bounds())
+                                .then_some(ir),
                             Some(profile),
                         )
                     };
@@ -2016,6 +2021,7 @@ fn native_with_scratch(
                                 .map_or(&[][..], |s| &s.callee_overwrites_preserved),
                             retry_sites,
                             go_spills,
+                            go_bounds,
                             &mut scratch.ssa,
                         );
                         scratch.ssa.reset_capped();

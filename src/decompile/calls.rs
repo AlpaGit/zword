@@ -166,7 +166,7 @@ pub enum SignatureEvidence {
     /// has no row for (`library_types::declared`), for a call bound to
     /// that library: the use-types layer only.
     DocumentedDeclaration,
-    /// Direct entry and static, parameterless void declaration in a NativeAOT stack trace map.
+    /// Direct, static NativeAOT declaration with no parameters or hidden return buffer.
     NativeAotSignature,
     /// Two implicit operands selected by Go 1.26 PCDATA. Only the register
     /// operands have SSA values in args. The encoding includes literal
@@ -4999,16 +4999,8 @@ fn arguments(
     (args, source)
 }
 
-fn panic_inputs(
-    function: &Function,
-    site: &CallSite,
-    insn: &crate::ir::InstructionIr,
-    callees: &dyn CalleeSource,
-) -> Option<(u16, Vec<RecoveredArg>)> {
-    use crate::go_pclntab::bounds::{Operand, decode};
-    let Target::Direct { address } = site.target else {
-        return None;
-    };
+/// Both SSA liveness and recovery require the original direct call.
+pub(super) fn bounds_target(insn: &crate::ir::InstructionIr) -> Option<u64> {
     let [
         crate::ir::Effect::AbiCall {
             target: crate::ir::ControlTarget::Direct { address: raw },
@@ -5019,7 +5011,18 @@ fn panic_inputs(
     else {
         return None;
     };
-    if insn.size != 5 || *raw != address {
+    (insn.size == 5).then_some(*raw)
+}
+
+fn panic_inputs(
+    function: &Function,
+    site: &CallSite,
+    insn: &crate::ir::InstructionIr,
+    callees: &dyn CalleeSource,
+) -> Option<(u16, Vec<RecoveredArg>)> {
+    use crate::go_pclntab::bounds::{Operand, decode};
+    let address = bounds_target(insn)?;
+    if site.target != (Target::Direct { address }) {
         return None;
     }
     let encoded = callees.go_panic_bounds(insn.address, address)?;
@@ -5030,16 +5033,19 @@ fn panic_inputs(
             continue;
         };
         let var = register(function, root)?;
-        let arg = site
+        // SSA records explicit PCDATA reads alongside the ABI candidates.
+        // Select by physical register, including repeated uses of one value.
+        let value = site
             .args
             .iter()
-            .find(|arg| arg.loc == ArgLoc::Register(var))?;
-        if !go_input_reaches(function, arg.value, var, callees) {
+            .find(|arg| arg.loc == ArgLoc::Register(var))?
+            .value;
+        if !go_input_reaches(function, value, var, callees) {
             return None;
         }
         inputs[n] = Some(RecoveredArg {
             place: ArgPlace::Register(var),
-            value: arg.value,
+            value,
             confidence: Confidence::Medium,
             float: None,
         });

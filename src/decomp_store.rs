@@ -10075,7 +10075,15 @@ mod tests {
         struct Runtime;
         impl CalleeSource for Runtime {
             fn go_panic_bounds(&self, pc: u64, _: u64) -> Option<u16> {
-                Some(if pc == ENTRY { 0 } else { 1179 })
+                [0, 1179, 2, 12, 13, 15]
+                    .get(usize::try_from((pc - ENTRY) / 5).ok()?)
+                    .map(|&n| {
+                        if pc < ENTRY + 10 {
+                            n
+                        } else {
+                            (3 + 8 * n + 128 * n) * 9
+                        }
+                    })
             }
             fn darwin_stack_check_slot(&self, _: u64) -> bool {
                 true
@@ -10086,13 +10094,23 @@ mod tests {
             if darwin {
                 assert!(source.darwin_stack_check_slot(ENTRY));
             }
-            for pc in [ENTRY, ENTRY + 5] {
+            for pc in (ENTRY..ENTRY + 30).step_by(5) {
                 assert!(source.go_panic_bounds(pc, 0x9000).is_some());
             }
             let bytes = source.into_log().encode_v2(ENTRY)?;
-            let replay = CalleeLog::decode_for(&bytes, ENTRY, profile::current())?;
-            assert_eq!(replay.go_panic_bounds(ENTRY, 0x9000), Some(0));
-            assert_eq!(replay.go_panic_bounds(ENTRY + 5, 0x9000), Some(1179));
+            for layer in [
+                profile::profile(0xffff_ffff_ffff_b569).unwrap(),
+                profile::profile(0xffff_ffff_ffff_b5cd).unwrap(),
+                profile::current(),
+            ] {
+                let replay = CalleeLog::decode_for(&bytes, ENTRY, layer)?;
+                for pc in (ENTRY..ENTRY + 30).step_by(5) {
+                    assert_eq!(
+                        replay.go_panic_bounds(pc, 0x9000),
+                        Runtime.go_panic_bounds(pc, 0x9000)
+                    );
+                }
+            }
             let old = profile::profile(0xffff_ffff_ffff_b505).unwrap();
             assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
         }

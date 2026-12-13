@@ -58,7 +58,7 @@ pub(crate) struct SsaScratch {
     plans: Vec<Plan>,
     block_first: Vec<InsnIx>,
     insns: Vec<Insn>,
-    go_calls: Vec<(InsnIx, CallConvention)>,
+    go_calls: Vec<(InsnIx, CallConvention, Option<u16>)>,
     uses: BitMatrix,
     defs: BitMatrix,
     any_reads: BitMatrix,
@@ -276,6 +276,7 @@ pub(super) fn build_with_float_sites(
         callee_overwrites_preserved,
         float_sites,
         None,
+        None,
         &mut scratch,
     )
 }
@@ -290,6 +291,7 @@ pub(super) fn build_with_float_sites_scratch(
     callee_overwrites_preserved: &[(u64, Vec<String>)],
     float_sites: &FloatSites,
     go_spills: Option<&dyn super::calls::CalleeSource>,
+    go_bounds: Option<&dyn super::calls::CalleeSource>,
     scratch: &mut SsaScratch,
 ) -> Result<Build, BuildError> {
     if !supports_schema(ir.schema_version) {
@@ -310,7 +312,7 @@ pub(super) fn build_with_float_sites_scratch(
     );
     builder.float_sites = float_sites;
     let result = (|| {
-        builder.collect(go_spills).map_err(stop_error)?;
+        builder.collect(go_spills, go_bounds).map_err(stop_error)?;
         builder.solve().map_err(BuildError::Limit)?;
         builder.place_phis(scratch).map_err(BuildError::Limit)?;
         builder.rename().map_err(stop_error)?;
@@ -3978,6 +3980,8 @@ struct Plan {
     defs: VarList,
     /// Bounded opaque writes or observed additional call clobbers.
     bounded: Vec<VarId>,
+    /// Trailing PCDATA reads in uses, outside the ABI argument bank.
+    bounds_reads: u8,
     /// Go's stack-growth call, whose continuation restarts the function:
     /// what follows it keeps nothing the call could have changed.
     restarts: bool,
@@ -4275,7 +4279,7 @@ struct Builder<'a> {
     /// First instruction index of each block.
     block_first: Vec<InsnIx>,
     insns: Vec<Insn>,
-    go_calls: Vec<(InsnIx, CallConvention)>,
+    go_calls: Vec<(InsnIx, CallConvention, Option<u16>)>,
     uses: BitMatrix,
     defs: BitMatrix,
     any_reads: BitMatrix,
@@ -4447,7 +4451,11 @@ impl<'a> Builder<'a> {
     }
 
     /// First pass over every reachable instruction.
-    fn collect(&mut self, go_spills: Option<&dyn super::calls::CalleeSource>) -> Result<(), Stop> {
+    fn collect(
+        &mut self,
+        go_spills: Option<&dyn super::calls::CalleeSource>,
+        go_bounds: Option<&dyn super::calls::CalleeSource>,
+    ) -> Result<(), Stop> {
         self.budget.enter(Stage::Liveness);
         let mut go_inputs = 0;
         for block in 0..self.cfg.nodes.len() {
@@ -4561,7 +4569,11 @@ impl<'a> Builder<'a> {
                     {
                         go_inputs = go_inputs.max(n);
                     }
-                    self.go_calls.push((index, convention));
+                    let bounds = go_bounds.and_then(|source| {
+                        let address = super::calls::bounds_target(instruction)?;
+                        source.go_panic_bounds(instruction.address, address)
+                    });
+                    self.go_calls.push((index, convention, bounds));
                 }
                 plan.uses = std::mem::take(&mut recorder.uses);
                 plan.defs = std::mem::take(&mut recorder.defs);
@@ -4596,13 +4608,26 @@ impl<'a> Builder<'a> {
     /// Reads and bounds that depend on the complete variable set.
     fn resolve_late_reads(&mut self) -> Result<(), Stop> {
         // Go internal calls read every tracked register the ABI may pass.
-        for (index, convention) in std::mem::take(&mut self.go_calls) {
+        for (index, convention, bounds) in std::mem::take(&mut self.go_calls) {
             let plan = &mut self.plans[index as usize];
             for root in convention.input_registers() {
                 if let Some(var) = self.vars.lookup_register(root)
                     && !plan.uses.contains(&var)
                 {
                     plan.uses.push(var);
+                }
+            }
+            // Only the two encoded operands can add reads. Mark them live
+            // before pruning phis, even if a predecessor was visited later.
+            if let Some(pair) = bounds.and_then(crate::go_pclntab::bounds::decode) {
+                for operand in pair {
+                    if let crate::go_pclntab::bounds::Operand::Register(root) = operand
+                        && let Some(var) = self.vars.lookup_register(root)
+                        && !plan.uses.contains(&var)
+                    {
+                        plan.uses.push(var);
+                        plan.bounds_reads += 1;
+                    }
                 }
             }
         }
@@ -6437,6 +6462,22 @@ impl Sink for Builder<'_> {
                     written,
                     spare,
                 });
+            }
+        }
+        // Read the renaming stack before the call commits its clobbers.
+        // Keep the value on the call so SSA rewrites also update this use.
+        // An absent definition or a lazy clobber supplies no operand.
+        if convention == CallConvention::GoInternalAmd64 {
+            let plan = &self.plans[self.current as usize];
+            for &var in plan.uses.iter().rev().take(usize::from(plan.bounds_reads)) {
+                if let Some(&Reach::Value(value)) = self.stacks[usize::from(var)].last() {
+                    args.push(Arg {
+                        loc: ArgLoc::Register(var),
+                        value,
+                        written: true,
+                        spare: false,
+                    });
+                }
             }
         }
         Ok(args)
