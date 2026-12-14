@@ -501,11 +501,40 @@ pub(super) fn real_uses(
     calls: &CallTable,
     call_boundaries: bool,
 ) -> Vec<bool> {
-    real_uses_with(function, calls, true, call_boundaries)
+    real_uses_with(function, calls, true, call_boundaries, false)
+}
+
+pub(super) fn real_uses_for_profile(
+    function: &Function,
+    calls: &CallTable,
+    call_boundaries: bool,
+    demanded: bool,
+) -> Vec<bool> {
+    real_uses_with(function, calls, true, call_boundaries, demanded)
 }
 
 fn real_uses_without_stores(function: &Function, calls: &CallTable) -> Vec<bool> {
-    real_uses_with(function, calls, false, false)
+    real_uses_with(function, calls, false, false, false)
+}
+
+#[inline]
+fn demanded_full_mask(bits: u16) -> u128 {
+    if bits == 0 {
+        1
+    } else if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    }
+}
+
+#[inline]
+fn demanded_low_fill(mask: u128) -> u128 {
+    if mask == 0 {
+        0
+    } else {
+        demanded_full_mask(128 - mask.leading_zeros() as u16)
+    }
 }
 
 fn real_uses_with(
@@ -513,7 +542,23 @@ fn real_uses_with(
     calls: &CallTable,
     include_stores: bool,
     call_boundaries: bool,
+    demanded: bool,
 ) -> Vec<bool> {
+    let passed = |arg: &super::calls::RecoveredArg| {
+        arg.confidence == Confidence::Low
+            && matches!(
+                (arg.place, &function.value(arg.value).op),
+                (super::calls::ArgPlace::Register(var), Op::LiveIn(entry)) if var == *entry
+            )
+    };
+    if demanded
+        && function
+            .values
+            .iter()
+            .any(|v| matches!(v.op, Op::Insert { .. }))
+    {
+        return demanded_real_uses(function, calls, include_stores, call_boundaries, &passed);
+    }
     let mut used = vec![false; function.values.len()];
     let mut work: Vec<ValueId> = Vec::new();
     let mark = |id: ValueId, used: &mut Vec<bool>, work: &mut Vec<ValueId>| {
@@ -533,6 +578,18 @@ fn real_uses_with(
             }
         }
         terminator_operands(function, calls, index as u32, &mut operands);
+        if demanded
+            && call_boundaries
+            && matches!(block.term, Terminator::TailCall { .. })
+            && let Some(call) = calls.of_block(index as u32)
+        {
+            operands.retain(|&operand| {
+                call.args
+                    .iter()
+                    .filter(|arg| arg.value == operand)
+                    .all(|arg| !passed(arg))
+            });
+        }
         for &operand in &operands {
             mark(operand, &mut used, &mut work);
         }
@@ -586,12 +643,6 @@ fn real_uses_with(
                             }
                         }
                     }
-                    let passed = |arg: &super::calls::RecoveredArg| {
-                        arg.confidence == Confidence::Low
-                            && matches!((arg.place, &function.value(arg.value).op),
-                                (super::calls::ArgPlace::Register(var), Op::LiveIn(entry))
-                                    if var == *entry)
-                    };
                     operands.retain(|&operand| {
                         call.args
                             .iter()
@@ -606,6 +657,233 @@ fn real_uses_with(
         }
     }
     used
+}
+
+fn demanded_real_uses(
+    function: &Function,
+    calls: &CallTable,
+    include_stores: bool,
+    call_boundaries: bool,
+    passed: &dyn Fn(&super::calls::RecoveredArg) -> bool,
+) -> Vec<bool> {
+    use crate::ir::BinaryOp;
+    let count = function.values.len();
+    let mut demand = vec![0u128; count];
+    let mut in_work = vec![false; count];
+    let mut work: Vec<ValueId> = Vec::new();
+    let add = |id: ValueId,
+               bits: u128,
+               demand: &mut Vec<u128>,
+               in_work: &mut Vec<bool>,
+               work: &mut Vec<ValueId>| {
+        let Some(node) = function.values.get(id as usize) else {
+            return;
+        };
+        let masked = bits & demanded_full_mask(node.bits);
+        if masked == 0 {
+            return;
+        }
+        let slot = &mut demand[id as usize];
+        let before = *slot;
+        *slot |= masked;
+        if *slot != before && !std::mem::replace(&mut in_work[id as usize], true) {
+            work.push(id);
+        }
+    };
+    let add_whole =
+        |id: ValueId, demand: &mut Vec<u128>, in_work: &mut Vec<bool>, work: &mut Vec<ValueId>| {
+            if let Some(node) = function.values.get(id as usize) {
+                add(id, demanded_full_mask(node.bits), demand, in_work, work);
+            }
+        };
+    let mut operands = Vec::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        for &id in &block.body {
+            if function.is_root(id)
+                && (include_stores || !matches!(function.value(id).op, Op::Store { .. }))
+            {
+                add_whole(id, &mut demand, &mut in_work, &mut work);
+            }
+        }
+        terminator_operands(function, calls, index as u32, &mut operands);
+        if call_boundaries
+            && matches!(block.term, Terminator::TailCall { .. })
+            && let Some(call) = calls.of_block(index as u32)
+        {
+            operands.retain(|&operand| {
+                call.args
+                    .iter()
+                    .filter(|arg| arg.value == operand)
+                    .all(|arg| !passed(arg))
+            });
+        }
+        for &operand in &operands {
+            add_whole(operand, &mut demand, &mut in_work, &mut work);
+        }
+        if let Terminator::Return {
+            target: Some(target),
+            ..
+        } = &block.term
+        {
+            add_whole(*target, &mut demand, &mut in_work, &mut work);
+        }
+    }
+    let constant = |id: ValueId| match function.values.get(id as usize).map(|v| &v.op) {
+        Some(Op::Const(c)) => Some(c.get()),
+        _ => None,
+    };
+    while let Some(id) = work.pop() {
+        in_work[id as usize] = false;
+        let wanted = demand[id as usize];
+        let node = function.value(id);
+        match &node.op {
+            Op::Phi { inputs, .. } => {
+                for &(_, input) in inputs.iter() {
+                    add(input, wanted, &mut demand, &mut in_work, &mut work);
+                }
+            }
+            Op::Insert { lo, into, v } if node.bits <= 128 => {
+                let v_bits = function.value(*v).bits;
+                let field = demanded_full_mask(v_bits)
+                    .checked_shl(u32::from(*lo))
+                    .unwrap_or(0);
+                add(*into, wanted & !field, &mut demand, &mut in_work, &mut work);
+                add(
+                    *v,
+                    (wanted & field) >> u32::from(*lo),
+                    &mut demand,
+                    &mut in_work,
+                    &mut work,
+                );
+            }
+            Op::Extract { lo, v } if node.bits <= 128 && u16::from(*lo) + node.bits <= 128 => {
+                let part = (wanted & demanded_full_mask(node.bits))
+                    .checked_shl(u32::from(*lo))
+                    .unwrap_or(0);
+                add(*v, part, &mut demand, &mut in_work, &mut work);
+            }
+            Op::Ext { signed, v } if node.bits <= 128 => {
+                let width = function.value(*v).bits;
+                if width <= 128 {
+                    let wmask = demanded_full_mask(width);
+                    let mut part = wanted & wmask;
+                    if *signed && wanted & !wmask != 0 && width > 0 {
+                        part |= 1u128 << (width - 1);
+                    }
+                    add(*v, part, &mut demand, &mut in_work, &mut work);
+                } else {
+                    add_whole(*v, &mut demand, &mut in_work, &mut work);
+                }
+            }
+            Op::Not(v) if node.bits <= 128 => {
+                add(*v, wanted, &mut demand, &mut in_work, &mut work);
+            }
+            Op::Neg(v) if node.bits <= 128 => {
+                add(
+                    *v,
+                    demanded_low_fill(wanted),
+                    &mut demand,
+                    &mut in_work,
+                    &mut work,
+                );
+            }
+            Op::Select { c, t, f } if node.bits <= 128 => {
+                add_whole(*c, &mut demand, &mut in_work, &mut work);
+                add(*t, wanted, &mut demand, &mut in_work, &mut work);
+                add(*f, wanted, &mut demand, &mut in_work, &mut work);
+            }
+            Op::Bin(op, a, b) if node.bits <= 128 => match op {
+                BinaryOp::And => match (constant(*a), constant(*b)) {
+                    (_, Some(c)) => add(*a, wanted & c, &mut demand, &mut in_work, &mut work),
+                    (Some(c), _) => add(*b, wanted & c, &mut demand, &mut in_work, &mut work),
+                    _ => {
+                        add(*a, wanted, &mut demand, &mut in_work, &mut work);
+                        add(*b, wanted, &mut demand, &mut in_work, &mut work);
+                    }
+                },
+                BinaryOp::Or => match (constant(*a), constant(*b)) {
+                    (_, Some(c)) => add(*a, wanted & !c, &mut demand, &mut in_work, &mut work),
+                    (Some(c), _) => add(*b, wanted & !c, &mut demand, &mut in_work, &mut work),
+                    _ => {
+                        add(*a, wanted, &mut demand, &mut in_work, &mut work);
+                        add(*b, wanted, &mut demand, &mut in_work, &mut work);
+                    }
+                },
+                BinaryOp::Xor => {
+                    add(*a, wanted, &mut demand, &mut in_work, &mut work);
+                    add(*b, wanted, &mut demand, &mut in_work, &mut work);
+                }
+                BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply => {
+                    let low = demanded_low_fill(wanted);
+                    add(*a, low, &mut demand, &mut in_work, &mut work);
+                    add(*b, low, &mut demand, &mut in_work, &mut work);
+                }
+                BinaryOp::ShiftLeft if constant(*b).is_some_and(|k| k < 128) => {
+                    let k = constant(*b).unwrap_or(0) as u32;
+                    add(*a, wanted >> k, &mut demand, &mut in_work, &mut work);
+                    add_whole(*b, &mut demand, &mut in_work, &mut work);
+                }
+                BinaryOp::ShiftRight if constant(*b).is_some_and(|k| k < 128) => {
+                    let k = constant(*b).unwrap_or(0) as u32;
+                    add(
+                        *a,
+                        wanted.checked_shl(k).unwrap_or(0),
+                        &mut demand,
+                        &mut in_work,
+                        &mut work,
+                    );
+                    add_whole(*b, &mut demand, &mut in_work, &mut work);
+                }
+                _ => {
+                    add_whole(*a, &mut demand, &mut in_work, &mut work);
+                    add_whole(*b, &mut demand, &mut in_work, &mut work);
+                }
+            },
+            Op::Result { of, index } => {
+                let of = *of;
+                let index = *index;
+                add_whole(of, &mut demand, &mut in_work, &mut work);
+                if let Some(status_arg) = cumulative_fp_status_input(function, of, index) {
+                    add_whole(status_arg, &mut demand, &mut in_work, &mut work);
+                }
+            }
+            Op::CallResult { call: of, .. } => {
+                add_whole(*of, &mut demand, &mut in_work, &mut work);
+            }
+            _ => {
+                printed_operands(function, calls, id, &mut operands);
+                if call_boundaries && let Some(call) = calls.of_value(id) {
+                    if call.arity == super::calls::Source::Summary
+                        && call.convention == Some(CallConvention::MicrosoftX64)
+                        && let Op::Call(site) = &function.value(id).op
+                    {
+                        for arg in &site.args {
+                            if arg.written
+                                && let Op::LiveIn(entry) = function.value(arg.value).op
+                                && arg.loc == super::hir::ArgLoc::Register(entry)
+                                && matches!(
+                                    function.var_name_ref(entry).as_ref(),
+                                    "rcx" | "rdx" | "r8" | "r9"
+                                )
+                            {
+                                add_whole(arg.value, &mut demand, &mut in_work, &mut work);
+                            }
+                        }
+                    }
+                    operands.retain(|&operand| {
+                        call.args
+                            .iter()
+                            .filter(|arg| arg.value == operand)
+                            .all(|arg| !passed(arg))
+                    });
+                }
+                for &operand in &operands {
+                    add_whole(operand, &mut demand, &mut in_work, &mut work);
+                }
+            }
+        }
+    }
+    demand.into_iter().map(|bits| bits != 0).collect()
 }
 
 /// Summarise a simplified function under the convention of its image.
@@ -1131,5 +1409,75 @@ mod tests {
             "overlapping unaligned store must not produce a stack param: {:?}",
             summary.params
         );
+    }
+
+    #[test]
+    fn demanded_bits_drops_partial_write_live_in_across_phi_loop() {
+        use crate::decompile::ssa_build::tests::{branch, compare, read};
+        use crate::decompile::{pipeline, profile};
+        use crate::ir::{Effect, Location, RegisterSlice, Value};
+        let byte_write = |root: &str, v: u64| Effect::Write {
+            destination: Location::Register {
+                slice: RegisterSlice {
+                    root: root.into(),
+                    low_bit: 0,
+                    bits: 8,
+                },
+            },
+            value: Value::Constant { bits: 8, value: v },
+            zero_extend_upper: false,
+        };
+        let byte_read = |root: &str| Value::Read {
+            location: Box::new(Location::Register {
+                slice: RegisterSlice {
+                    root: root.into(),
+                    low_bit: 0,
+                    bits: 8,
+                },
+            }),
+        };
+        // Diamond writing only r9b (`mov r9b, 1` vs `mov r9b, 2`) on both arms
+        // feeding a join `Phi(Insert(0, LiveIn(r9), 1), Insert(0, LiveIn(r9), 2))`,
+        // then storing r9b to *(uint8_t*)rdi. The upper 56 bits of r9 are never
+        // demanded, so r9 (and gap registers rdx, rcx, r8) must not appear in
+        // the function's header under generation 2.
+        let ir = function(vec![
+            block(
+                0,
+                &[2, 0x18],
+                vec![compare(read("rsi"), constant(0)), branch(0x18, Some("e"))],
+            ),
+            block(2, &[0x20], vec![byte_write("r9", 1), branch(0x20, None)]),
+            block(0x18, &[0x20], vec![byte_write("r9", 2), branch(0x20, None)]),
+            block(
+                0x20,
+                &[],
+                vec![
+                    Effect::Write {
+                        destination: Location::Memory {
+                            address: based("rdi", 0),
+                            bits: 8,
+                        },
+                        value: byte_read("r9"),
+                        zero_extend_upper: false,
+                    },
+                    write("rax", read("rdi")),
+                    Effect::Return { stack_pop_bytes: 0 },
+                ],
+            ),
+        ]);
+        let mut side = pipeline::GraphSideInfo::default();
+        side.format = "elf".to_owned();
+        side.architecture = "x86_64".to_owned();
+        let out = pipeline::native(
+            ir,
+            Some(side),
+            profile::current(),
+            &Default::default(),
+            &crate::decompile::calls::NoCallees,
+        );
+        let summary = &out.emitted.as_ref().expect("emitted").summary;
+        let names: Vec<&str> = summary.params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["rdi", "rsi"], "r9 upper bits are dead: {names:?}");
     }
 }

@@ -864,13 +864,14 @@ fn indirect_tail_summary_and_rendering_agree_on_branch_writes() {
             else {
                 panic!("expected an indirect jump");
             };
-            shown_tail_arguments(
+            shown_tail_arguments_with(
                 f,
                 *target,
                 values,
                 abi,
                 &call_instructions(f),
                 TailInputs::BranchWrites,
+                false,
             )
             .unwrap()
         };
@@ -5063,5 +5064,161 @@ fn arm32_tail_calls_take_aapcs32_from_schema_61_only() {
     assert_eq!(
         image_convention(SCHEMA, &side("elf", "x86_64")),
         Some(CallConvention::SysvAmd64)
+    );
+}
+
+#[test]
+fn generation_two_trims_tail_calls_indirect_dispatch_and_sized_delete() {
+    use crate::decompile::{callee_reads::CalleeArity, pipeline, profile};
+    let current = profile::current();
+
+    // 1. Indirect call whose target sits in a higher argument register (`rdx`)
+    //    past a locally written arg and an untouched entry gap (`rsi`) must
+    //    not extend heuristic arguments or pull untouched `rsi` into the
+    //    caller's header.
+    let ir_indirect = program(vec![
+        write("rdx", load(based("rdi", 0x40))),
+        write("rdi", load(based("rdi", 0))),
+        Effect::AbiCall {
+            target: crate::ir::ControlTarget::Indirect { value: read("rdx") },
+            convention: CallConvention::SysvAmd64,
+            link_address: None,
+            go_evidence: None,
+        },
+        ret(),
+    ]);
+    let out_ind = pipeline::native(
+        ir_indirect,
+        Some(side("elf", "x86_64")),
+        current,
+        &Default::default(),
+        &NoCallees,
+    );
+    let emitted_ind = out_ind.emitted.as_ref().expect("emitted");
+    assert_eq!(
+        emitted_ind.calls.calls[0].args.len(),
+        1,
+        "indirect call target in rdx must not become a heuristic arg: {:?}",
+        emitted_ind.calls.calls[0].args
+    );
+    let ind_params: Vec<&str> = emitted_ind
+        .summary
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(ind_params, ["rdi"], "untouched rsi must not enter header");
+
+    // 1b. Multi-use computed temporary in `rdx` sitting past a locally written
+    //     `rdi` and an untouched `rsi` entry gap must not extend heuristic
+    //     arguments or pull untouched `rsi` into the header.
+    let ir_spare = program(vec![
+        write("rdx", add(read("rdi"), constant(7))),
+        store(based("rdi", 0x10), read("rdx")),
+        write("rdi", load(based("rdi", 0))),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let out_spare = pipeline::native(
+        ir_spare,
+        Some(side("elf", "x86_64")),
+        current,
+        &Default::default(),
+        &NoCallees,
+    );
+    let emitted_spare = out_spare.emitted.as_ref().expect("emitted");
+    assert_eq!(
+        emitted_spare.calls.calls[0].args.len(),
+        1,
+        "spare computed temp past untouched rsi gap must not extend args: {:?}",
+        emitted_spare.calls.calls[0].args
+    );
+    let spare_params: Vec<&str> = emitted_spare
+        .summary
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(
+        spare_params,
+        ["rdi"],
+        "untouched rsi must not enter header via spare computed temp"
+    );
+
+    // 2. Direct tail call with a proven refined integer mask (1 arg) and a
+    //    scratch temp left in rcx must trim trailing rcx (and rsi/rdx gaps).
+    struct TailMasked;
+    impl CalleeSource for TailMasked {
+        fn start(&self, address: u64) -> Option<Start> {
+            (address == 0x9000).then_some(Start::Function)
+        }
+        fn input_arity(&self, address: u64, _: CallConvention) -> Option<CalleeArity> {
+            (address == 0x9000).then_some(CalleeArity {
+                reads: 1,
+                ..Default::default()
+            })
+        }
+        fn refined_integer_mask(&self, address: u64, _: CallConvention) -> Option<u32> {
+            (address == 0x9000).then_some(1)
+        }
+    }
+    let mut side_tail = side("elf", "x86_64");
+    side_tail.tail_jumps.push(2);
+    let ir_tail = program(vec![
+        write("rcx", add(read("rdi"), constant(5))),
+        write("rdi", load(based("rdi", 0))),
+        crate::ir::Effect::Branch {
+            condition: None,
+            target: crate::ir::ControlTarget::Direct { address: 0x9000 },
+        },
+    ]);
+    let out_tail = pipeline::native(
+        ir_tail,
+        Some(side_tail),
+        current,
+        &Default::default(),
+        &TailMasked,
+    );
+    let tail_call = &out_tail.emitted.as_ref().unwrap().calls.calls[0];
+    assert!(tail_call.tail);
+    assert_eq!(
+        tail_call.args.len(),
+        1,
+        "tail call must be bounded by refined mask: {:?}",
+        tail_call.args
+    );
+
+    // 3. Verified ELF import `_ZdlPvm` takes 2 args (`void (void*, size_t)`).
+    struct SizedDelete;
+    impl CalleeSource for SizedDelete {
+        fn name(&self, _: u64) -> Option<String> {
+            Some("_ZdlPvm".to_owned())
+        }
+        fn is_import_stub(&self, _: u64) -> bool {
+            true
+        }
+        fn name_evidence(&self, _: u64) -> Option<String> {
+            Some("elf_import".to_owned())
+        }
+    }
+    let ir_del = program(vec![
+        set("rdi", 1),
+        set("rsi", 8),
+        set("rdx", 0x14cb0),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let out_del = pipeline::native(
+        ir_del,
+        Some(side("elf", "x86_64")),
+        current,
+        &Default::default(),
+        &SizedDelete,
+    );
+    let del_call = &out_del.emitted.as_ref().unwrap().calls.calls[0];
+    assert_eq!(del_call.args.len(), 2);
+    assert_eq!(
+        del_call.signature_evidence,
+        Some(SignatureEvidence::DocumentedDeclaration)
     );
 }

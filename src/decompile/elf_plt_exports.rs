@@ -255,6 +255,10 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs?.refined_integer_mask(address, convention)
     }
 
+    fn demanded_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        self.proofs?.demanded_integer_mask(address, convention)
+    }
+
     fn input_arity(
         &self,
         address: u64,

@@ -1168,6 +1168,10 @@ impl SemanticProfile {
         self.has_integer_limits() && self.generation() >= 1
     }
 
+    pub(crate) const fn has_demanded_header_arity(&self) -> bool {
+        self.has_integer_limits() && self.generation() >= 2
+    }
+
     pub(crate) const fn has_go_headers(&self) -> bool {
         self.id & GO_HEADERS_PROFILE_OFFSET != 0
     }
@@ -1943,13 +1947,14 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
 const GENERATION_MARKER: ProfileId = 1 << 127;
 pub(crate) const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
-const CURRENT_GENERATION: u16 = 1;
+const CURRENT_GENERATION: u16 = 2;
 const fn generation_bits(number: u16) -> ProfileId {
     assert!(number < 4096);
     GENERATION_MARKER | ((number as ProfileId) << 115)
 }
 
 pub(crate) const GENERATION_ZERO_BITS: ProfileId = generation_bits(0);
+pub(crate) const GENERATION_ONE_BITS: ProfileId = generation_bits(1);
 pub(crate) const CURRENT_GENERATION_BITS: ProfileId = generation_bits(CURRENT_GENERATION);
 pub(crate) const EXTENDED_OFFSETS: ProfileId = ProfileId::MAX << 77;
 pub(crate) const CURRENT_OFFSETS: ProfileId =
@@ -7897,15 +7902,20 @@ mod tests {
             assert_eq!(read >> 127, 1);
             assert_eq!((read >> 115) & 4095, u128::from(number));
             assert_eq!(generation(read), Some(number));
-            assert_eq!(profile(read).is_some(), number <= 1);
+            assert_eq!(profile(read).is_some(), number <= 2);
             assert_eq!(read & ((1 << 115) - 1), low);
         }
-        assert_eq!(generation(current().id), Some(1));
+        assert_eq!(generation(current().id), Some(2));
         let gen0 = low | generation_bits(0);
         let gen1 = low | generation_bits(1);
+        let gen2 = low | generation_bits(2);
         assert_ne!(
             crate::decompile::callees::source_digest_for_profile(gen0),
             crate::decompile::callees::source_digest_for_profile(gen1),
+        );
+        assert_ne!(
+            crate::decompile::callees::source_digest_for_profile(gen1),
+            crate::decompile::callees::source_digest_for_profile(gen2),
         );
     }
 

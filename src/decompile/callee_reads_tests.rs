@@ -3823,3 +3823,107 @@ fn refined_arity_bounds_phi_cycles_switches_noreturn_post_calls_and_unwind_slots
         "ordinary two-call body without IPA-RA must not expose dead suffix registers"
     );
 }
+
+#[test]
+fn generation_two_demanded_scan_drops_phi_insert_live_in() {
+    use crate::decompile::ssa_build::tests::{based, branch, compare};
+    use crate::ir::{Effect, Location, RegisterSlice, Value};
+    let options = BuildOptions {
+        work_budget: WORK_BUDGET,
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    let byte_write = |root: &str, v: u64| Effect::Write {
+        destination: Location::Register {
+            slice: RegisterSlice {
+                root: root.into(),
+                low_bit: 0,
+                bits: 8,
+            },
+        },
+        value: Value::Constant { bits: 8, value: v },
+        zero_extend_upper: false,
+    };
+    let byte_read = |root: &str| Value::Read {
+        location: Box::new(Location::Register {
+            slice: RegisterSlice {
+                root: root.into(),
+                low_bit: 0,
+                bits: 8,
+            },
+        }),
+    };
+    let ir = function(vec![
+        block(
+            0,
+            &[2, 0x18],
+            vec![compare(read("rsi"), constant(0)), branch(0x18, Some("e"))],
+        ),
+        block(2, &[0x20], vec![byte_write("r9", 1), branch(0x20, None)]),
+        block(0x18, &[0x20], vec![byte_write("r9", 2), branch(0x20, None)]),
+        block(
+            0x20,
+            &[],
+            vec![
+                Effect::Write {
+                    destination: Location::Memory {
+                        address: based("rdi", 0),
+                        bits: 8,
+                    },
+                    value: byte_read("r9"),
+                    zero_extend_upper: false,
+                },
+                // Zeroing idiom `xor ecx, ecx` used in arithmetic alongside an
+                // `Op::Insert` must never mark `rcx` read in demanded mode.
+                write(
+                    "rcx",
+                    Value::Binary {
+                        op: crate::ir::BinaryOp::Xor,
+                        bits: 64,
+                        left: Box::new(read("rcx")),
+                        right: Box::new(read("rcx")),
+                    },
+                ),
+                Effect::Write {
+                    destination: Location::Memory {
+                        address: based("rdi", 8),
+                        bits: 64,
+                    },
+                    value: Value::Binary {
+                        op: crate::ir::BinaryOp::Add,
+                        bits: 64,
+                        left: Box::new(read("rcx")),
+                        right: Box::new(constant(1)),
+                    },
+                    zero_extend_upper: false,
+                },
+                ret(),
+            ],
+        ),
+    ]);
+    let built = ssa_build::build(&ir, &options).expect("builds");
+    let ctx = ArityContext {
+        mode: BodyMode::Demanded,
+        is_elf: true,
+        unresolved_indirect_branches: &[],
+        noreturn_calls: &[],
+    };
+    let arity = body_arity_full(
+        &built.function,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        ctx,
+    );
+    assert_eq!(
+        arity.reads.direct & ((1 << 5) | (1 << 3)),
+        0,
+        "demanded scan must not mark r9 (Phi+Insert) or rcx (xor zeroing) read: {:b}",
+        arity.reads.direct
+    );
+}

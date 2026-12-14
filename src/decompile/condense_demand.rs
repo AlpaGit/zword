@@ -524,17 +524,39 @@ pub(super) fn run_with(function: &mut Function, unread: bool, float_slices: bool
 /// simplifies, recovers the calls again and keeps the result only when
 /// [`same_calls`] holds.
 pub fn unread_by_shown(function: &Function, table: &CallTable) -> Vec<ValueId> {
-    if !function
+    unread_by_shown_with(function, table, false)
+}
+
+pub(super) fn unread_by_shown_with(
+    function: &Function,
+    table: &CallTable,
+    include_live_in: bool,
+) -> Vec<ValueId> {
+    let has_unknown = function
         .values
         .iter()
-        .any(|value| matches!(value.op, Op::Unknown { .. }))
-    {
+        .any(|value| matches!(value.op, Op::Unknown { .. }));
+    let has_live_in_insert = include_live_in
+        && function
+            .values
+            .iter()
+            .any(|value| matches!(value.op, Op::Insert { .. }))
+        && function
+            .values
+            .iter()
+            .any(|value| matches!(value.op, Op::LiveIn(_)));
+    if !has_unknown && !has_live_in_insert {
         return Vec::new();
     }
     let count = function.values.len();
     // Unknowns read otherwise than as the kept part of a narrow write or a
     // call's candidate argument, which the table decides.
     let mut other = vec![false; count];
+    let mut insert_into = if has_live_in_insert {
+        vec![false; count]
+    } else {
+        Vec::new()
+    };
     let mut mark = |operand: ValueId| {
         if let Some(slot) = other.get_mut(operand as usize) {
             *slot = true;
@@ -548,11 +570,41 @@ pub fn unread_by_shown(function: &Function, table: &CallTable) -> Vec<ValueId> {
     };
     for value in &function.values {
         match &value.op {
-            Op::Insert { lo: 0, into: _, v } if matches!(function.value(*v).bits, 8 | 16) => {
-                mark(*v);
+            Op::Insert { lo, into, v } => {
+                if has_live_in_insert && let Some(slot) = insert_into.get_mut(*into as usize) {
+                    *slot = true;
+                }
+                if *lo == 0 && matches!(function.value(*v).bits, 8 | 16) {
+                    mark(*v);
+                } else {
+                    mark(*into);
+                    mark(*v);
+                }
             }
             Op::Call(site) => mark_site(site, &mut mark),
             op => op.for_each_operand(&mut mark),
+        }
+    }
+    if has_live_in_insert {
+        for _ in 0..MAX_ROUNDS {
+            let mut changed = false;
+            for (id, value) in function.values.iter().enumerate() {
+                if insert_into[id]
+                    && let Op::Phi { inputs, .. } = &value.op
+                {
+                    for &(_, input) in inputs.iter() {
+                        if let Some(slot) = insert_into.get_mut(input as usize)
+                            && !*slot
+                        {
+                            *slot = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
     for block in &function.blocks {
@@ -569,13 +621,23 @@ pub fn unread_by_shown(function: &Function, table: &CallTable) -> Vec<ValueId> {
     let kept: Vec<bool> = function
         .values
         .iter()
-        .zip(&other)
-        .map(|(value, &other)| !other && value.uses > 0 && matches!(value.op, Op::Unknown { .. }))
+        .enumerate()
+        .map(|(id, value)| {
+            value.uses > 0
+                && ((!other[id] && matches!(value.op, Op::Unknown { .. }))
+                    || (has_live_in_insert && insert_into[id] && matches!(value.op, Op::LiveIn(_))))
+        })
         .collect();
     if !kept.contains(&true) {
         return Vec::new();
     }
-    unread_unknowns(function, Readers::Shown(table), Some(&kept), false)
+    unread_values(
+        function,
+        Readers::Shown(table),
+        Some(&kept),
+        false,
+        has_live_in_insert,
+    )
 }
 
 /// Replace the unknowns `ids` by zero.
@@ -654,11 +716,20 @@ fn unread_unknowns(
     replace: Option<&[bool]>,
     float_slices: bool,
 ) -> Vec<ValueId> {
-    if !function
-        .values
-        .iter()
-        .any(|value| matches!(value.op, Op::Unknown { .. }))
-    {
+    unread_values(function, readers, replace, float_slices, false)
+}
+
+fn unread_values(
+    function: &Function,
+    readers: Readers<'_>,
+    replace: Option<&[bool]>,
+    float_slices: bool,
+    include_live_in: bool,
+) -> Vec<ValueId> {
+    if !function.values.iter().any(|value| {
+        matches!(value.op, Op::Unknown { .. })
+            || (include_live_in && matches!(value.op, Op::LiveIn(_)))
+    }) {
         return Vec::new();
     }
     let Some(demand) = propagate(function, readers, float_slices) else {
@@ -668,7 +739,8 @@ fn unread_unknowns(
     (0..count as ValueId)
         .filter(|&id| {
             let value = &function.values[id as usize];
-            matches!(value.op, Op::Unknown { .. })
+            (matches!(value.op, Op::Unknown { .. })
+                || (include_live_in && matches!(value.op, Op::LiveIn(_))))
                 && value.class == Class::Int
                 && value.bits <= 128
                 && demand[id as usize] == 0

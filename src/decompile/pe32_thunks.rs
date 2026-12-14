@@ -327,6 +327,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.refined_integer_mask(address, convention)
     }
 
+    fn demanded_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        self.inner.demanded_integer_mask(address, convention)
+    }
+
     fn input_arity(
         &self,
         address: u64,

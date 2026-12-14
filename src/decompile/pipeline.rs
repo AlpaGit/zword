@@ -2108,7 +2108,11 @@ fn native_with_scratch(
                         && let Some(stats) = simplify.as_mut()
                         && stats.limit.is_none()
                     {
-                        let zeroed = super::condense_demand::unread_by_shown(function, &table);
+                        let zeroed = super::condense_demand::unread_by_shown_with(
+                            function,
+                            &table,
+                            profile.has_demanded_header_arity(),
+                        );
                         if !zeroed.is_empty() {
                             // Cloned only on the few functions with a candidate
                             // unknown so we can roll back if call recovery changes.
@@ -2713,7 +2717,12 @@ fn typed_text(
     } else {
         None
     };
-    let mut used = summary::real_uses(function, &table, profile.has_call_boundaries());
+    let mut used = summary::real_uses_for_profile(
+        function,
+        &table,
+        profile.has_call_boundaries(),
+        profile.has_demanded_header_arity(),
+    );
     let bound = profile.has_go_headers()
         && matches!(convention, Some(GoInternalAmd64 | SysvAmd64))
         && summary::bind_header(function, &mut table, callees, &mut used).is_some();

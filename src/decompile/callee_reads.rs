@@ -60,6 +60,19 @@ const LIMITS_REFINED: Limits = Limits {
 pub(crate) enum BodyMode {
     Legacy,
     Refined,
+    Demanded,
+}
+
+impl BodyMode {
+    #[inline]
+    pub(crate) const fn is_refined(self) -> bool {
+        matches!(self, Self::Refined | Self::Demanded)
+    }
+
+    #[inline]
+    pub(crate) const fn is_demanded(self) -> bool {
+        matches!(self, Self::Demanded)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -301,6 +314,7 @@ pub fn body_reads(
         tail_jumps,
         false,
         false,
+        false,
         &|_| None,
         &|_| false,
     )
@@ -457,12 +471,25 @@ fn variadic_save_area(
     }
 }
 
+#[inline]
+fn demanded_full_mask(bits: u16) -> u128 {
+    if bits == 0 {
+        1
+    } else if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_reads(
     function: &Function,
     convention: CallConvention,
     tail_jumps: &[u64],
     lazy_extract: bool,
     dedup_phi: bool,
+    demanded: bool,
     resolve_slot: &dyn Fn(u64) -> Option<u64>,
     skip_call_forward: &dyn Fn(ValueId) -> bool,
 ) -> Scan {
@@ -487,10 +514,119 @@ fn scan_reads(
     }
     let mut result = BodyReads::default();
     let count = function.values.len();
-    let mut used = vec![false; count];
+    let use_demanded = demanded
+        && lazy_extract
+        && function
+            .values
+            .iter()
+            .any(|v| matches!(v.op, Op::Insert { .. }));
+    let mut used = if use_demanded {
+        Vec::new()
+    } else {
+        vec![false; count]
+    };
+    let mut demand = if use_demanded {
+        vec![0u128; count]
+    } else {
+        Vec::new()
+    };
+    let mut in_work = if use_demanded {
+        vec![false; count]
+    } else {
+        Vec::new()
+    };
+    // Single-use `Ext`/`Or`/`Xor` values whose only consumer is a constant
+    // bitmask `And` are deferred to `drain_work` so masked-out upper bits
+    // of a partial write do not mark dead `LiveIn`s.
+    let mut masked_by_and = if use_demanded {
+        vec![false; count]
+    } else {
+        Vec::new()
+    };
+    if use_demanded {
+        for value in &function.values {
+            if value.bits <= 128
+                && let Op::Bin(BinaryOp::And, a, b) = value.op
+            {
+                let other = if matches!(
+                    function.values.get(b as usize).map(|v| &v.op),
+                    Some(Op::Const(_))
+                ) {
+                    Some(a)
+                } else if matches!(
+                    function.values.get(a as usize).map(|v| &v.op),
+                    Some(Op::Const(_))
+                ) {
+                    Some(b)
+                } else {
+                    None
+                };
+                if let Some(mut cur) = other {
+                    for _ in 0..2 {
+                        let Some(node) = function.values.get(cur as usize) else {
+                            break;
+                        };
+                        if node.uses != 1 || node.bits > 128 {
+                            break;
+                        }
+                        match node.op {
+                            Op::Ext { v, .. } => {
+                                masked_by_and[cur as usize] = true;
+                                cur = v;
+                            }
+                            Op::Bin(BinaryOp::Xor | BinaryOp::Or, a, b) => {
+                                masked_by_and[cur as usize] = true;
+                                if matches!(
+                                    function.values.get(b as usize).map(|v| &v.op),
+                                    Some(Op::Const(_))
+                                ) {
+                                    cur = a;
+                                } else if matches!(
+                                    function.values.get(a as usize).map(|v| &v.op),
+                                    Some(Op::Const(_))
+                                ) {
+                                    cur = b;
+                                } else {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut work: Vec<ValueId> = Vec::new();
-    let mark = |id: ValueId, used: &mut Vec<bool>, work: &mut Vec<ValueId>| {
-        if let Some(slot) = used.get_mut(id as usize)
+    let add_demand = |id: ValueId,
+                      bits: u128,
+                      demand: &mut Vec<u128>,
+                      in_work: &mut Vec<bool>,
+                      work: &mut Vec<ValueId>| {
+        let Some(node) = function.values.get(id as usize) else {
+            return;
+        };
+        let masked = bits & demanded_full_mask(node.bits);
+        if masked == 0 {
+            return;
+        }
+        let slot = &mut demand[id as usize];
+        let before = *slot;
+        *slot |= masked;
+        if *slot != before && !std::mem::replace(&mut in_work[id as usize], true) {
+            work.push(id);
+        }
+    };
+    let mark = |id: ValueId,
+                used: &mut Vec<bool>,
+                demand: &mut Vec<u128>,
+                in_work: &mut Vec<bool>,
+                work: &mut Vec<ValueId>| {
+        if use_demanded {
+            if let Some(node) = function.values.get(id as usize) {
+                add_demand(id, demanded_full_mask(node.bits), demand, in_work, work);
+            }
+        } else if let Some(slot) = used.get_mut(id as usize)
             && !std::mem::replace(slot, true)
         {
             work.push(id);
@@ -593,6 +729,29 @@ fn scan_reads(
                     prev,
                     ..
                 } if same_bits(function, *a, *b) => operands.extend(*prev),
+                Op::Bin(BinaryOp::And, a, b)
+                    if use_demanded
+                        && value.bits <= 128
+                        && (matches!(
+                            function.values.get(*a as usize).map(|v| &v.op),
+                            Some(Op::Const(_))
+                        ) || matches!(
+                            function.values.get(*b as usize).map(|v| &v.op),
+                            Some(Op::Const(_))
+                        )) =>
+                {
+                    if let Some(Op::Const(c)) = function.values.get(*b as usize).map(|v| &v.op) {
+                        add_demand(*a, c.get(), &mut demand, &mut in_work, &mut work);
+                        operands.push(*b);
+                    } else if let Some(Op::Const(c)) =
+                        function.values.get(*a as usize).map(|v| &v.op)
+                    {
+                        add_demand(*b, c.get(), &mut demand, &mut in_work, &mut work);
+                        operands.push(*a);
+                    }
+                }
+                Op::Bin(BinaryOp::Or | BinaryOp::Xor, ..) | Op::Ext { .. }
+                    if use_demanded && masked_by_and[id as usize] => {}
                 Op::Store { mem_in, addr, v } => {
                     operands.push(*mem_in);
                     operands.push(*addr);
@@ -601,7 +760,7 @@ fn scan_reads(
                 op => op.for_each_operand(|operand| operands.push(operand)),
             }
             for &operand in &operands {
-                mark(operand, &mut used, &mut work);
+                mark(operand, &mut used, &mut demand, &mut in_work, &mut work);
             }
         }
         operands.clear();
@@ -660,25 +819,92 @@ fn scan_reads(
             _ => {}
         }
         for &operand in &operands {
-            mark(operand, &mut used, &mut work);
+            mark(operand, &mut used, &mut demand, &mut in_work, &mut work);
         }
     }
-    let drain_work = |used: &mut Vec<bool>, work: &mut Vec<ValueId>| {
+    let drain_work = |used: &mut Vec<bool>,
+                      demand: &mut Vec<u128>,
+                      in_work: &mut Vec<bool>,
+                      work: &mut Vec<ValueId>| {
+        if use_demanded {
+            while let Some(id) = work.pop() {
+                in_work[id as usize] = false;
+                let wanted = demand[id as usize];
+                let node = function.value(id);
+                match &node.op {
+                    Op::Phi { inputs, .. } => {
+                        for &(_, input) in inputs.iter() {
+                            add_demand(input, wanted, demand, in_work, work);
+                        }
+                    }
+                    Op::Insert { lo, into, v } if node.bits <= 128 => {
+                        let v_bits = function.value(*v).bits;
+                        let field = demanded_full_mask(v_bits)
+                            .checked_shl(u32::from(*lo))
+                            .unwrap_or(0);
+                        add_demand(*into, wanted & !field, demand, in_work, work);
+                        add_demand(
+                            *v,
+                            (wanted & field) >> u32::from(*lo),
+                            demand,
+                            in_work,
+                            work,
+                        );
+                    }
+                    Op::Insert { into, .. } => {
+                        mark(*into, used, demand, in_work, work);
+                    }
+                    Op::Extract { lo, v }
+                        if node.bits <= 128 && u16::from(*lo) + node.bits <= 128 =>
+                    {
+                        let part = (wanted & demanded_full_mask(node.bits))
+                            .checked_shl(u32::from(*lo))
+                            .unwrap_or(0);
+                        add_demand(*v, part, demand, in_work, work);
+                    }
+                    Op::Extract { v, .. } => {
+                        let target = peel_extract_over_insert(function, id).unwrap_or(*v);
+                        mark(target, used, demand, in_work, work);
+                    }
+                    Op::Bin(BinaryOp::Or | BinaryOp::Xor, a, b)
+                        if masked_by_and[id as usize]
+                            && !matches!(
+                                &node.op,
+                                Op::Bin(BinaryOp::Xor, x, y) if same_bits(function, *x, *y)
+                            ) =>
+                    {
+                        add_demand(*a, wanted, demand, in_work, work);
+                        add_demand(*b, wanted, demand, in_work, work);
+                    }
+                    Op::Ext { signed, v } if masked_by_and[id as usize] => {
+                        let v_bits = function.value(*v).bits;
+                        let low = demanded_full_mask(v_bits);
+                        let mut need = wanted & low;
+                        if *signed && (wanted & !low) != 0 && v_bits > 0 && v_bits <= 128 {
+                            need |= 1u128 << (v_bits - 1);
+                        }
+                        add_demand(*v, need, demand, in_work, work);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         while let Some(id) = work.pop() {
             match &function.value(id).op {
                 Op::Phi { inputs, .. } => {
                     for &(_, input) in inputs.iter() {
-                        mark(input, used, work);
+                        mark(input, used, demand, in_work, work);
                     }
                 }
-                Op::Insert { into, .. } => mark(*into, used, work),
+                Op::Insert { into, .. } => mark(*into, used, demand, in_work, work),
                 Op::Extract { v, .. } if lazy_extract => {
                     let target = if dedup_phi {
                         peel_extract_over_insert(function, id).unwrap_or(*v)
                     } else {
                         *v
                     };
-                    mark(target, used, work);
+                    mark(target, used, demand, in_work, work);
                 }
                 _ => {}
             }
@@ -687,8 +913,15 @@ fn scan_reads(
     if lazy_extract {
         // Propagate through `Extract` (e.g. `test al, al` in a variadic
         // prologue) before deciding whether `rax` was read at entry.
-        drain_work(&mut used, &mut work);
+        drain_work(&mut used, &mut demand, &mut in_work, &mut work);
     }
+    let is_used = |id: usize, used: &[bool], demand: &[u128]| -> bool {
+        if use_demanded {
+            demand[id] != 0
+        } else {
+            used[id]
+        }
+    };
     // A System V function that reads AL at entry is variadic: AL holds the
     // number of vector registers its caller used, and the prologue stores
     // every argument register into its register save area for `va_arg`,
@@ -698,7 +931,8 @@ fn scan_reads(
     let variadic = convention == CallConvention::SysvAmd64
         && var_of("rax").is_some_and(|rax| {
             function.values.iter().enumerate().any(|(id, value)| {
-                matches!(value.op, Op::LiveIn(var) if usize::from(var) == rax) && used[id]
+                matches!(value.op, Op::LiveIn(var) if usize::from(var) == rax)
+                    && is_used(id, &used, &demand)
             })
         });
     // The shown-arity layer reads the stores of a variadic register save
@@ -714,27 +948,31 @@ fn scan_reads(
     if !variadic {
         for &(_, value) in &stored {
             if !in_save_area(value) {
-                mark(value, &mut used, &mut work);
+                mark(value, &mut used, &mut demand, &mut in_work, &mut work);
             }
         }
     }
-    drain_work(&mut used, &mut work);
-    let read_mask = |used: &[bool]| {
-        used.iter()
-            .enumerate()
-            .filter(|(_, used)| **used)
-            .fold(0, |mask, (id, _)| mask | entry_bit(id as ValueId))
+    drain_work(&mut used, &mut demand, &mut in_work, &mut work);
+    let read_mask = |used: &[bool], demand: &[u128]| {
+        (0..count)
+            .filter(|&id| is_used(id, used, demand))
+            .fold(0, |mask, id| mask | entry_bit(id as ValueId))
     };
-    let shown_direct = read_mask(&used);
+    let shown_direct = read_mask(&used, &demand);
     if save_area != 0 {
         for &(_, value) in &stored {
             if in_save_area(value) {
-                mark(value, &mut used, &mut work);
+                mark(value, &mut used, &mut demand, &mut in_work, &mut work);
             }
         }
-        drain_work(&mut used, &mut work);
+        drain_work(&mut used, &mut demand, &mut in_work, &mut work);
     }
-    result.direct = read_mask(&used);
+    result.direct = read_mask(&used, &demand);
+    let used = if use_demanded {
+        demand.into_iter().map(|bits| bits != 0).collect()
+    } else {
+        used
+    };
     if convention == CallConvention::SysvAmd64 {
         // The XMM argument registers by variable, then one pass over the
         // entry values the body uses.
@@ -1349,7 +1587,7 @@ fn analyze_arity_with_callees(
 ) -> Option<BodyArity> {
     let (limits, analysis_profile) = match mode {
         BodyMode::Legacy => (LIMITS, pinned_analysis_profile(image)),
-        BodyMode::Refined => (
+        BodyMode::Refined | BodyMode::Demanded => (
             LIMITS_REFINED,
             PLAN_ANALYSIS
                 .with(std::cell::Cell::get)
@@ -1383,7 +1621,7 @@ fn analyze_arity_with_callees(
                     || warning.starts_with("interrupt or exception at ")
                     || warning.starts_with("unresolved indirect call at ")
                     || warning.starts_with("unresolved indirect branch at ")
-                    || (mode == BodyMode::Refined
+                    || (mode.is_refined()
                         && (warning.starts_with(crate::analysis::FUNCTION_END_WARNING_PREFIX)
                             || warning.starts_with(crate::analysis::PLT_EXPORT_WARNING_PREFIX)
                             || warning
@@ -1392,7 +1630,7 @@ fn analyze_arity_with_callees(
                             || warning.starts_with(crate::analysis::HANDLER_PROVENANCE_PREFIX)))
             }));
     // Built once per cached callee body; empty when no unresolved indirect branch exists.
-    let unresolved_indirect_branches: Vec<u64> = if mode == BodyMode::Refined {
+    let unresolved_indirect_branches: Vec<u64> = if mode.is_refined() {
         graph
             .warnings
             .iter()
@@ -1407,7 +1645,7 @@ fn analyze_arity_with_callees(
     } else {
         Vec::new()
     };
-    let noreturn_calls = if mode == BodyMode::Refined {
+    let noreturn_calls = if mode.is_refined() {
         graph.noreturn_calls()
     } else {
         Vec::new()
@@ -1438,7 +1676,7 @@ fn analyze_arity_with_callees(
     };
     // Keep clobbers unknown here. Promoting possible results throughout
     // the body would change unrelated read and forwarding proofs.
-    Some(body_arity_full(
+    let arity = body_arity_full(
         &build.function,
         convention,
         &tail_jumps,
@@ -1449,7 +1687,8 @@ fn analyze_arity_with_callees(
         resolve_slot_proto,
         callees,
         ctx,
-    ))
+    );
+    Some(arity)
 }
 
 /// If `extract_id` is an `Op::Extract` reading bits wholly supplied by an
@@ -1960,8 +2199,13 @@ fn body_arity_full(
     callees: Option<&dyn CalleeSource>,
     ctx: ArityContext<'_>,
 ) -> BodyArity {
-    let refined = ctx.mode == BodyMode::Refined;
-    let refined_elf = refined && ctx.is_elf;
+    let refined = ctx.mode.is_refined();
+    let demanded = ctx.mode.is_demanded();
+    let elf_mode = if ctx.is_elf {
+        ctx.mode
+    } else {
+        BodyMode::Legacy
+    };
     // Pre-resolve direct/slot call sites whose exact integer mask is proved by
     // a non-variadic prototype or a variadic `printf`-family literal format so
     // `scan_reads` does not forward them to external/variadic symbols.
@@ -1990,7 +2234,7 @@ fn body_arity_full(
                 };
                 if !is_resolved_local
                     && let Some(mask) =
-                        prototype_integer_mask_for(cs, &callee, convention, refined_elf)
+                        prototype_integer_mask_for(cs, &callee, convention, elf_mode)
                 {
                     resolved_call_protos.insert(id, (mask, true));
                 } else if !is_resolved_local
@@ -2016,6 +2260,7 @@ fn body_arity_full(
         tail_jumps,
         true,
         refined,
+        demanded,
         resolve_slot,
         &|id| resolved_call_protos.contains_key(&id),
     );
@@ -2371,11 +2616,12 @@ fn body_arity_full(
                                         let calls_at = calls_at.get_or_insert_with(|| {
                                             super::calls::call_instructions(function)
                                         });
-                                        match super::calls::shown_arguments(
+                                        match super::calls::shown_arguments_with(
                                             function,
                                             site,
                                             calls_at,
                                             TailInputs::Legacy,
+                                            demanded,
                                         ) {
                                             Some(shown) => {
                                                 let super::calls::EntryBeyond {
@@ -2557,8 +2803,8 @@ fn body_arity_full(
                     }
                     let calls_at =
                         calls_at.get_or_insert_with(|| super::calls::call_instructions(function));
-                    match super::calls::shown_tail_arguments(
-                        function, *target, values, convention, calls_at, tails,
+                    match super::calls::shown_tail_arguments_with(
+                        function, *target, values, convention, calls_at, tails, demanded,
                     ) {
                         Some((
                             shown,
@@ -2602,7 +2848,7 @@ fn body_arity_full(
                         cs,
                         &Callee::Address(*destination),
                         convention,
-                        refined_elf,
+                        elf_mode,
                     )
                 }) {
                     // Keep archived `CALLEE_ARITY` (`exact = false`) bit-identical
@@ -2803,6 +3049,7 @@ fn declared_elf_integer_mask(
     callees: &dyn CalleeSource,
     callee: &Callee<'_>,
     convention: CallConvention,
+    demanded: bool,
 ) -> Option<u32> {
     if !matches!(
         convention,
@@ -2822,7 +3069,12 @@ fn declared_elf_integer_mask(
     };
     let sig = super::library_types::declared::row("elf", &name)
         .or_else(|| super::library_types::declared::elf_pointer(&name))
-        .or_else(|| super::library_types::declared::elf_unwind(&name))?;
+        .or_else(|| super::library_types::declared::elf_unwind(&name))
+        .or_else(|| {
+            demanded
+                .then(|| super::library_types::declared::elf_allocator(&name))
+                .flatten()
+        })?;
     if sig.variadic {
         return None;
     }
@@ -2844,7 +3096,7 @@ fn prototype_integer_mask_for(
     callees: &dyn CalleeSource,
     callee: &Callee<'_>,
     convention: CallConvention,
-    refined_elf: bool,
+    elf_mode: BodyMode,
 ) -> Option<u32> {
     if let Some(prototype) = callees.prototype(callee) {
         let max_regs = argument_registers(convention).len().min(32);
@@ -2860,8 +3112,8 @@ fn prototype_integer_mask_for(
             (1u32 << int_count) - 1
         });
     }
-    if refined_elf {
-        return declared_elf_integer_mask(callees, callee, convention);
+    if elf_mode.is_refined() {
+        return declared_elf_integer_mask(callees, callee, convention, elf_mode.is_demanded());
     }
     None
 }
@@ -2873,17 +3125,17 @@ fn prototype_integer_arity(
     address: u64,
     convention: CallConvention,
 ) -> Option<BodyArity> {
-    prototype_integer_arity_for(callees, address, convention, false)
+    prototype_integer_arity_for(callees, address, convention, BodyMode::Legacy)
 }
 
 fn prototype_integer_arity_for(
     callees: &dyn CalleeSource,
     address: u64,
     convention: CallConvention,
-    refined_elf: bool,
+    elf_mode: BodyMode,
 ) -> Option<BodyArity> {
     let direct =
-        prototype_integer_mask_for(callees, &Callee::Address(address), convention, refined_elf)?;
+        prototype_integer_mask_for(callees, &Callee::Address(address), convention, elf_mode)?;
     Some(BodyArity {
         reads: BodyReads {
             exact: true,
@@ -3387,7 +3639,7 @@ type ArityKey = (u64, u8, TailInputs, BodyMode, SignaturePartition);
 type LimitKey = (u64, u8, BodyMode, SignaturePartition);
 
 fn arity_partition(mode: BodyMode) -> SignaturePartition {
-    if mode == BodyMode::Refined {
+    if mode.is_refined() {
         PLAN_ANALYSIS
             .with(std::cell::Cell::get)
             .filter(|analysis| !matches!(analysis, crate::analysis::AnalysisProfile::Current))
@@ -4315,9 +4567,13 @@ impl StoredReads {
             return known;
         }
         let image = self.image()?;
-        let refined_elf = mode == BodyMode::Refined && image.info.format == "elf";
+        let elf_mode = if image.info.format == "elf" {
+            mode
+        } else {
+            BodyMode::Legacy
+        };
         let resolve_slot_proto = |slot: u64| {
-            prototype_integer_mask_for(callees, &Callee::Slot(slot), convention, refined_elf)
+            prototype_integer_mask_for(callees, &Callee::Slot(slot), convention, elf_mode)
         };
         let found = analyze_arity_with_callees(
             image,
@@ -4430,7 +4686,7 @@ impl StoredReads {
             MAX_ARITY_DEPTH,
             &mut budget,
             BodyMode::Legacy,
-            false,
+            BodyMode::Legacy,
             &mut chain,
             0,
         );
@@ -4476,7 +4732,11 @@ impl StoredReads {
         if let Some(known) = self.integer_masks.get(target, &key) {
             return known;
         }
-        let refined_elf = self.image().is_some_and(|image| image.info.format == "elf");
+        let elf_mode = if self.image().is_some_and(|image| image.info.format == "elf") {
+            BodyMode::Refined
+        } else {
+            BodyMode::Legacy
+        };
         let registers = argument_registers(convention);
         let bank = (1_u32 << registers.len()) - 1;
         let mut budget = MAX_BODIES;
@@ -4489,11 +4749,68 @@ impl StoredReads {
             MAX_ARITY_DEPTH,
             &mut budget,
             BodyMode::Refined,
-            refined_elf,
+            elf_mode,
             &mut chain,
             0,
         );
         let found = (possible != 0 && possible < bank).then_some(possible);
+        let tainted = self
+            .image
+            .get()
+            .and_then(Option::as_deref)
+            .is_some_and(|image| image.capture_failure().is_some())
+            || super::cancel::requested();
+        if !tainted {
+            self.integer_masks.insert(target, key, found);
+        }
+        found
+    }
+
+    /// Generation 2 possible integer argument register bitmask for `entry`
+    /// under `convention`. Returns `Some(mask)` for any `mask < bank`
+    /// (including `Some(0)` when the callee provably reads or forwards no
+    /// integer argument register).
+    pub(crate) fn demanded_integer_mask(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        callees: &dyn CalleeSource,
+    ) -> Option<u32> {
+        if !is_positional_c_abi(convention) || callees.is_import_stub(entry) {
+            return None;
+        }
+        let target = callees.local_plt_target(entry).unwrap_or(entry);
+        let key = (
+            target,
+            convention_key(convention),
+            BodyMode::Demanded,
+            arity_partition(BodyMode::Demanded),
+        );
+        if let Some(known) = self.integer_masks.get(target, &key) {
+            return known;
+        }
+        let elf_mode = if self.image().is_some_and(|image| image.info.format == "elf") {
+            BodyMode::Demanded
+        } else {
+            BodyMode::Legacy
+        };
+        let registers = argument_registers(convention);
+        let bank = (1_u32 << registers.len()) - 1;
+        let mut budget = MAX_BODIES;
+        let mut chain = [0u64; MAX_ARITY_DEPTH];
+        let possible = self.possible_inputs(
+            target,
+            convention,
+            callees,
+            bank,
+            MAX_ARITY_DEPTH,
+            &mut budget,
+            BodyMode::Demanded,
+            elf_mode,
+            &mut chain,
+            0,
+        );
+        let found = (possible < bank).then_some(possible);
         let tainted = self
             .image
             .get()
@@ -4520,7 +4837,7 @@ impl StoredReads {
         depth: usize,
         budget: &mut usize,
         mode: BodyMode,
-        refined_elf: bool,
+        elf_mode: BodyMode,
         chain: &mut [u64; MAX_ARITY_DEPTH],
         chain_len: usize,
     ) -> u32 {
@@ -4528,14 +4845,14 @@ impl StoredReads {
             return wanted;
         }
         let target = callees.local_plt_target(entry).unwrap_or(entry);
-        if mode == BodyMode::Refined && chain[..chain_len].contains(&target) {
+        if mode.is_refined() && chain[..chain_len].contains(&target) {
             // A back-edge to a frame already active on the chain cannot add
             // any new reachable read beyond what that ancestor frame explores.
             return 0;
         }
         *budget -= 1;
         if let Some(mask) =
-            prototype_integer_mask_for(callees, &Callee::Address(target), convention, refined_elf)
+            prototype_integer_mask_for(callees, &Callee::Address(target), convention, elf_mode)
         {
             return mask & wanted;
         }
@@ -4565,7 +4882,7 @@ impl StoredReads {
                     depth - 1,
                     budget,
                     mode,
-                    refined_elf,
+                    elf_mode,
                     chain,
                     next_len,
                 );
@@ -4586,10 +4903,13 @@ impl StoredReads {
         if !has_shown_arity(convention) {
             return self.callee_arity(entry, convention, callees);
         }
-        let refined_elf = mode == BodyMode::Refined
-            && self.image().is_some_and(|image| image.info.format == "elf");
+        let elf_mode = if self.image().is_some_and(|image| image.info.format == "elf") {
+            mode
+        } else {
+            BodyMode::Legacy
+        };
         let target = callees.local_plt_target(entry).unwrap_or(entry);
-        if let Some(proto) = prototype_integer_arity_for(callees, target, convention, refined_elf) {
+        if let Some(proto) = prototype_integer_arity_for(callees, target, convention, elf_mode) {
             return Some(CalleeArity {
                 reads: proto.reads.direct,
                 exact: true,
@@ -4613,7 +4933,7 @@ impl StoredReads {
         }
         let found = resolve_shown_arity_arc(target, strict, |address| {
             let resolved = callees.local_plt_target(address).unwrap_or(address);
-            prototype_integer_arity_for(callees, resolved, convention, refined_elf)
+            prototype_integer_arity_for(callees, resolved, convention, elf_mode)
                 .map(Arc::new)
                 .or_else(|| self.arity_body(resolved, convention, callees, tails, mode))
         });

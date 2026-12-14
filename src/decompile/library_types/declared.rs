@@ -334,6 +334,63 @@ static ELF_UNWIND: &[FnSig] = &[
     ),
 ];
 
+// Itanium C++ ABI standard global allocation and sized/aligned deallocation
+// operators (ISO C++14/17 `<new>`): exact non-variadic integer/pointer
+// signatures for verified ELF import stubs and GOT slots under generation 2.
+const ALLOC_PTR: K = K::P("void *", To::Opaque(""));
+const ALLOC_SIZE: K = K::U("size_t", 8);
+static ELF_ALLOCATORS: &[FnSig] = &[
+    sig("_Znwm", Some(ALLOC_PTR), &[("size", ALLOC_SIZE)]),
+    sig("_Znam", Some(ALLOC_PTR), &[("size", ALLOC_SIZE)]),
+    sig(
+        "_ZnwmSt11align_val_t",
+        Some(ALLOC_PTR),
+        &[("size", ALLOC_SIZE), ("alignment", ALLOC_SIZE)],
+    ),
+    sig(
+        "_ZnamSt11align_val_t",
+        Some(ALLOC_PTR),
+        &[("size", ALLOC_SIZE), ("alignment", ALLOC_SIZE)],
+    ),
+    sig("_ZdlPvm", None, &[("ptr", ALLOC_PTR), ("size", ALLOC_SIZE)]),
+    sig("_ZdaPvm", None, &[("ptr", ALLOC_PTR), ("size", ALLOC_SIZE)]),
+    sig(
+        "_ZdlPvSt11align_val_t",
+        None,
+        &[("ptr", ALLOC_PTR), ("alignment", ALLOC_SIZE)],
+    ),
+    sig(
+        "_ZdaPvSt11align_val_t",
+        None,
+        &[("ptr", ALLOC_PTR), ("alignment", ALLOC_SIZE)],
+    ),
+    sig(
+        "_ZdlPvmSt11align_val_t",
+        None,
+        &[
+            ("ptr", ALLOC_PTR),
+            ("size", ALLOC_SIZE),
+            ("alignment", ALLOC_SIZE),
+        ],
+    ),
+    sig(
+        "_ZdaPvmSt11align_val_t",
+        None,
+        &[
+            ("ptr", ALLOC_PTR),
+            ("size", ALLOC_SIZE),
+            ("alignment", ALLOC_SIZE),
+        ],
+    ),
+];
+
+pub(crate) fn elf_allocator(name: &str) -> Option<&'static FnSig> {
+    if !name.starts_with("_Z") {
+        return None;
+    }
+    ELF_ALLOCATORS.iter().find(|row| row.name == name)
+}
+
 pub(crate) fn elf_unwind(name: &str) -> Option<&'static FnSig> {
     if !name.starts_with("_Unwind_") {
         return None;
@@ -393,4 +450,5 @@ pub fn all() -> impl Iterator<Item = &'static FnSig> {
         .chain(ELF_EXCEPTIONS)
         .chain(ELF_POINTERS)
         .chain(ELF_UNWIND)
+        .chain(ELF_ALLOCATORS)
 }

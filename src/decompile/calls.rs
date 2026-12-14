@@ -237,13 +237,20 @@ pub(crate) enum ShownArity {
     /// callee block cap, bit-precise extract-over-insert, ELF unwind imports,
     /// and trimming shared constants or reloads past the proven mask.
     RefinedIntegerLimits,
+    /// Generation 2 header arity: demanded-bit partial-write tracking across
+    /// joins in summaries and callee bodies, refined callee input arities,
+    /// direct tail-call and zero-arg possible-mask trimming, indirect dispatch
+    /// register exclusion, and verified ELF C++ allocator declarations.
+    HeaderArityV2,
 }
 
 impl ShownArity {
     /// The rules of `profile`.
     pub(crate) const fn of(profile: &super::profile::SemanticProfile) -> Self {
         if profile.has_argument_evidence() && profile.has_strict_shown_arity() {
-            if profile.has_refined_integer_limits() {
+            if profile.has_demanded_header_arity() {
+                Self::HeaderArityV2
+            } else if profile.has_refined_integer_limits() {
                 Self::RefinedIntegerLimits
             } else if profile.has_integer_limits() {
                 Self::IntegerLimits
@@ -281,6 +288,7 @@ impl ShownArity {
                 | Self::InputProofs
                 | Self::IntegerLimits
                 | Self::RefinedIntegerLimits
+                | Self::HeaderArityV2
         )
     }
 
@@ -732,6 +740,14 @@ pub trait CalleeSource {
     fn refined_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
         self.integer_limit(address, convention)
             .and_then(|n| u32::checked_shl(1, u32::from(n)).map(|bit| bit - 1))
+    }
+
+    /// Generation 2 possible integer argument bitmask (`0 <= mask < bank`),
+    /// computed with demanded-bit partial-write tracking and verified ELF C++
+    /// allocator declarations. `Some(0)` proves the callee cannot read or
+    /// forward any integer argument register.
+    fn demanded_integer_mask(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+        None
     }
 
     /// Full-width integer input registers proved by the Go amd64 stack
@@ -4204,11 +4220,12 @@ pub(super) fn call_instructions(function: &Function) -> BTreeSet<InsnIx> {
 /// arguments under the shown-arity layer, as the caller's own text shows
 /// them: `None` when the text shows `(?)`. `calls_at` as for
 /// [`narrow_argument`].
-pub(super) fn shown_arguments(
+pub(super) fn shown_arguments_with(
     function: &Function,
     site: &CallSite,
     calls_at: &BTreeSet<InsnIx>,
     tails: TailInputs,
+    header_arity_v2: bool,
 ) -> Option<Vec<(VarId, ValueId)>> {
     let tail = tails == TailInputs::BranchWrites;
     let (args, source) = arguments(
@@ -4223,7 +4240,9 @@ pub(super) fn shown_arguments(
         false,
         false,
         None,
-        if tail {
+        if header_arity_v2 {
+            ShownArity::HeaderArityV2
+        } else if tail {
             ShownArity::InputProofs
         } else {
             ShownArity::On
@@ -4244,17 +4263,18 @@ pub(super) fn shown_arguments(
     })
 }
 
-/// [`shown_arguments`] for an indirect jump in tail position whose target
+/// [`shown_arguments_with`] for an indirect jump in tail position whose target
 /// is unresolved, from the registers it leaves (`values`): the tail call
 /// its text shows, with [`entry_held_beyond`] of it. `None` when that shows
 /// `(?)` or the jump leaves no memory state.
-pub(super) fn shown_tail_arguments(
+pub(super) fn shown_tail_arguments_with(
     function: &Function,
     target: ValueId,
     values: &[(RetLoc, ValueId)],
     convention: CallConvention,
     calls_at: &BTreeSet<InsnIx>,
     tails: TailInputs,
+    header_arity_v2: bool,
 ) -> Option<(Vec<(VarId, ValueId)>, EntryBeyond)> {
     let &(_, mem) = values
         .iter()
@@ -4282,7 +4302,7 @@ pub(super) fn shown_tail_arguments(
         link_address: None,
         assumption: None,
     };
-    let shown = shown_arguments(function, &site, calls_at, tails)?;
+    let shown = shown_arguments_with(function, &site, calls_at, tails, header_arity_v2)?;
     let beyond = entry_held_beyond(function, &site, &shown, tails);
     Some((shown, beyond))
 }
@@ -4747,6 +4767,7 @@ fn arguments(
             | ShownArity::InputProofs
             | ShownArity::IntegerLimits
             | ShownArity::RefinedIntegerLimits
+            | ShownArity::HeaderArityV2
     ) && extended_abi_arity
         && convention == CallConvention::GoInternalAmd64
         && prototype.is_none()
@@ -4765,6 +4786,7 @@ fn arguments(
             | ShownArity::InputProofs
             | ShownArity::IntegerLimits
             | ShownArity::RefinedIntegerLimits
+            | ShownArity::HeaderArityV2
     ) && let Some(n) = go_words
         && let Some(args) = go_register_inputs(function, site, callees, &registers[..n], None)
     {
@@ -4831,10 +4853,85 @@ fn arguments(
         _ => {
             // The last register the function set itself bounds the count:
             // a register still holding its entry value past that point is
-            // not evidence of an argument.
+            // not evidence of an argument. Under generation 2, an indirect
+            // call's target register (or a vtable base loaded in arg 1+)
+            // is dispatch state, not a heuristic argument.
+            let demanded_v2 = shown_arity == ShownArity::HeaderArityV2;
+            let (dispatch_target, dispatch_base) = if demanded_v2
+                && resolved_address.is_none()
+                && !is_go_register_convention(convention)
+                && let Target::Indirect { value: target_val } = site.target
+            {
+                let base = match function.value(target_val).op {
+                    Op::Load { addr, .. } => match function.value(addr).op {
+                        Op::Bin(crate::ir::BinaryOp::Add, base, off)
+                            if matches!(function.value(off).op, Op::Const(_)) =>
+                        {
+                            Some(base)
+                        }
+                        Op::Bin(crate::ir::BinaryOp::Add, off, base)
+                            if matches!(function.value(off).op, Op::Const(_)) =>
+                        {
+                            Some(base)
+                        }
+                        _ => Some(addr),
+                    },
+                    _ => None,
+                };
+                (Some(target_val), base)
+            } else {
+                (None, None)
+            };
+            // Whether `index >= 2` sits strictly past a locally written
+            // argument (`Held::Set`) followed by an untouched entry register
+            // (`Held::Entry`). Trimming such a trailing register can never
+            // collapse `set` to zero or drop a contiguous forwarded prefix.
+            let past_set_then_entry_gap = |index: usize| -> bool {
+                if index < 2 {
+                    return false;
+                }
+                let mut saw_set = false;
+                for entry in &state[..index] {
+                    match entry {
+                        Some((_, Held::Set)) => saw_set = true,
+                        Some((_, Held::Entry)) if saw_set => return true,
+                        _ => {}
+                    }
+                }
+                false
+            };
+            let sp = (demanded_v2 && !tail && !is_go_register_convention(convention))
+                .then(|| stack_pointer(convention).and_then(|root| register(function, root)))
+                .flatten();
+            let is_spare_computed_temp = |value_id: ValueId| -> bool {
+                let value = function.value(value_id);
+                matches!(
+                    value.op,
+                    Op::Bin(..)
+                        | Op::Not(_)
+                        | Op::Neg(_)
+                        | Op::Select { .. }
+                        | Op::Cmp { .. }
+                        | Op::Cond { .. }
+                ) && sp.is_none_or(|sp| entry_stack_offset(function, value_id, sp).is_none())
+                    && read_by_an_instruction(function, value_id)
+            };
             let set = state
                 .iter()
-                .rposition(|arg| arg.is_some_and(|(_, held)| held == Held::Set))
+                .enumerate()
+                .rposition(|(index, entry)| {
+                    entry.is_some_and(|(arg, held)| {
+                        held == Held::Set
+                            && !(demanded_v2
+                                && convention != CallConvention::Aapcs64
+                                && past_set_then_entry_gap(index)
+                                && (dispatch_base == Some(arg.value)
+                                    || (!tail && dispatch_target == Some(arg.value))
+                                    || (!tail
+                                        && !is_go_register_convention(convention)
+                                        && is_spare_computed_temp(arg.value))))
+                    })
+                })
                 .map_or(0, |last| last + 1);
             let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
             // A floating-point argument is one the function set. One
@@ -4862,7 +4959,10 @@ fn arguments(
         && reads_are_asked(convention)
         && let Some(arity) = if matches!(
             shown_arity,
-            ShownArity::InputProofs | ShownArity::IntegerLimits | ShownArity::RefinedIntegerLimits
+            ShownArity::InputProofs
+                | ShownArity::IntegerLimits
+                | ShownArity::RefinedIntegerLimits
+                | ShownArity::HeaderArityV2
         ) && super::callee_reads::has_shown_arity(convention)
         {
             callees.input_arity(address, convention)
@@ -4883,11 +4983,81 @@ fn arguments(
         let mask_count = (32 - arity.reads.leading_zeros()) as usize;
         // A written temporary past the last possible input is not a
         // parameter. Keep the heuristic source, never manufacture a
-        // prefix or infer an empty list from a register bound.
-        let refined_limits = shown_arity == ShownArity::RefinedIntegerLimits;
-        if (shown_arity == ShownArity::IntegerLimits || refined_limits)
+        // prefix or infer an empty list from a register bound unless
+        // generation 2 proved zero possible integer inputs (`possible == 0`).
+        let demanded_v2 = shown_arity == ShownArity::HeaderArityV2;
+        let refined_limits = shown_arity == ShownArity::RefinedIntegerLimits || demanded_v2;
+        let sp = refined_limits
+            .then(|| stack_pointer(convention).and_then(|root| register(function, root)))
+            .flatten();
+        // A callback or C++/Rust helper may ignore positions the caller still
+        // supplies. Preserve single-use constants and reloads, and all
+        // stack-frame addresses (such as empty allocators or ZST closure
+        // references), when trimming a trailing suffix.
+        let safe_trim_arg = |entry: Option<(&Arg, Held)>| -> bool {
+            let Some((arg, _)) = entry else {
+                return true;
+            };
+            let value = function.value(arg.value);
+            if matches!(value.op, Op::Const(_) | Op::Load { .. }) {
+                refined_limits && value.uses > 1
+            } else if let Some(sp) = sp
+                && entry_stack_offset(function, arg.value, sp).is_some()
+            {
+                false
+            } else {
+                true
+            }
+        };
+        let demanded_mask = (demanded_v2
+            && matches!(site.target, Target::Direct { .. })
+            && floats.iter().all(Option::is_none))
+        .then(|| callees.demanded_integer_mask(address, convention))
+        .flatten();
+        let mut demanded_trimmed = false;
+        if demanded_v2
             && !is_exact
-            && !tail
+            && let Some(possible) = demanded_mask
+        {
+            if possible == 0 {
+                if count == 0
+                    || state
+                        .get(..count)
+                        .is_some_and(|suffix| suffix.iter().copied().all(safe_trim_arg))
+                {
+                    let mut exact_args = Vec::new();
+                    append_sysv_float_arguments(
+                        &mut exact_args,
+                        function,
+                        site,
+                        convention,
+                        extended_abi_arity,
+                        None,
+                        Source::Summary,
+                    );
+                    return (exact_args, Source::Summary);
+                }
+            } else if count > 0 {
+                let prefix = u32::checked_shl(1, count as u32).map_or(u32::MAX, |bit| bit - 1);
+                let below = possible & prefix;
+                let limit = if below == 0 {
+                    0
+                } else {
+                    (u32::BITS - below.leading_zeros()) as usize
+                };
+                if limit > 0
+                    && limit < count
+                    && state.iter().take(limit).all(Option::is_some)
+                    && let Some(suffix) = state.get(limit..count)
+                    && suffix.iter().copied().all(safe_trim_arg)
+                {
+                    count = limit;
+                    demanded_trimmed = true;
+                }
+            }
+        } else if (shown_arity == ShownArity::IntegerLimits || refined_limits)
+            && !is_exact
+            && (!tail || demanded_v2)
             && matches!(site.target, Target::Direct { .. })
             && mask_count > 0
             && mask_count < count
@@ -4906,28 +5076,8 @@ fn arguments(
                 callees.integer_limit(address, convention).map(usize::from)
             }
             && (mask_count..count).contains(&limit)
-            // A callback or C++/Rust helper may ignore positions the caller
-            // still supplies. Preserve single-use constants and reloads, and
-            // all stack-frame addresses (such as empty allocators or ZST
-            // closure references), in the suffix.
             && let Some(suffix) = state.get(limit..count)
-            && {
-                let sp = refined_limits
-                    .then(|| stack_pointer(convention).and_then(|root| register(function, root)))
-                    .flatten();
-                suffix.iter().flatten().all(|(arg, _)| {
-                    let value = function.value(arg.value);
-                    if matches!(value.op, Op::Const(_) | Op::Load { .. }) {
-                        refined_limits && value.uses > 1
-                    } else if let Some(sp) = sp
-                        && entry_stack_offset(function, arg.value, sp).is_some()
-                    {
-                        false
-                    } else {
-                        true
-                    }
-                })
-            }
+            && suffix.iter().copied().all(safe_trim_arg)
         {
             count = limit;
         }
@@ -4980,7 +5130,27 @@ fn arguments(
             Some(out)
         };
         if is_exact && allow_with_floats && unified_count <= state.len() {
-            if let Some(mut exact_args) = build_unified_args(unified_count) {
+            let mut exact_limit = unified_count;
+            if demanded_v2
+                && unified_count > 0
+                && let Some(possible) = demanded_mask
+            {
+                let prefix =
+                    u32::checked_shl(1, unified_count as u32).map_or(u32::MAX, |bit| bit - 1);
+                let below = possible & prefix;
+                let limit = if below == 0 {
+                    0
+                } else {
+                    (u32::BITS - below.leading_zeros()) as usize
+                };
+                if limit < unified_count
+                    && let Some(suffix) = state.get(limit..unified_count)
+                    && suffix.iter().copied().all(safe_trim_arg)
+                {
+                    exact_limit = limit;
+                }
+            }
+            if let Some(mut exact_args) = build_unified_args(exact_limit) {
                 append_sysv_float_arguments(
                     &mut exact_args,
                     function,
@@ -4992,14 +5162,86 @@ fn arguments(
                 );
                 return (exact_args, Source::Summary);
             }
-        } else if unified_count > count && allow_with_floats && unified_count <= state.len() {
-            if let Some(bound_args) = build_unified_args(unified_count) {
+        } else if !demanded_trimmed && allow_with_floats {
+            let expand_count = if let Some(possible) = demanded_mask {
+                let effective_reads = arity.reads & possible;
+                ((32 - effective_reads.leading_zeros()) as usize).max(float_max)
+            } else {
+                unified_count
+            };
+            if expand_count > count
+                && expand_count <= state.len()
+                && let Some(bound_args) = build_unified_args(expand_count)
+            {
                 let bound_source = if count == 0 {
                     Source::Summary
                 } else {
                     Source::Heuristic
                 };
                 return (bound_args, bound_source);
+            }
+        }
+    } else if callee_arity
+        && shown_arity == ShownArity::HeaderArityV2
+        && source == Source::Heuristic
+        && prototype.is_none()
+        && let Target::Direct { address } = site.target
+        && reads_are_asked(convention)
+        && floats.iter().all(Option::is_none)
+        && let Some(possible) = callees.demanded_integer_mask(address, convention)
+    {
+        // Callees between 65 and 256 blocks exceed `input_arity`'s legacy
+        // 64-block cap and return `None` above, but generation 2's demanded
+        // mask still bounds trailing dead temporaries safely.
+        let sp = stack_pointer(convention).and_then(|root| register(function, root));
+        let safe_trim_arg = |entry: Option<(&Arg, Held)>| -> bool {
+            let Some((arg, _)) = entry else {
+                return true;
+            };
+            let value = function.value(arg.value);
+            if matches!(value.op, Op::Const(_) | Op::Load { .. }) {
+                value.uses > 1
+            } else if let Some(sp) = sp
+                && entry_stack_offset(function, arg.value, sp).is_some()
+            {
+                false
+            } else {
+                true
+            }
+        };
+        if possible == 0 {
+            if count == 0
+                || state
+                    .get(..count)
+                    .is_some_and(|suffix| suffix.iter().copied().all(safe_trim_arg))
+            {
+                let mut exact_args = Vec::new();
+                append_sysv_float_arguments(
+                    &mut exact_args,
+                    function,
+                    site,
+                    convention,
+                    extended_abi_arity,
+                    None,
+                    Source::Summary,
+                );
+                return (exact_args, Source::Summary);
+            }
+        } else if count > 0 {
+            let prefix = u32::checked_shl(1, count as u32).map_or(u32::MAX, |bit| bit - 1);
+            let below = possible & prefix;
+            let limit = if below == 0 {
+                0
+            } else {
+                (u32::BITS - below.leading_zeros()) as usize
+            };
+            if limit > 0
+                && limit < count
+                && state.iter().take(limit).all(Option::is_some)
+                && let Some(suffix) = state.get(limit..count)
+                && suffix.iter().copied().all(safe_trim_arg)
+            {
+                count = limit;
             }
         }
     }
@@ -6420,7 +6662,9 @@ fn describe(
                 .or_else(|| {
                     if matches!(
                         shown_arity,
-                        ShownArity::IntegerLimits | ShownArity::RefinedIntegerLimits
+                        ShownArity::IntegerLimits
+                            | ShownArity::RefinedIntegerLimits
+                            | ShownArity::HeaderArityV2
                     ) {
                         super::library_types::declared::elf_pointer(name)
                     } else {
@@ -6428,8 +6672,18 @@ fn describe(
                     }
                 })
                 .or_else(|| {
-                    if shown_arity == ShownArity::RefinedIntegerLimits {
+                    if matches!(
+                        shown_arity,
+                        ShownArity::RefinedIntegerLimits | ShownArity::HeaderArityV2
+                    ) {
                         super::library_types::declared::elf_unwind(name)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if shown_arity == ShownArity::HeaderArityV2 {
+                        super::library_types::declared::elf_allocator(name)
                     } else {
                         None
                     }
@@ -6440,16 +6694,22 @@ fn describe(
                 })
         }
         (Some("elf"), None, Some(name), Some(Callee::Slot(slot)))
-            if shown_arity == ShownArity::RefinedIntegerLimits
-                && matches!(
-                    site.convention,
-                    Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
-                )
-                && callees.data_slot_name(slot).is_none() =>
+            if matches!(
+                shown_arity,
+                ShownArity::RefinedIntegerLimits | ShownArity::HeaderArityV2
+            ) && matches!(
+                site.convention,
+                Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
+            ) && callees.data_slot_name(slot).is_none() =>
         {
             super::library_types::declared::row("elf", name)
                 .or_else(|| super::library_types::declared::elf_pointer(name))
                 .or_else(|| super::library_types::declared::elf_unwind(name))
+                .or_else(|| {
+                    (shown_arity == ShownArity::HeaderArityV2)
+                        .then(|| super::library_types::declared::elf_allocator(name))
+                        .flatten()
+                })
         }
         (Some(format), None, Some(name), Some(callee)) => {
             declared_row(format, name, callee, callees)
@@ -6635,6 +6895,7 @@ fn describe(
                     | ShownArity::InputProofs
                     | ShownArity::IntegerLimits
                     | ShownArity::RefinedIntegerLimits
+                    | ShownArity::HeaderArityV2
             ) && prototype.is_none(),
         )
     {

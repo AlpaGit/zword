@@ -4827,6 +4827,11 @@ mod callee_log {
     const SYSV_POSSIBLE_MASK: u8 = 55;
     const WIN64_POSSIBLE_MASK: u8 = 56;
     const AAPCS64_POSSIBLE_MASK: u8 = 57;
+    const DEMANDED_MASK_VERSION: u8 = 46;
+    const DARWIN_STACK_CHECK_DEMANDED_MASK_VERSION: u8 = 47;
+    const SYSV_DEMANDED_MASK: u8 = 58;
+    const WIN64_DEMANDED_MASK: u8 = 59;
+    const AAPCS64_DEMANDED_MASK: u8 = 60;
 
     fn limit_tag(convention: CallConvention) -> Option<u8> {
         match convention {
@@ -4842,6 +4847,15 @@ mod callee_log {
             CallConvention::SysvAmd64 => Some(SYSV_POSSIBLE_MASK),
             CallConvention::MicrosoftX64 => Some(WIN64_POSSIBLE_MASK),
             CallConvention::Aapcs64 => Some(AAPCS64_POSSIBLE_MASK),
+            _ => None,
+        }
+    }
+
+    fn demanded_mask_tag(convention: CallConvention) -> Option<u8> {
+        match convention {
+            CallConvention::SysvAmd64 => Some(SYSV_DEMANDED_MASK),
+            CallConvention::MicrosoftX64 => Some(WIN64_DEMANDED_MASK),
+            CallConvention::Aapcs64 => Some(AAPCS64_DEMANDED_MASK),
             _ => None,
         }
     }
@@ -4961,6 +4975,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_LIMIT_VERSION
                     | POSSIBLE_MASK_VERSION
                     | DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
+                    | DEMANDED_MASK_VERSION
+                    | DARWIN_STACK_CHECK_DEMANDED_MASK_VERSION
             )
         })
     }
@@ -6174,7 +6190,7 @@ mod callee_log {
                     let flags = input.byte()?;
                     let conv_tag = flags >> 2;
                     let max_tag = if allow_call_evidence {
-                        AAPCS64_POSSIBLE_MASK
+                        AAPCS64_DEMANDED_MASK
                     } else if shown_arity {
                         MAX_SHOWN_ARITY_TAG
                     } else {
@@ -6193,6 +6209,9 @@ mod callee_log {
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
                         match conv_tag {
+                            SYSV_DEMANDED_MASK => flags & 3 == 0 && reads < 0x3f,
+                            WIN64_DEMANDED_MASK => flags & 3 == 0 && reads < 0xf,
+                            AAPCS64_DEMANDED_MASK => flags & 3 == 0 && reads < 0xff,
                             SYSV_POSSIBLE_MASK => flags & 3 == 0 && (1..0x3f).contains(&reads),
                             WIN64_POSSIBLE_MASK => flags & 3 == 0 && (1..0xf).contains(&reads),
                             AAPCS64_POSSIBLE_MASK => flags & 3 == 0 && (1..0xff).contains(&reads),
@@ -6928,6 +6947,9 @@ mod callee_log {
                     SYSV_POSSIBLE_MASK | WIN64_POSSIBLE_MASK | AAPCS64_POSSIBLE_MASK => {
                         profile.has_refined_integer_limits()
                     }
+                    SYSV_DEMANDED_MASK | WIN64_DEMANDED_MASK | AAPCS64_DEMANDED_MASK => {
+                        profile.has_demanded_header_arity()
+                    }
                     _ => tag < GO_AMD64_INPUTS,
                 })
         }
@@ -7103,6 +7125,12 @@ mod callee_log {
             let shown = late && self.extension.has_shown_arity();
             let input_tag = self.extension.highest_input_tag();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if input_tag.is_some_and(|tag| tag >= SYSV_DEMANDED_MASK) => {
+                    DEMANDED_MASK_VERSION
+                }
+                (true, false) if input_tag.is_some_and(|tag| tag >= SYSV_DEMANDED_MASK) => {
+                    DARWIN_STACK_CHECK_DEMANDED_MASK_VERSION
+                }
                 (true, true) if input_tag.is_some_and(|tag| tag >= SYSV_POSSIBLE_MASK) => {
                     POSSIBLE_MASK_VERSION
                 }
@@ -7250,12 +7278,17 @@ mod callee_log {
                 version,
                 GO_HEADER_VERSION | DARWIN_STACK_CHECK_GO_HEADER_VERSION
             );
+            let demanded_masks = matches!(
+                version,
+                DEMANDED_MASK_VERSION | DARWIN_STACK_CHECK_DEMANDED_MASK_VERSION
+            );
             let possible_masks = matches!(
                 version,
                 POSSIBLE_MASK_VERSION | DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
             );
             let limits = matches!(version, LIMIT_VERSION | DARWIN_STACK_CHECK_LIMIT_VERSION);
-            let go_inputs = possible_masks
+            let go_inputs = demanded_masks
+                || possible_masks
                 || limits
                 || header
                 || compiled
@@ -7326,6 +7359,7 @@ mod callee_log {
                 | GO_HEADER_VERSION
                 | LIMIT_VERSION
                 | POSSIBLE_MASK_VERSION
+                | DEMANDED_MASK_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7347,6 +7381,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_GO_HEADER_VERSION
                 | DARWIN_STACK_CHECK_LIMIT_VERSION
                 | DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
+                | DARWIN_STACK_CHECK_DEMANDED_MASK_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7462,7 +7497,11 @@ mod callee_log {
             let input_tag = extension.highest_input_tag();
             ensure!(
                 go_inputs == input_tag.is_some()
-                    && possible_masks == input_tag.is_some_and(|tag| tag >= SYSV_POSSIBLE_MASK)
+                    && demanded_masks == input_tag.is_some_and(|tag| tag >= SYSV_DEMANDED_MASK)
+                    && possible_masks
+                        == input_tag.is_some_and(|tag| (SYSV_POSSIBLE_MASK
+                            ..=AAPCS64_POSSIBLE_MASK)
+                            .contains(&tag))
                     && limits
                         == input_tag.is_some_and(|tag| (SYSV_LIMIT..=AAPCS64_LIMIT).contains(&tag))
                     && spills == (input_tag == Some(GO_AMD64_SPILLS))
@@ -7718,6 +7757,14 @@ mod callee_log {
 
         fn refined_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
             let key = (address, possible_mask_tag(convention)?);
+            self.extension
+                .callee_arities
+                .get(&key)
+                .map(|answer| answer.reads)
+        }
+
+        fn demanded_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            let key = (address, demanded_mask_tag(convention)?);
             self.extension
                 .callee_arities
                 .get(&key)
@@ -8773,6 +8820,20 @@ mod callee_log {
         fn refined_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
             let tag = possible_mask_tag(convention)?;
             let mask = self.inner.refined_integer_mask(address, convention)?;
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, tag),
+                CalleeArity {
+                    reads: mask,
+                    exact: false,
+                    exact_extended: false,
+                },
+            );
+            Some(mask)
+        }
+
+        fn demanded_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            let tag = demanded_mask_tag(convention)?;
+            let mask = self.inner.demanded_integer_mask(address, convention)?;
             self.log.borrow_mut().extension.callee_arities.insert(
                 (address, tag),
                 CalleeArity {
@@ -11793,6 +11854,32 @@ mod tests {
         assert_eq!(mask_replay.refined_integer_mask(ENTRY, abi), Some(0b11));
         assert_eq!(
             mask_replay.refined_integer_mask(ENTRY, CallConvention::MicrosoftX64),
+            None
+        );
+        let gen1 = profile::profile(
+            (current.id & !profile::GENERATION_FIELD) | profile::GENERATION_ONE_BITS,
+        )
+        .unwrap();
+        assert!(CalleeLog::decode_for(&mask_bytes, ENTRY, gen1).is_ok());
+        struct ZeroMask(CallConvention);
+        impl CalleeSource for ZeroMask {
+            fn demanded_integer_mask(
+                &self,
+                address: u64,
+                convention: CallConvention,
+            ) -> Option<u32> {
+                (address == ENTRY && convention == self.0).then_some(0)
+            }
+        }
+        let zero_mask = ZeroMask(abi);
+        let demanded_source = Recording::new(&zero_mask);
+        assert_eq!(demanded_source.demanded_integer_mask(ENTRY, abi), Some(0));
+        let demanded_bytes = demanded_source.into_log().encode_v2(ENTRY)?;
+        assert!(CalleeLog::decode_for(&demanded_bytes, ENTRY, gen1).is_err());
+        let demanded_replay = CalleeLog::decode_for(&demanded_bytes, ENTRY, current)?;
+        assert_eq!(demanded_replay.demanded_integer_mask(ENTRY, abi), Some(0));
+        assert_eq!(
+            demanded_replay.demanded_integer_mask(ENTRY, CallConvention::MicrosoftX64),
             None
         );
         let arm = profile::profile(current.id & !(7 << 111)).unwrap();
