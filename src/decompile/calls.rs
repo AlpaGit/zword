@@ -5093,9 +5093,10 @@ fn arguments(
                     demanded_trimmed = true;
                 }
             }
-        } else if (shown_arity == ShownArity::IntegerLimits || refined_limits)
+        } else if !demanded_v2
+            && (shown_arity == ShownArity::IntegerLimits || refined_limits)
             && !is_exact
-            && (!tail || demanded_v2)
+            && !tail
             && matches!(site.target, Target::Direct { .. })
             && mask_count > 0
             && mask_count < count

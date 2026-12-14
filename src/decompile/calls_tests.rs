@@ -3788,21 +3788,25 @@ fn integer_limit_trims_only_written_surplus_above_a_proven_input() {
             out.emitted.unwrap().calls.calls[0].args.len()
         };
         let current = profile::current();
+        let gen0 = profile::profile(
+            (current.id & !profile::GENERATION_FIELD) | profile::GENERATION_ZERO_BITS,
+        )
+        .unwrap();
         let temporary = || add(read(regs[2]), constant(2));
         let prior =
             profile::profile(current.id & !((1 << 114) | profile::GENERATION_FIELD)).unwrap();
         assert_eq!(count(prior, 1, temporary()), 2);
-        assert_eq!(count(current, 0, temporary()), 2);
-        assert_eq!(count(current, 3, temporary()), 2);
-        assert_eq!(count(current, 1, temporary()), 1, "{abi:?}");
+        assert_eq!(count(gen0, 0, temporary()), 2);
+        assert_eq!(count(gen0, 3, temporary()), 2);
+        assert_eq!(count(gen0, 1, temporary()), 1, "{abi:?}");
         // A callback can ignore arguments explicitly provided by its caller.
-        assert_eq!(count(current, 1, constant(0)), 2, "{abi:?}");
+        assert_eq!(count(gen0, 1, constant(0)), 2, "{abi:?}");
         let sp = if abi == CallConvention::Aapcs64 {
             "sp"
         } else {
             "rsp"
         };
-        assert_eq!(count(current, 1, load(based(sp, 16))), 2, "{abi:?}");
+        assert_eq!(count(gen0, 1, load(based(sp, 16))), 2, "{abi:?}");
     }
 }
 
@@ -3822,6 +3826,9 @@ fn generation_one_preserves_const_load_and_stack_addr_and_trims_via_mask() {
         }
     }
     let current = profile::current();
+    let gen1 =
+        profile::profile((current.id & !profile::GENERATION_FIELD) | profile::GENERATION_ONE_BITS)
+            .unwrap();
     for (abi, format, arch) in [
         (CallConvention::SysvAmd64, "elf", "x86_64"),
         (CallConvention::MicrosoftX64, "pe", "x86_64"),
@@ -3867,14 +3874,14 @@ fn generation_one_preserves_const_load_and_stack_addr_and_trims_via_mask() {
         // when shared), and never promotes zero-read callees to empty.
         assert_eq!(count_shared(gen0, 1, constant(0)), 2, "{abi:?}");
         assert_eq!(count_shared(gen0, 1, load(based(sp, 16))), 2, "{abi:?}");
-        assert_eq!(count_shared(current, 1, constant(0)), 1, "{abi:?}");
-        assert_eq!(count_shared(current, 1, load(based(sp, 16))), 1, "{abi:?}");
+        assert_eq!(count_shared(gen1, 1, constant(0)), 1, "{abi:?}");
+        assert_eq!(count_shared(gen1, 1, load(based(sp, 16))), 1, "{abi:?}");
         assert_eq!(
-            count_shared(current, 1, add(read(sp), constant(0x40))),
+            count_shared(gen1, 1, add(read(sp), constant(0x40))),
             2,
             "{abi:?}"
         );
-        assert_eq!(count_shared(current, 0, constant(0)), 2, "{abi:?}");
+        assert_eq!(count_shared(gen1, 0, constant(0)), 2, "{abi:?}");
     }
 
     // Bitmask with high exposed register (e.g. x7/r9 exposed to an indirect
@@ -3901,7 +3908,7 @@ fn generation_one_preserves_const_load_and_stack_addr_and_trims_via_mask() {
     let out_trim = pipeline::native(
         ir_a64_trim,
         Some(side("elf", "aarch64")),
-        current,
+        gen1,
         &Default::default(),
         &HighExposedMask(0xf9),
     );
@@ -3918,7 +3925,7 @@ fn generation_one_preserves_const_load_and_stack_addr_and_trims_via_mask() {
     let out_keep = pipeline::native(
         ir_a64_keep,
         Some(side("elf", "aarch64")),
-        current,
+        gen1,
         &Default::default(),
         &HighExposedMask(0xf9),
     );
@@ -5158,7 +5165,7 @@ fn generation_two_trims_tail_calls_indirect_dispatch_and_sized_delete() {
                 ..Default::default()
             })
         }
-        fn refined_integer_mask(&self, address: u64, _: CallConvention) -> Option<u32> {
+        fn demanded_integer_mask(&self, address: u64, _: CallConvention) -> Option<u32> {
             (address == 0x9000).then_some(1)
         }
     }
@@ -5220,5 +5227,61 @@ fn generation_two_trims_tail_calls_indirect_dispatch_and_sized_delete() {
     assert_eq!(
         del_call.signature_evidence,
         Some(SignatureEvidence::DocumentedDeclaration)
+    );
+}
+
+#[test]
+fn demanded_v2_none_does_not_fall_back_to_refined_integer_mask() {
+    use crate::decompile::{callee_reads::CalleeArity, pipeline};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingCallees {
+        demanded_calls: AtomicUsize,
+        refined_calls: AtomicUsize,
+    }
+    impl CalleeSource for CountingCallees {
+        fn start(&self, address: u64) -> Option<Start> {
+            (address == 0x9000).then_some(Start::Function)
+        }
+        fn input_arity(&self, address: u64, _: CallConvention) -> Option<CalleeArity> {
+            (address == 0x9000).then_some(CalleeArity {
+                reads: 1,
+                ..Default::default()
+            })
+        }
+        fn demanded_integer_mask(&self, _: u64, _: CallConvention) -> Option<u32> {
+            self.demanded_calls.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        fn refined_integer_mask(&self, _: u64, _: CallConvention) -> Option<u32> {
+            self.refined_calls.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+    let callees = CountingCallees {
+        demanded_calls: AtomicUsize::new(0),
+        refined_calls: AtomicUsize::new(0),
+    };
+    let ir = program(vec![
+        set("rdi", 1),
+        set("rsi", 2),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let _out = pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        crate::decompile::profile::current(),
+        &Default::default(),
+        &callees,
+    );
+    assert_eq!(
+        callees.demanded_calls.load(Ordering::Relaxed),
+        1,
+        "demanded_integer_mask should be queried once"
+    );
+    assert_eq!(
+        callees.refined_calls.load(Ordering::Relaxed),
+        0,
+        "when demanded_v2 is active and demanded_integer_mask returns None, refined_integer_mask must not be called"
     );
 }

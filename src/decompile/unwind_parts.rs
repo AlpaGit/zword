@@ -332,8 +332,9 @@ type OwnerScan = Result<std::sync::Arc<PadOwners>, &'static str>;
 /// The image's unwind rows, read once per image.
 #[derive(Debug)]
 pub(crate) enum UnwindIndex {
-    /// ELF x86-64: the unwind index rows.
-    Elf(ElfRows),
+    /// ELF x86-64: the unwind index rows (boxed so the enum stays small on Darwin
+    /// where `pthread_mutex_t` inflates `ElfRows`).
+    Elf(Box<ElfRows>),
     /// PE32+ x64: the exception directory.
     Pe(PeRows),
 }
@@ -407,9 +408,6 @@ impl ElfRows {
             if let Some(lsda) = description.lsda {
                 flags |= ROW_LSDA;
                 match lsda {
-                    Ok(address) if flags & ROW_PART != 0 => {
-                        part_headers.push((address, facts.len()))
-                    }
                     Ok(address) => {
                         if let Some(layout) = dotnet
                             && !description.has_personality
@@ -420,7 +418,11 @@ impl ElfRows {
                         {
                             flags |= ROW_DOTNET_EH;
                         }
-                        owner_tables.push(address);
+                        if flags & ROW_PART != 0 {
+                            part_headers.push((address, facts.len()));
+                        } else {
+                            owner_tables.push(address);
+                        }
                     }
                     Err(_) => flags |= ROW_BAD_POINTER,
                 }
@@ -735,7 +737,7 @@ impl UnwindIndex {
                 // Keep folded aliases for cover checks, but choose the
                 // first FDE per start for the strictly ordered part index.
                 rows.dedup_by_key(|row| row.0);
-                ElfRows::read(image, rows).map(Self::Elf)
+                ElfRows::read(image, rows).map(|rows| Self::Elf(Box::new(rows)))
             }
             "pe" => PeRows::read(image).map(Self::Pe),
             _ => None,
@@ -840,11 +842,14 @@ fn elf_entry(
 }
 
 /// NativePrimitiveDecoder::ReadUnsigned (dotnet/runtime UnixNativeCodeManager).
-/// Low tag bits count extra bytes; 0x0f precedes a full 32-bit little-endian word.
+/// Low tag bits count extra bytes; strictly `0x0f` precedes a 32-bit little-endian word.
 fn read_native_unsigned(bytes: &mut &[u8]) -> Option<u32> {
     let first = *bytes.split_off_first()?;
     let extra = first.trailing_ones();
     if extra >= 4 {
+        if first != 0x0f {
+            return None;
+        }
         let raw = bytes.split_off(..4)?;
         return Some(u32::from_le_bytes(raw.try_into().ok()?));
     }
@@ -873,8 +878,13 @@ fn dotnet_eh_entry(
 ) -> Option<UnwindEntry> {
     const FUNCLET_MASK: u8 = 0x03;
     const HAS_EH_INFO: u8 = 0x04;
+    // UnixNativeCodeManager::UnwindStackFrame uses bit 0x08 on main methods
+    // (reverse P/Invoke / [UnmanagedCallersOnly]) without adding any header
+    // bytes before AssociatedData, EHInfo or GCInfo.
+    const HAS_REVERSE_PINVOKE_FRAME: u8 = 0x08;
     const HAS_ASSOCIATED_DATA: u8 = 0x10;
-    const KNOWN_FLAGS: u8 = 0x1f;
+    const KNOWN_FLAGS: u8 =
+        FUNCLET_MASK | HAS_EH_INFO | HAS_REVERSE_PINVOKE_FRAME | HAS_ASSOCIATED_DATA;
 
     let unread_entry = |reason: &str| -> Option<UnwindEntry> {
         Some(UnwindEntry {
@@ -904,7 +914,10 @@ fn dotnet_eh_entry(
         return unread_entry("the NativeAOT .dotnet_eh_table entry is not in mapped bytes");
     };
     let funclet_kind = flags & FUNCLET_MASK;
-    if flags & !KNOWN_FLAGS != 0 || funclet_kind == 3 {
+    if flags & !KNOWN_FLAGS != 0
+        || funclet_kind == 3
+        || (funclet_kind != 0 && flags & !FUNCLET_MASK != 0)
+    {
         return unread_entry("unsupported NativeAOT .dotnet_eh_table header flags");
     }
 

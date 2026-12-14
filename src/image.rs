@@ -4889,6 +4889,116 @@ impl Image {
         Ok(addresses)
     }
 
+    /// Reads distinct starts from an ELF unwind index, separating verified
+    /// NativeAOT `.dotnet_eh_table` exception funclets (`funclet_kind` 1 or 2)
+    /// from standalone function starts. Non-NativeAOT images return immediately
+    /// from `elf_dotnet_eh_layout()` with zero extra file reads.
+    pub(crate) fn unwind_function_starts_splitting_dotnet_funclets(
+        &self,
+    ) -> Result<(Vec<u64>, Vec<u64>)> {
+        let rows = self.unwind_index_rows()?;
+        let Some(layout) = self.elf_dotnet_eh_layout() else {
+            let mut starts: Vec<u64> = rows.into_iter().map(|(address, _)| address).collect();
+            starts.dedup();
+            return Ok((starts, Vec::new()));
+        };
+        let mut cies = crate::unwind_fragments::CieCache::default();
+        let mut starts = Vec::with_capacity(rows.len());
+        let mut funclets = Vec::new();
+        // Two-slot sliding 4 KiB window for `.eh_frame` (FDEs + CIEs) and a
+        // one-slot 4 KiB window for `.dotnet_eh_table` so scanning thousands
+        // of managed rows performs only a few dozen mapped reads.
+        let mut fde_windows: [(u64, Vec<u8>); 2] = [(0, Vec::new()), (0, Vec::new())];
+        let mut fde_mru = 0usize;
+        let mut eh_window: (u64, Vec<u8>) = (0, Vec::new());
+        let mut last = None;
+        for (start, fde) in rows {
+            if last == Some(start) {
+                continue;
+            }
+            last = Some(start);
+            let is_funclet = start >= layout.managed_code.0
+                && start < layout.managed_code.1
+                && crate::unwind_fragments::describe_with(&mut cies, start, fde, |at, limit| {
+                    let hit = fde_windows.iter().position(|(ws, buf)| {
+                        !buf.is_empty()
+                            && at >= *ws
+                            && at - *ws < buf.len() as u64
+                            && ((at - *ws) as usize + limit <= buf.len()
+                                || buf.len() < MAX_MAPPED_BYTE_READ)
+                    });
+                    let slot = match hit {
+                        Some(idx) => {
+                            fde_mru = idx;
+                            idx
+                        }
+                        None => {
+                            let mapped = self.read_mapped_prefix(at, MAX_MAPPED_BYTE_READ).ok()?;
+                            let victim = 1 - fde_mru;
+                            fde_windows[victim] = (at, mapped.bytes);
+                            fde_mru = victim;
+                            victim
+                        }
+                    };
+                    let (ws, buf) = &fde_windows[slot];
+                    let off = (at - *ws) as usize;
+                    let slice = buf.get(off..)?;
+                    (!slice.is_empty()).then(|| slice[..slice.len().min(limit)].to_vec())
+                })
+                .is_some_and(|description| {
+                    if description.has_personality || description.end > layout.managed_code.1 {
+                        return false;
+                    }
+                    let Some(Ok(lsda)) = description.lsda else {
+                        return false;
+                    };
+                    if lsda < layout.eh_table.0 || lsda >= layout.eh_table.1 {
+                        return false;
+                    }
+                    let need = 9_usize;
+                    if eh_window.1.is_empty()
+                        || lsda < eh_window.0
+                        || lsda - eh_window.0 >= eh_window.1.len() as u64
+                        || ((lsda - eh_window.0) as usize + need > eh_window.1.len()
+                            && eh_window.1.len() == MAX_MAPPED_BYTE_READ)
+                    {
+                        let Ok(mapped) = self.read_mapped_prefix(lsda, MAX_MAPPED_BYTE_READ) else {
+                            return false;
+                        };
+                        eh_window = (lsda, mapped.bytes);
+                    }
+                    let off = (lsda - eh_window.0) as usize;
+                    let Some(head) = eh_window.1.get(off..off + need) else {
+                        return false;
+                    };
+                    let flags = head[0];
+                    if flags != 1 && flags != 2 {
+                        return false;
+                    }
+                    let main_lsda_rel = i32::from_le_bytes([head[1], head[2], head[3], head[4]]);
+                    let main_code_rel = i32::from_le_bytes([head[5], head[6], head[7], head[8]]);
+                    let Some(main_lsda) = lsda
+                        .checked_add(1)
+                        .and_then(|at| at.checked_add_signed(i64::from(main_lsda_rel)))
+                    else {
+                        return false;
+                    };
+                    let Some(main_start) = start.checked_sub_signed(i64::from(main_code_rel))
+                    else {
+                        return false;
+                    };
+                    (layout.eh_table.0..layout.eh_table.1).contains(&main_lsda)
+                        && (layout.managed_code.0..layout.managed_code.1).contains(&main_start)
+                });
+            if is_funclet {
+                funclets.push(start);
+            } else {
+                starts.push(start);
+            }
+        }
+        Ok((starts, funclets))
+    }
+
     /// Frame starts declared by a mapped R5900 ABI2 .eh_frame section.
     pub(crate) fn r5900_frame_starts(&self) -> Result<Vec<r5900_unwind::FrameStart>> {
         if self
@@ -5327,7 +5437,7 @@ impl Image {
             return None;
         }
         let rtr_head = self.read_mapped_bytes(rtr_va, 16).ok()?;
-        if rtr_head.bytes.get(..4) != Some(b"RTR\0".as_slice())
+        if rtr_head.bytes.get(..8) != Some(b"RTR\0\x10\0\0\0".as_slice())
             || rtr_head.bytes.get(14..16) != Some([24_u8, 1_u8].as_slice())
         {
             return None;

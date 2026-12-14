@@ -651,6 +651,14 @@ pub(crate) struct DiscoveryPolicy {
     /// screen kept every candidate. Off in [`DiscoveryPolicy::CURRENT`],
     /// whose function and code indexes keep their candidates.
     pub macho_unwind_libunwind_rows: bool,
+    /// Refined ELF x86-64 discovery (sweep v205 on): exclude verified
+    /// NativeAOT `.dotnet_eh_table` exception funclets from standalone unwind
+    /// candidates (decoding them instead so their callees stay reachable),
+    /// avoid matching the interior `jmp rel32` of a 9-byte adjustment/unboxing
+    /// thunk at a 16-byte boundary, and seed unwound ELF x86-64 runtime
+    /// functions reached via cross-FDE / `pop rbp; jmp` tail jumps or
+    /// 16-byte-aligned RIP-relative `lea` references.
+    pub elf_x64_refined_discovery: bool,
 }
 
 impl DiscoveryPolicy {
@@ -670,6 +678,7 @@ impl DiscoveryPolicy {
         macho_metadata_starts: false,
         macho_unwind_starts: false,
         macho_unwind_libunwind_rows: false,
+        elf_x64_refined_discovery: true,
     };
 
     /// How this policy reads a Mach-O compact unwind index.
@@ -1002,8 +1011,10 @@ fn discover_core(
         warnings: BTreeSet::new(),
         code_references: BTreeMap::new(),
         jump_references: BTreeMap::new(),
+        elf_tail_jumps: BTreeMap::new(),
         objc_tail_stubs,
         strict_padding: policy.stub_sections_and_padding,
+        elf_x64_refined_discovery: policy.elf_x64_refined_discovery,
         macho_unwind_rows: policy.macho_unwind_rows(),
         arm32_elf_core: policy.arm32_elf_core,
         arm32_literal_pools: policy.arm32_literal_pools
@@ -1096,19 +1107,46 @@ fn discover_core(
                 .push(format!("PPU descriptor discovery skipped: {error:#}")),
         }
     }
-    match image.unwind_function_starts() {
-        Ok(starts) => {
-            for address in starts {
-                state.candidate(
-                    address,
-                    CandidateConfidence::UnwindTable,
-                    CandidateEvidence::UnwindTable,
-                );
+    if policy.elf_x64_refined_discovery {
+        match image.unwind_function_starts_splitting_dotnet_funclets() {
+            Ok((starts, funclets)) => {
+                for address in starts {
+                    state.candidate(
+                        address,
+                        CandidateConfidence::UnwindTable,
+                        CandidateEvidence::UnwindTable,
+                    );
+                }
+                // Decode verified NativeAOT EH funclets without seeding them as
+                // standalone function candidates: they run inside their parent
+                // method's frame and are rendered as `landing_pad_*` routines,
+                // while enqueuing keeps their callees reachable and avoids gap
+                // scans re-seeding their prologues.
+                for funclet in funclets {
+                    if state.is_code_address(funclet) {
+                        state.enqueue(funclet, CandidateConfidence::UnwindTable, isa);
+                    }
+                }
             }
+            Err(error) => discovery
+                .warnings
+                .push(format!("ELF unwind index skipped: {error:#}")),
         }
-        Err(error) => discovery
-            .warnings
-            .push(format!("ELF unwind index skipped: {error:#}")),
+    } else {
+        match image.unwind_function_starts() {
+            Ok(starts) => {
+                for address in starts {
+                    state.candidate(
+                        address,
+                        CandidateConfidence::UnwindTable,
+                        CandidateEvidence::UnwindTable,
+                    );
+                }
+            }
+            Err(error) => discovery
+                .warnings
+                .push(format!("ELF unwind index skipped: {error:#}")),
+        }
     }
     if policy.r5900_frames && isa == InstructionSet::R5900 {
         match image.r5900_frame_starts() {
@@ -1515,6 +1553,17 @@ fn discover_core(
     {
         state.seed_elf_relro_code_pointers();
         state.traverse();
+        if policy.elf_x64_refined_discovery && isa == InstructionSet::X86 {
+            for _ in 0..4 {
+                let before = state.candidates.len();
+                state.seed_elf_tail_jumps();
+                state.seed_elf_code_references();
+                if state.candidates.len() == before {
+                    break;
+                }
+                state.traverse();
+            }
+        }
     }
     if limits.max_scan_bytes > 0 && isa.arm_mode().is_none() {
         if overlaps {
@@ -1540,6 +1589,19 @@ fn discover_core(
         }
     }
     state.traverse();
+    if limits.max_scan_bytes > 0
+        && policy.elf_x64_refined_discovery
+        && image.info.format == "elf"
+        && isa == InstructionSet::X86
+        && !overlaps
+    {
+        let before = state.candidates.len();
+        state.seed_elf_tail_jumps();
+        state.seed_elf_code_references();
+        if state.candidates.len() != before {
+            state.traverse();
+        }
+    }
     if limits.max_scan_bytes > 0
         && image.info.format == "pe"
         && isa == InstructionSet::X86
@@ -1869,10 +1931,16 @@ struct Traversal<'a> {
     /// Direct jump targets of PE x86-64 code, with the jumps reaching each
     /// (at most a few per target).
     jump_references: BTreeMap<u64, Vec<u64>>,
+    /// Direct unconditional jump targets of ELF x86-64 code under
+    /// [`DiscoveryPolicy::elf_x64_refined_discovery`], storing `(jump_pc,
+    /// immediately_after_pop_rbp)` (at most 4 sources per target).
+    elf_tail_jumps: BTreeMap<u64, Vec<(u64, bool)>>,
     objc_tail_stubs: Option<ObjcTailStubs>,
     /// Refuse a PE x86-64 padding-aligned start whose bytes are themselves
     /// padding (sweep v125 on, [`DiscoveryPolicy::stub_sections_and_padding`]).
     strict_padding: bool,
+    /// [`DiscoveryPolicy::elf_x64_refined_discovery`].
+    elf_x64_refined_discovery: bool,
     /// [`DiscoveryPolicy::macho_unwind_rows`].
     macho_unwind_rows: crate::macho_unwind::RowOrder,
     /// [`DiscoveryPolicy::arm32_elf_core`].
@@ -2144,6 +2212,7 @@ impl Traversal<'_> {
             // branches are not recorded as branch-start evidence
             // (`Traversal::seed_arm32_crossing_branches`).
             let mut after_call = arm32_tail_calls && self.arm32_after_call.contains(&cursor);
+            let mut prev_was_pop_rbp = false;
             loop {
                 let in_slot = thumb_it.slot_at(cursor).is_some();
                 if isa == InstructionSet::Arm32(crate::arm32::ArmMode::Thumb)
@@ -2330,12 +2399,26 @@ impl Traversal<'_> {
                 if let DecodedInstruction::X86(x86) = &instruction
                     && x86.code() == iced_x86::Code::Lea_r64_m
                     && x86.is_ip_rel_memory_operand()
-                    && self.image.info.format == "pe"
+                    && (self.image.info.format == "pe"
+                        || (self.elf_x64_refined_discovery && self.image.info.format == "elf"))
                     && self.code_references.len() < self.limits.max_candidates
                 {
                     let target = x86.ip_rel_memory_address();
                     if self.is_code_address(target) {
                         self.code_references.entry(target).or_insert(cursor);
+                    }
+                }
+                if self.isa == InstructionSet::X86
+                    && self.elf_x64_refined_discovery
+                    && self.image.info.format == "elf"
+                    && flow == FlowControl::UnconditionalBranch
+                    && let Some(target) = instruction.direct_target(cursor)
+                    && self.is_code_address(target)
+                    && self.elf_tail_jumps.len() < self.limits.max_candidates
+                {
+                    let sources = self.elf_tail_jumps.entry(target).or_default();
+                    if sources.len() < 4 {
+                        sources.push((cursor, prev_was_pop_rbp));
                     }
                 }
                 if self.isa == InstructionSet::X86
@@ -2569,6 +2652,14 @@ impl Traversal<'_> {
                         after_call = false;
                     }
                 }
+                prev_was_pop_rbp = self.elf_x64_refined_discovery
+                    && matches!(
+                        &instruction,
+                        DecodedInstruction::X86(x86)
+                            if x86.mnemonic() == Mnemonic::Pop
+                                && x86.op_count() == 1
+                                && x86.op0_register() == iced_x86::Register::RBP
+                    );
                 cursor = next;
             }
             if thumb_it.active() {
@@ -3310,6 +3401,135 @@ impl Traversal<'_> {
         }
     }
 
+    /// Seed ELF x86-64 runtime functions lacking `.eh_frame` FDEs that are
+    /// reached via direct unconditional tail jumps: either leaving a declared
+    /// range (`target < range.0 || target > range.1`) or immediately following
+    /// `pop rbp` to a 16-byte-aligned start outside every declared range.
+    fn seed_elf_tail_jumps(&mut self) {
+        if self.elf_tail_jumps.is_empty() {
+            return;
+        }
+        let declared = self.declared_ranges();
+        let containing = |address: u64| {
+            declared
+                .get(
+                    declared
+                        .partition_point(|range| range.0 <= address)
+                        .wrapping_sub(1),
+                )
+                .copied()
+                .filter(|range| range.0 <= address && address < range.1)
+        };
+        let references = std::mem::take(&mut self.elf_tail_jumps);
+        for (target, sources) in references {
+            if self.candidates.contains_key(&target)
+                || self.decoded.is_interior(target)
+                || !self.is_code_address(target)
+                || inside_declared(&declared, target)
+                || containing(target).is_some()
+            {
+                continue;
+            }
+            let valid_start = || {
+                let Ok(bytes) = self.image.read_code(target, 16) else {
+                    return false;
+                };
+                if bytes.is_empty() || bytes.starts_with(&[0, 0]) {
+                    return false;
+                }
+                let first =
+                    iced_x86::Decoder::with_ip(64, &bytes, target, iced_x86::DecoderOptions::NONE)
+                        .decode();
+                !first.is_invalid() && !matches!(first.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop)
+            };
+            let Some((source, _)) =
+                sources
+                    .into_iter()
+                    .find(|&(source, after_pop_rbp)| match containing(source) {
+                        Some(range) => target < range.0 || target > range.1,
+                        None => after_pop_rbp && target.is_multiple_of(16) && valid_start(),
+                    })
+            else {
+                continue;
+            };
+            if self.candidates.len() == self.limits.max_candidates {
+                self.warnings.insert("candidate limit reached");
+                return;
+            }
+            self.candidate(
+                target,
+                CandidateConfidence::Inferred,
+                CandidateEvidence::TailJump { source },
+            );
+        }
+    }
+
+    /// Seed ELF x86-64 functions lacking `.eh_frame` FDEs whose 16-byte-aligned
+    /// entry is computed by a RIP-relative `lea r64, [rip + disp]` (such as
+    /// callbacks passed to runtime scanners), even if a preceding noreturn call
+    /// caused linear traversal to fall through into the function bytes.
+    fn seed_elf_code_references(&mut self) {
+        if self.code_references.is_empty() {
+            return;
+        }
+        let declared = self.declared_ranges();
+        let containing = |address: u64| {
+            declared
+                .get(
+                    declared
+                        .partition_point(|range| range.0 <= address)
+                        .wrapping_sub(1),
+                )
+                .copied()
+                .filter(|range| range.0 <= address && address < range.1)
+        };
+        let references = std::mem::take(&mut self.code_references);
+        for (target, source) in references {
+            if self.candidates.contains_key(&target)
+                || self.decoded.is_interior(target)
+                || !self.is_code_address(target)
+                || !target.is_multiple_of(16)
+                || inside_declared(&declared, target)
+                || containing(target).is_some()
+            {
+                continue;
+            }
+            let Some(before) = target.checked_sub(1) else {
+                continue;
+            };
+            let Ok(bytes) = self.image.read_code(before, 17) else {
+                continue;
+            };
+            if bytes.len() < 2 || bytes[1..].starts_with(&[0, 0]) {
+                continue;
+            }
+            let start_bytes = &bytes[1..];
+            let first =
+                iced_x86::Decoder::with_ip(64, start_bytes, target, iced_x86::DecoderOptions::NONE)
+                    .decode();
+            if first.is_invalid() || matches!(first.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop) {
+                continue;
+            }
+            let preceded_by_boundary =
+                matches!(bytes[0], 0x90 | 0xcc | 0x00) || self.ends_with_exit(target);
+            let standard_prologue = start_bytes.starts_with(&[0x55, 0x48, 0x89, 0xe5])
+                || start_bytes.starts_with(&[0x55, 0x48, 0x8b, 0xec])
+                || start_bytes.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]);
+            if !preceded_by_boundary && !standard_prologue {
+                continue;
+            }
+            if self.candidates.len() == self.limits.max_candidates {
+                self.warnings.insert("candidate limit reached");
+                return;
+            }
+            self.candidate(
+                target,
+                CandidateConfidence::Inferred,
+                CandidateEvidence::CodeReference { source },
+            );
+        }
+    }
+
     /// Sorted `[start, end)` ranges of declared functions (PE exception
     /// directory, ELF symbols with non-zero size, ELF `.eh_frame` FDEs, Go
     /// pclntab functions, and R5900 frames), merging strictly overlapping ranges
@@ -3621,6 +3841,7 @@ impl Traversal<'_> {
             let mut cursor = gap.start;
             let mut last_endbr = None;
             let mut last_frame = None;
+            let mut last_thunk_end: Option<u64> = None;
             // Consecutive INT3 (`0xcc`) and NOP (`0x90`) padding bytes just before cursor.
             let mut padding = 0_usize;
             let mut nop_padding = 0_usize;
@@ -3773,14 +3994,19 @@ impl Traversal<'_> {
                             // `add/sub rdi|rcx, imm8; jmp rel32` to a known
                             // function candidate (e.g. NativeAOT `__unbox`
                             // and C++ multiple-inheritance `this`-adjusters).
-                            let thunk_hit = if address.is_multiple_of(4)
+                            let inside_recent_thunk = self.elf_x64_refined_discovery
+                                && last_thunk_end.is_some_and(|end| address < end);
+                            let mut matched_adjust_thunk = false;
+                            let thunk_hit = if inside_recent_thunk {
+                                false
+                            } else if address.is_multiple_of(4)
                                 && (address == gap.start || nop_padding >= 1 || padding >= 1)
                                 && suffix.len() >= 9
                                 && matches!(&suffix[0..3], [0x48, 0x83, 0xc7 | 0xef | 0xc1 | 0xe9])
                                 && suffix[4] == 0xe9
                                 && !inside_declared(address)
                             {
-                                address
+                                let hit = address
                                     .checked_add(9)
                                     .and_then(|next| {
                                         next.checked_add_signed(i64::from(i32::from_le_bytes([
@@ -3789,7 +4015,9 @@ impl Traversal<'_> {
                                     })
                                     .is_some_and(|target| {
                                         target != address && self.candidates.contains_key(&target)
-                                    })
+                                    });
+                                matched_adjust_thunk = hit;
+                                hit
                             } else if suffix.len() >= 5
                                 && suffix[0] == 0xe9
                                 && (address == gap.start
@@ -3814,6 +4042,9 @@ impl Traversal<'_> {
                                 false
                             };
                             if thunk_hit {
+                                if matched_adjust_thunk {
+                                    last_thunk_end = address.checked_add(9);
+                                }
                                 self.candidate(
                                     address,
                                     CandidateConfidence::Inferred,
@@ -6508,6 +6739,187 @@ mod tests {
         assert_eq!(
             pe_switch_targets_for_with_zext(&image, is_code, &seq_pred, rax_bit),
             Some(vec![0x1028, 0x102c])
+        );
+    }
+
+    #[test]
+    fn elf_unbox_thunk_does_not_seed_interior_jmp_at_16_byte_boundary() {
+        // ELF64 x86-64 with .text (0x401000..0x401040) holding entry target 0x401000
+        // and __unbox (0x401040..0x401070) holding 12-byte unboxing stubs:
+        //   0x401040: add rdi, 8; jmp 0x401000; nop; nop; nop
+        //   0x40104c: add rdi, 8; jmp 0x401000; nop; nop; nop  (e9 lands on 0x401050!)
+        const CODE_VA: u64 = 0x40_1000;
+        let mut elf = vec![0_u8; 0x1400];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2_u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&62_u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&CODE_VA.to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64_u64.to_le_bytes()); // e_phoff
+        elf[40..48].copy_from_slice(&0x1200_u64.to_le_bytes()); // e_shoff
+        elf[52..54].copy_from_slice(&64_u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1_u16.to_le_bytes());
+        elf[58..60].copy_from_slice(&64_u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&2_u16.to_le_bytes()); // null + .text
+        // PT_LOAD R E: file 0x1000..0x1100 -> VA 0x401000..0x401100
+        let ph = 64;
+        elf[ph..ph + 4].copy_from_slice(&1_u32.to_le_bytes());
+        elf[ph + 4..ph + 8].copy_from_slice(&5_u32.to_le_bytes());
+        elf[ph + 8..ph + 16].copy_from_slice(&0x1000_u64.to_le_bytes());
+        elf[ph + 16..ph + 24].copy_from_slice(&CODE_VA.to_le_bytes());
+        elf[ph + 24..ph + 32].copy_from_slice(&CODE_VA.to_le_bytes());
+        elf[ph + 32..ph + 40].copy_from_slice(&0x100_u64.to_le_bytes());
+        elf[ph + 40..ph + 48].copy_from_slice(&0x100_u64.to_le_bytes());
+        // Section 1: SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR
+        let sh1 = 0x1200 + 64;
+        elf[sh1 + 4..sh1 + 8].copy_from_slice(&1_u32.to_le_bytes());
+        elf[sh1 + 8..sh1 + 16].copy_from_slice(&0x6_u64.to_le_bytes());
+        elf[sh1 + 16..sh1 + 24].copy_from_slice(&CODE_VA.to_le_bytes());
+        elf[sh1 + 24..sh1 + 32].copy_from_slice(&0x1000_u64.to_le_bytes());
+        elf[sh1 + 32..sh1 + 40].copy_from_slice(&0x80_u64.to_le_bytes());
+
+        // Fill code with NOPs.
+        elf[0x1000..0x1080].fill(0x90);
+        // 0x401000: ret
+        elf[0x1000] = 0xc3;
+        // Stub 1 at 0x401040, Stub 2 at 0x40104c (so `e9` is at 0x401050, 16-byte aligned!)
+        for stub_off in [0x40_usize, 0x4c] {
+            let stub_va = CODE_VA + stub_off as u64;
+            let rel = (CODE_VA as i64 - (stub_va + 9) as i64) as i32;
+            let dst = 0x1000 + stub_off;
+            elf[dst..dst + 4].copy_from_slice(&[0x48, 0x83, 0xc7, 0x08]);
+            elf[dst + 4] = 0xe9;
+            elf[dst + 5..dst + 9].copy_from_slice(&rel.to_le_bytes());
+        }
+
+        let dir = crate::store::trust::tests::scratch("elf-unbox-interior-jmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unbox.elf");
+        std::fs::write(&path, &elf).unwrap();
+        let image = Image::open(&path).unwrap();
+        let result = discover(&image, DiscoveryLimits::default());
+        let found: BTreeSet<u64> = result.candidates.iter().map(|c| c.address).collect();
+        assert!(
+            found.contains(&(CODE_VA + 0x40)),
+            "stub 1 must be discovered"
+        );
+        assert!(
+            found.contains(&(CODE_VA + 0x4c)),
+            "stub 2 must be discovered"
+        );
+        assert!(
+            !found.contains(&(CODE_VA + 0x50)),
+            "interior jmp at 0x401050 inside 9-byte stub 0x40104c must not be seeded: {found:x?}"
+        );
+    }
+
+    #[test]
+    fn elf_tail_jump_and_rip_lea_discover_unwound_runtime_functions() {
+        // ELF64 x86-64 with:
+        // - entry (0x401000): calls caller_a (0x401030), loads callback_c (0x401080) via RIP-rel LEA,
+        //   then calls noreturn-like stub (0x401018 -> ud2) and falls through NOPs into callback_c!
+        // - caller_a (0x401030, no FDE): push rbp; mov rbp, rsp; pop rbp; jmp target_a (0x401050)
+        // - target_a (0x401050, 16-byte aligned, no FDE): push rbp; mov rbp, rsp; pop rbp; jmp target_b (0x401070)
+        // - target_b (0x401070, 16-byte aligned, no FDE): xor eax, eax; ret
+        // - callback_c (0x401080, 16-byte aligned, no FDE, reached via fallthrough from 0x401000 so NOT in gap!):
+        //   push rbp; mov rbp, rsp; mov eax, 7; pop rbp; ret
+        const CODE_VA: u64 = 0x40_1000;
+        let mut elf = vec![0_u8; 0x1400];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2_u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62_u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&CODE_VA.to_le_bytes());
+        elf[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        elf[40..48].copy_from_slice(&0x1200_u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64_u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1_u16.to_le_bytes());
+        elf[58..60].copy_from_slice(&64_u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&2_u16.to_le_bytes());
+        let ph = 64;
+        elf[ph..ph + 4].copy_from_slice(&1_u32.to_le_bytes());
+        elf[ph + 4..ph + 8].copy_from_slice(&5_u32.to_le_bytes());
+        elf[ph + 8..ph + 16].copy_from_slice(&0x1000_u64.to_le_bytes());
+        elf[ph + 16..ph + 24].copy_from_slice(&CODE_VA.to_le_bytes());
+        elf[ph + 24..ph + 32].copy_from_slice(&CODE_VA.to_le_bytes());
+        elf[ph + 32..ph + 40].copy_from_slice(&0x100_u64.to_le_bytes());
+        elf[ph + 40..ph + 48].copy_from_slice(&0x100_u64.to_le_bytes());
+        let sh1 = 0x1200 + 64;
+        elf[sh1 + 4..sh1 + 8].copy_from_slice(&1_u32.to_le_bytes());
+        elf[sh1 + 8..sh1 + 16].copy_from_slice(&0x6_u64.to_le_bytes());
+        elf[sh1 + 16..sh1 + 24].copy_from_slice(&CODE_VA.to_le_bytes());
+        elf[sh1 + 24..sh1 + 32].copy_from_slice(&0x1000_u64.to_le_bytes());
+        elf[sh1 + 32..sh1 + 40].copy_from_slice(&0xa0_u64.to_le_bytes());
+
+        elf[0x1000..0x10a0].fill(0x90);
+        let caller_a = CODE_VA + 0x30;
+        let target_a = CODE_VA + 0x50;
+        let target_b = CODE_VA + 0x70;
+        let callback_c = CODE_VA + 0x80;
+        let abort_stub = CODE_VA + 0x20;
+        // 0x401000: call caller_a; lea rax, [rip + callback_c]; call abort_stub; jmp 0x40107a (NOPs fall into 0x401080!)
+        let mut p = 0x1000_usize;
+        let rel_a = (caller_a as i64 - (CODE_VA + 5) as i64) as i32;
+        elf[p] = 0xe8;
+        elf[p + 1..p + 5].copy_from_slice(&rel_a.to_le_bytes());
+        p += 5;
+        let lea_next = CODE_VA + (p - 0x1000) as u64 + 7;
+        let rel_cb = (callback_c as i64 - lea_next as i64) as i32;
+        elf[p..p + 3].copy_from_slice(&[0x48, 0x8d, 0x05]);
+        elf[p + 3..p + 7].copy_from_slice(&rel_cb.to_le_bytes());
+        p += 7;
+        // jmp to 0x40107a: `call abort_stub; nop` which falls straight into callback_c (0x401080)!
+        let jmp_next = CODE_VA + (p - 0x1000) as u64 + 5;
+        let rel_j = ((CODE_VA + 0x7a) as i64 - jmp_next as i64) as i32;
+        elf[p] = 0xe9;
+        elf[p + 1..p + 5].copy_from_slice(&rel_j.to_le_bytes());
+
+        // 0x401020 (abort_stub): ud2
+        elf[0x1020..0x1022].copy_from_slice(&[0x0f, 0x0b]);
+        // 0x401030 (caller_a): push rbp; mov rbp, rsp; pop rbp; jmp target_a
+        let rel_ta = (target_a as i64 - (caller_a + 10) as i64) as i32;
+        elf[0x1030..0x1036].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xe9]);
+        elf[0x1036..0x103a].copy_from_slice(&rel_ta.to_le_bytes());
+        // 0x401050 (target_a): push rbp; mov rbp, rsp; pop rbp; jmp target_b (chained tail call!)
+        let rel_tb = (target_b as i64 - (target_a + 10) as i64) as i32;
+        elf[0x1050..0x1056].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xe9]);
+        elf[0x1056..0x105a].copy_from_slice(&rel_tb.to_le_bytes());
+        // 0x401070 (target_b): xor eax, eax; ret
+        elf[0x1070..0x1073].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+        // 0x40107a: call abort_stub (5 bytes: 0x7a..0x7f), 0x7f: nop -> falls into 0x401080!
+        let rel_ab = (abort_stub as i64 - (CODE_VA + 0x7f) as i64) as i32;
+        elf[0x107a] = 0xe8;
+        elf[0x107b..0x107f].copy_from_slice(&rel_ab.to_le_bytes());
+        elf[0x107f] = 0x90;
+        // 0x401080 (callback_c): mov eax, 7; ret (no push rbp so even prologue scan would miss it)
+        elf[0x1080..0x1086].copy_from_slice(&[0xb8, 7, 0, 0, 0, 0xc3]);
+
+        let dir = crate::store::trust::tests::scratch("elf-tail-and-lea-runtime");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("runtime.elf");
+        std::fs::write(&path, &elf).unwrap();
+        let image = Image::open(&path).unwrap();
+        let result = discover(&image, DiscoveryLimits::default());
+        let found: BTreeSet<u64> = result.candidates.iter().map(|c| c.address).collect();
+        assert!(
+            found.contains(&target_a),
+            "pop rbp; jmp target_a (0x{target_a:x}) must be discovered: {found:x?}"
+        );
+        assert!(
+            found.contains(&target_b),
+            "chained pop rbp; jmp target_b (0x{target_b:x}) must be discovered: {found:x?}"
+        );
+        assert!(
+            found.contains(&callback_c),
+            "RIP-relative lea target callback_c (0x{callback_c:x}) must be discovered: {found:x?}"
         );
     }
 }

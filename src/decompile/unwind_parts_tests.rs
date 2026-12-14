@@ -1644,7 +1644,7 @@ fn a_cut_short_pad_owner_index_is_no_evidence_for_one_owner() {
     let mut repeated = vec![row(SPLIT); MAX_PAD_OWNERS / 32 + 1];
     repeated.push(row(SPLIT_COLD));
     let answers = Answers {
-        index: UnwindIndex::Elf(ElfRows::read(&image, repeated).unwrap()),
+        index: UnwindIndex::Elf(Box::new(ElfRows::read(&image, repeated).unwrap())),
         image: &image,
         pads: false,
     };
@@ -2263,4 +2263,154 @@ fn dotnet_eh_json_gated_to_generation_three() {
         .expect("legacy entry");
     let legacy_json = serde_json::to_string(&legacy).unwrap();
     assert!(!is_dotnet_eh_json(&legacy_json));
+}
+
+#[test]
+fn dotnet_eh_layout_rejects_non_v16_rtr_header() {
+    let (mut bytes, _) = dotnet_aot_elf();
+    // Mutate ReadyToRun major version from 16 (0x10) to 17 (0x11) at RODATA_OFF + 4.
+    bytes[0x2004] = 17;
+    let scratch = crate::strings::fixtures::Scratch::new("dotnet-rtr-v17");
+    let path = crate::strings::fixtures::write(&scratch.0, &bytes);
+    let image = Image::open(&path).unwrap();
+    assert!(
+        image.elf_dotnet_eh_layout().is_none(),
+        "elf_dotnet_eh_layout must require ReadyToRun v16 (major=16, minor=0)"
+    );
+}
+
+#[test]
+fn read_native_unsigned_rejects_non_0f_wide_tag() {
+    // 0x0f precedes a valid 32-bit unsigned word; 0x1f is a 64-bit tag in NativeFormat
+    // and must not be silently decoded as 32 bits.
+    let valid_buf = [0x0f_u8, 0x78, 0x56, 0x34, 0x12];
+    let mut valid = valid_buf.as_slice();
+    assert_eq!(read_native_unsigned(&mut valid), Some(0x1234_5678));
+    for bad_tag in [0x1f_u8, 0x3f, 0xff] {
+        let buf = [bad_tag, 1, 0, 0, 0];
+        let mut slice = buf.as_slice();
+        assert_eq!(
+            read_native_unsigned(&mut slice),
+            None,
+            "tag 0x{bad_tag:02x} must not decode as 32-bit unsigned"
+        );
+    }
+}
+
+#[test]
+fn dotnet_eh_entry_rejects_unknown_flag_bit_and_funclet_extra_flags() {
+    // 1. Reverse P/Invoke bit 0x08 on a main method (at EH_TABLE_OFF = 0x2100) adds no
+    // header words and parses cleanly with no EH clauses.
+    let (mut bytes_rev_pinvoke, addrs_rp) = dotnet_aot_elf();
+    bytes_rev_pinvoke[0x2100] = 0x08;
+    let scratch_rp = crate::strings::fixtures::Scratch::new("dotnet-flag-rev-pinvoke");
+    let path_rp = crate::strings::fixtures::write(&scratch_rp.0, &bytes_rev_pinvoke);
+    let image_rp = Image::open(&path_rp).unwrap();
+    let index_rp = UnwindIndex::build(&image_rp).unwrap();
+    assert!(
+        index_rp
+            .entry_for(&image_rp, addrs_rp.no_eh, true, true)
+            .is_none(),
+        "main method with HAS_REVERSE_PINVOKE_FRAME (0x08) and no EH must parse cleanly"
+    );
+
+    // 2. Unknown bit 0x20 on a main method entry (at EH_TABLE_OFF = 0x2100) must be rejected.
+    let (mut bytes_bit20, addrs) = dotnet_aot_elf();
+    bytes_bit20[0x2100] = 0x20;
+    let scratch1 = crate::strings::fixtures::Scratch::new("dotnet-flag-bit20");
+    let path1 = crate::strings::fixtures::write(&scratch1.0, &bytes_bit20);
+    let image1 = Image::open(&path1).unwrap();
+    let index1 = UnwindIndex::build(&image1).unwrap();
+    let entry1 = index1.entry_for(&image1, addrs.no_eh, true, true);
+    assert!(
+        entry1
+            .as_ref()
+            .and_then(|e| e.exceptions.as_ref())
+            .and_then(|t| t.unread.as_deref())
+            .is_some(),
+        "unknown bit 0x20 in .dotnet_eh_table flags must be rejected as unread: {entry1:?}"
+    );
+
+    // 3. Non-funclet flag bits (0x04 or 0x08) combined with funclet_kind=1 on catch_funclet.
+    // catch_funclet LSDA starts after no_eh (6 bytes) + with_eh (7 bytes) = offset 13.
+    for (label, bad_flag) in [("has-eh", 0x05_u8), ("rev-pinvoke", 0x09_u8)] {
+        let (mut bytes_fextra, addrs2) = dotnet_aot_elf();
+        assert_eq!(bytes_fextra[0x2100 + 13], 0x01);
+        bytes_fextra[0x2100 + 13] = bad_flag;
+        let scratch2 =
+            crate::strings::fixtures::Scratch::new(&format!("dotnet-funclet-extra-{label}"));
+        let path2 = crate::strings::fixtures::write(&scratch2.0, &bytes_fextra);
+        let image2 = Image::open(&path2).unwrap();
+        let index2 = UnwindIndex::build(&image2).unwrap();
+        let entry2 = index2.entry_for(&image2, addrs2.catch_funclet, true, true);
+        assert!(
+            entry2
+                .as_ref()
+                .and_then(|e| e.exceptions.as_ref())
+                .and_then(|t| t.unread.as_deref())
+                .is_some(),
+            "extra flag bit 0x{bad_flag:02x} on a NativeAOT funclet must be rejected as unread: {entry2:?}"
+        );
+    }
+}
+
+#[test]
+fn dotnet_eh_funclet_with_nonstandard_cfa_still_decodes_as_dotnet_eh() {
+    // Give catch_funclet's FDE an initial DW_CFA_def_cfa rbp+16 rule (0x0c, 6, 16)
+    // in its 3 trailing alignment bytes, which sets mid_frame.is_some() (ROW_PART).
+    // Under dotnet_eh=true, ElfRows::read must still mark ROW_DOTNET_EH so the
+    // funclet decodes as PartEvidence::DotnetFunclet rather than an Itanium part.
+    let (mut bytes, addrs) = dotnet_aot_elf();
+    // CIE at EH_FRAME_OFF (0x2300) is 24 bytes (4 len + 20 body); each FDE is 24 bytes
+    // (4 len + 17 body + 3 padding zeros). catch_funclet is FDE index 2 (after no_eh, with_eh).
+    let catch_fde_pad = 0x2300 + 24 + 2 * 24 + 4 + 17;
+    assert_eq!(&bytes[catch_fde_pad..catch_fde_pad + 3], &[0, 0, 0]);
+    bytes[catch_fde_pad..catch_fde_pad + 3].copy_from_slice(&[0x0c, 6, 16]);
+    let scratch = crate::strings::fixtures::Scratch::new("dotnet-row-part-order");
+    let path = crate::strings::fixtures::write(&scratch.0, &bytes);
+    let image = Image::open(&path).unwrap();
+    let index = UnwindIndex::build(&image).unwrap();
+    let entry = index
+        .entry_for(&image, addrs.catch_funclet, true, true)
+        .expect("catch_funclet entry");
+    assert!(
+        matches!(entry.part, Some(PartEvidence::DotnetFunclet { .. })),
+        "NativeAOT funclet with mid-frame CFA must decode as DotnetFunclet, not Itanium part: {entry:?}"
+    );
+}
+
+#[test]
+fn dotnet_aot_discovery_excludes_eh_funclets_but_keeps_main_methods() {
+    let (bytes, addrs) = dotnet_aot_elf();
+    let scratch = crate::strings::fixtures::Scratch::new("dotnet-discover-funclets");
+    let path = crate::strings::fixtures::write(&scratch.0, &bytes);
+    let image = Image::open(&path).unwrap();
+    let discovery =
+        crate::discovery::discover(&image, crate::discovery::DiscoveryLimits::default());
+    let found: std::collections::BTreeSet<u64> =
+        discovery.candidates.iter().map(|c| c.address).collect();
+    for main in [
+        addrs.no_eh,
+        addrs.with_eh,
+        addrs.assoc_eh,
+        addrs.false_complete,
+    ] {
+        assert!(
+            found.contains(&main),
+            "main method 0x{main:x} must remain a discovery candidate"
+        );
+    }
+    for funclet in [
+        addrs.catch_funclet,
+        addrs.finally_funclet,
+        addrs.filter_funclet,
+        addrs.filter_handler,
+        addrs.assoc_funclet,
+        addrs.false_complete_pad,
+    ] {
+        assert!(
+            !found.contains(&funclet),
+            "NativeAOT EH funclet 0x{funclet:x} must not be seeded as a standalone function candidate"
+        );
+    }
 }

@@ -351,7 +351,7 @@ pub(crate) fn describe_with(
     cies: &mut CieCache,
     start: u64,
     fde: u64,
-    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+    mut read: impl FnMut(u64, usize) -> Option<Vec<u8>>,
 ) -> Option<FdeDescription> {
     let bytes = read(fde, ENTRY_BYTES)?;
     let cie_address = cie_of(&bytes, fde)?;
