@@ -246,13 +246,23 @@ pub(crate) enum ShownArity {
     /// `.dotnet_eh_table` decoding plus exact arity propagation across
     /// verified ReadyToRun managed signatures.
     NativeAotEh,
+    /// Generation 6 wide call arity: 2048-instruction demanded masks across
+    /// direct calls and verified RELRO slots (including independent float banks
+    /// on SysV AMD64 and AAPCS64), removal of `is_spare_computed_temp`
+    /// (`A63-04`) with safe dispatch-register trimming, landing-pad ABI entry
+    /// boundaries, cross-register `call_results` promotion through phis,
+    /// intra-FDE and cold-partition landing-pad flow, and ELF `Callee::Import`
+    /// declarations with prototyped float `LiveIn` forwarding.
+    WideCallArity,
 }
 
 impl ShownArity {
     /// The rules of `profile`.
     pub(crate) const fn of(profile: &super::profile::SemanticProfile) -> Self {
         if profile.has_argument_evidence() && profile.has_strict_shown_arity() {
-            if profile.has_native_aot_eh() {
+            if profile.has_wide_call_arity() {
+                Self::WideCallArity
+            } else if profile.has_native_aot_eh() {
                 Self::NativeAotEh
             } else if profile.has_demanded_header_arity() {
                 Self::HeaderArityV2
@@ -280,14 +290,24 @@ impl ShownArity {
         }
     }
 
+    const fn is_wide_call_arity(self) -> bool {
+        matches!(self, Self::WideCallArity)
+    }
+
     const fn is_header_arity_v2(self) -> bool {
-        matches!(self, Self::HeaderArityV2 | Self::NativeAotEh)
+        matches!(
+            self,
+            Self::HeaderArityV2 | Self::NativeAotEh | Self::WideCallArity
+        )
     }
 
     const fn is_refined_limits(self) -> bool {
         matches!(
             self,
-            Self::RefinedIntegerLimits | Self::HeaderArityV2 | Self::NativeAotEh
+            Self::RefinedIntegerLimits
+                | Self::HeaderArityV2
+                | Self::NativeAotEh
+                | Self::WideCallArity
         )
     }
 
@@ -307,6 +327,7 @@ impl ShownArity {
                 | Self::RefinedIntegerLimits
                 | Self::HeaderArityV2
                 | Self::NativeAotEh
+                | Self::WideCallArity
         )
     }
 
@@ -623,6 +644,18 @@ pub trait CalleeSource {
         None
     }
 
+    /// Generation 6 landing-pad decode bounded by its owner unwind row
+    /// `[owner_start, owner_end)` so intra-FDE jumps to shared cleanup blocks
+    /// stay inside the pad graph instead of becoming external tail calls.
+    fn landing_pad_graph_in_range(
+        &self,
+        pad: u64,
+        _owner_start: u64,
+        _owner_end: u64,
+    ) -> Option<std::sync::Arc<crate::analysis::FunctionGraph>> {
+        self.landing_pad_graph(pad)
+    }
+
     /// Whether a table the loader reads exports the function at `entry` to
     /// other modules (`Image::exported_entries`: an ELF dynamic symbol of
     /// default or protected visibility, a PE export): callers outside the
@@ -791,6 +824,13 @@ pub trait CalleeSource {
     /// forward any integer argument register.
     fn demanded_integer_mask(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
         None
+    }
+
+    /// Generation 6 wide demanded integer argument bitmask (`0 <= mask < bank`),
+    /// computed with `LIMITS_WIDE` (2048 instructions, 256 blocks) and verified
+    /// ELF standard C/POSIX declarations.
+    fn demanded_integer_mask_wide(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        self.demanded_integer_mask(address, convention)
     }
 
     /// Full-width integer input registers proved by the Go amd64 stack
@@ -4304,6 +4344,7 @@ pub(super) fn shown_arguments_with(
         },
         false,
         false,
+        None,
         &mut StackEvidence::default(),
     );
     let unknown = matches!(source, Source::Unknown | Source::AbiDefault)
@@ -4509,6 +4550,7 @@ fn passed_through<'a>(
         ShownArity::Off,
         false,
         false,
+        None,
         &mut StackEvidence::default(),
     );
     handed
@@ -4799,6 +4841,7 @@ fn arguments(
     shown_arity: ShownArity,
     valid_c: bool,
     call_boundaries: bool,
+    pad_defined_regs: Option<&'static [&'static str]>,
     stack: &mut StackEvidence<'_>,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
@@ -4824,6 +4867,7 @@ fn arguments(
             | ShownArity::RefinedIntegerLimits
             | ShownArity::HeaderArityV2
             | ShownArity::NativeAotEh
+            | ShownArity::WideCallArity
     ) && extended_abi_arity
         && convention == CallConvention::GoInternalAmd64
         && prototype.is_none()
@@ -4844,6 +4888,7 @@ fn arguments(
             | ShownArity::RefinedIntegerLimits
             | ShownArity::HeaderArityV2
             | ShownArity::NativeAotEh
+            | ShownArity::WideCallArity
     ) && let Some(n) = go_words
         && let Some(args) = go_register_inputs(function, site, callees, &registers[..n], None)
     {
@@ -4914,6 +4959,7 @@ fn arguments(
             // call's target register (or a vtable base loaded in arg 1+)
             // is dispatch state, not a heuristic argument.
             let demanded_v2 = shown_arity.is_header_arity_v2();
+            let wide_call_arity = shown_arity.is_wide_call_arity();
             let (dispatch_target, dispatch_base) = if demanded_v2
                 && resolved_address.is_none()
                 && !is_go_register_convention(convention)
@@ -4957,9 +5003,12 @@ fn arguments(
                 }
                 false
             };
-            let sp = (demanded_v2 && !tail && !is_go_register_convention(convention))
-                .then(|| stack_pointer(convention).and_then(|root| register(function, root)))
-                .flatten();
+            let sp = (demanded_v2
+                && !wide_call_arity
+                && !tail
+                && !is_go_register_convention(convention))
+            .then(|| stack_pointer(convention).and_then(|root| register(function, root)))
+            .flatten();
             let is_spare_computed_temp = |value_id: ValueId| -> bool {
                 let value = function.value(value_id);
                 matches!(
@@ -4973,23 +5022,87 @@ fn arguments(
                 ) && sp.is_none_or(|sp| entry_stack_offset(function, value_id, sp).is_none())
                     && read_by_an_instruction(function, value_id)
             };
-            let set = state
-                .iter()
-                .enumerate()
-                .rposition(|(index, entry)| {
-                    entry.is_some_and(|(arg, held)| {
-                        held == Held::Set
-                            && !(demanded_v2
-                                && convention != CallConvention::Aapcs64
-                                && past_set_then_entry_gap(index)
-                                && (dispatch_base == Some(arg.value)
-                                    || (!tail && dispatch_target == Some(arg.value))
-                                    || (!tail
-                                        && !is_go_register_convention(convention)
-                                        && is_spare_computed_temp(arg.value))))
+            let set = if wide_call_arity {
+                // Generation 6 (closes A63-04): drop the unsound
+                // `is_spare_computed_temp` heuristic completely. Inside a
+                // landing pad, an ABI-undefined `Held::Entry` register cannot
+                // be a forwarded argument, so a heuristic prefix stops before
+                // it. Trim a trailing indirect `dispatch_base` /
+                // `dispatch_target` past a `Set`-then-`Entry` gap, and then
+                // drop only trailing `Held::Entry` registers that are never
+                // read by any real instruction in the function (so a real
+                // forwarded parameter like `pager_unlock`'s `eLock` is never
+                // dropped while an unused entry register never enters the
+                // caller's header).
+                let pad_cap = if let Some(defined) = pad_defined_regs {
+                    state
+                        .iter()
+                        .enumerate()
+                        .position(|(idx, entry)| {
+                            entry.is_some_and(|(_, held)| held == Held::Entry)
+                                && registers
+                                    .get(idx)
+                                    .is_some_and(|root| !defined.contains(root))
+                        })
+                        .unwrap_or(state.len())
+                } else {
+                    state.len()
+                };
+                let mut count_set = state[..pad_cap]
+                    .iter()
+                    .rposition(|entry| entry.is_some_and(|(_, held)| held == Held::Set))
+                    .map_or(0, |last| last + 1);
+                if convention != CallConvention::Aapcs64 {
+                    let mut trimmed_dispatch = false;
+                    while count_set > 1 {
+                        let last = count_set - 1;
+                        let is_dispatch = past_set_then_entry_gap(last)
+                            && state[last].is_some_and(|(arg, held)| {
+                                held == Held::Set
+                                    && (dispatch_base == Some(arg.value)
+                                        || (!tail && dispatch_target == Some(arg.value)))
+                            });
+                        if is_dispatch {
+                            count_set -= 1;
+                            trimmed_dispatch = true;
+                        } else {
+                            break;
+                        }
+                    }
+                    if trimmed_dispatch {
+                        while count_set > 1 {
+                            let last = count_set - 1;
+                            let unread_entry = state[last].is_some_and(|(arg, held)| {
+                                held == Held::Entry && !read_by_an_instruction(function, arg.value)
+                            });
+                            if unread_entry {
+                                count_set -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                count_set
+            } else {
+                state
+                    .iter()
+                    .enumerate()
+                    .rposition(|(index, entry)| {
+                        entry.is_some_and(|(arg, held)| {
+                            held == Held::Set
+                                && !(demanded_v2
+                                    && convention != CallConvention::Aapcs64
+                                    && past_set_then_entry_gap(index)
+                                    && (dispatch_base == Some(arg.value)
+                                        || (!tail && dispatch_target == Some(arg.value))
+                                        || (!tail
+                                            && !is_go_register_convention(convention)
+                                            && is_spare_computed_temp(arg.value))))
+                        })
                     })
-                })
-                .map_or(0, |last| last + 1);
+                    .map_or(0, |last| last + 1)
+            };
             let declared = prototype.map_or(0, |prototype| usize::from(prototype.parameters));
             // A floating-point argument is one the function set. One
             // that may be a temporary is no evidence of a position.
@@ -5005,6 +5118,7 @@ fn arguments(
     // (including zero-argument callees and trimming caller writes the callee
     // ignores), and a partial callee still supplies a lower bound for
     // forwarded arguments.
+    let wide_call_arity = shown_arity.is_wide_call_arity();
     let mut callee_arity_checked = false;
     if callee_arity
         && source == Source::Heuristic
@@ -5014,8 +5128,10 @@ fn arguments(
             Target::Indirect { .. } => resolved_address,
         }
         && reads_are_asked(convention)
-        && let Some(arity) = if shown_arity == ShownArity::NativeAotEh
-            && super::callee_reads::has_shown_arity(convention)
+        && let Some(arity) = if matches!(
+            shown_arity,
+            ShownArity::NativeAotEh | ShownArity::WideCallArity
+        ) && super::callee_reads::has_shown_arity(convention)
         {
             callees.managed_input_arity(address, convention)
         } else if matches!(
@@ -5045,7 +5161,7 @@ fn arguments(
         // A written temporary past the last possible input is not a
         // parameter. Keep the heuristic source, never manufacture a
         // prefix or infer an empty list from a register bound unless
-        // generation 2 proved zero possible integer inputs (`possible == 0`).
+        // generation 2/6 proved zero possible integer inputs (`possible == 0`).
         let demanded_v2 = shown_arity.is_header_arity_v2();
         let refined_limits = shown_arity.is_refined_limits();
         let sp = refined_limits
@@ -5071,10 +5187,17 @@ fn arguments(
             }
         };
         let demanded_mask = (demanded_v2
-            && matches!(site.target, Target::Direct { .. })
-            && floats.iter().all(Option::is_none))
-        .then(|| callees.demanded_integer_mask(address, convention))
-        .flatten();
+            && (wide_call_arity || matches!(site.target, Target::Direct { .. }))
+            && (floats.iter().all(Option::is_none)
+                || (wide_call_arity && convention != CallConvention::MicrosoftX64)))
+            .then(|| {
+                if wide_call_arity {
+                    callees.demanded_integer_mask_wide(address, convention)
+                } else {
+                    callees.demanded_integer_mask(address, convention)
+                }
+            })
+            .flatten();
         let mut demanded_trimmed = false;
         if demanded_v2
             && !is_exact
@@ -5247,13 +5370,22 @@ fn arguments(
         && shown_arity.is_header_arity_v2()
         && source == Source::Heuristic
         && prototype.is_none()
-        && let Target::Direct { address } = site.target
+        && let Some(address) = match site.target {
+            Target::Direct { address } => Some(address),
+            Target::Indirect { .. } if wide_call_arity => resolved_address,
+            Target::Indirect { .. } => None,
+        }
         && reads_are_asked(convention)
-        && floats.iter().all(Option::is_none)
-        && let Some(possible) = callees.demanded_integer_mask(address, convention)
+        && (floats.iter().all(Option::is_none)
+            || (wide_call_arity && convention != CallConvention::MicrosoftX64))
+        && let Some(possible) = if wide_call_arity {
+            callees.demanded_integer_mask_wide(address, convention)
+        } else {
+            callees.demanded_integer_mask(address, convention)
+        }
     {
         // Callees between 65 and 256 blocks exceed `input_arity`'s legacy
-        // 64-block cap and return `None` above, but generation 2's demanded
+        // 64-block cap and return `None` above, but generation 2/6's demanded
         // mask still bounds trailing dead temporaries safely.
         let sp = stack_pointer(convention).and_then(|root| register(function, root));
         let safe_trim_arg = |entry: Option<(&Arg, Held)>| -> bool {
@@ -6436,6 +6568,7 @@ fn describe(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    pad_defined_regs: Option<&'static [&'static str]>,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -6728,6 +6861,7 @@ fn describe(
                             | ShownArity::RefinedIntegerLimits
                             | ShownArity::HeaderArityV2
                             | ShownArity::NativeAotEh
+                            | ShownArity::WideCallArity
                     ) {
                         super::library_types::declared::elf_pointer(name)
                     } else {
@@ -6744,6 +6878,13 @@ fn describe(
                 .or_else(|| {
                     if shown_arity.is_header_arity_v2() {
                         super::library_types::declared::elf_allocator(name)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if shown_arity.is_wide_call_arity() {
+                        super::library_types::declared::elf_standard_c(name)
                     } else {
                         None
                     }
@@ -6770,6 +6911,33 @@ fn describe(
                         .then(|| super::library_types::declared::elf_allocator(name))
                         .flatten()
                 })
+                .or_else(|| {
+                    shown_arity
+                        .is_wide_call_arity()
+                        .then(|| super::library_types::declared::elf_standard_c(name))
+                        .flatten()
+                })
+        }
+        (
+            Some("elf"),
+            None,
+            Some(name),
+            Some(Callee::Import {
+                name: Some(imported),
+                ..
+            }),
+        ) if shown_arity.is_wide_call_arity()
+            && imported == name
+            && matches!(
+                site.convention,
+                Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
+            ) =>
+        {
+            super::library_types::declared::row("elf", name)
+                .or_else(|| super::library_types::declared::elf_pointer(name))
+                .or_else(|| super::library_types::declared::elf_unwind(name))
+                .or_else(|| super::library_types::declared::elf_allocator(name))
+                .or_else(|| super::library_types::declared::elf_standard_c(name))
         }
         (Some(format), None, Some(name), Some(callee)) => {
             declared_row(format, name, callee, callees)
@@ -6957,6 +7125,7 @@ fn describe(
                     | ShownArity::RefinedIntegerLimits
                     | ShownArity::HeaderArityV2
                     | ShownArity::NativeAotEh
+                    | ShownArity::WideCallArity
             ) && prototype.is_none(),
         )
     {
@@ -6981,6 +7150,7 @@ fn describe(
             shown_arity,
             valid_c,
             call_boundaries,
+            pad_defined_regs,
             &mut stack,
         );
         if call_boundaries && !(prototype.is_some() && stack.incomplete) {
@@ -7693,6 +7863,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        None,
     )
 }
 
@@ -7725,6 +7896,7 @@ pub(super) fn recover_with_objc_arc(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    pad_defined_regs: Option<&'static [&'static str]>,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -7805,6 +7977,7 @@ pub(super) fn recover_with_objc_arc(
             floats_and_saves,
             cover_stores,
             x64_call_evidence,
+            pad_defined_regs,
         );
         let index = table.calls.len() as u32;
         match value {

@@ -140,6 +140,12 @@ pub struct BuildOptions {
     pub aarch64_ccmp_flags: bool,
     /// Restrict scalar floating-point inputs to the lanes consumed.
     pub aarch64_fp_slices: bool,
+    /// Keep `Op::Phi` nodes that merge ABI extra call-result unknowns
+    /// (`rdx`/`xmm1` on SysV AMD64, `x1`/`v1` on AArch64) instead of
+    /// collapsing them into one multi-cause `Op::Unknown`, so
+    /// `call_results` can promote each call's secondary return individually
+    /// when a tail-merged block reads it.
+    pub preserve_extra_result_phis: bool,
 }
 
 impl Default for BuildOptions {
@@ -151,6 +157,7 @@ impl Default for BuildOptions {
             call_results: false,
             aarch64_ccmp_flags: false,
             aarch64_fp_slices: true,
+            preserve_extra_result_phis: false,
         }
     }
 }
@@ -6001,9 +6008,40 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Whether a phi input is an ABI extra call-result unknown whose identity
+    /// must be preserved for `call_results::name_extra_results`.
+    fn reach_is_extra_result(&self, reach: Reach) -> bool {
+        if !self.options.call_results || !self.options.preserve_extra_result_phis {
+            return false;
+        }
+        let (cause, var) = match reach {
+            Reach::Lazy { cause, var } => (cause, var),
+            Reach::Value(id) => match self.function.values[id as usize].op {
+                Op::Unknown { var, cause } => (cause, var),
+                _ => return false,
+            },
+            Reach::Dropped(_) => return false,
+        };
+        self.plans
+            .get(cause as usize)
+            .and_then(|plan| plan.unknowns)
+            .is_some_and(|u| match u {
+                Unknowns::Call(cause_conv) => matches!(
+                    &self.vars.list[usize::from(var)].variable,
+                    Variable::Register { root }
+                        if super::call_results::extra_result_registers(cause_conv)
+                            .contains(&root.as_str())
+                ),
+                _ => false,
+            })
+    }
+
     /// Whether a phi input is an unknown: uncreated, created, or a phi
     /// already found to merge only unknowns.
     fn input_is_unknown(&self, reach: Reach, merged: &FastHashMap<ValueId, bool>) -> bool {
+        if self.reach_is_extra_result(reach) {
+            return false;
+        }
         match reach {
             Reach::Lazy { .. } | Reach::Dropped(_) => true,
             Reach::Value(id) => match &self.function.values[id as usize].op {
@@ -6215,13 +6253,59 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        // Greatest fixed point: a preserved `Op::Phi` whose inputs are all
+        // unknowns (e.g. merged extra call results) is treated like an unknown
+        // when pruning unconfirmed `RetLoc::Live` exits. Only allocated when
+        // gen 6 is active and at least one phi exists.
+        let phi_all_unknown: Vec<bool> = if self.options.preserve_extra_result_phis
+            && self
+                .function
+                .values
+                .iter()
+                .any(|v| matches!(v.op, Op::Phi { .. }))
+        {
+            let mut flags: Vec<bool> = self
+                .function
+                .values
+                .iter()
+                .map(|v| matches!(v.op, Op::Unknown { .. } | Op::Phi { .. }))
+                .collect();
+            loop {
+                let mut changed = false;
+                for (id, value) in self.function.values.iter().enumerate() {
+                    if !flags[id] {
+                        continue;
+                    }
+                    if let Op::Phi { inputs, .. } = &value.op
+                        && (inputs.is_empty()
+                            || inputs.iter().any(|&(_, input)| !flags[input as usize]))
+                    {
+                        flags[id] = false;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            flags
+        } else {
+            Vec::new()
+        };
+        let is_unknown_or_phi = |id: ValueId| -> bool {
+            if phi_all_unknown.is_empty() {
+                unknown[id as usize]
+            } else {
+                phi_all_unknown[id as usize]
+            }
+        };
         for block in &mut self.function.blocks {
             if let Terminator::Return { values, .. }
             | Terminator::IndirectJump { values, .. }
             | Terminator::Unrecovered { values, .. } = &mut block.term
             {
                 values.retain(|&(loc, value)| {
-                    if keep_all || !matches!(loc, RetLoc::Live(_)) || !unknown[value as usize] {
+                    if keep_all || !matches!(loc, RetLoc::Live(_)) || !is_unknown_or_phi(value) {
                         return true;
                     }
                     // Keep copied extra call results (`src_var != live_var`) so
@@ -6229,14 +6313,17 @@ impl<'a> Builder<'a> {
                     let RetLoc::Live(live_var) = loc else {
                         return false;
                     };
-                    extra_result_unknown
-                        .get(value as usize)
-                        .copied()
-                        .unwrap_or(false)
-                        && matches!(
-                            self.function.values[value as usize].op,
-                            Op::Unknown { var: src_var, .. } if src_var != live_var
-                        )
+                    match self.function.values[value as usize].op {
+                        Op::Unknown { var: src_var, .. } => {
+                            extra_result_unknown
+                                .get(value as usize)
+                                .copied()
+                                .unwrap_or(false)
+                                && src_var != live_var
+                        }
+                        Op::Phi { var: phi_var, .. } => phi_var != live_var,
+                        _ => false,
+                    }
                 });
             }
         }

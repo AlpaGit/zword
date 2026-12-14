@@ -384,6 +384,142 @@ static ELF_ALLOCATORS: &[FnSig] = &[
     ),
 ];
 
+// Standard POSIX, LSB and glibc ELF C functions absent from the built-in
+// prototype database: exact non-variadic integer/pointer signatures under
+// generation 6.
+const STD_CHAR_PTR: K = K::P("char *", To::Opaque(""));
+const STD_CONST_CHAR_PTR: K = K::P("const char *", To::Opaque(""));
+const STD_INT: K = K::S("int", 4);
+const STD_LONG: K = K::S("long", 8);
+static ELF_STANDARD_C: &[FnSig] = &[
+    sig(
+        "backtrace",
+        Some(STD_INT),
+        &[("buffer", ALLOC_PTR), ("size", STD_INT)],
+    ),
+    sig(
+        "backtrace_symbols_fd",
+        None,
+        &[("buffer", ALLOC_PTR), ("size", STD_INT), ("fd", STD_INT)],
+    ),
+    sig(
+        "__xpg_strerror_r",
+        Some(STD_INT),
+        &[
+            ("errnum", STD_INT),
+            ("buf", STD_CHAR_PTR),
+            ("buflen", ALLOC_SIZE),
+        ],
+    ),
+    sig("ftello64", Some(STD_LONG), &[("stream", ALLOC_PTR)]),
+    sig(
+        "glob64",
+        Some(STD_INT),
+        &[
+            ("pattern", STD_CONST_CHAR_PTR),
+            ("flags", STD_INT),
+            ("errfunc", ALLOC_PTR),
+            ("pglob", ALLOC_PTR),
+        ],
+    ),
+    sig("globfree64", None, &[("pglob", ALLOC_PTR)]),
+    sig(
+        "mkostemp64",
+        Some(STD_INT),
+        &[("template", STD_CHAR_PTR), ("flags", STD_INT)],
+    ),
+    sig(
+        "statfs64",
+        Some(STD_INT),
+        &[("path", STD_CONST_CHAR_PTR), ("buf", ALLOC_PTR)],
+    ),
+    sig(
+        "__xstat64",
+        Some(STD_INT),
+        &[
+            ("ver", STD_INT),
+            ("path", STD_CONST_CHAR_PTR),
+            ("stat_buf", ALLOC_PTR),
+        ],
+    ),
+    sig(
+        "__fxstat64",
+        Some(STD_INT),
+        &[
+            ("ver", STD_INT),
+            ("fildes", STD_INT),
+            ("stat_buf", ALLOC_PTR),
+        ],
+    ),
+    sig(
+        "__lxstat64",
+        Some(STD_INT),
+        &[
+            ("ver", STD_INT),
+            ("path", STD_CONST_CHAR_PTR),
+            ("stat_buf", ALLOC_PTR),
+        ],
+    ),
+    sig("__tls_get_addr", Some(ALLOC_PTR), &[("ti", ALLOC_PTR)]),
+    // Itanium C++ ABI runtime functions (`cxxabi.h`, fixed C linkage) and
+    // ISO C++ `<new>` nothrow allocation/deallocation operators.
+    sig(
+        "__cxa_begin_catch",
+        Some(ALLOC_PTR),
+        &[("exception", ALLOC_PTR)],
+    ),
+    sig(
+        "__cxa_allocate_exception",
+        Some(ALLOC_PTR),
+        &[("thrown_size", ALLOC_SIZE)],
+    ),
+    sig(
+        "__cxa_free_exception",
+        None,
+        &[("thrown_exception", ALLOC_PTR)],
+    ),
+    sig(
+        "__cxa_throw",
+        None,
+        &[
+            ("thrown_exception", ALLOC_PTR),
+            ("tinfo", ALLOC_PTR),
+            ("dest", ALLOC_PTR),
+        ],
+    ),
+    sig(
+        "__cxa_guard_acquire",
+        Some(STD_INT),
+        &[("guard", ALLOC_PTR)],
+    ),
+    sig("__cxa_guard_release", None, &[("guard", ALLOC_PTR)]),
+    sig("__cxa_guard_abort", None, &[("guard", ALLOC_PTR)]),
+    sig(
+        "_ZnwmRKSt9nothrow_t",
+        Some(ALLOC_PTR),
+        &[("size", ALLOC_SIZE), ("nothrow", ALLOC_PTR)],
+    ),
+    sig(
+        "_ZnamRKSt9nothrow_t",
+        Some(ALLOC_PTR),
+        &[("size", ALLOC_SIZE), ("nothrow", ALLOC_PTR)],
+    ),
+    sig(
+        "_ZdlPvRKSt9nothrow_t",
+        None,
+        &[("ptr", ALLOC_PTR), ("nothrow", ALLOC_PTR)],
+    ),
+    sig(
+        "_ZdaPvRKSt9nothrow_t",
+        None,
+        &[("ptr", ALLOC_PTR), ("nothrow", ALLOC_PTR)],
+    ),
+];
+
+pub(crate) fn elf_standard_c(name: &str) -> Option<&'static FnSig> {
+    ELF_STANDARD_C.iter().find(|row| row.name == name)
+}
+
 pub(crate) fn elf_allocator(name: &str) -> Option<&'static FnSig> {
     if !name.starts_with("_Z") {
         return None;
@@ -451,4 +587,5 @@ pub fn all() -> impl Iterator<Item = &'static FnSig> {
         .chain(ELF_POINTERS)
         .chain(ELF_UNWIND)
         .chain(ELF_ALLOCATORS)
+        .chain(ELF_STANDARD_C)
 }

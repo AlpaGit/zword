@@ -115,6 +115,10 @@ pub struct GraphSideInfo {
     /// its parameters, its result and its calls use the VFP registers too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub arm32_vfp_arguments: bool,
+    /// ABI-defined entry registers when decompiling an exception landing pad
+    /// under generation 6 (runtime-only, not stored).
+    #[serde(skip)]
+    pub(crate) pad_defined_regs: Option<&'static [&'static str]>,
 }
 
 /// Warnings of a partial graph whose cause is visible in the HIR itself.
@@ -251,6 +255,7 @@ impl GraphSideInfo {
             slot_calls: profile::slot_calls_of(graph),
             float_sites: Default::default(),
             arm32_vfp_arguments: false,
+            pad_defined_regs: None,
         }
     }
 
@@ -736,13 +741,20 @@ fn with_unwind_parts(
             .sum();
         let budget = own.saturating_mul(4).max(8192);
         let mut spent = 0_usize;
+        let owner_range = pads.owner_range();
+        let wide_call_arity = profile.has_wide_call_arity();
         for (pad, abi) in pads.to_show() {
             let routine = if !renders {
                 Err("the function's own text is a fallback".to_owned())
             } else if super::cancel::ambient_cancelled() {
                 Err("cancelled at a stage boundary".to_owned())
             } else {
-                match callees.landing_pad_graph(pad) {
+                let pad_graph = if wide_call_arity {
+                    callees.landing_pad_graph_in_range(pad, owner_range.start, owner_range.end)
+                } else {
+                    callees.landing_pad_graph(pad)
+                };
+                match pad_graph {
                     None => Err("its code could not be decoded".to_owned()),
                     Some(graph) => {
                         spent = spent.saturating_add(graph.instruction_count);
@@ -752,7 +764,10 @@ fn with_unwind_parts(
                             ))
                         } else {
                             let ir = lift_function_for_profile(&graph, profile);
-                            let side = GraphSideInfo::for_semantics(&graph, profile, callees);
+                            let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
+                            if wide_call_arity && let Some(side) = &mut side {
+                                side.pad_defined_regs = Some(elf_pad_live_ins(profile, abi));
+                            }
                             drop(graph);
                             let routine = run_lifted(ir, side, profile, callees);
                             if routine.fallback.is_some()
@@ -1397,6 +1412,7 @@ fn run_lifted_with_scratch(
         aarch64_ccmp_flags: profile.has_readable_structure(),
         aarch64_fp_slices: profile.has_float_slices()
             || side.as_ref().is_none_or(|graph| graph.format != "macho"),
+        preserve_extra_result_phis: profile.has_wide_call_arity(),
         ..BuildOptions::default()
     };
     let mut output = native_with_scratch(ir, side, profile, &options, callees, scratch, fork);
@@ -1536,6 +1552,7 @@ fn call_shapes(
     arc_contracts: bool,
     use_types: bool,
     (tail_targets, static_targets, pointers): (bool, bool, bool),
+    wide_call_arity: bool,
     schema: u32,
 ) {
     calls::prepare(function, side, schema);
@@ -1553,7 +1570,13 @@ fn call_shapes(
     calls::complete_tail_inputs(function);
     calls::keep_go_runtime_registers(function, callees);
     super::narrow_args::narrow_arguments(function);
-    super::call_results::name_extra_results_with_objc_arc(function, side, callees, objc_arc_calls);
+    super::call_results::name_extra_results_with_objc_arc(
+        function,
+        side,
+        callees,
+        objc_arc_calls,
+        wide_call_arity,
+    );
     if arc_contracts {
         calls::forget_void_results(function, callees);
     }
@@ -1845,6 +1868,7 @@ fn native_with_scratch(
                 profile.has_static_jump_targets(),
                 profile.has_tail_pointers(),
             ),
+            profile.has_wide_call_arity(),
             ir.schema_version,
         );
         // A start left out whose jump is not in tail position is no tail
@@ -1960,6 +1984,7 @@ fn native_with_scratch(
                         profile.has_static_jump_targets(),
                         profile.has_tail_pointers(),
                     ),
+                    profile.has_wide_call_arity(),
                     again.schema_version,
                 );
                 discarded_work = earlier;
@@ -2127,6 +2152,7 @@ fn native_with_scratch(
                             profile.has_floats_and_saves(),
                             profile.has_stack_store_coverage(),
                             profile.has_x64_call_evidence(),
+                            side.and_then(|side| side.pad_defined_regs),
                         )
                     };
                 let finish_recovery = |ir: &FunctionIr,
@@ -2307,6 +2333,7 @@ fn native_with_scratch(
                                 profile.has_static_jump_targets(),
                                 profile.has_tail_pointers(),
                             ),
+                            profile.has_wide_call_arity(),
                             ir.schema_version,
                         );
                         if only_assumed_calls_are_inexact(&ir, side.as_ref()) {

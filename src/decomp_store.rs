@@ -4838,6 +4838,11 @@ mod callee_log {
     const GO_RETURN: u8 = 62;
     const GO_UNREAD_BIT: u32 = 4;
     const MANAGED_INPUT_ARITY: u8 = 63;
+    const WIDE_CALL_ARITY_VERSION: u8 = 50;
+    const DARWIN_STACK_CHECK_WIDE_CALL_ARITY_VERSION: u8 = 51;
+    const SYSV_DEMANDED_WIDE_MASK: u8 = 64;
+    const WIN64_DEMANDED_WIDE_MASK: u8 = 65;
+    const AAPCS64_DEMANDED_WIDE_MASK: u8 = 66;
 
     fn limit_tag(convention: CallConvention) -> Option<u8> {
         match convention {
@@ -4862,6 +4867,15 @@ mod callee_log {
             CallConvention::SysvAmd64 => Some(SYSV_DEMANDED_MASK),
             CallConvention::MicrosoftX64 => Some(WIN64_DEMANDED_MASK),
             CallConvention::Aapcs64 => Some(AAPCS64_DEMANDED_MASK),
+            _ => None,
+        }
+    }
+
+    fn demanded_wide_mask_tag(convention: CallConvention) -> Option<u8> {
+        match convention {
+            CallConvention::SysvAmd64 => Some(SYSV_DEMANDED_WIDE_MASK),
+            CallConvention::MicrosoftX64 => Some(WIN64_DEMANDED_WIDE_MASK),
+            CallConvention::Aapcs64 => Some(AAPCS64_DEMANDED_WIDE_MASK),
             _ => None,
         }
     }
@@ -4985,6 +4999,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_DEMANDED_MASK_VERSION
                     | RETURN_RECOVERY_VERSION
                     | DARWIN_STACK_CHECK_RETURN_RECOVERY_VERSION
+                    | WIDE_CALL_ARITY_VERSION
+                    | DARWIN_STACK_CHECK_WIDE_CALL_ARITY_VERSION
             )
         })
     }
@@ -5911,10 +5927,15 @@ mod callee_log {
                 let mut previous = entry;
                 for (&(address, conv_tag), &arity) in &self.callee_arities {
                     push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
-                    let flags = u8::from(arity.exact)
-                        | (u8::from(arity.exact_extended) << 1)
-                        | (conv_tag << 2);
-                    out.push(flags);
+                    let low_flags = u8::from(arity.exact) | (u8::from(arity.exact_extended) << 1);
+                    if conv_tag >= 64 {
+                        // Extended tag escape (journal v50+): high 6 bits = 0
+                        // followed by the full u8 tag byte.
+                        out.push(low_flags);
+                        out.push(conv_tag);
+                    } else {
+                        out.push(low_flags | (conv_tag << 2));
+                    }
                     push_varint(out, u64::from(arity.reads));
                     previous = address;
                 }
@@ -6060,6 +6081,7 @@ mod callee_log {
             shown_arity: bool,
             allow_preserved: bool,
             allow_call_evidence: bool,
+            allow_wide_call_arity: bool,
         ) -> Result<Self> {
             let defined_names = read_keyed(input, entry, Reader::string)?;
             let name_evidence = read_keyed(input, entry, Reader::string)?;
@@ -6196,8 +6218,20 @@ mod callee_log {
                 for _ in 0..count {
                     let address = previous.wrapping_add(unzigzag(input.varint()?) as u64);
                     let flags = input.byte()?;
-                    let conv_tag = flags >> 2;
-                    let max_tag = if allow_call_evidence {
+                    let raw_tag = flags >> 2;
+                    let conv_tag = if allow_wide_call_arity && raw_tag == 0 {
+                        let ext_tag = input.byte()?;
+                        ensure!(
+                            ext_tag >= 64,
+                            "callee answer extended arity convention tag must be >= 64"
+                        );
+                        ext_tag
+                    } else {
+                        raw_tag
+                    };
+                    let max_tag = if allow_wide_call_arity {
+                        AAPCS64_DEMANDED_WIDE_MASK
+                    } else if allow_call_evidence {
                         MANAGED_INPUT_ARITY
                     } else if shown_arity {
                         MAX_SHOWN_ARITY_TAG
@@ -6217,6 +6251,9 @@ mod callee_log {
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
                         match conv_tag {
+                            SYSV_DEMANDED_WIDE_MASK => flags & 3 == 0 && reads < 0x3f,
+                            WIN64_DEMANDED_WIDE_MASK => flags & 3 == 0 && reads < 0xf,
+                            AAPCS64_DEMANDED_WIDE_MASK => flags & 3 == 0 && reads < 0xff,
                             MANAGED_INPUT_ARITY => reads <= 0x3f,
                             GO_RETURN =>
                                 flags & 3 == 3 && (1..=6).contains(&reads) && (reads & 3) <= 2,
@@ -6966,6 +7003,9 @@ mod callee_log {
                     MANAGED_RETURN | GO_RETURN | MANAGED_INPUT_ARITY => {
                         profile.has_return_recovery()
                     }
+                    SYSV_DEMANDED_WIDE_MASK
+                    | WIN64_DEMANDED_WIDE_MASK
+                    | AAPCS64_DEMANDED_WIDE_MASK => profile.has_wide_call_arity(),
                     _ => tag < GO_AMD64_INPUTS,
                 })
         }
@@ -7153,6 +7193,12 @@ mod callee_log {
             let shown = late && self.extension.has_shown_arity();
             let input_tag = self.extension.highest_input_tag();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if input_tag.is_some_and(|tag| tag >= SYSV_DEMANDED_WIDE_MASK) => {
+                    WIDE_CALL_ARITY_VERSION
+                }
+                (true, false) if input_tag.is_some_and(|tag| tag >= SYSV_DEMANDED_WIDE_MASK) => {
+                    DARWIN_STACK_CHECK_WIDE_CALL_ARITY_VERSION
+                }
                 (true, true) if input_tag.is_some_and(|tag| tag >= MANAGED_RETURN) => {
                     RETURN_RECOVERY_VERSION
                 }
@@ -7316,6 +7362,10 @@ mod callee_log {
                 version,
                 GO_HEADER_VERSION | DARWIN_STACK_CHECK_GO_HEADER_VERSION
             );
+            let wide_call_arity = matches!(
+                version,
+                WIDE_CALL_ARITY_VERSION | DARWIN_STACK_CHECK_WIDE_CALL_ARITY_VERSION
+            );
             let return_recovery = matches!(
                 version,
                 RETURN_RECOVERY_VERSION | DARWIN_STACK_CHECK_RETURN_RECOVERY_VERSION
@@ -7329,7 +7379,8 @@ mod callee_log {
                 POSSIBLE_MASK_VERSION | DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
             );
             let limits = matches!(version, LIMIT_VERSION | DARWIN_STACK_CHECK_LIMIT_VERSION);
-            let go_inputs = return_recovery
+            let go_inputs = wide_call_arity
+                || return_recovery
                 || demanded_masks
                 || possible_masks
                 || limits
@@ -7404,6 +7455,7 @@ mod callee_log {
                 | POSSIBLE_MASK_VERSION
                 | DEMANDED_MASK_VERSION
                 | RETURN_RECOVERY_VERSION
+                | WIDE_CALL_ARITY_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7427,6 +7479,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
                 | DARWIN_STACK_CHECK_DEMANDED_MASK_VERSION
                 | DARWIN_STACK_CHECK_RETURN_RECOVERY_VERSION
+                | DARWIN_STACK_CHECK_WIDE_CALL_ARITY_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7489,6 +7542,7 @@ mod callee_log {
                         shown_arity,
                         allow_preserved,
                         allow_call_evidence,
+                        wide_call_arity,
                     )?;
                     ensure!(
                         ext_reader.0.is_empty(),
@@ -7521,7 +7575,7 @@ mod callee_log {
                 let extension = if input.0.is_empty() {
                     Extension::default()
                 } else {
-                    Extension::decode(&mut input, entry, binary_sigs, false, false, false)?
+                    Extension::decode(&mut input, entry, binary_sigs, false, false, false, false)?
                 };
                 (inferred_names, extension, RenderAnswers::default())
             };
@@ -7542,7 +7596,12 @@ mod callee_log {
             let input_tag = extension.highest_input_tag();
             ensure!(
                 go_inputs == input_tag.is_some()
-                    && return_recovery == input_tag.is_some_and(|tag| tag >= MANAGED_RETURN)
+                    && wide_call_arity
+                        == input_tag.is_some_and(|tag| tag >= SYSV_DEMANDED_WIDE_MASK)
+                    && return_recovery
+                        == input_tag.is_some_and(
+                            |tag| (MANAGED_RETURN..=MANAGED_INPUT_ARITY).contains(&tag)
+                        )
                     && demanded_masks
                         == input_tag.is_some_and(|tag| (SYSV_DEMANDED_MASK
                             ..=AAPCS64_DEMANDED_MASK)
@@ -7833,6 +7892,18 @@ mod callee_log {
 
         fn demanded_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
             let key = (address, demanded_mask_tag(convention)?);
+            self.extension
+                .callee_arities
+                .get(&key)
+                .map(|answer| answer.reads)
+        }
+
+        fn demanded_integer_mask_wide(
+            &self,
+            address: u64,
+            convention: CallConvention,
+        ) -> Option<u32> {
+            let key = (address, demanded_wide_mask_tag(convention)?);
             self.extension
                 .callee_arities
                 .get(&key)
@@ -8990,6 +9061,24 @@ mod callee_log {
             Some(mask)
         }
 
+        fn demanded_integer_mask_wide(
+            &self,
+            address: u64,
+            convention: CallConvention,
+        ) -> Option<u32> {
+            let tag = demanded_wide_mask_tag(convention)?;
+            let mask = self.inner.demanded_integer_mask_wide(address, convention)?;
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, tag),
+                CalleeArity {
+                    reads: mask,
+                    exact: false,
+                    exact_extended: false,
+                },
+            );
+            Some(mask)
+        }
+
         fn input_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
             // A recording belongs to one profile and its own callee digest.
             let answer = self.inner.input_arity(address, convention);
@@ -9372,6 +9461,19 @@ mod callee_log {
         /// lookup requires storing tokens and documents with the text.
         fn landing_pad_graph(&self, pad: u64) -> Option<Arc<crate::analysis::FunctionGraph>> {
             let graph = self.inner.landing_pad_graph(pad)?;
+            self.log.borrow_mut().served_landing_pad = true;
+            Some(graph)
+        }
+
+        fn landing_pad_graph_in_range(
+            &self,
+            pad: u64,
+            owner_start: u64,
+            owner_end: u64,
+        ) -> Option<Arc<crate::analysis::FunctionGraph>> {
+            let graph = self
+                .inner
+                .landing_pad_graph_in_range(pad, owner_start, owner_end)?;
             self.log.borrow_mut().served_landing_pad = true;
             Some(graph)
         }
@@ -12209,6 +12311,70 @@ mod tests {
             CalleeLog::decode_for(&bytes, ENTRY, gen2).is_err(),
             "BodyMode::Managed input arity must not decode under pre-generation-3 profiles"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn demanded_wide_mask_log_rejects_pre_gen6_profile() -> Result<()> {
+        use crate::decompile::{calls::CalleeSource, profile};
+        use crate::ir::CallConvention;
+        struct WideRuntime;
+        impl CalleeSource for WideRuntime {
+            fn demanded_integer_mask_wide(
+                &self,
+                address: u64,
+                convention: CallConvention,
+            ) -> Option<u32> {
+                const ENTRY_WIN64: u64 = ENTRY + 0x10;
+                const ENTRY_ARM64: u64 = ENTRY + 0x20;
+                match (address, convention) {
+                    (ENTRY, CallConvention::SysvAmd64) => Some(0),
+                    (ENTRY_WIN64, CallConvention::MicrosoftX64) => Some(0b0101),
+                    (ENTRY_ARM64, CallConvention::Aapcs64) => Some(0b0011_0001),
+                    _ => None,
+                }
+            }
+        }
+        let source = Recording::new(&WideRuntime);
+        assert_eq!(
+            source.demanded_integer_mask_wide(ENTRY, CallConvention::SysvAmd64),
+            Some(0)
+        );
+        assert_eq!(
+            source.demanded_integer_mask_wide(ENTRY + 0x10, CallConvention::MicrosoftX64),
+            Some(0b0101)
+        );
+        assert_eq!(
+            source.demanded_integer_mask_wide(ENTRY + 0x20, CallConvention::Aapcs64),
+            Some(0b0011_0001)
+        );
+        let bytes = source.into_log().encode_v2(ENTRY)?;
+        let current = profile::current();
+        let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
+        assert_eq!(
+            replay.demanded_integer_mask_wide(ENTRY, CallConvention::SysvAmd64),
+            Some(0)
+        );
+        assert_eq!(
+            replay.demanded_integer_mask_wide(ENTRY + 0x10, CallConvention::MicrosoftX64),
+            Some(0b0101)
+        );
+        assert_eq!(
+            replay.demanded_integer_mask_wide(ENTRY + 0x20, CallConvention::Aapcs64),
+            Some(0b0011_0001)
+        );
+        for old_bits in [
+            profile::GENERATION_FIVE_BITS,
+            profile::GENERATION_TWO_BITS,
+            0u128,
+        ] {
+            let old = profile::profile((current.id & !profile::GENERATION_FIELD) | old_bits)
+                .expect("valid pre-gen6 profile");
+            assert!(
+                CalleeLog::decode_for(&bytes, ENTRY, old).is_err(),
+                "generation 6 wide demanded mask must not decode under pre-generation-6 profile"
+            );
+        }
         Ok(())
     }
 

@@ -268,6 +268,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_return_recovery() {
         hasher.update(b"\0return-recovery/v1");
     }
+    if semantic.has_wide_call_arity() {
+        hasher.update(b"\0wide-call-arity/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2425,6 +2428,17 @@ impl CalleeSource for CalleeNames {
         self.reads.as_ref()?.landing_pad_graph(pad)
     }
 
+    fn landing_pad_graph_in_range(
+        &self,
+        pad: u64,
+        owner_start: u64,
+        owner_end: u64,
+    ) -> Option<Arc<crate::analysis::FunctionGraph>> {
+        self.reads
+            .as_ref()?
+            .landing_pad_graph_in_range(pad, owner_start, owner_end)
+    }
+
     fn start(&self, address: u64) -> Option<calls::Start> {
         let Some(entry) = self.functions.get(&address) else {
             // A stub or function of another image of a dyld cache.
@@ -2615,6 +2629,19 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()?
             .demanded_integer_mask(address, convention, self)
+    }
+
+    fn demanded_integer_mask_wide(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<u32> {
+        if self.native_aot_empty.has_managed_code() {
+            return None;
+        }
+        self.reads
+            .as_ref()?
+            .demanded_integer_mask_wide(address, convention, self)
     }
 
     fn input_arity(

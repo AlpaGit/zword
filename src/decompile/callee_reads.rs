@@ -55,6 +55,13 @@ const LIMITS_REFINED: Limits = Limits {
     max_instructions: 512,
     max_blocks: 256,
 };
+/// Generation 6 wide callee arity bounds: matches the 256-block cap with a
+/// 2048-instruction cap so medium-large callees (513 to 2048 instructions) are
+/// no longer truncated before reaching their exits.
+const LIMITS_WIDE: Limits = Limits {
+    max_instructions: 2048,
+    max_blocks: 256,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum BodyMode {
@@ -64,17 +71,25 @@ pub(crate) enum BodyMode {
     /// Generation 3 NativeAOT: same CFG bounds as Legacy, plus verified
     /// ReadyToRun integer-register signatures in `prototype_integer_mask_for`.
     Managed,
+    /// Generation 6 wide demanded mode: `LIMITS_WIDE` (2048 instructions, 256
+    /// blocks) plus standard POSIX/glibc ELF declarations.
+    DemandedWide,
 }
 
 impl BodyMode {
     #[inline]
     pub(crate) const fn is_refined(self) -> bool {
-        matches!(self, Self::Refined | Self::Demanded)
+        matches!(self, Self::Refined | Self::Demanded | Self::DemandedWide)
     }
 
     #[inline]
     pub(crate) const fn is_demanded(self) -> bool {
-        matches!(self, Self::Demanded)
+        matches!(self, Self::Demanded | Self::DemandedWide)
+    }
+
+    #[inline]
+    pub(crate) const fn is_wide(self) -> bool {
+        matches!(self, Self::DemandedWide)
     }
 
     #[inline]
@@ -1607,6 +1622,12 @@ fn analyze_arity_with_callees(
                 .with(std::cell::Cell::get)
                 .unwrap_or(crate::analysis::AnalysisProfile::Current),
         ),
+        BodyMode::DemandedWide => (
+            LIMITS_WIDE,
+            PLAN_ANALYSIS
+                .with(std::cell::Cell::get)
+                .unwrap_or(crate::analysis::AnalysisProfile::Current),
+        ),
     };
     let graph = crate::analysis::analyze_function_with_profile(
         image,
@@ -3064,6 +3085,7 @@ fn declared_elf_integer_mask(
     callee: &Callee<'_>,
     convention: CallConvention,
     demanded: bool,
+    wide: bool,
 ) -> Option<u32> {
     if !matches!(
         convention,
@@ -3087,6 +3109,10 @@ fn declared_elf_integer_mask(
         .or_else(|| {
             demanded
                 .then(|| super::library_types::declared::elf_allocator(&name))
+                .flatten()
+        })
+        .or_else(|| {
+            wide.then(|| super::library_types::declared::elf_standard_c(&name))
                 .flatten()
         })?;
     if sig.variadic {
@@ -3145,7 +3171,13 @@ fn prototype_integer_mask_for(
         }
     }
     if elf_mode.is_refined() {
-        return declared_elf_integer_mask(callees, callee, convention, elf_mode.is_demanded());
+        return declared_elf_integer_mask(
+            callees,
+            callee,
+            convention,
+            elf_mode.is_demanded(),
+            elf_mode.is_wide(),
+        );
     }
     None
 }
@@ -4293,6 +4325,37 @@ impl StoredReads {
         image.capture_failure().is_none().then(|| Arc::new(graph))
     }
 
+    /// Generation 6 landing-pad decode bounded by its owner unwind row
+    /// `[owner_start, owner_end)` and verified ELF unwind parts so intra-FDE
+    /// jumps and cold-partition trampolines stay inside the pad graph instead
+    /// of becoming external tail calls.
+    pub fn landing_pad_graph_in_range(
+        &self,
+        pad: u64,
+        owner_start: u64,
+        owner_end: u64,
+    ) -> Option<Arc<crate::analysis::FunctionGraph>> {
+        let image = self.image()?;
+        let unwind = self.unwind_index().map(|(_, index)| index);
+        let is_part = |address: u64| {
+            unwind
+                .as_ref()
+                .is_some_and(|index| index.is_elf_part(address))
+        };
+        let graph = crate::analysis::analyze_landing_pad_in_range(
+            image,
+            pad,
+            crate::analysis::LandingPadOwner {
+                owner_start,
+                owner_end,
+                is_part: &is_part,
+            },
+            super::unwind_parts::PAD_LIMITS,
+        )
+        .ok()?;
+        image.capture_failure().is_none().then(|| Arc::new(graph))
+    }
+
     /// The unwind row that covers `address` and is no part of another
     /// function (the unwind-parts layer), see `CalleeSource::unwind_owner`.
     pub fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
@@ -4848,6 +4911,28 @@ impl StoredReads {
         convention: CallConvention,
         callees: &dyn CalleeSource,
     ) -> Option<u32> {
+        self.demanded_integer_mask_mode(entry, convention, callees, BodyMode::Demanded)
+    }
+
+    /// Generation 6 wide demanded integer argument register bitmask for `entry`
+    /// under `convention` (`BodyMode::DemandedWide`, 2048 instructions / 256
+    /// blocks).
+    pub(crate) fn demanded_integer_mask_wide(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        callees: &dyn CalleeSource,
+    ) -> Option<u32> {
+        self.demanded_integer_mask_mode(entry, convention, callees, BodyMode::DemandedWide)
+    }
+
+    fn demanded_integer_mask_mode(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        callees: &dyn CalleeSource,
+        mode: BodyMode,
+    ) -> Option<u32> {
         if !is_positional_c_abi(convention) || callees.is_import_stub(entry) {
             return None;
         }
@@ -4855,14 +4940,14 @@ impl StoredReads {
         let key = (
             target,
             convention_key(convention),
-            BodyMode::Demanded,
-            arity_partition(BodyMode::Demanded),
+            mode,
+            arity_partition(mode),
         );
         if let Some(known) = self.integer_masks.get(target, &key) {
             return known;
         }
         let elf_mode = if self.image().is_some_and(|image| image.info.format == "elf") {
-            BodyMode::Demanded
+            mode
         } else {
             BodyMode::Legacy
         };
@@ -4877,7 +4962,7 @@ impl StoredReads {
             bank,
             MAX_ARITY_DEPTH,
             &mut budget,
-            BodyMode::Demanded,
+            mode,
             elf_mode,
             &mut chain,
             0,

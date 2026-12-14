@@ -1979,6 +1979,41 @@ pub fn analyze_function(image: &Image, entry: u64, limits: Limits) -> Result<Fun
     analyze_function_with_profile(image, entry, limits, AnalysisProfile::Current, None)
 }
 
+/// Owner context while decoding an exception landing pad under generation 6 so
+/// intra-FDE branches to shared cleanup blocks and jumps into verified
+/// `.text.unlikely` cold partitions stay inside the pad graph instead of being
+/// severed as external tail calls.
+#[derive(Clone, Copy)]
+pub(crate) struct LandingPadOwner<'a> {
+    pub(crate) owner_start: u64,
+    pub(crate) owner_end: u64,
+    pub(crate) is_part: &'a dyn Fn(u64) -> bool,
+}
+
+pub(crate) fn analyze_landing_pad_in_range(
+    image: &Image,
+    entry: u64,
+    owner: LandingPadOwner<'_>,
+    limits: Limits,
+) -> Result<FunctionGraph> {
+    let mut scratch = AnalysisScratch::default();
+    let mut graph = limit_use::whole(|| {
+        analyze_whole_function(
+            image,
+            entry,
+            limits,
+            AnalysisProfile::Current,
+            None,
+            &mut scratch,
+            Some(owner),
+        )
+    })?;
+    if graph.call_targets.len() > crate::store::MAX_GRAPH_CALL_TARGETS {
+        crate::store::note_call_target_limit(&mut graph.status, &mut graph.warnings);
+    }
+    Ok(graph)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AnalysisProfile {
     Direct,
@@ -2781,7 +2816,15 @@ pub(crate) fn analyze_function_with_profile_scratch(
     scratch: &mut AnalysisScratch,
 ) -> Result<FunctionGraph> {
     let mut graph = limit_use::whole(|| {
-        analyze_whole_function(image, entry, limits, profile, inferred_arm_mode, scratch)
+        analyze_whole_function(
+            image,
+            entry,
+            limits,
+            profile,
+            inferred_arm_mode,
+            scratch,
+            None,
+        )
     })?;
     if graph.call_targets.len() > crate::store::MAX_GRAPH_CALL_TARGETS {
         crate::store::note_call_target_limit(&mut graph.status, &mut graph.warnings);
@@ -2796,6 +2839,7 @@ fn analyze_whole_function(
     profile: AnalysisProfile,
     inferred_arm_mode: Option<ArmMode>,
     scratch: &mut AnalysisScratch,
+    pad_owner: Option<LandingPadOwner<'_>>,
 ) -> Result<FunctionGraph> {
     // Select before normalizing the shared decoder. These choices belong
     // to the stored graph key, including for ELF profiles older than v137.
@@ -3161,6 +3205,7 @@ fn analyze_whole_function(
         linux_syscalls,
         macho_unwind_rows,
         darwin_syscalls,
+        pad_owner,
     )?;
     if plt_exports {
         annotate_plt_exports(image, &mut graph);
@@ -3406,6 +3451,7 @@ pub(crate) fn analyze_for_callee_summary(
         &mut scratch,
         PeUnwindRule::from(false),
         Default::default(),
+        None,
     )?;
     graph.format = image.info.format.clone();
     graph.architecture = image.info.architecture.clone();
@@ -3508,6 +3554,7 @@ pub(crate) fn analyze_for_preserved_summary(
         &mut scratch,
         PeUnwindRule::from(false),
         Default::default(),
+        None,
     )?;
     graph.format = image.info.format.clone();
     graph.architecture = image.info.architecture.clone();
@@ -3562,6 +3609,7 @@ pub(crate) fn analyze_function_by_handler_kind(
         true,
         crate::macho_unwind::RowOrder::Libunwind,
         true,
+        None,
     )
 }
 
@@ -3586,6 +3634,7 @@ fn analyze_function_as(
     linux_syscalls: bool,
     macho_unwind_rows: crate::macho_unwind::RowOrder,
     darwin_syscalls: bool,
+    pad_owner: Option<LandingPadOwner<'_>>,
 ) -> Result<FunctionGraph> {
     if matches!(profile, AnalysisProfile::I386Abi) {
         let mut graph = analyze_function_as(
@@ -3608,6 +3657,7 @@ fn analyze_function_as(
             linux_syscalls,
             macho_unwind_rows,
             darwin_syscalls,
+            pad_owner,
         )?;
         crate::x86_32_abi::annotate(image, &mut graph);
         return Ok(graph);
@@ -3854,6 +3904,7 @@ fn analyze_function_as(
                 scratch,
                 unwind_in_code,
                 unoptimized_dispatch,
+                pad_owner,
             )
         };
         // Refinement can discard most of the preliminary instruction
@@ -4804,6 +4855,7 @@ fn refine(
     scratch: &mut AnalysisScratch,
     pe_unwind: PeUnwindRule,
     unoptimized_dispatch: crate::jump_table::DispatchForms,
+    pad_owner: Option<LandingPadOwner<'_>>,
 ) -> Result<FunctionGraph> {
     let profile = analysis_profile.decoding();
     let mut analyze = |tables: &[crate::jump_table::Dispatch], noreturn: &BTreeMap<u64, String>| {
@@ -5017,7 +5069,7 @@ fn refine(
         tables.clear();
         (graph, omitted_non_relaxed) = analyze(&tables, &noreturn)?;
     }
-    let tail = tail_jumps(image, &graph, isa, aarch64_tail_jumps);
+    let tail = tail_jumps(image, &graph, isa, aarch64_tail_jumps, pad_owner);
     if !tail.is_empty() {
         noreturn.extend(tail);
         (graph, omitted_non_relaxed) = analyze(&tables, &noreturn)?;
@@ -5253,6 +5305,7 @@ fn tail_jumps(
     graph: &FunctionGraph,
     isa: InstructionSet,
     aarch64_tail_jumps: bool,
+    pad_owner: Option<LandingPadOwner<'_>>,
 ) -> Vec<(u64, String)> {
     let enabled = match isa {
         InstructionSet::X86 => true,
@@ -5262,22 +5315,35 @@ fn tail_jumps(
     if !enabled {
         return Vec::new();
     }
-    select_tail_jumps(
+    select_tail_jumps_with_owner(
         graph,
         image.function_extents(),
         image.info.format == "pe",
         |address| image.read_code(address, 1).ok(),
         isa,
+        pad_owner,
     )
 }
 
 /// `tail_jumps` over the image's declared extents and a byte reader.
+#[cfg(test)]
 fn select_tail_jumps(
     graph: &FunctionGraph,
     extents: &BTreeMap<u64, Option<u64>>,
     pe: bool,
     read: impl Fn(u64) -> Option<Vec<u8>>,
     isa: InstructionSet,
+) -> Vec<(u64, String)> {
+    select_tail_jumps_with_owner(graph, extents, pe, read, isa, None)
+}
+
+fn select_tail_jumps_with_owner(
+    graph: &FunctionGraph,
+    extents: &BTreeMap<u64, Option<u64>>,
+    pe: bool,
+    read: impl Fn(u64) -> Option<Vec<u8>>,
+    isa: InstructionSet,
+    pad_owner: Option<LandingPadOwner<'_>>,
 ) -> Vec<(u64, String)> {
     let range_of = |start: u64| {
         let end = extents
@@ -5319,6 +5385,25 @@ fn select_tail_jumps(
             continue;
         };
         let declared = extents.contains_key(&target);
+        // Inside an exception landing pad belonging to `[owner_start, owner_end)`,
+        // a direct jump to another interior block of the same FDE, to a verified
+        // mid-frame unwind part (`ROW_PART`, such as a GCC `.text.unlikely` cold
+        // partition), or to an undeclared interior address of another FDE is
+        // intra-function cleanup flow, not a tail call to another function.
+        if let Some(ctx) = pad_owner {
+            let in_owner = target > ctx.owner_start && target < ctx.owner_end && !declared;
+            let in_cold_part = (ctx.is_part)(target)
+                || (!declared
+                    && extents
+                        .range(..target)
+                        .next_back()
+                        .is_some_and(|(&start, end)| {
+                            start < target && end.is_some_and(|end| target < end)
+                        }));
+            if in_owner || in_cold_part {
+                continue;
+            }
+        }
         // A function whose first instruction jumps below its entry is a
         // jump thunk: its body is elsewhere, in another function.
         let thunk = record.address == graph.entry && target < graph.entry;
@@ -10744,6 +10829,79 @@ mod tests {
             InstructionSet::Aarch64,
         );
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn select_tail_jumps_keeps_intra_fde_and_cold_part_landing_pad_jumps() {
+        // TestCode starts at 0x1000:
+        // - 0x1000: ret (shared cleanup inside owner FDE 0x1000..0x1040, or cold FDE interior)
+        // - 0x1010: ret (start of verified ROW_PART cold FDE 0x1010..0x1020)
+        // - 0x1020: ret (declared external function 0x1020..0x1028)
+        // - 0x1030: jmp 0x1000 (eb ce: 0x1032 - 0x32)  -- intra-FDE backward jump
+        // - 0x1034: jmp 0x1010 (eb da: 0x1036 - 0x26)  -- jump to ROW_PART cold FDE start
+        // - 0x1038: jmp 0x1020 (eb e6: 0x103a - 0x1a)  -- jump to external declared function
+        let mut bytes = vec![0xcc; 0x40];
+        bytes[0x00] = 0xc3;
+        bytes[0x10] = 0xc3;
+        bytes[0x20] = 0xc3;
+        bytes[0x30..0x32].copy_from_slice(&[0xeb, 0xce]);
+        bytes[0x34..0x36].copy_from_slice(&[0xeb, 0xda]);
+        bytes[0x38..0x3a].copy_from_slice(&[0xeb, 0xe6]);
+        let code = TestCode(bytes);
+        let read = |address: u64| {
+            code.is_executable_address(address)
+                .then(|| code.read_code(address, 1).ok())
+                .flatten()
+        };
+        let mut extents = BTreeMap::new();
+        extents.insert(0x1010, Some(0x1020));
+        extents.insert(0x1020, Some(0x1028));
+        extents.insert(0x1028, Some(0x1040));
+
+        let g_intra = analyze_x64(&code, 0x1030, &BTreeMap::new());
+        let g_part = analyze_x64(&code, 0x1034, &BTreeMap::new());
+        let g_ext = analyze_x64(&code, 0x1038, &BTreeMap::new());
+
+        // Legacy `select_tail_jumps` (no pad owner) cuts all three as thunks/tail jumps.
+        assert_eq!(
+            select_tail_jumps(&g_intra, &extents, false, read, InstructionSet::X86).len(),
+            1
+        );
+        assert_eq!(
+            select_tail_jumps(&g_part, &extents, false, read, InstructionSet::X86).len(),
+            1
+        );
+        assert_eq!(
+            select_tail_jumps(&g_ext, &extents, false, read, InstructionSet::X86).len(),
+            1
+        );
+
+        // Generation 6 landing-pad owner context keeps the intra-FDE jump
+        // (0x1030 -> 0x1000 inside 0x0ff0..0x1040) and the verified ROW_PART
+        // cold jump (0x1034 -> 0x1010), while still cutting the external
+        // declared function at 0x1020.
+        let is_part = |addr: u64| (0x1010..0x1020).contains(&addr);
+        let ctx = Some(LandingPadOwner {
+            owner_start: 0x0ff0,
+            owner_end: 0x1040,
+            is_part: &is_part,
+        });
+        assert!(
+            select_tail_jumps_with_owner(&g_intra, &extents, false, read, InstructionSet::X86, ctx)
+                .is_empty(),
+            "intra-FDE landing-pad backward jump must stay inside pad graph"
+        );
+        assert!(
+            select_tail_jumps_with_owner(&g_part, &extents, false, read, InstructionSet::X86, ctx)
+                .is_empty(),
+            "landing-pad jump to verified ROW_PART cold FDE must stay inside pad graph"
+        );
+        assert_eq!(
+            select_tail_jumps_with_owner(&g_ext, &extents, false, read, InstructionSet::X86, ctx)
+                .len(),
+            1,
+            "landing-pad jump to external declared function must still be cut"
+        );
     }
 
     #[test]

@@ -104,7 +104,7 @@ pub fn extra_result_registers(convention: CallConvention) -> &'static [&'static 
 /// Name every read of a further result register after a call as that
 /// call's result. Returns how many unknowns became results.
 pub fn name_extra_results(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
-    name_extra_results_with_objc_arc(function, side, &NoCallees, &BTreeMap::new())
+    name_extra_results_with_objc_arc(function, side, &NoCallees, &BTreeMap::new(), false)
 }
 
 pub(super) fn name_extra_results_with_objc_arc(
@@ -112,6 +112,7 @@ pub(super) fn name_extra_results_with_objc_arc(
     side: Option<&GraphSideInfo>,
     callees: &dyn CalleeSource,
     objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
+    wide_call_arity: bool,
 ) -> u32 {
     if !function
         .values
@@ -168,7 +169,7 @@ pub(super) fn name_extra_results_with_objc_arc(
     if calls.is_empty() {
         return 0;
     }
-    let read = really_read(function, callees);
+    let read = really_read(function, callees, wide_call_arity);
     let mut named = Vec::new();
     for (id, value) in function.values.iter().enumerate() {
         let Op::Unknown { var, cause } = value.op else {
@@ -200,13 +201,46 @@ pub(super) fn name_extra_results_with_objc_arc(
     for (id, call, block, var) in named {
         count += u32::from(make_result(function, block, call, id, var));
     }
-    // Any extra-result unknown kept in a speculative call argument list that
-    // was not promoted to a result is not a real argument: drop it now.
-    let still_unknown: Vec<bool> = function
+    // Any extra-result unknown (or preserved phi merging only unpromoted
+    // unknowns under generation 6) kept in a speculative call argument list
+    // that was not promoted to a result is not a real argument: drop it now.
+    let mut still_unknown: Vec<bool> = function
         .values
         .iter()
         .map(|value| matches!(value.op, Op::Unknown { .. }))
         .collect();
+    if wide_call_arity
+        && function
+            .values
+            .iter()
+            .any(|value| matches!(value.op, Op::Phi { .. }))
+    {
+        for (id, value) in function.values.iter().enumerate() {
+            if matches!(value.op, Op::Phi { .. }) {
+                still_unknown[id] = true;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for (id, value) in function.values.iter().enumerate() {
+                if !still_unknown[id] {
+                    continue;
+                }
+                if let Op::Phi { inputs, .. } = &value.op
+                    && (inputs.is_empty()
+                        || inputs
+                            .iter()
+                            .any(|&(_, input)| !still_unknown[input as usize]))
+                {
+                    still_unknown[id] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
     let mut dropped_args = false;
     let assumptions = &function.assumptions;
     for value in &mut function.values {
@@ -257,7 +291,11 @@ pub(super) fn name_extra_results_with_objc_arc(
 
 /// Which values something other than a call's unconfirmed candidate argument
 /// list reads, directly or through phis.
-fn really_read(function: &Function, callees: &dyn CalleeSource) -> Vec<bool> {
+fn really_read(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    wide_call_arity: bool,
+) -> Vec<bool> {
     let count = function.values.len();
     let mut read = vec![false; count];
     // Phi inputs, propagated below.
@@ -280,19 +318,68 @@ fn really_read(function: &Function, callees: &dyn CalleeSource) -> Vec<bool> {
         for arg in &site.args {
             if arg.written {
                 mark(arg.value, read);
-            } else if matches!(
-                function.values.get(arg.value as usize).map(|v| &v.op),
-                Some(Op::Unknown { .. } | Op::Phi { .. })
-            ) {
-                has_unwritten_unknown_or_phi = true;
+            } else {
+                if wide_call_arity {
+                    // An `Op::Unknown { var, .. }` reaching a *different*
+                    // argument register (`var != arg_var`), even across a join
+                    // (`Op::Phi`) where predecessor blocks wrote `arg_var`,
+                    // proves an explicit instruction copied `var` into
+                    // `arg_var`. Walk on a fixed stack buffer (no heap alloc).
+                    let ArgLoc::Register(arg_var) = arg.loc;
+                    let mut work = [0u32; 16];
+                    let mut seen = [0u32; 32];
+                    let mut work_len = 1usize;
+                    let mut seen_len = 0usize;
+                    work[0] = arg.value;
+                    while work_len > 0 {
+                        work_len -= 1;
+                        let cur = work[work_len];
+                        if seen[..seen_len].contains(&cur) {
+                            continue;
+                        }
+                        if seen_len >= seen.len() {
+                            break;
+                        }
+                        seen[seen_len] = cur;
+                        seen_len += 1;
+                        match function.values.get(cur as usize).map(|v| &v.op) {
+                            Some(Op::Unknown { var, .. }) if *var != arg_var => {
+                                mark(cur, read);
+                            }
+                            Some(Op::Phi { inputs, .. }) => {
+                                for &(_, input) in inputs.iter() {
+                                    if work_len < work.len() {
+                                        work[work_len] = input;
+                                        work_len += 1;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if matches!(
+                    function.values.get(arg.value as usize).map(|v| &v.op),
+                    Some(Op::Unknown { .. } | Op::Phi { .. })
+                ) {
+                    has_unwritten_unknown_or_phi = true;
+                }
             }
         }
-        // A direct call whose known prototype or exact callee arity
-        // consumes argument position `i` (e.g. `bl get_slice; bl use_slice`
-        // forwarding `(x0, x1)` without moving `x1`) genuinely reads that
-        // register.
+        // A direct call (or verified RELRO/local-PLT slot under generation 6)
+        // whose known prototype or callee arity consumes argument position `i`
+        // (e.g. `bl get_slice; bl use_slice` forwarding `(x0, x1)` without
+        // moving `x1`) genuinely reads that register.
+        let direct_or_slot_target = match site.target {
+            Target::Direct { address } => Some(address),
+            Target::Indirect { value } if wide_call_arity => {
+                super::calls::loaded_slot(function, value)
+                    .and_then(|slot| callees.slot_local_target(slot))
+            }
+            Target::Indirect { .. } => None,
+        };
         if has_unwritten_unknown_or_phi
-            && let (Target::Direct { address }, Some(convention)) = (site.target, site.convention)
+            && let (Some(address), Some(convention)) = (direct_or_slot_target, site.convention)
         {
             let arg_regs = argument_registers(convention);
             if !arg_regs.is_empty() {

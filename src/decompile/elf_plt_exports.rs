@@ -226,6 +226,16 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner.landing_pad_graph(pad)
     }
 
+    fn landing_pad_graph_in_range(
+        &self,
+        pad: u64,
+        owner_start: u64,
+        owner_end: u64,
+    ) -> Option<std::sync::Arc<crate::analysis::FunctionGraph>> {
+        self.inner
+            .landing_pad_graph_in_range(pad, owner_start, owner_end)
+    }
+
     fn objc_selector(&self, slot: u64) -> Option<String> {
         self.inner.objc_selector(slot)
     }
@@ -258,6 +268,10 @@ impl CalleeSource for ElfPltExports<'_> {
 
     fn demanded_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
         self.proofs?.demanded_integer_mask(address, convention)
+    }
+
+    fn demanded_integer_mask_wide(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        self.proofs?.demanded_integer_mask_wide(address, convention)
     }
 
     fn input_arity(

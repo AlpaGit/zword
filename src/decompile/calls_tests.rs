@@ -4940,6 +4940,7 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
         ShownArity::Off,
         false,
         false,
+        None,
         &mut StackEvidence::default(),
     );
     assert_eq!(source, Source::Prototype);
@@ -4970,6 +4971,7 @@ fn prototype_abi_banks_and_sysv_float_interleaving_respect_abi_rules() {
         ShownArity::Off,
         false,
         false,
+        None,
         &mut StackEvidence::default(),
     );
     assert_eq!(ldexpl_source, Source::Prototype);
@@ -5034,6 +5036,7 @@ fn a_prototype_wider_than_the_written_bits_keeps_the_whole_register_under_strict
             shown,
             false,
             false,
+            None,
             &mut StackEvidence::default(),
         );
         built.function.value(args[0].value).bits
@@ -5116,9 +5119,11 @@ fn generation_two_trims_tail_calls_indirect_dispatch_and_sized_delete() {
         .collect();
     assert_eq!(ind_params, ["rdi"], "untouched rsi must not enter header");
 
-    // 1b. Multi-use computed temporary in `rdx` sitting past a locally written
-    //     `rdi` and an untouched `rsi` entry gap must not extend heuristic
-    //     arguments or pull untouched `rsi` into the header.
+    // 1b. Generations 2 to 5 kept the legacy `is_spare_computed_temp`
+    //     heuristic; generation 6 removes it (A63-04) so a computed argument
+    //     reused elsewhere in the caller is never dropped without proof.
+    let gen2_id = (current.id & !profile::GENERATION_FIELD) | profile::GENERATION_TWO_BITS;
+    let gen2 = profile::profile(gen2_id).expect("generation 2 profile");
     let ir_spare = program(vec![
         write("rdx", add(read("rdi"), constant(7))),
         store(based("rdi", 0x10), read("rdx")),
@@ -5127,9 +5132,9 @@ fn generation_two_trims_tail_calls_indirect_dispatch_and_sized_delete() {
         ret(),
     ]);
     let out_spare = pipeline::native(
-        ir_spare,
+        ir_spare.clone(),
         Some(side("elf", "x86_64")),
-        current,
+        gen2,
         &Default::default(),
         &NoCallees,
     );
@@ -5137,7 +5142,7 @@ fn generation_two_trims_tail_calls_indirect_dispatch_and_sized_delete() {
     assert_eq!(
         emitted_spare.calls.calls[0].args.len(),
         1,
-        "spare computed temp past untouched rsi gap must not extend args: {:?}",
+        "gen 2 spare computed temp past untouched rsi gap must keep legacy trim: {:?}",
         emitted_spare.calls.calls[0].args
     );
     let spare_params: Vec<&str> = emitted_spare
@@ -5149,7 +5154,21 @@ fn generation_two_trims_tail_calls_indirect_dispatch_and_sized_delete() {
     assert_eq!(
         spare_params,
         ["rdi"],
-        "untouched rsi must not enter header via spare computed temp"
+        "gen 2 untouched rsi must not enter header via spare computed temp"
+    );
+    let out_spare_gen6 = pipeline::native(
+        ir_spare,
+        Some(side("elf", "x86_64")),
+        current,
+        &Default::default(),
+        &NoCallees,
+    );
+    let emitted_spare_gen6 = out_spare_gen6.emitted.as_ref().expect("emitted");
+    assert_eq!(
+        emitted_spare_gen6.calls.calls[0].args.len(),
+        3,
+        "gen 6 (A63-04) must preserve reused computed argument in rdx: {:?}",
+        emitted_spare_gen6.calls.calls[0].args
     );
 
     // 2. Direct tail call with a proven refined integer mask (1 arg) and a
@@ -5283,5 +5302,403 @@ fn demanded_v2_none_does_not_fall_back_to_refined_integer_mask() {
         callees.refined_calls.load(Ordering::Relaxed),
         0,
         "when demanded_v2 is active and demanded_integer_mask returns None, refined_integer_mask must not be called"
+    );
+}
+
+#[test]
+fn generation_six_indirect_dispatch_preserves_read_entry_param() {
+    use crate::decompile::{pipeline, profile};
+    let current = profile::current();
+    let gen5 =
+        profile::profile((current.id & !profile::GENERATION_FIELD) | profile::GENERATION_FIVE_BITS)
+            .expect("generation 5 profile");
+
+    // 1. Models `pager_unlock`: `rdi = p->field_48`, `rsi` is forwarded AND
+    //    read by a real store in the caller, `rdx = vtable[8]`, `call *rdx`.
+    //    Generation 5 jumped back over `rsi`; generation 6 trims only `rdx`
+    //    and preserves `rsi` (closes A63-04).
+    let ir_pager = program(vec![
+        store(based("rdi", 0x16), read("rsi")),
+        write("rdx", load(based("rdi", 0x40))),
+        write("rdi", load(based("rdi", 0))),
+        Effect::AbiCall {
+            target: ControlTarget::Indirect { value: read("rdx") },
+            convention: CallConvention::SysvAmd64,
+            link_address: None,
+            go_evidence: None,
+        },
+        ret(),
+    ]);
+    let out_gen5 = pipeline::native(
+        ir_pager.clone(),
+        Some(side("elf", "x86_64")),
+        gen5,
+        &Default::default(),
+        &NoCallees,
+    );
+    assert_eq!(
+        out_gen5.emitted.as_ref().unwrap().calls.calls[0].args.len(),
+        1,
+        "gen 5 dropped read forwarded rsi behind indirect dispatch target"
+    );
+    let out_gen6 = pipeline::native(
+        ir_pager,
+        Some(side("elf", "x86_64")),
+        current,
+        &Default::default(),
+        &NoCallees,
+    );
+    assert_eq!(
+        out_gen6.emitted.as_ref().unwrap().calls.calls[0].args.len(),
+        2,
+        "gen 6 must trim dispatch target rdx and preserve read forwarded rsi"
+    );
+
+    // 2. Indirect call whose dispatch base sits in arg 1 (`rsi`, no Set-then-
+    //    Entry gap) must NOT trim `rsi`.
+    let ir_arg1 = program(vec![
+        write("rsi", load(based("rdi", 0x10))),
+        write("rax", load(based("rsi", 0x08))),
+        Effect::AbiCall {
+            target: ControlTarget::Indirect { value: read("rax") },
+            convention: CallConvention::SysvAmd64,
+            link_address: None,
+            go_evidence: None,
+        },
+        ret(),
+    ]);
+    let out_arg1 = pipeline::native(
+        ir_arg1,
+        Some(side("elf", "x86_64")),
+        current,
+        &Default::default(),
+        &NoCallees,
+    );
+    assert_eq!(
+        out_arg1.emitted.as_ref().unwrap().calls.calls[0].args.len(),
+        2,
+        "dispatch base in rsi without Set-Entry gap must stay visible"
+    );
+}
+
+#[test]
+fn generation_six_landing_pad_stops_before_undefined_entry_gap() {
+    use crate::decompile::{pipeline, profile};
+    let current = profile::current();
+    let ir = program(vec![
+        set("rdi", 1),
+        set("rcx", 4),
+        call(CallConvention::SysvAmd64, None),
+        ret(),
+    ]);
+    let mut pad_side = side("elf", "x86_64");
+    // Itanium landing-pad defined set: `rsi` is ABI-undefined at entry.
+    pad_side.pad_defined_regs = Some(&[
+        "rax", "rdx", "rsp", "rbx", "rbp", "r12", "r13", "r14", "r15", "mxcsr",
+    ]);
+    let out_pad = pipeline::native(
+        ir.clone(),
+        Some(pad_side),
+        current,
+        &Default::default(),
+        &NoCallees,
+    );
+    assert_eq!(
+        out_pad.emitted.as_ref().unwrap().calls.calls[0].args.len(),
+        1,
+        "landing pad call must stop before ABI-undefined Held::Entry rsi"
+    );
+    let out_normal = pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        current,
+        &Default::default(),
+        &NoCallees,
+    );
+    assert_eq!(
+        out_normal.emitted.as_ref().unwrap().calls.calls[0]
+            .args
+            .len(),
+        4,
+        "ordinary function call keeps full Set prefix"
+    );
+}
+
+#[test]
+fn generation_six_promotes_extra_result_moved_into_arg_through_phi() {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+    use crate::decompile::{call_results, ssa_build};
+    // B0: if rdi == 0 goto B2 else B1.
+    // B1: call 0x9000; rsi = rdx (moves SysV 2nd return reg into arg 2); goto B3.
+    // B2: rsi = 0; goto B3.
+    // B3: call 0x9100 (rsi is Phi(unknown_rdx, 0) and unwritten in B3); ret.
+    let ir = function(vec![
+        block(
+            0,
+            &[0x10, 0x20],
+            vec![compare(read("rdi"), constant(0)), branch(0x20, Some("e"))],
+        ),
+        block(
+            0x10,
+            &[0x30],
+            vec![
+                call(CallConvention::SysvAmd64, None),
+                write("rsi", read("rdx")),
+            ],
+        ),
+        block(0x20, &[0x30], vec![set("rsi", 0)]),
+        block(
+            0x30,
+            &[],
+            vec![
+                Effect::AbiCall {
+                    target: ControlTarget::Direct { address: 0x9100 },
+                    convention: CallConvention::SysvAmd64,
+                    link_address: None,
+                    go_evidence: None,
+                },
+                ret(),
+            ],
+        ),
+    ]);
+    let options = ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    let mut legacy = ssa_build::build(&ir, &options).expect("build ssa");
+    let legacy_promoted = call_results::name_extra_results_with_objc_arc(
+        &mut legacy.function,
+        None,
+        &NoCallees,
+        &BTreeMap::new(),
+        false,
+    );
+    assert_eq!(
+        legacy_promoted, 0,
+        "pre-gen6 call_results missed cross-register unknown_rdx through Phi"
+    );
+    let mut gen6 = ssa_build::build(&ir, &options).expect("build ssa");
+    let gen6_promoted = call_results::name_extra_results_with_objc_arc(
+        &mut gen6.function,
+        None,
+        &NoCallees,
+        &BTreeMap::new(),
+        true,
+    );
+    assert_eq!(
+        gen6_promoted, 1,
+        "gen 6 must promote rdx moved into rsi across a Phi merge"
+    );
+}
+
+#[test]
+fn generation_six_resolves_elf_import_declarations_and_float_thunk() {
+    use crate::decompile::{pipeline, profile};
+    let current = profile::current();
+    let gen5 =
+        profile::profile((current.id & !profile::GENERATION_FIELD) | profile::GENERATION_FIVE_BITS)
+            .expect("generation 5 profile");
+
+    // 1. ELF `Callee::Import` to `__cxa_begin_catch` (1 arg) and
+    //    `_ZnamRKSt9nothrow_t` (2 args) resolve under gen 6 (not gen 5).
+    for (sym, expected_args) in [
+        ("__cxa_begin_catch", 1usize),
+        ("_ZnamRKSt9nothrow_t", 2usize),
+        ("__xstat64", 3usize),
+    ] {
+        struct ElfImportStub(&'static str);
+        impl CalleeSource for ElfImportStub {
+            fn name(&self, _: u64) -> Option<String> {
+                Some(self.0.to_owned())
+            }
+            fn is_import_stub(&self, _: u64) -> bool {
+                true
+            }
+            fn name_evidence(&self, _: u64) -> Option<String> {
+                Some("elf_import".to_owned())
+            }
+        }
+        let ir = program(vec![
+            set("rdi", 1),
+            set("rsi", 2),
+            set("rdx", 3),
+            set("rcx", 4),
+            call(CallConvention::SysvAmd64, None),
+            ret(),
+        ]);
+        let out_old = pipeline::native(
+            ir.clone(),
+            Some(side("elf", "x86_64")),
+            gen5,
+            &Default::default(),
+            &ElfImportStub(sym),
+        );
+        assert_eq!(
+            out_old.emitted.as_ref().unwrap().calls.calls[0].args.len(),
+            4,
+            "gen 5 must not use generation 6 ELF declaration for {sym}"
+        );
+        let out_new = pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            current,
+            &Default::default(),
+            &ElfImportStub(sym),
+        );
+        let call_new = &out_new.emitted.as_ref().unwrap().calls.calls[0];
+        assert_eq!(
+            call_new.args.len(),
+            expected_args,
+            "gen 6 must resolve declared arity for {sym}: {:?}",
+            call_new.args
+        );
+        assert_eq!(
+            call_new.signature_evidence,
+            Some(SignatureEvidence::DocumentedDeclaration)
+        );
+    }
+
+    // 2. Generation 6 applies `demanded_integer_mask_wide` to indirect calls
+    //    through verified RELRO slots (`slot_local_target`), trimming trailing
+    //    temporaries that the resolved target never reads.
+    struct RelroWideCallee;
+    impl CalleeSource for RelroWideCallee {
+        fn slot_local_target(&self, slot: u64) -> Option<u64> {
+            (slot == 0x8000).then_some(0x5000)
+        }
+        fn demanded_integer_mask_wide(
+            &self,
+            address: u64,
+            convention: CallConvention,
+        ) -> Option<u32> {
+            (address == 0x5000 && convention == CallConvention::SysvAmd64).then_some(0b01)
+        }
+    }
+    let ir_relro = program(vec![
+        set("rdi", 10),
+        adjust("rsi", 1),
+        adjust("rdx", 2),
+        write("rax", load(absolute(0x8000))),
+        Effect::AbiCall {
+            target: ControlTarget::Indirect { value: read("rax") },
+            convention: CallConvention::SysvAmd64,
+            link_address: None,
+            go_evidence: None,
+        },
+        ret(),
+    ]);
+    let out_relro_gen5 = pipeline::native(
+        ir_relro.clone(),
+        Some(side("elf", "x86_64")),
+        gen5,
+        &Default::default(),
+        &RelroWideCallee,
+    );
+    assert_eq!(
+        out_relro_gen5.emitted.as_ref().unwrap().calls.calls[0]
+            .args
+            .len(),
+        3,
+        "gen 5 does not query demanded_integer_mask_wide on RELRO slot calls"
+    );
+    let out_relro_gen6 = pipeline::native(
+        ir_relro,
+        Some(side("elf", "x86_64")),
+        current,
+        &Default::default(),
+        &RelroWideCallee,
+    );
+    assert_eq!(
+        out_relro_gen6.emitted.as_ref().unwrap().calls.calls[0]
+            .args
+            .len(),
+        1,
+        "gen 6 must apply demanded_integer_mask_wide to verified RELRO slot target"
+    );
+}
+
+#[test]
+fn generation_six_promotes_phi_of_two_extra_call_results() {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+    use crate::decompile::{call_results, hir, ssa_build};
+    use std::collections::BTreeMap;
+
+    // Two branches each perform a SysV call whose secondary return register
+    // `rdx` merges at a tail-merged block that copies `rdx` into `rax` and
+    // returns it. Pre-gen6 collapsed `Phi(unknown_rdx_1, unknown_rdx_2)` into
+    // one multi-cause `Op::Unknown`; gen 6 preserves the phi and promotes both
+    // calls' `rdx` results.
+    let ir = function(vec![
+        block(
+            0,
+            &[0x10, 0x20],
+            vec![compare(read("rdi"), constant(0)), branch(0x20, Some("e"))],
+        ),
+        block(
+            0x10,
+            &[0x30],
+            vec![Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x4000 },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            }],
+        ),
+        block(
+            0x20,
+            &[0x30],
+            vec![Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x4100 },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            }],
+        ),
+        block(0x30, &[], vec![write("rax", read("rdx")), ret()]),
+    ]);
+    let legacy_opts = ssa_build::BuildOptions {
+        call_results: true,
+        preserve_extra_result_phis: false,
+        ..Default::default()
+    };
+    let mut legacy = ssa_build::build(&ir, &legacy_opts).expect("legacy ssa");
+    let legacy_promoted = call_results::name_extra_results_with_objc_arc(
+        &mut legacy.function,
+        None,
+        &NoCallees,
+        &BTreeMap::new(),
+        false,
+    );
+    assert_eq!(
+        legacy_promoted, 0,
+        "pre-gen6 collapsed the merged rdx unknown and promoted neither call"
+    );
+
+    let gen6_opts = ssa_build::BuildOptions {
+        call_results: true,
+        preserve_extra_result_phis: true,
+        ..Default::default()
+    };
+    let mut gen6 = ssa_build::build(&ir, &gen6_opts).expect("gen6 ssa");
+    let gen6_promoted = call_results::name_extra_results_with_objc_arc(
+        &mut gen6.function,
+        None,
+        &NoCallees,
+        &BTreeMap::new(),
+        true,
+    );
+    assert_eq!(
+        gen6_promoted, 2,
+        "gen 6 must promote both calls' rdx extra results across the tail-merged phi"
+    );
+    let remaining_unknowns = gen6
+        .function
+        .values
+        .iter()
+        .filter(|v| matches!(v.op, hir::Op::Unknown { .. }))
+        .count();
+    assert_eq!(
+        remaining_unknowns, 0,
+        "no Op::Unknown should remain after promoting both merged rdx results"
     );
 }

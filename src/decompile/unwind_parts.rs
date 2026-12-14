@@ -789,6 +789,21 @@ impl UnwindIndex {
             record: fde,
         })
     }
+
+    /// Whether `address` lies inside an ELF `.eh_frame` row already classified
+    /// as a mid-frame unwind part (`ROW_PART`, such as a GCC `.text.unlikely`
+    /// cold partition).
+    pub(crate) fn is_elf_part(&self, address: u64) -> bool {
+        let Self::Elf(elf) = self else {
+            return false;
+        };
+        let Some((index, start, _)) = elf.row_at(address) else {
+            return false;
+        };
+        let (length, flags) = elf.facts[index];
+        let end = start.saturating_add(u64::from(length));
+        flags & (ROW_READ | ROW_PART) == (ROW_READ | ROW_PART) && address < end
+    }
 }
 
 fn elf_entry(
@@ -1915,6 +1930,11 @@ pub(super) struct Pads {
 }
 
 impl Pads {
+    /// The function's own unwind row range `[start, end)`.
+    pub(super) fn owner_range(&self) -> std::ops::Range<u64> {
+        self.own.clone()
+    }
+
     /// The pads to show after the body, at most [`MAX_PAD_ROUTINES`], in
     /// address order, with each pad's entry ABI.
     pub(super) fn to_show(&self) -> impl Iterator<Item = (u64, PadAbi)> + '_ {
