@@ -375,7 +375,13 @@ fn an_independent_read_survives_an_arity_budget_miss() {
         let miss = || {
             reader.arities.insert(
                 0x1000,
-                (0x1000, convention_key(abi), TailInputs::BranchWrites),
+                (
+                    0x1000,
+                    convention_key(abi),
+                    TailInputs::BranchWrites,
+                    BodyMode::Legacy,
+                    None,
+                ),
                 None,
             )
         };
@@ -2213,6 +2219,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         &|_| None,
         &|_| None,
         None,
+        ArityContext::LEGACY,
     );
     let throw_resolved = resolve_arity(0x1000, |addr| match addr {
         0x1000 => Some(throw_body.clone()),
@@ -2316,6 +2323,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         &|_| None,
         &|_| None,
         Some(&LibcProtos),
+        ArityContext::LEGACY,
     );
     assert_eq!(abort_arity.reads.direct, 0);
     assert!(abort_arity.exact_extended);
@@ -2356,6 +2364,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
         &|_| None,
         &|_| None,
         Some(&LibcProtos),
+        ArityContext::LEGACY,
     );
     assert_eq!(oom_arity.reads.direct, 0);
     assert!(oom_arity.reads.forwarded.is_empty());
@@ -2389,6 +2398,7 @@ fn noreturn_int3_tail_jump_variadic_printf_and_no_phantom_4arg_caller() {
             &|_| None,
             &|_| None,
             Some(&LibcProtos),
+            ArityContext::LEGACY,
         );
         let bad_resolved =
             resolve_arity(0x1000, |addr| (addr == 0x1000).then(|| bad_arity.clone()));
@@ -3131,4 +3141,685 @@ fn signatures_read_under_a_plans_analyzer_are_kept_apart() {
         assert_eq!(signature_partition(latest), None);
     }
     assert_eq!(signature_partition(latest), None);
+}
+
+#[test]
+fn refined_arity_bounds_phi_cycles_switches_noreturn_post_calls_and_unwind_slots() {
+    use crate::decompile::calls::{CalleeSource, TailInputs};
+    use crate::decompile::hir::{Block, BlockKind, Op, Terminator};
+    use crate::decompile::ssa_build::tests::{call, constant, load, read, write};
+    use crate::ir::{ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts};
+
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+
+    // 1. A loop whose Phi cycle carries an entry argument register into a
+    //    direct call must not overflow `reachable_entry_bits` and clear
+    //    `integer_exposed`.
+    let mut phi_fn = ssa_build::build(
+        &program(vec![
+            write("rax", read("rdi")),
+            call(CallConvention::SysvAmd64, None),
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    // Synthesize a 2-block loop with a Phi cycle on `rdi` feeding the call.
+    let rdi_var = phi_fn
+        .vars
+        .iter()
+        .position(|v| matches!(&v.variable, Variable::Register { root } if root == "rdi"))
+        .expect("rdi var") as u16;
+    let rdi_in = phi_fn
+        .values
+        .iter()
+        .position(|v| matches!(v.op, Op::LiveIn(v_id) if v_id == rdi_var))
+        .expect("rdi live-in") as u32;
+    let phi_id = phi_fn.values.len() as u32;
+    phi_fn.values.push(crate::decompile::hir::Value {
+        op: Op::Phi {
+            var: rdi_var,
+            inputs: vec![(0, rdi_in), (1, phi_id)].into_boxed_slice(),
+        },
+        bits: 64,
+        class: crate::decompile::hir::Class::Int,
+        origin: crate::decompile::origin::EMPTY_ORIGIN,
+        basis: crate::decompile::origin::Basis::Derived,
+        uses: 2,
+        tainted: false,
+        rule: None,
+    });
+    for v in &mut phi_fn.values {
+        if let Op::Call(site) = &mut v.op {
+            for arg in &mut site.args {
+                let ArgLoc::Register(var) = arg.loc;
+                if var == rdi_var {
+                    arg.value = phi_id;
+                }
+            }
+        }
+    }
+    phi_fn.blocks[0].phis.push(phi_id);
+    let legacy_phi = body_arity(&phi_fn, CallConvention::SysvAmd64, &[], true);
+    assert_eq!(legacy_phi.integer_exposed, None);
+    let refined_ctx = ArityContext {
+        mode: BodyMode::Refined,
+        is_elf: true,
+        unresolved_indirect_branches: &[],
+        noreturn_calls: &[],
+    };
+    let phi_arity = body_arity_full(
+        &phi_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert!(
+        phi_arity.integer_exposed.is_some(),
+        "Phi cycle must not overflow reachable_entry_bits and drop integer_exposed"
+    );
+
+    // 2. An exhaustive recovered jump table (`IndirectJump` with non-empty
+    //    targets) keeps `integer_exposed = Some(...)`, while an unresolved
+    //    indirect branch warning on that jump still clears `integer_exposed`.
+    let mut sw_fn = ssa_build::build(
+        &program(vec![write("rax", add(read("rdi"), constant(1))), ret()]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    let sel_id = sw_fn.blocks[0].body[0];
+    let ret_block = Block {
+        start: 0x1010,
+        kind: BlockKind::Code,
+        first_insn: 0,
+        insn_count: 0,
+        phis: Vec::new(),
+        body: Vec::new(),
+        term: Terminator::Return {
+            values: Vec::new(),
+            target: None,
+            stack_pop_bytes: 0,
+        },
+        preds: vec![0],
+        succs: Vec::new(),
+        idom: 0,
+        loop_header: None,
+    };
+    sw_fn.blocks[0].term = Terminator::IndirectJump {
+        target: sel_id,
+        targets: vec![1],
+        values: Vec::new(),
+    };
+    sw_fn.blocks[0].succs = vec![1];
+    sw_fn.blocks.push(ret_block);
+    let sw_last =
+        sw_fn.insns[(sw_fn.blocks[0].first_insn + sw_fn.blocks[0].insn_count - 1) as usize].address;
+    assert_eq!(
+        body_arity(&sw_fn, CallConvention::SysvAmd64, &[], true).integer_exposed,
+        None
+    );
+    let sw_arity = body_arity_full(
+        &sw_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_eq!(
+        sw_arity.integer_exposed,
+        Some(0),
+        "exhaustive recovered IndirectJump must keep integer_exposed"
+    );
+    let sw_unres = body_arity_full(
+        &sw_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        ArityContext {
+            unresolved_indirect_branches: &[sw_last],
+            ..refined_ctx
+        },
+    );
+    assert_eq!(
+        sw_unres.integer_exposed, None,
+        "unresolved indirect branch warning must keep switch open"
+    );
+
+    // 3. A block ending in a verified noreturn call with `Terminator::Unrecovered`
+    //    keeps `integer_exposed = Some(0)`, while an unrecovered exit without
+    //    noreturn evidence still stays open.
+    let mut nr_fn = ssa_build::build(
+        &program(vec![
+            write("rsi", constant(1)),
+            write("rdx", constant(2)),
+            write("rcx", constant(3)),
+            write("r8", constant(4)),
+            write("r9", constant(5)),
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x2000 },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    nr_fn.blocks[0].term = Terminator::Unrecovered {
+        target: None,
+        targets: Vec::new(),
+        values: Vec::new(),
+    };
+    let nr_last =
+        nr_fn.insns[(nr_fn.blocks[0].first_insn + nr_fn.blocks[0].insn_count - 1) as usize].address;
+    assert_eq!(
+        body_arity(&nr_fn, CallConvention::SysvAmd64, &[], true).integer_exposed,
+        None
+    );
+    let nr_without_proof = body_arity_full(
+        &nr_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_eq!(
+        nr_without_proof.integer_exposed, None,
+        "Unrecovered exit without noreturn call proof must stay open"
+    );
+    let nr_arity = body_arity_full(
+        &nr_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        ArityContext {
+            noreturn_calls: &[nr_last],
+            ..refined_ctx
+        },
+    );
+    assert_eq!(
+        nr_arity.integer_exposed,
+        Some(0),
+        "noreturn call block with Unrecovered exit must keep integer_exposed"
+    );
+
+    // 4. A post-call unresolved indirect call must not expose `unnamed`
+    //    caller-saved registers, whereas a pre-call indirect call still exposes them.
+    let post_fn = ssa_build::build(
+        &program(vec![
+            write("rdi", constant(1)),
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x2000 },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            Effect::AbiCall {
+                target: ControlTarget::Indirect { value: read("rbx") },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    let post_arity = body_arity_full(
+        &post_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_eq!(
+        post_arity.integer_exposed,
+        Some(0),
+        "post-call indirect call must not expose clobbered caller-saved registers"
+    );
+    let pre_fn = ssa_build::build(
+        &program(vec![
+            write("rdi", constant(1)),
+            Effect::AbiCall {
+                target: ControlTarget::Indirect { value: read("rbx") },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    let pre_arity = body_arity_full(
+        &pre_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_ne!(
+        pre_arity.integer_exposed,
+        Some(0),
+        "pre-call indirect call must still expose untouched caller-saved registers"
+    );
+
+    // 5. Verified ELF import slot `_Unwind_Backtrace` bounds its call to
+    //    2 integer registers (`0b11`) instead of exposing `rdx..r9`, and does
+    //    not apply outside ELF.
+    struct UnwindSlot;
+    impl CalleeSource for UnwindSlot {
+        fn slot_name(&self, slot: u64) -> Option<String> {
+            (slot == 0x6000).then(|| "_Unwind_Backtrace".to_owned())
+        }
+    }
+    let uw_fn = ssa_build::build(
+        &program(vec![
+            write("rdi", constant(0x1234)),
+            write("rsi", read("rsp")),
+            Effect::AbiCall {
+                target: ControlTarget::Indirect {
+                    value: load(EffectiveAddress::from(EffectiveAddressParts {
+                        segment: None,
+                        linear_bits: None,
+                        base: None,
+                        index: None,
+                        index_signed: false,
+                        scale: 1,
+                        displacement: 0,
+                        address_bits: 64,
+                        absolute: Some(0x6000),
+                    })),
+                },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    let uw_arity = body_arity_full(
+        &uw_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        Some(&UnwindSlot),
+        refined_ctx,
+    );
+    assert_eq!(
+        uw_arity.integer_exposed,
+        Some(0),
+        "_Unwind_Backtrace ELF import slot must resolve to 2 integer args"
+    );
+    let uw_non_elf = body_arity_full(
+        &uw_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        Some(&UnwindSlot),
+        ArityContext {
+            is_elf: false,
+            ..refined_ctx
+        },
+    );
+    assert_ne!(
+        uw_non_elf.integer_exposed,
+        Some(0),
+        "non-ELF image must not apply ELF unwind slot prototype"
+    );
+
+    // 6. Bit-precise Extract over Insert: writing `cl` then reading `cl` must
+    //    not mark `LiveIn(rcx)` as read under generation 1, whereas reading
+    //    `ch` (bits 8..16, disjoint from `cl`) must still mark `LiveIn(rcx)`.
+    use crate::ir::{Location, RegisterSlice, Value};
+    let reg = |root: &str, low_bit: u8, bits: u8| Location::Register {
+        slice: RegisterSlice {
+            root: root.into(),
+            low_bit,
+            bits,
+        },
+    };
+    let write_cl_read_cl = ssa_build::build(
+        &program(vec![
+            Effect::Write {
+                destination: reg("rcx", 0, 8),
+                value: Value::Constant { bits: 8, value: 1 },
+                zero_extend_upper: false,
+            },
+            write(
+                "rax",
+                Value::Extend {
+                    bits: 64,
+                    signed: false,
+                    value: Box::new(Value::Read {
+                        location: Box::new(reg("rcx", 0, 8)),
+                    }),
+                },
+            ),
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    let cl_refined = body_arity_full(
+        &write_cl_read_cl,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_eq!(
+        cl_refined.reads.direct & (1 << 3),
+        0,
+        "reading cl after writing cl must not read LiveIn(rcx)"
+    );
+    let write_cl_read_ch = ssa_build::build(
+        &program(vec![
+            Effect::Write {
+                destination: reg("rcx", 0, 8),
+                value: Value::Constant { bits: 8, value: 1 },
+                zero_extend_upper: false,
+            },
+            write(
+                "rax",
+                Value::Extend {
+                    bits: 64,
+                    signed: false,
+                    value: Box::new(Value::Read {
+                        location: Box::new(reg("rcx", 8, 8)),
+                    }),
+                },
+            ),
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    let ch_refined = body_arity_full(
+        &write_cl_read_ch,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_ne!(
+        ch_refined.reads.direct & (1 << 3),
+        0,
+        "reading ch after writing cl must still read LiveIn(rcx)"
+    );
+
+    // 7. On separate-float-bank ABIs (SysV AMD64), a floating-point live-in
+    //    must keep `integer_exposed` closed under generation 1, while on
+    //    MicrosoftX64 (shared positional bank) it stays None.
+    let float_fn = ssa_build::build(
+        &program(vec![
+            write("rax", read("rdi")),
+            Effect::Write {
+                destination: reg("xmm0", 0, 64),
+                value: Value::Binary {
+                    op: BinaryOp::Add,
+                    bits: 64,
+                    left: Box::new(Value::Read {
+                        location: Box::new(reg("xmm0", 0, 64)),
+                    }),
+                    right: Box::new(Value::Constant { bits: 64, value: 1 }),
+                },
+                zero_extend_upper: false,
+            },
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    let sysv_float = body_arity_full(
+        &float_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_eq!(sysv_float.integer_exposed, Some(0));
+    let win64_float = body_arity_full(
+        &float_fn,
+        CallConvention::MicrosoftX64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_eq!(win64_float.integer_exposed, None);
+
+    // 8. Under IPA-RA, reading a caller-saved argument register (`r9`) after a
+    //    direct call without writing it first yields a used `Op::Unknown` in
+    //    SSA; generation 1 must keep `r9` exposed so callers never trim it.
+    let ipara_fn = ssa_build::build(
+        &program(vec![
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x4000 },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            store(based("r9", 0), read("rax")),
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    let ipara_refined = body_arity_full(
+        &ipara_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_ne!(
+        ipara_refined.integer_exposed.unwrap_or(0) & (1 << 5),
+        0,
+        "post-call read of caller-saved r9 must stay exposed under generation 1"
+    );
+    // If r9 was overwritten before the call, a post-call unknown r9 cannot
+    // carry LiveIn(r9).
+    let overwritten_fn = ssa_build::build(
+        &program(vec![
+            write("r9", constant(0)),
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x4000 },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            store(based("r9", 0), read("rax")),
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    let overwritten_refined = body_arity_full(
+        &overwritten_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_eq!(
+        overwritten_refined.integer_exposed.unwrap_or(0) & (1 << 5),
+        0,
+        "overwritten r9 before call must not stay exposed"
+    );
+
+    // 9. When a body actively reads a non-result caller-saved scratch register
+    //    (x12) across a direct call (IPA-RA pattern as in GCC -fipa-ra on
+    //    AArch64), unnamed registers (x7) untouched before the first call and
+    //    absent at a second call must stay exposed. Without active IPA-RA use,
+    //    ordinary two-call functions must not expose dead suffix registers.
+    let a64_ipara_fn = ssa_build::build(
+        &program(vec![
+            write("x12", read("x3")),
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x4000 },
+                convention: CallConvention::Aapcs64,
+                link_address: None,
+                go_evidence: None,
+            },
+            write("x3", add(read("x12"), constant(0))),
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x5000 },
+                convention: CallConvention::Aapcs64,
+                link_address: None,
+                go_evidence: None,
+            },
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    let a64_ipara = body_arity_full(
+        &a64_ipara_fn,
+        CallConvention::Aapcs64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_ne!(
+        a64_ipara.integer_exposed.unwrap_or(0) & (1 << 7),
+        0,
+        "unnamed x7 across an IPA-RA call before a second call must stay exposed"
+    );
+    let ordinary_two_call_fn = ssa_build::build(
+        &program(vec![
+            write("rdi", read("rdi")),
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x4000 },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            write("rdi", constant(1)),
+            write("rsi", constant(2)),
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address: 0x5000 },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            ret(),
+        ]),
+        &options,
+    )
+    .expect("builds")
+    .function;
+    let ordinary_two_call = body_arity_full(
+        &ordinary_two_call_fn,
+        CallConvention::SysvAmd64,
+        &[],
+        true,
+        true,
+        TailInputs::BranchWrites,
+        &|_| None,
+        &|_| None,
+        None,
+        refined_ctx,
+    );
+    assert_eq!(
+        ordinary_two_call.integer_exposed.unwrap_or(0) & 0b11_1100,
+        0,
+        "ordinary two-call body without IPA-RA must not expose dead suffix registers"
+    );
 }

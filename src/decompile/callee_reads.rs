@@ -49,6 +49,35 @@ const LIMITS: Limits = Limits {
     max_instructions: 512,
     max_blocks: 64,
 };
+/// Generation 1 callee arity bounds: same instruction cap, wider block cap so
+/// short branch-heavy callees do not truncate at 64 blocks.
+const LIMITS_REFINED: Limits = Limits {
+    max_instructions: 512,
+    max_blocks: 256,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BodyMode {
+    Legacy,
+    Refined,
+}
+
+#[derive(Clone, Copy)]
+struct ArityContext<'a> {
+    mode: BodyMode,
+    is_elf: bool,
+    unresolved_indirect_branches: &'a [u64],
+    noreturn_calls: &'a [u64],
+}
+
+impl ArityContext<'_> {
+    const LEGACY: Self = Self {
+        mode: BodyMode::Legacy,
+        is_elf: false,
+        unresolved_indirect_branches: &[],
+        noreturn_calls: &[],
+    };
+}
 /// Construction work for one callee.
 const WORK_BUDGET: u64 = 500_000;
 /// Functions a chain of forwarding wrappers is followed through for archived
@@ -266,9 +295,15 @@ pub fn body_reads(
     convention: CallConvention,
     tail_jumps: &[u64],
 ) -> BodyReads {
-    scan_reads(function, convention, tail_jumps, false, &|_| None, &|_| {
-        false
-    })
+    scan_reads(
+        function,
+        convention,
+        tail_jumps,
+        false,
+        false,
+        &|_| None,
+        &|_| false,
+    )
     .reads
 }
 
@@ -427,6 +462,7 @@ fn scan_reads(
     convention: CallConvention,
     tail_jumps: &[u64],
     lazy_extract: bool,
+    dedup_phi: bool,
     resolve_slot: &dyn Fn(u64) -> Option<u64>,
     skip_call_forward: &dyn Fn(ValueId) -> bool,
 ) -> Scan {
@@ -489,7 +525,7 @@ fn scan_reads(
         if bit == 0 {
             return 0;
         }
-        let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
+        let (src_bits, over) = reachable_entry_bits_with(function, value, &bit_of, dedup_phi);
         if over {
             *overflowed = true;
         }
@@ -636,7 +672,14 @@ fn scan_reads(
                     }
                 }
                 Op::Insert { into, .. } => mark(*into, used, work),
-                Op::Extract { v, .. } if lazy_extract => mark(*v, used, work),
+                Op::Extract { v, .. } if lazy_extract => {
+                    let target = if dedup_phi {
+                        peel_extract_over_insert(function, id).unwrap_or(*v)
+                    } else {
+                        *v
+                    };
+                    mark(target, used, work);
+                }
                 _ => {}
             }
         }
@@ -1291,6 +1334,7 @@ fn analyze_arity_with(
         resolve_slot_proto,
         None,
         TailInputs::BranchWrites,
+        BodyMode::Legacy,
     )
 }
 
@@ -1301,12 +1345,22 @@ fn analyze_arity_with_callees(
     resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
     callees: Option<&dyn CalleeSource>,
     tails: TailInputs,
+    mode: BodyMode,
 ) -> Option<BodyArity> {
+    let (limits, analysis_profile) = match mode {
+        BodyMode::Legacy => (LIMITS, pinned_analysis_profile(image)),
+        BodyMode::Refined => (
+            LIMITS_REFINED,
+            PLAN_ANALYSIS
+                .with(std::cell::Cell::get)
+                .unwrap_or(crate::analysis::AnalysisProfile::Current),
+        ),
+    };
     let graph = crate::analysis::analyze_function_with_profile(
         image,
         entry,
-        LIMITS,
-        pinned_analysis_profile(image),
+        limits,
+        analysis_profile,
         None,
     )
     .ok()?;
@@ -1329,7 +1383,35 @@ fn analyze_arity_with_callees(
                     || warning.starts_with("interrupt or exception at ")
                     || warning.starts_with("unresolved indirect call at ")
                     || warning.starts_with("unresolved indirect branch at ")
+                    || (mode == BodyMode::Refined
+                        && (warning.starts_with(crate::analysis::FUNCTION_END_WARNING_PREFIX)
+                            || warning.starts_with(crate::analysis::PLT_EXPORT_WARNING_PREFIX)
+                            || warning
+                                .starts_with(crate::analysis::REGISTER_BRANCH_WARNING_PREFIX)
+                            || warning.starts_with(crate::analysis::SLOT_CALL_WARNING_PREFIX)
+                            || warning.starts_with(crate::analysis::HANDLER_PROVENANCE_PREFIX)))
             }));
+    // Built once per cached callee body; empty when no unresolved indirect branch exists.
+    let unresolved_indirect_branches: Vec<u64> = if mode == BodyMode::Refined {
+        graph
+            .warnings
+            .iter()
+            .filter_map(|warning| {
+                let hex = warning.strip_prefix("unresolved indirect branch at 0x")?;
+                let end = hex
+                    .find(|c: char| !c.is_ascii_hexdigit())
+                    .unwrap_or(hex.len());
+                u64::from_str_radix(&hex[..end], 16).ok()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let noreturn_calls = if mode == BodyMode::Refined {
+        graph.noreturn_calls()
+    } else {
+        Vec::new()
+    };
     // Pin the analysis IR schema to X86_SIMD_PROFILE (schema <= 50) rather than
     // `current()` so future IR schema bumps cannot drift archived profiles.
     let pinned = super::profile::profile(super::profile::X86_SIMD_PROFILE)?;
@@ -1348,6 +1430,12 @@ fn analyze_arity_with_callees(
             .local_plt_slot_target(slot)
             .or_else(|| image.elf_relro_code_slots().get(&slot).copied())
     };
+    let ctx = ArityContext {
+        mode,
+        is_elf: image.info.format == "elf",
+        unresolved_indirect_branches: &unresolved_indirect_branches,
+        noreturn_calls: &noreturn_calls,
+    };
     // Keep clobbers unknown here. Promoting possible results throughout
     // the body would change unrelated read and forwarding proofs.
     Some(body_arity_full(
@@ -1360,27 +1448,84 @@ fn analyze_arity_with_callees(
         &resolve_slot,
         resolve_slot_proto,
         callees,
+        ctx,
     ))
+}
+
+/// If `extract_id` is an `Op::Extract` reading bits wholly supplied by an
+/// `Op::Insert` value (or wholly disjoint from it), return the narrower source
+/// value so partial-register writes like `setbe cl; test cl, al` do not falsely
+/// attribute reads to the overwritten base register's upper bits.
+fn peel_extract_over_insert(function: &Function, extract_id: ValueId) -> Option<ValueId> {
+    let ext = function.values.get(extract_id as usize)?;
+    let Op::Extract { lo, v } = ext.op else {
+        return None;
+    };
+    let ext_lo = u32::from(lo);
+    let ext_hi = ext_lo.checked_add(u32::from(ext.bits))?;
+    let mut cur = v;
+    let mut peeled = false;
+    for _ in 0..8 {
+        let node = function.values.get(cur as usize)?;
+        match node.op {
+            Op::Insert {
+                lo: ins_lo,
+                into,
+                v: ins_v,
+            } => {
+                let ins_bits = u32::from(function.values.get(ins_v as usize)?.bits);
+                let ins_lo = u32::from(ins_lo);
+                let ins_hi = ins_lo.checked_add(ins_bits)?;
+                if ins_lo <= ext_lo && ext_hi <= ins_hi {
+                    return Some(ins_v);
+                }
+                if ext_hi <= ins_lo || ext_lo >= ins_hi {
+                    cur = into;
+                    peeled = true;
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    peeled.then_some(cur)
 }
 
 /// Entry argument register bits reachable from `value` through simple moves,
 /// joins, partial writes (`Op::Insert` both `into` and `v`), and width
 /// conversions (never through arithmetic or memory). Returns `(mask, overflowed)`
 /// where `overflowed` is true when the bounded worklist could not finish.
-fn reachable_entry_bits(
+fn reachable_entry_bits_with(
     function: &Function,
     value: ValueId,
     bit_of: &FastHashMap<usize, u32>,
+    dedup: bool,
 ) -> (u32, bool) {
     let mut mask = 0u32;
-    let mut stack = [value; 32];
+    let stack_cap = if dedup { 128 } else { 32 };
+    let max_steps = if dedup { 256 } else { 64 };
+    let mut stack = [value; 128];
     let mut len = 1usize;
+    let mut seen = [0 as ValueId; 256];
+    let mut seen_len = 0usize;
     let mut steps = 0usize;
     let mut overflowed = false;
-    while len > 0 && steps < 64 {
+    while len > 0 && steps < max_steps {
         len -= 1;
-        steps += 1;
         let id = stack[len];
+        if dedup {
+            if seen[..seen_len].contains(&id) {
+                continue;
+            }
+            if seen_len == seen.len() {
+                overflowed = true;
+                break;
+            }
+            seen[seen_len] = id;
+            seen_len += 1;
+        }
+        steps += 1;
         let Some(node) = function.values.get(id as usize) else {
             continue;
         };
@@ -1390,7 +1535,10 @@ fn reachable_entry_bits(
             }
             Op::Phi { inputs, .. } => {
                 for &(_, input) in inputs.iter() {
-                    if len < stack.len() {
+                    if dedup && seen[..seen_len].contains(&input) {
+                        continue;
+                    }
+                    if len < stack_cap {
                         stack[len] = input;
                         len += 1;
                     } else {
@@ -1399,16 +1547,39 @@ fn reachable_entry_bits(
                 }
             }
             Op::Insert { into, v, .. } => {
-                if len + 2 <= stack.len() {
-                    stack[len] = *into;
-                    stack[len + 1] = *v;
-                    len += 2;
+                for &child in &[*into, *v] {
+                    if dedup && seen[..seen_len].contains(&child) {
+                        continue;
+                    }
+                    if len < stack_cap {
+                        stack[len] = child;
+                        len += 1;
+                    } else {
+                        overflowed = true;
+                    }
+                }
+            }
+            Op::Extract { v, .. } => {
+                let next = if dedup {
+                    peel_extract_over_insert(function, id).unwrap_or(*v)
+                } else {
+                    *v
+                };
+                if dedup && seen[..seen_len].contains(&next) {
+                    continue;
+                }
+                if len < stack_cap {
+                    stack[len] = next;
+                    len += 1;
                 } else {
                     overflowed = true;
                 }
             }
-            Op::Extract { v, .. } | Op::Ext { v, .. } => {
-                if len < stack.len() {
+            Op::Ext { v, .. } => {
+                if dedup && seen[..seen_len].contains(v) {
+                    continue;
+                }
+                if len < stack_cap {
                     stack[len] = *v;
                     len += 1;
                 } else {
@@ -1772,6 +1943,7 @@ fn body_arity_with_slots(
         resolve_slot,
         resolve_slot_proto,
         None,
+        ArityContext::LEGACY,
     )
 }
 
@@ -1786,7 +1958,10 @@ fn body_arity_full(
     resolve_slot: &dyn Fn(u64) -> Option<u64>,
     resolve_slot_proto: &dyn Fn(u64) -> Option<u32>,
     callees: Option<&dyn CalleeSource>,
+    ctx: ArityContext<'_>,
 ) -> BodyArity {
+    let refined = ctx.mode == BodyMode::Refined;
+    let refined_elf = refined && ctx.is_elf;
     // Pre-resolve direct/slot call sites whose exact integer mask is proved by
     // a non-variadic prototype or a variadic `printf`-family literal format so
     // `scan_reads` does not forward them to external/variadic symbols.
@@ -1814,7 +1989,8 @@ fn body_arity_full(
                     }
                 };
                 if !is_resolved_local
-                    && let Some(mask) = prototype_integer_mask(cs, &callee, convention)
+                    && let Some(mask) =
+                        prototype_integer_mask_for(cs, &callee, convention, refined_elf)
                 {
                     resolved_call_protos.insert(id, (mask, true));
                 } else if !is_resolved_local
@@ -1839,6 +2015,7 @@ fn body_arity_full(
         convention,
         tail_jumps,
         true,
+        refined,
         resolve_slot,
         &|id| resolved_call_protos.contains_key(&id),
     );
@@ -1877,6 +2054,151 @@ fn body_arity_full(
                 bit_of.insert(var, 1 << index);
             }
             None => unnamed |= 1 << index,
+        }
+    }
+    let direct_call_carried_entry = |var: super::hir::VarId,
+                                     cause: super::origin::InsnIx,
+                                     bit: u32| {
+        function.values.iter().any(|call_val| {
+            let Op::Call(prev) = &call_val.op else {
+                return false;
+            };
+            matches!(prev.target, Target::Direct { .. })
+                && function.origins.members(call_val.origin).first() == Some(&cause)
+                && prev.args.iter().any(|prev_arg| {
+                    let ArgLoc::Register(prev_var) = prev_arg.loc;
+                    prev_var == var
+                        && (reachable_entry_bits_with(function, prev_arg.value, &bit_of, true).0
+                            & bit)
+                            != 0
+                })
+        })
+    };
+    // Direct calls proved to preserve caller-saved registers under IPA-RA
+    // because this body actually consumes a non-result caller-saved register
+    // (`Op::Unknown { var, cause }`) after that call. Empty on ordinary code.
+    let mut ipa_ra_causes: Vec<super::origin::InsnIx> = Vec::new();
+    if refined {
+        let extra_results = super::call_results::extra_result_registers(convention);
+        let is_ipa_ra_non_result_reg = |var: super::hir::VarId| -> bool {
+            let Some(info) = function.vars.get(usize::from(var)) else {
+                return false;
+            };
+            let Variable::Register { root } = &info.variable else {
+                return false;
+            };
+            let r = root.as_str();
+            if matches!(
+                r,
+                "rax"
+                    | "eax"
+                    | "ax"
+                    | "al"
+                    | "x0"
+                    | "w0"
+                    | "a0"
+                    | "r0"
+                    | "v0"
+                    | "xmm0"
+                    | "flags"
+                    | "eflags"
+                    | "rflags"
+                    | "nzcv"
+                    | "cpsr"
+                    | "rsp"
+                    | "esp"
+                    | "sp"
+            ) {
+                return false;
+            }
+            !extra_results.contains(&r)
+        };
+        let is_direct_conv_call = |cause: super::origin::InsnIx| -> bool {
+            function.values.iter().any(|call_val| {
+                let Op::Call(prev) = &call_val.op else {
+                    return false;
+                };
+                prev.convention == Some(convention)
+                    && matches!(prev.target, Target::Direct { .. })
+                    && function.origins.members(call_val.origin).first() == Some(&cause)
+            })
+        };
+        // Under IPA-RA, a function may read a caller-saved register after an
+        // earlier direct call without writing it before or after the call. SSA
+        // represents that post-call value as `Op::Unknown { var, cause }`:
+        // - keep `var` exposed when `used[id]` is true and `cause` is a direct
+        //   call that received `LiveIn(var)` intact;
+        // - record `cause` as an active IPA-RA call ONLY when a call site's
+        //   own argument value reaches a non-result `Op::Unknown { var, cause }`
+        //   (peeling `Extract` over `Insert` and never entering `Insert.into`),
+        //   so dead post-call partial writes never falsely trigger exposure.
+        for (id, value) in function.values.iter().enumerate() {
+            if used[id]
+                && let Op::Unknown { var, cause } = value.op
+                && let Some(&bit) = bit_of.get(&usize::from(var))
+                && (exposed & bit) == 0
+                && direct_call_carried_entry(var, cause, bit)
+            {
+                exposed |= bit;
+            }
+            if let Op::Call(site) = &value.op
+                && site.convention == Some(convention)
+            {
+                for arg in &site.args {
+                    let ArgLoc::Register(arg_var) = arg.loc;
+                    let mut stack = [arg.value; 16];
+                    let mut len = 1usize;
+                    let mut steps = 0usize;
+                    while len > 0 && steps < 32 {
+                        len -= 1;
+                        steps += 1;
+                        let cur = stack[len];
+                        let Some(node) = function.values.get(cur as usize) else {
+                            continue;
+                        };
+                        match &node.op {
+                            Op::Unknown { var, cause }
+                                if *var != arg_var
+                                    && is_ipa_ra_non_result_reg(*var)
+                                    && !ipa_ra_causes.contains(cause)
+                                    && is_direct_conv_call(*cause) =>
+                            {
+                                ipa_ra_causes.push(*cause);
+                            }
+                            Op::Extract { v, .. } => {
+                                let next = peel_extract_over_insert(function, cur).unwrap_or(*v);
+                                if len < stack.len() {
+                                    stack[len] = next;
+                                    len += 1;
+                                }
+                            }
+                            Op::Ext { v, .. } | Op::Not(v) | Op::Neg(v) | Op::Insert { v, .. } => {
+                                if len < stack.len() {
+                                    stack[len] = *v;
+                                    len += 1;
+                                }
+                            }
+                            Op::Bin(_, a, b) => {
+                                for &child in &[*a, *b] {
+                                    if len < stack.len() {
+                                        stack[len] = child;
+                                        len += 1;
+                                    }
+                                }
+                            }
+                            Op::Phi { inputs, .. } => {
+                                for &(_, child) in inputs.iter() {
+                                    if len < stack.len() {
+                                        stack[len] = child;
+                                        len += 1;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
     }
     let sp_var = stack_pointer(convention).and_then(&var_of);
@@ -1929,6 +2251,8 @@ fn body_arity_full(
             | CallConvention::RiscvLp64
     );
     let mut reachable_without_call: Option<Vec<bool>> = None;
+    let mut ipa_ra_pre_call_entry = 0u32;
+    let mut ipa_ra_post_call_absent = 0u32;
     for (block_idx, block) in function.blocks.iter().enumerate() {
         let mut seen_clobbering_call = false;
         for &id in &block.body {
@@ -1975,7 +2299,8 @@ fn body_arity_full(
                             used_float_live_in = true;
                         }
                         let target_bit = bit_of.get(&usize::from(var)).copied().unwrap_or(0);
-                        let (src_bits, over) = reachable_entry_bits(function, arg.value, &bit_of);
+                        let (src_bits, over) =
+                            reachable_entry_bits_with(function, arg.value, &bit_of, refined);
                         if over {
                             exact = false;
                             exact_extended = false;
@@ -2022,12 +2347,19 @@ fn body_arity_full(
                             // caller-saved entry registers were already clobbered.
                             exact = false;
                             if resolved_slot.is_none() && resolved_import_mask.is_none() {
-                                exposed |= indirect_unread_entry_bits | unnamed;
                                 if positional_c {
                                     let reach = reachable_without_call.get_or_insert_with(|| {
                                         blocks_reachable_without_call(function, convention)
                                     });
                                     let post_call = seen_clobbering_call || !reach[block_idx];
+                                    if refined && post_call {
+                                        // Every path reaching this indirect call already executed
+                                        // a clobbering call under `convention`; unnamed caller-saved
+                                        // argument registers no longer hold their entry values.
+                                        exposed |= indirect_unread_entry_bits;
+                                    } else {
+                                        exposed |= indirect_unread_entry_bits | unnamed;
+                                    }
                                     let unresolved = !post_call
                                         || (indirect_unread_entry_bits & !reads.direct) != 0;
                                     if unresolved {
@@ -2060,8 +2392,8 @@ fn body_arity_full(
                                                         .checked_shr(first_unshown as u32)
                                                         .is_some_and(|bits| bits != 0);
                                                 for (var, value) in shown {
-                                                    let (bits, over) = reachable_entry_bits(
-                                                        function, value, &bit_of,
+                                                    let (bits, over) = reachable_entry_bits_with(
+                                                        function, value, &bit_of, refined,
                                                     );
                                                     if over {
                                                         has_unshown_first_wave_indirect = true;
@@ -2083,12 +2415,42 @@ fn body_arity_full(
                                         }
                                     }
                                 } else {
+                                    exposed |= indirect_unread_entry_bits | unnamed;
                                     exact_extended = false;
                                 }
                             }
                         }
                     }
                     if site.convention == Some(convention) {
+                        if refined && !ipa_ra_causes.is_empty() {
+                            let reach = reachable_without_call.get_or_insert_with(|| {
+                                blocks_reachable_without_call(function, convention)
+                            });
+                            if !seen_clobbering_call && reach[block_idx] {
+                                if is_direct
+                                    && function
+                                        .origins
+                                        .members(value.origin)
+                                        .first()
+                                        .is_some_and(|cause| ipa_ra_causes.contains(cause))
+                                {
+                                    ipa_ra_pre_call_entry |= call_forwarded_bits | unnamed;
+                                }
+                            } else {
+                                // `ssa_build` drops `Op::Unknown` entries from
+                                // `site.args`. After a proved IPA-RA call, any
+                                // entry register untouched before that call and
+                                // absent at this later call may have survived.
+                                let mut present = 0u32;
+                                for arg in &site.args {
+                                    let ArgLoc::Register(var) = arg.loc;
+                                    if let Some(&bit) = bit_of.get(&usize::from(var)) {
+                                        present |= bit;
+                                    }
+                                }
+                                ipa_ra_post_call_absent |= !present;
+                            }
+                        }
                         seen_clobbering_call = true;
                     }
                 }
@@ -2112,6 +2474,20 @@ fn body_arity_full(
             Terminator::NoReturn => {
                 exact = false;
             }
+            Terminator::IndirectJump { targets, .. }
+                if refined
+                    && !targets.is_empty()
+                    && !block
+                        .insn_count
+                        .checked_sub(1)
+                        .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                        .is_some_and(|insn| {
+                            ctx.unresolved_indirect_branches.contains(&insn.address)
+                        }) =>
+            {
+                // All targets of an exhaustive recovered jump table stay inside
+                // `function.blocks`, and `scan_reads` already marked `target`.
+            }
             Terminator::IndirectJump {
                 target,
                 targets,
@@ -2128,7 +2504,8 @@ fn body_arity_full(
                     }
                     for &(loc, value) in values {
                         let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
-                        let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
+                        let (src_bits, over) =
+                            reachable_entry_bits_with(function, value, &bit_of, refined);
                         if over {
                             exact = false;
                             exact_extended = false;
@@ -2145,7 +2522,8 @@ fn body_arity_full(
                     for &(loc, value) in values {
                         let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
                         if (target_bit & import_mask) != 0 {
-                            let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
+                            let (src_bits, over) =
+                                reachable_entry_bits_with(function, value, &bit_of, refined);
                             if over {
                                 exact = false;
                                 exact_extended = false;
@@ -2161,9 +2539,20 @@ fn body_arity_full(
                     // tail call its text shows, as for an unresolved call.
                     unresolved_tail_jump = true;
                     has_non_call_inexact = true;
-                    exposed |= unnamed;
+                    let post_call = if refined {
+                        let reach = reachable_without_call.get_or_insert_with(|| {
+                            blocks_reachable_without_call(function, convention)
+                        });
+                        seen_clobbering_call || !reach[block_idx]
+                    } else {
+                        false
+                    };
+                    if !post_call {
+                        exposed |= unnamed;
+                    }
                     for &(_, value) in values {
-                        let (bits, overflow) = reachable_entry_bits(function, value, &bit_of);
+                        let (bits, overflow) =
+                            reachable_entry_bits_with(function, value, &bit_of, refined);
                         exposed |= if overflow { u32::MAX } else { bits };
                     }
                     let calls_at =
@@ -2183,7 +2572,8 @@ fn body_arity_full(
                                     .checked_shr(first_unshown as u32)
                                     .is_some_and(|bits| bits != 0);
                             for (var, value) in shown {
-                                let (bits, over) = reachable_entry_bits(function, value, &bit_of);
+                                let (bits, over) =
+                                    reachable_entry_bits_with(function, value, &bit_of, refined);
                                 if over {
                                     has_unshown_first_wave_indirect = true;
                                 }
@@ -2208,7 +2598,12 @@ fn body_arity_full(
                     .is_some_and(|insn| tail_jumps.contains(&insn.address)) =>
             {
                 if let Some(import_mask) = callees.and_then(|cs| {
-                    prototype_integer_mask(cs, &Callee::Address(*destination), convention)
+                    prototype_integer_mask_for(
+                        cs,
+                        &Callee::Address(*destination),
+                        convention,
+                        refined_elf,
+                    )
                 }) {
                     // Keep archived `CALLEE_ARITY` (`exact = false`) bit-identical
                     // while letting `EXTENDED_ABI_ARITY` prove direct prototype
@@ -2223,7 +2618,8 @@ fn body_arity_full(
                     for &(loc, value) in values {
                         let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
                         if (target_bit & import_mask) != 0 {
-                            let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
+                            let (src_bits, over) =
+                                reachable_entry_bits_with(function, value, &bit_of, refined);
                             if over {
                                 exact = false;
                                 exact_extended = false;
@@ -2244,7 +2640,8 @@ fn body_arity_full(
                     }
                     for &(loc, value) in values {
                         let target_bit = bit_of.get(&usize::from(loc.var())).copied().unwrap_or(0);
-                        let (src_bits, over) = reachable_entry_bits(function, value, &bit_of);
+                        let (src_bits, over) =
+                            reachable_entry_bits_with(function, value, &bit_of, refined);
                         if over {
                             exact = false;
                             exact_extended = false;
@@ -2255,6 +2652,32 @@ fn body_arity_full(
                     }
                 }
             }
+            Terminator::Unrecovered {
+                target: None,
+                targets,
+                values,
+            } if refined
+                && targets.is_empty()
+                && seen_clobbering_call
+                && block
+                    .insn_count
+                    .checked_sub(1)
+                    .and_then(|last| function.insns.get((block.first_insn + last) as usize))
+                    .is_some_and(|insn| ctx.noreturn_calls.contains(&insn.address)) =>
+            {
+                // A block cut after a call with no fallthrough (`NORETURN_WARNING_PREFIX`):
+                // the call itself was already visited and clobbered caller-saved argument
+                // registers. Keep any surviving entry bit in `values` exposed.
+                exact = false;
+                for &(_, value) in values {
+                    let (bits, over) = reachable_entry_bits_with(function, value, &bit_of, true);
+                    if over {
+                        exact_extended = false;
+                        has_non_call_inexact = true;
+                    }
+                    exposed |= bits;
+                }
+            }
             _ => {
                 exact = false;
                 exact_extended = false;
@@ -2262,9 +2685,24 @@ fn body_arity_full(
             }
         }
     }
+    if refined && ipa_ra_pre_call_entry != 0 {
+        exposed |= ipa_ra_pre_call_entry & ipa_ra_post_call_absent;
+    }
     // The shown-arity layer's `exact_extended`, which an unresolved tail
     // jump does not clear by itself.
     let shown_extended = exact_extended && !used_float_live_in;
+    // Under generation 1 on separate integer/float register bank ABIs (SysV
+    // AMD64 and AAPCS64), a floating-point live-in does not reopen the integer
+    // argument register bank.
+    let integer_closed = if refined
+        && matches!(
+            convention,
+            CallConvention::SysvAmd64 | CallConvention::Aapcs64
+        ) {
+        exact_extended && save_area == 0
+    } else {
+        shown_extended && save_area == 0
+    };
     if unresolved_tail_jump {
         exact_extended = false;
     }
@@ -2353,22 +2791,44 @@ fn body_arity_full(
         shown_closed,
         shown_closed_if_callees_exact,
         shown_entry_open,
-        integer_exposed: (shown_extended && save_area == 0).then_some(exposed),
+        integer_exposed: integer_closed.then_some(exposed),
         shown_prototyped_tails,
     }
 }
 
-/// If `callee` has a known non-variadic prototype whose every parameter passes
-/// in an integer argument register of `convention`, return its integer read mask.
-fn prototype_integer_mask(
+/// If `callee` has a known non-variadic prototype (or verified ELF declaration
+/// under generation 1) whose every parameter passes in an integer argument
+/// register of `convention`, return its integer read mask.
+fn declared_elf_integer_mask(
     callees: &dyn CalleeSource,
     callee: &Callee<'_>,
     convention: CallConvention,
 ) -> Option<u32> {
-    let prototype = callees.prototype(callee)?;
+    if !matches!(
+        convention,
+        CallConvention::SysvAmd64 | CallConvention::Aapcs64
+    ) {
+        return None;
+    }
+    let name = match *callee {
+        Callee::Address(address)
+            if callees.is_import_stub(address)
+                && callees.name_evidence(address).as_deref() == Some("elf_import") =>
+        {
+            callees.name(address)?
+        }
+        Callee::Slot(slot) if callees.data_slot_name(slot).is_none() => callees.slot_name(slot)?,
+        _ => return None,
+    };
+    let sig = super::library_types::declared::row("elf", &name)
+        .or_else(|| super::library_types::declared::elf_pointer(&name))
+        .or_else(|| super::library_types::declared::elf_unwind(&name))?;
+    if sig.variadic {
+        return None;
+    }
     let max_regs = argument_registers(convention).len().min(32);
-    let (int_count, float_count) = super::calls::prototype_param_banks(prototype, convention)?;
-    if float_count != 0 || int_count > max_regs {
+    let int_count = sig.params.len();
+    if int_count > max_regs {
         return None;
     }
     Some(if int_count == 0 {
@@ -2380,6 +2840,32 @@ fn prototype_integer_mask(
     })
 }
 
+fn prototype_integer_mask_for(
+    callees: &dyn CalleeSource,
+    callee: &Callee<'_>,
+    convention: CallConvention,
+    refined_elf: bool,
+) -> Option<u32> {
+    if let Some(prototype) = callees.prototype(callee) {
+        let max_regs = argument_registers(convention).len().min(32);
+        let (int_count, float_count) = super::calls::prototype_param_banks(prototype, convention)?;
+        if float_count != 0 || int_count > max_regs {
+            return None;
+        }
+        return Some(if int_count == 0 {
+            0
+        } else if int_count == 32 {
+            u32::MAX
+        } else {
+            (1u32 << int_count) - 1
+        });
+    }
+    if refined_elf {
+        return declared_elf_integer_mask(callees, callee, convention);
+    }
+    None
+}
+
 /// If `address` has a known non-variadic prototype whose every parameter passes
 /// in an integer argument register of `convention`, return its exact arity.
 fn prototype_integer_arity(
@@ -2387,7 +2873,17 @@ fn prototype_integer_arity(
     address: u64,
     convention: CallConvention,
 ) -> Option<BodyArity> {
-    let direct = prototype_integer_mask(callees, &Callee::Address(address), convention)?;
+    prototype_integer_arity_for(callees, address, convention, false)
+}
+
+fn prototype_integer_arity_for(
+    callees: &dyn CalleeSource,
+    address: u64,
+    convention: CallConvention,
+    refined_elf: bool,
+) -> Option<BodyArity> {
+    let direct =
+        prototype_integer_mask_for(callees, &Callee::Address(address), convention, refined_elf)?;
     Some(BodyArity {
         reads: BodyReads {
             exact: true,
@@ -2887,7 +3383,19 @@ const fn convention_key(convention: CallConvention) -> u8 {
 }
 
 type BodyKey = (u64, u8);
-type ArityKey = (u64, u8, TailInputs);
+type ArityKey = (u64, u8, TailInputs, BodyMode, SignaturePartition);
+type LimitKey = (u64, u8, BodyMode, SignaturePartition);
+
+fn arity_partition(mode: BodyMode) -> SignaturePartition {
+    if mode == BodyMode::Refined {
+        PLAN_ANALYSIS
+            .with(std::cell::Cell::get)
+            .filter(|analysis| !matches!(analysis, crate::analysis::AnalysisProfile::Current))
+            .map(|analysis| std::mem::discriminant(&analysis))
+    } else {
+        None
+    }
+}
 
 /// The argument registers the functions of one stored binary read, opened
 /// lazily from the store and remembered for the process.
@@ -2907,6 +3415,11 @@ pub struct StoredReads {
     /// The strict shown-arity layer's resolved answers, by entry and
     /// convention.
     strict_shown_arities: ShardedCache<ArityKey, Option<CalleeArity>>,
+    /// Resolved integer input upper bounds (`integer_limit`) and possible
+    /// input masks (`refined_integer_mask`), by entry, convention, body mode,
+    /// and analysis partition (`A59-10`).
+    integer_limits: ShardedCache<LimitKey, Option<u8>>,
+    integer_masks: ShardedCache<LimitKey, Option<u32>>,
     /// Callee signatures (the callee-types layer), by entry and profile.
     signatures: Mutex<Partitions>,
     /// The image's caller index (the return-types layer), built on first
@@ -3087,6 +3600,8 @@ impl StoredReads {
             resolved_arities: ShardedCache::new(MAX_CACHED),
             shown_arities: ShardedCache::new(MAX_CACHED),
             strict_shown_arities: ShardedCache::new(MAX_CACHED),
+            integer_limits: ShardedCache::new(MAX_CACHED),
+            integer_masks: ShardedCache::new(MAX_CACHED),
             signatures: Mutex::new(Partitions::default()),
             callers: Mutex::new(None),
             unread: ShardedCache::new(MAX_CACHED),
@@ -3787,14 +4302,23 @@ impl StoredReads {
         convention: CallConvention,
         callees: &dyn CalleeSource,
         tails: TailInputs,
+        mode: BodyMode,
     ) -> Option<Arc<BodyArity>> {
-        let key = (entry, convention_key(convention), tails);
+        let key = (
+            entry,
+            convention_key(convention),
+            tails,
+            mode,
+            arity_partition(mode),
+        );
         if let Some(known) = self.arities.get(entry, &key) {
             return known;
         }
         let image = self.image()?;
-        let resolve_slot_proto =
-            |slot: u64| prototype_integer_mask(callees, &Callee::Slot(slot), convention);
+        let refined_elf = mode == BodyMode::Refined && image.info.format == "elf";
+        let resolve_slot_proto = |slot: u64| {
+            prototype_integer_mask_for(callees, &Callee::Slot(slot), convention, refined_elf)
+        };
         let found = analyze_arity_with_callees(
             image,
             entry,
@@ -3802,6 +4326,7 @@ impl StoredReads {
             &resolve_slot_proto,
             Some(callees),
             tails,
+            mode,
         )
         .map(Arc::new);
         if image.capture_failure().is_some() || super::cancel::requested() {
@@ -3837,7 +4362,13 @@ impl StoredReads {
             prototype_integer_arity(callees, resolved, convention)
                 .map(Arc::new)
                 .or_else(|| {
-                    self.arity_body(resolved, convention, callees, TailInputs::BranchWrites)
+                    self.arity_body(
+                        resolved,
+                        convention,
+                        callees,
+                        TailInputs::BranchWrites,
+                        BodyMode::Legacy,
+                    )
                 })
         });
         let tainted = self
@@ -3863,7 +4394,14 @@ impl StoredReads {
         callees: &dyn CalleeSource,
         strict: bool,
     ) -> Option<CalleeArity> {
-        self.shown_arity_with(entry, convention, callees, strict, TailInputs::Legacy)
+        self.shown_arity_with(
+            entry,
+            convention,
+            callees,
+            strict,
+            TailInputs::Legacy,
+            BodyMode::Legacy,
+        )
     }
 
     pub(crate) fn integer_limit(
@@ -3875,27 +4413,104 @@ impl StoredReads {
         if !is_positional_c_abi(convention) || callees.is_import_stub(entry) {
             return None;
         }
+        let target = callees.local_plt_target(entry).unwrap_or(entry);
+        let key = (target, convention_key(convention), BodyMode::Legacy, None);
+        if let Some(known) = self.integer_limits.get(target, &key) {
+            return known;
+        }
         let registers = argument_registers(convention);
         let bank = (1_u32 << registers.len()) - 1;
         let mut budget = MAX_BODIES;
+        let mut chain = [0u64; MAX_ARITY_DEPTH];
         let possible = self.possible_inputs(
-            entry,
+            target,
             convention,
             callees,
             bank,
             MAX_ARITY_DEPTH,
             &mut budget,
+            BodyMode::Legacy,
+            false,
+            &mut chain,
+            0,
         );
-        if possible == 0 || possible & (bank ^ (bank >> 1)) != 0 {
+        let found = if possible == 0 || possible & (bank ^ (bank >> 1)) != 0 {
+            None
+        } else {
+            u8::try_from(u32::BITS - possible.leading_zeros()).ok()
+        };
+        let tainted = self
+            .image
+            .get()
+            .and_then(Option::as_deref)
+            .is_some_and(|image| image.capture_failure().is_some())
+            || super::cancel::requested();
+        if !tainted {
+            self.integer_limits.insert(target, key, found);
+        }
+        found
+    }
+
+    /// Generation 1 possible integer argument register bitmask for `entry`
+    /// under `convention`. Returns `Some(mask)` when at least one integer
+    /// argument register of the bank is proved neither read, forwarded, nor
+    /// exposed (`0 < mask < bank`), so callers may trim provably dead suffix
+    /// registers below their heuristic count even when higher untouched
+    /// registers remain exposed to an indirect transfer.
+    pub(crate) fn refined_integer_mask(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        callees: &dyn CalleeSource,
+    ) -> Option<u32> {
+        if !is_positional_c_abi(convention) || callees.is_import_stub(entry) {
             return None;
         }
-        u8::try_from(u32::BITS - possible.leading_zeros()).ok()
+        let target = callees.local_plt_target(entry).unwrap_or(entry);
+        let key = (
+            target,
+            convention_key(convention),
+            BodyMode::Refined,
+            arity_partition(BodyMode::Refined),
+        );
+        if let Some(known) = self.integer_masks.get(target, &key) {
+            return known;
+        }
+        let refined_elf = self.image().is_some_and(|image| image.info.format == "elf");
+        let registers = argument_registers(convention);
+        let bank = (1_u32 << registers.len()) - 1;
+        let mut budget = MAX_BODIES;
+        let mut chain = [0u64; MAX_ARITY_DEPTH];
+        let possible = self.possible_inputs(
+            target,
+            convention,
+            callees,
+            bank,
+            MAX_ARITY_DEPTH,
+            &mut budget,
+            BodyMode::Refined,
+            refined_elf,
+            &mut chain,
+            0,
+        );
+        let found = (possible != 0 && possible < bank).then_some(possible);
+        let tainted = self
+            .image
+            .get()
+            .and_then(Option::as_deref)
+            .is_some_and(|image| image.capture_failure().is_some())
+            || super::cancel::requested();
+        if !tainted {
+            self.integer_masks.insert(target, key, found);
+        }
+        found
     }
 
     // A descendant can make the full signature uncertain without ever
     // receiving a particular integer input. Follow only values still in
     // their original register. Copies to another location already count
     // as direct reads. On any open edge keep all positions reaching it.
+    #[allow(clippy::too_many_arguments)]
     fn possible_inputs(
         &self,
         entry: u64,
@@ -3904,16 +4519,28 @@ impl StoredReads {
         wanted: u32,
         depth: usize,
         budget: &mut usize,
+        mode: BodyMode,
+        refined_elf: bool,
+        chain: &mut [u64; MAX_ARITY_DEPTH],
+        chain_len: usize,
     ) -> u32 {
         if depth == 0 || *budget == 0 {
             return wanted;
         }
-        *budget -= 1;
         let target = callees.local_plt_target(entry).unwrap_or(entry);
-        if let Some(mask) = prototype_integer_mask(callees, &Callee::Address(target), convention) {
+        if mode == BodyMode::Refined && chain[..chain_len].contains(&target) {
+            // A back-edge to a frame already active on the chain cannot add
+            // any new reachable read beyond what that ancestor frame explores.
+            return 0;
+        }
+        *budget -= 1;
+        if let Some(mask) =
+            prototype_integer_mask_for(callees, &Callee::Address(target), convention, refined_elf)
+        {
             return mask & wanted;
         }
-        let Some(body) = self.arity_body(target, convention, callees, TailInputs::BranchWrites)
+        let Some(body) =
+            self.arity_body(target, convention, callees, TailInputs::BranchWrites, mode)
         else {
             return wanted;
         };
@@ -3921,13 +4548,27 @@ impl StoredReads {
             return wanted;
         };
         let mut possible = (body.reads.direct | body.shown_direct | exposed) & wanted;
+        if chain_len < chain.len() {
+            chain[chain_len] = target;
+        }
+        let next_len = (chain_len + 1).min(chain.len());
         // Use the full SSA forwards. Narrowing a displayed byte cannot
         // prove that the next body ignores the register's high bits.
         for &(child, forwarded) in &body.reads.forwarded {
             let remaining = forwarded & wanted & !possible;
             if remaining != 0 {
-                possible |=
-                    self.possible_inputs(child, convention, callees, remaining, depth - 1, budget);
+                possible |= self.possible_inputs(
+                    child,
+                    convention,
+                    callees,
+                    remaining,
+                    depth - 1,
+                    budget,
+                    mode,
+                    refined_elf,
+                    chain,
+                    next_len,
+                );
             }
         }
         possible
@@ -3940,19 +4581,28 @@ impl StoredReads {
         callees: &dyn CalleeSource,
         strict: bool,
         tails: TailInputs,
+        mode: BodyMode,
     ) -> Option<CalleeArity> {
         if !has_shown_arity(convention) {
             return self.callee_arity(entry, convention, callees);
         }
+        let refined_elf = mode == BodyMode::Refined
+            && self.image().is_some_and(|image| image.info.format == "elf");
         let target = callees.local_plt_target(entry).unwrap_or(entry);
-        if let Some(proto) = prototype_integer_arity(callees, target, convention) {
+        if let Some(proto) = prototype_integer_arity_for(callees, target, convention, refined_elf) {
             return Some(CalleeArity {
                 reads: proto.reads.direct,
                 exact: true,
                 exact_extended: true,
             });
         }
-        let key = (target, convention_key(convention), tails);
+        let key = (
+            target,
+            convention_key(convention),
+            tails,
+            mode,
+            arity_partition(mode),
+        );
         let cache = if strict {
             &self.strict_shown_arities
         } else {
@@ -3963,9 +4613,9 @@ impl StoredReads {
         }
         let found = resolve_shown_arity_arc(target, strict, |address| {
             let resolved = callees.local_plt_target(address).unwrap_or(address);
-            prototype_integer_arity(callees, resolved, convention)
+            prototype_integer_arity_for(callees, resolved, convention, refined_elf)
                 .map(Arc::new)
-                .or_else(|| self.arity_body(resolved, convention, callees, tails))
+                .or_else(|| self.arity_body(resolved, convention, callees, tails, mode))
         });
         let tainted = self
             .image

@@ -2042,21 +2042,41 @@ fn unary_integer_limit_key(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
-fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+fn generation_zero_key(key: ProfileKey) -> ProfileKey {
     let mut key = unary_integer_limit_key(key);
     // Generation zero keeps the published callee digest. Distinct ids
     // let either writer resume its own plan in the same store.
-    key.semantic_profile |= semantic_profiles::CURRENT_GENERATION_BITS;
+    key.semantic_profile |= semantic_profiles::GENERATION_ZERO_BITS;
     key
 }
 
-// Check every field, including the callee digest. Generation zero and
-// the original unary id differ only by their wire marker.
+fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+    let mut key = unary_integer_limit_key(key);
+    key.semantic_profile = (key.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+        | semantic_profiles::CURRENT_GENERATION_BITS;
+    // Generation 1 refines callee-body closures and carries its own callee digest.
+    crate::decompile::callees::source_digest_for_profile(key.semantic_profile)
+        .clone_into(key.callee_sources.get_or_insert_with(String::new));
+    key
+}
+
+// Check every field, including the callee digest. Match generation 1,
+// generation 0, and the original unary key, each with its own digest.
 fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if *key == latest {
         return true;
     }
-    latest.semantic_profile &= !semantic_profiles::CURRENT_GENERATION_BITS;
+    if latest.semantic_profile & semantic_profiles::GENERATION_FIELD == 0 {
+        return false;
+    }
+    latest.semantic_profile = (latest.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+        | semantic_profiles::GENERATION_ZERO_BITS;
+    crate::decompile::callees::source_digest_for_profile(latest.semantic_profile)
+        .clone_into(latest.callee_sources.get_or_insert_with(String::new));
+    if *key == latest {
+        return true;
+    }
+    latest.semantic_profile &= !semantic_profiles::GENERATION_FIELD;
     *key == latest
 }
 
@@ -3819,10 +3839,12 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         .map(go_operand_key)
         .map(go_header_key);
     [
-        // Both keys must remain independently addressable after a cold open.
+        // All generations must remain independently addressable after a cold open.
         // Each candidate plan needs its own digest.
         headers.clone().map(integer_limit_key),
         arm_integer_limits(&key.name).then(|| integer_limit_key(newest.clone())),
+        headers.clone().map(generation_zero_key),
+        arm_integer_limits(&key.name).then(|| generation_zero_key(newest.clone())),
         headers.clone().map(unary_integer_limit_key),
         arm_integer_limits(&key.name).then(|| unary_integer_limit_key(newest.clone())),
         headers,
@@ -10543,7 +10565,7 @@ user-definitions
                             super::newest_key_for_snapshot(&key.name, true)
                         ));
                         assert_eq!(
-                            key.semantic_profile & !(1 << 127),
+                            key.semantic_profile & !semantic_profiles::GENERATION_FIELD,
                             old.semantic_profile | (15 << 111)
                         );
                         assert_ne!(key.callee_sources, old.callee_sources);
@@ -13773,12 +13795,23 @@ user-definitions
             (SnapshotCpu::Other, ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE),
         ] {
             let new = cpu.newest_key(name);
-            assert_ne!(new.semantic_profile & (1 << 127), 0);
-            let mut old = new.clone();
-            old.semantic_profile &= !(1 << 127);
-            let mut keys = detached_semantic_keys(profile(name));
-            assert!(keys.any(|key| key == new));
-            assert!(keys.any(|key| key == old));
+            assert_eq!(
+                new.semantic_profile & semantic_profiles::GENERATION_FIELD,
+                semantic_profiles::CURRENT_GENERATION_BITS
+            );
+            let mut gen0 = new.clone();
+            gen0.semantic_profile = (gen0.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+                | semantic_profiles::GENERATION_ZERO_BITS;
+            crate::decompile::callees::source_digest_for_profile(gen0.semantic_profile)
+                .clone_into(gen0.callee_sources.get_or_insert_with(String::new));
+            let mut old = gen0.clone();
+            old.semantic_profile &= !semantic_profiles::GENERATION_FIELD;
+            assert_ne!(new.callee_sources, gen0.callee_sources);
+            assert_eq!(gen0.callee_sources, old.callee_sources);
+            let keys: Vec<_> = detached_semantic_keys(profile(name)).collect();
+            assert!(keys.contains(&new));
+            assert!(keys.contains(&gen0));
+            assert!(keys.contains(&old));
         }
     }
 
@@ -13791,7 +13824,9 @@ user-definitions
             let new = cpu.newest_key(name);
             let prior = detached_semantic_keys(profile(name))
                 .find(|key| {
-                    key.semantic_profile == new.semantic_profile & !((1 << 114) | (1 << 127))
+                    key.semantic_profile
+                        == new.semantic_profile
+                            & !((1 << 114) | semantic_profiles::GENERATION_FIELD)
                 })
                 .unwrap();
             assert_ne!(prior.callee_sources, new.callee_sources);
@@ -13814,12 +13849,13 @@ user-definitions
         let now = cpu.newest_key(name);
         assert_eq!(
             now.semantic_profile,
-            old.semantic_profile | (1 << 114) | (1 << 127)
+            old.semantic_profile | (1 << 114) | semantic_profiles::CURRENT_GENERATION_BITS
         );
         assert_ne!(now.callee_sources, old.callee_sources);
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
         assert!(keys.starts_with(&[
             now.clone(),
+            generation_zero_key(old.clone()),
             unary_integer_limit_key(old.clone()),
             old.clone(),
             operands,
@@ -13857,7 +13893,10 @@ user-definitions
             graph.format = format.to_owned();
             let prior = semantics::for_graph(semantic_profile_of(Some(&old)), &graph);
             let fresh = semantics::for_graph(semantic_profile_of(Some(&now)), &graph);
-            assert_eq!(fresh.id, prior.id | (1 << 114) | (1 << 127));
+            assert_eq!(
+                fresh.id,
+                prior.id | (1 << 114) | semantic_profiles::CURRENT_GENERATION_BITS
+            );
             assert_ne!(
                 semantics::for_graph(semantics::current(), &graph).id & (1 << 76),
                 0

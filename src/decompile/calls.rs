@@ -232,13 +232,20 @@ pub(crate) enum ShownArity {
     InputProofs,
     /// Track which integer positions can still reach an open call.
     IntegerLimits,
+    /// Generation 1 integer limits: full possible-input bitmasks, cycle-safe
+    /// reachability, exhaustive switch and noreturn call closures, wider
+    /// callee block cap, bit-precise extract-over-insert, ELF unwind imports,
+    /// and trimming shared constants or reloads past the proven mask.
+    RefinedIntegerLimits,
 }
 
 impl ShownArity {
     /// The rules of `profile`.
     pub(crate) const fn of(profile: &super::profile::SemanticProfile) -> Self {
         if profile.has_argument_evidence() && profile.has_strict_shown_arity() {
-            if profile.has_integer_limits() {
+            if profile.has_refined_integer_limits() {
+                Self::RefinedIntegerLimits
+            } else if profile.has_integer_limits() {
                 Self::IntegerLimits
             } else if profile.has_input_proofs() {
                 Self::InputProofs
@@ -273,6 +280,7 @@ impl ShownArity {
                 | Self::CallProofs
                 | Self::InputProofs
                 | Self::IntegerLimits
+                | Self::RefinedIntegerLimits
         )
     }
 
@@ -715,6 +723,15 @@ pub trait CalleeSource {
     /// Upper bound on integer positions, independent of other argument banks.
     fn integer_limit(&self, _address: u64, _convention: CallConvention) -> Option<u8> {
         None
+    }
+
+    /// Generation 1 bitmask of integer argument positions the callee may read,
+    /// forward, or expose (`0 < mask < bank`). Callers use the mask to trim
+    /// provably dead trailing registers below their heuristic count even when
+    /// higher untouched positions remain exposed to an indirect transfer.
+    fn refined_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        self.integer_limit(address, convention)
+            .and_then(|n| u32::checked_shl(1, u32::from(n)).map(|bit| bit - 1))
     }
 
     /// Full-width integer input registers proved by the Go amd64 stack
@@ -4729,6 +4746,7 @@ fn arguments(
             | ShownArity::CallProofs
             | ShownArity::InputProofs
             | ShownArity::IntegerLimits
+            | ShownArity::RefinedIntegerLimits
     ) && extended_abi_arity
         && convention == CallConvention::GoInternalAmd64
         && prototype.is_none()
@@ -4743,7 +4761,10 @@ fn arguments(
     };
     if matches!(
         shown_arity,
-        ShownArity::CallProofs | ShownArity::InputProofs | ShownArity::IntegerLimits
+        ShownArity::CallProofs
+            | ShownArity::InputProofs
+            | ShownArity::IntegerLimits
+            | ShownArity::RefinedIntegerLimits
     ) && let Some(n) = go_words
         && let Some(args) = go_register_inputs(function, site, callees, &registers[..n], None)
     {
@@ -4841,7 +4862,7 @@ fn arguments(
         && reads_are_asked(convention)
         && let Some(arity) = if matches!(
             shown_arity,
-            ShownArity::InputProofs | ShownArity::IntegerLimits
+            ShownArity::InputProofs | ShownArity::IntegerLimits | ShownArity::RefinedIntegerLimits
         ) && super::callee_reads::has_shown_arity(convention)
         {
             callees.input_arity(address, convention)
@@ -4863,7 +4884,8 @@ fn arguments(
         // A written temporary past the last possible input is not a
         // parameter. Keep the heuristic source, never manufacture a
         // prefix or infer an empty list from a register bound.
-        if shown_arity == ShownArity::IntegerLimits
+        let refined_limits = shown_arity == ShownArity::RefinedIntegerLimits;
+        if (shown_arity == ShownArity::IntegerLimits || refined_limits)
             && !is_exact
             && !tail
             && matches!(site.target, Target::Direct { .. })
@@ -4871,14 +4893,41 @@ fn arguments(
             && mask_count < count
             && floats.iter().all(Option::is_none)
             && state.iter().take(mask_count).all(Option::is_some)
-            && let Some(limit) = callees.integer_limit(address, convention).map(usize::from)
+            && let Some(limit) = if refined_limits {
+                callees
+                    .refined_integer_mask(address, convention)
+                    .and_then(|possible| {
+                        let prefix =
+                            u32::checked_shl(1, count as u32).map_or(u32::MAX, |bit| bit - 1);
+                        let below = possible & prefix;
+                        (below != 0).then_some((u32::BITS - below.leading_zeros()) as usize)
+                    })
+            } else {
+                callees.integer_limit(address, convention).map(usize::from)
+            }
             && (mask_count..count).contains(&limit)
-            // A callback may ignore positions the caller still supplies.
-            // Preserve explicit constants and reloads in the suffix.
+            // A callback or C++/Rust helper may ignore positions the caller
+            // still supplies. Preserve single-use constants and reloads, and
+            // all stack-frame addresses (such as empty allocators or ZST
+            // closure references), in the suffix.
             && let Some(suffix) = state.get(limit..count)
-            && suffix.iter().flatten().all(|(arg, _)| {
-                !matches!(function.value(arg.value).op, Op::Const(_) | Op::Load { .. })
-            })
+            && {
+                let sp = refined_limits
+                    .then(|| stack_pointer(convention).and_then(|root| register(function, root)))
+                    .flatten();
+                suffix.iter().flatten().all(|(arg, _)| {
+                    let value = function.value(arg.value);
+                    if matches!(value.op, Op::Const(_) | Op::Load { .. }) {
+                        refined_limits && value.uses > 1
+                    } else if let Some(sp) = sp
+                        && entry_stack_offset(function, arg.value, sp).is_some()
+                    {
+                        false
+                    } else {
+                        true
+                    }
+                })
+            }
         {
             count = limit;
         }
@@ -6369,8 +6418,18 @@ fn describe(
         {
             super::library_types::declared::row("elf", name)
                 .or_else(|| {
-                    if shown_arity == ShownArity::IntegerLimits {
+                    if matches!(
+                        shown_arity,
+                        ShownArity::IntegerLimits | ShownArity::RefinedIntegerLimits
+                    ) {
                         super::library_types::declared::elf_pointer(name)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if shown_arity == ShownArity::RefinedIntegerLimits {
+                        super::library_types::declared::elf_unwind(name)
                     } else {
                         None
                     }
@@ -6379,6 +6438,18 @@ fn describe(
                     callees.is_import_stub(address)
                         && callees.name_evidence(address).as_deref() == Some("elf_import")
                 })
+        }
+        (Some("elf"), None, Some(name), Some(Callee::Slot(slot)))
+            if shown_arity == ShownArity::RefinedIntegerLimits
+                && matches!(
+                    site.convention,
+                    Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
+                )
+                && callees.data_slot_name(slot).is_none() =>
+        {
+            super::library_types::declared::row("elf", name)
+                .or_else(|| super::library_types::declared::elf_pointer(name))
+                .or_else(|| super::library_types::declared::elf_unwind(name))
         }
         (Some(format), None, Some(name), Some(callee)) => {
             declared_row(format, name, callee, callees)
@@ -6563,6 +6634,7 @@ fn describe(
                     | ShownArity::CallProofs
                     | ShownArity::InputProofs
                     | ShownArity::IntegerLimits
+                    | ShownArity::RefinedIntegerLimits
             ) && prototype.is_none(),
         )
     {

@@ -258,6 +258,89 @@ static ELF_POINTERS: &[FnSig] = &[
 ];
 const MESSAGE: &[(&str, K)] = &[("message", CONST_CHAR_P)];
 
+// Itanium C++ ABI Level I unwinding interface (`unwind.h`, Linux Standard Base
+// and libgcc): exact non-variadic integer/pointer signatures for verified ELF
+// import stubs and GOT slots.
+const UNWIND_PTR: K = K::P("void *", To::Opaque(""));
+const UNWIND_INT: K = K::S("int", 4);
+const UNWIND_ULONG: K = K::U("uint64_t", 8);
+const UNWIND_INT_PTR: K = K::P("int *", To::Type(&UNWIND_INT));
+static ELF_UNWIND: &[FnSig] = &[
+    sig(
+        "_Unwind_Backtrace",
+        Some(UNWIND_INT),
+        &[("trace", UNWIND_PTR), ("trace_argument", UNWIND_PTR)],
+    ),
+    sig("_Unwind_Resume", None, &[("object", UNWIND_PTR)]),
+    sig(
+        "_Unwind_RaiseException",
+        Some(UNWIND_INT),
+        &[("object", UNWIND_PTR)],
+    ),
+    sig("_Unwind_DeleteException", None, &[("object", UNWIND_PTR)]),
+    sig(
+        "_Unwind_Resume_or_Rethrow",
+        Some(UNWIND_INT),
+        &[("object", UNWIND_PTR)],
+    ),
+    sig(
+        "_Unwind_GetIP",
+        Some(UNWIND_ULONG),
+        &[("context", UNWIND_PTR)],
+    ),
+    sig(
+        "_Unwind_SetIP",
+        None,
+        &[("context", UNWIND_PTR), ("val", UNWIND_ULONG)],
+    ),
+    sig(
+        "_Unwind_GetCFA",
+        Some(UNWIND_ULONG),
+        &[("context", UNWIND_PTR)],
+    ),
+    sig(
+        "_Unwind_GetGR",
+        Some(UNWIND_ULONG),
+        &[("context", UNWIND_PTR), ("index", UNWIND_INT)],
+    ),
+    sig(
+        "_Unwind_SetGR",
+        None,
+        &[
+            ("context", UNWIND_PTR),
+            ("index", UNWIND_INT),
+            ("val", UNWIND_ULONG),
+        ],
+    ),
+    sig(
+        "_Unwind_GetLanguageSpecificData",
+        Some(UNWIND_PTR),
+        &[("context", UNWIND_PTR)],
+    ),
+    sig(
+        "_Unwind_GetRegionStart",
+        Some(UNWIND_ULONG),
+        &[("context", UNWIND_PTR)],
+    ),
+    sig(
+        "_Unwind_GetIPInfo",
+        Some(UNWIND_ULONG),
+        &[("context", UNWIND_PTR), ("ip_before_insn", UNWIND_INT_PTR)],
+    ),
+    sig(
+        "_Unwind_FindEnclosingFunction",
+        Some(UNWIND_PTR),
+        &[("pc", UNWIND_PTR)],
+    ),
+];
+
+pub(crate) fn elf_unwind(name: &str) -> Option<&'static FnSig> {
+    if !name.starts_with("_Unwind_") {
+        return None;
+    }
+    ELF_UNWIND.iter().find(|row| row.name == name)
+}
+
 pub(crate) fn elf_pointer(name: &str) -> Option<&'static FnSig> {
     if !name.starts_with("_Z") {
         return None;
@@ -309,4 +392,5 @@ pub fn all() -> impl Iterator<Item = &'static FnSig> {
         .chain(DARWIN_FRAMEWORKS.iter())
         .chain(ELF_EXCEPTIONS)
         .chain(ELF_POINTERS)
+        .chain(ELF_UNWIND)
 }

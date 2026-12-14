@@ -4822,12 +4822,26 @@ mod callee_log {
     const SYSV_LIMIT: u8 = 52;
     const WIN64_LIMIT: u8 = 53;
     const AAPCS64_LIMIT: u8 = 54;
+    const POSSIBLE_MASK_VERSION: u8 = 44;
+    const DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION: u8 = 45;
+    const SYSV_POSSIBLE_MASK: u8 = 55;
+    const WIN64_POSSIBLE_MASK: u8 = 56;
+    const AAPCS64_POSSIBLE_MASK: u8 = 57;
 
     fn limit_tag(convention: CallConvention) -> Option<u8> {
         match convention {
             CallConvention::SysvAmd64 => Some(SYSV_LIMIT),
             CallConvention::MicrosoftX64 => Some(WIN64_LIMIT),
             CallConvention::Aapcs64 => Some(AAPCS64_LIMIT),
+            _ => None,
+        }
+    }
+
+    fn possible_mask_tag(convention: CallConvention) -> Option<u8> {
+        match convention {
+            CallConvention::SysvAmd64 => Some(SYSV_POSSIBLE_MASK),
+            CallConvention::MicrosoftX64 => Some(WIN64_POSSIBLE_MASK),
+            CallConvention::Aapcs64 => Some(AAPCS64_POSSIBLE_MASK),
             _ => None,
         }
     }
@@ -4945,6 +4959,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_GO_HEADER_VERSION
                     | LIMIT_VERSION
                     | DARWIN_STACK_CHECK_LIMIT_VERSION
+                    | POSSIBLE_MASK_VERSION
+                    | DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
             )
         })
     }
@@ -6158,7 +6174,7 @@ mod callee_log {
                     let flags = input.byte()?;
                     let conv_tag = flags >> 2;
                     let max_tag = if allow_call_evidence {
-                        AAPCS64_LIMIT
+                        AAPCS64_POSSIBLE_MASK
                     } else if shown_arity {
                         MAX_SHOWN_ARITY_TAG
                     } else {
@@ -6177,6 +6193,9 @@ mod callee_log {
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
                         match conv_tag {
+                            SYSV_POSSIBLE_MASK => flags & 3 == 0 && (1..0x3f).contains(&reads),
+                            WIN64_POSSIBLE_MASK => flags & 3 == 0 && (1..0xf).contains(&reads),
+                            AAPCS64_POSSIBLE_MASK => flags & 3 == 0 && (1..0xff).contains(&reads),
                             SYSV_LIMIT => flags & 3 == 0 && (1..6).contains(&reads),
                             WIN64_LIMIT => flags & 3 == 0 && (1..4).contains(&reads),
                             AAPCS64_LIMIT => flags & 3 == 0 && (1..8).contains(&reads),
@@ -6906,6 +6925,9 @@ mod callee_log {
                     GO_ENTRY_KIND => profile.has_go_operands(),
                     GO_HEADER => profile.has_go_headers(),
                     SYSV_LIMIT | WIN64_LIMIT | AAPCS64_LIMIT => profile.has_integer_limits(),
+                    SYSV_POSSIBLE_MASK | WIN64_POSSIBLE_MASK | AAPCS64_POSSIBLE_MASK => {
+                        profile.has_refined_integer_limits()
+                    }
                     _ => tag < GO_AMD64_INPUTS,
                 })
         }
@@ -7081,6 +7103,12 @@ mod callee_log {
             let shown = late && self.extension.has_shown_arity();
             let input_tag = self.extension.highest_input_tag();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if input_tag.is_some_and(|tag| tag >= SYSV_POSSIBLE_MASK) => {
+                    POSSIBLE_MASK_VERSION
+                }
+                (true, false) if input_tag.is_some_and(|tag| tag >= SYSV_POSSIBLE_MASK) => {
+                    DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
+                }
                 (true, true) if input_tag.is_some_and(|tag| tag >= SYSV_LIMIT) => LIMIT_VERSION,
                 (true, false) if input_tag.is_some_and(|tag| tag >= SYSV_LIMIT) => {
                     DARWIN_STACK_CHECK_LIMIT_VERSION
@@ -7222,8 +7250,13 @@ mod callee_log {
                 version,
                 GO_HEADER_VERSION | DARWIN_STACK_CHECK_GO_HEADER_VERSION
             );
+            let possible_masks = matches!(
+                version,
+                POSSIBLE_MASK_VERSION | DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
+            );
             let limits = matches!(version, LIMIT_VERSION | DARWIN_STACK_CHECK_LIMIT_VERSION);
-            let go_inputs = limits
+            let go_inputs = possible_masks
+                || limits
                 || header
                 || compiled
                 || assembly
@@ -7292,6 +7325,7 @@ mod callee_log {
                 | GO_COMPILED_VERSION
                 | GO_HEADER_VERSION
                 | LIMIT_VERSION
+                | POSSIBLE_MASK_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7312,6 +7346,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_GO_COMPILED_VERSION
                 | DARWIN_STACK_CHECK_GO_HEADER_VERSION
                 | DARWIN_STACK_CHECK_LIMIT_VERSION
+                | DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7427,7 +7462,9 @@ mod callee_log {
             let input_tag = extension.highest_input_tag();
             ensure!(
                 go_inputs == input_tag.is_some()
-                    && limits == input_tag.is_some_and(|tag| tag >= SYSV_LIMIT)
+                    && possible_masks == input_tag.is_some_and(|tag| tag >= SYSV_POSSIBLE_MASK)
+                    && limits
+                        == input_tag.is_some_and(|tag| (SYSV_LIMIT..=AAPCS64_LIMIT).contains(&tag))
                     && spills == (input_tag == Some(GO_AMD64_SPILLS))
                     && area == (input_tag == Some(GO_AMD64_AREA))
                     && groups == (input_tag == Some(GO_AMD64_GROUPS))
@@ -7677,6 +7714,14 @@ mod callee_log {
         fn integer_limit(&self, address: u64, convention: CallConvention) -> Option<u8> {
             let key = (address, limit_tag(convention)?);
             u8::try_from(self.extension.callee_arities.get(&key)?.reads).ok()
+        }
+
+        fn refined_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            let key = (address, possible_mask_tag(convention)?);
+            self.extension
+                .callee_arities
+                .get(&key)
+                .map(|answer| answer.reads)
         }
 
         fn shown_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
@@ -8723,6 +8768,20 @@ mod callee_log {
                 },
             );
             Some(limit)
+        }
+
+        fn refined_integer_mask(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            let tag = possible_mask_tag(convention)?;
+            let mask = self.inner.refined_integer_mask(address, convention)?;
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, tag),
+                CalleeArity {
+                    reads: mask,
+                    exact: false,
+                    exact_extended: false,
+                },
+            );
+            Some(mask)
         }
 
         fn input_arity(&self, address: u64, convention: CallConvention) -> Option<CalleeArity> {
@@ -11656,7 +11715,8 @@ mod tests {
             }
         }
         let current = profile::current();
-        let prior = profile::profile(current.id & !(15 << 111)).unwrap();
+        let prior =
+            profile::profile(current.id & !((15 << 111) | profile::GENERATION_FIELD)).unwrap();
         for darwin in [true, false] {
             let source = Recording::new(&Runtime);
             if darwin {
@@ -11675,7 +11735,8 @@ mod tests {
             assert!(source.go_compiled_entry(ENTRY + 1));
             assert!(source.go_copy_entry(ENTRY + 2));
             let mut bytes = source.into_log().encode_v2(ENTRY)?;
-            let old = profile::profile(current.id & !(7 << 112)).unwrap();
+            let old =
+                profile::profile(current.id & !((7 << 112) | profile::GENERATION_FIELD)).unwrap();
             assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
             let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
             assert!(replay.go_compiled_entry(ENTRY + 1));
@@ -11714,8 +11775,26 @@ mod tests {
             replay.integer_limit(ENTRY, CallConvention::MicrosoftX64),
             None
         );
-        let prior = profile::profile(current.id & !(1 << 114)).unwrap();
+        let prior =
+            profile::profile(current.id & !((1 << 114) | profile::GENERATION_FIELD)).unwrap();
         assert!(CalleeLog::decode_for(&bytes, ENTRY, prior).is_err());
+        let gen0 = profile::profile(
+            (current.id & !profile::GENERATION_FIELD) | profile::GENERATION_ZERO_BITS,
+        )
+        .unwrap();
+        let replay_gen0 = CalleeLog::decode_for(&bytes, ENTRY, gen0)?;
+        assert_eq!(replay_gen0.integer_limit(ENTRY, abi), Some(2));
+        assert_eq!(replay.refined_integer_mask(ENTRY, abi), None);
+        let mask_source = Recording::new(&Local);
+        assert_eq!(mask_source.refined_integer_mask(ENTRY, abi), Some(0b11));
+        let mask_bytes = mask_source.into_log().encode_v2(ENTRY)?;
+        assert!(CalleeLog::decode_for(&mask_bytes, ENTRY, gen0).is_err());
+        let mask_replay = CalleeLog::decode_for(&mask_bytes, ENTRY, current)?;
+        assert_eq!(mask_replay.refined_integer_mask(ENTRY, abi), Some(0b11));
+        assert_eq!(
+            mask_replay.refined_integer_mask(ENTRY, CallConvention::MicrosoftX64),
+            None
+        );
         let arm = profile::profile(current.id & !(7 << 111)).unwrap();
         assert!(CalleeLog::decode_for(&bytes, ENTRY, arm).is_ok());
         let mixed = Recording::new(&Local);
@@ -11751,7 +11830,7 @@ mod tests {
         for pc in [ENTRY, ENTRY + 1] {
             assert_eq!(replay.go_header(pc), Runtime.go_header(pc));
         }
-        let old = profile::profile(current.id & !(3 << 113)).unwrap();
+        let old = profile::profile(current.id & !((3 << 113) | profile::GENERATION_FIELD)).unwrap();
         assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
         Ok(())
     }

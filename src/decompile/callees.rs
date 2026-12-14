@@ -253,6 +253,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_integer_limits() {
         hasher.update(b"\0integer-input-limits/v2");
     }
+    if semantic.has_refined_integer_limits() {
+        hasher.update(b"\0integer-input-limits/v3");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2568,6 +2571,19 @@ impl CalleeSource for CalleeNames {
             .integer_limit(address, convention, self)
     }
 
+    fn refined_integer_mask(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<u32> {
+        if self.native_aot_empty.has_managed_code() {
+            return None;
+        }
+        self.reads
+            .as_ref()?
+            .refined_integer_mask(address, convention, self)
+    }
+
     fn input_arity(
         &self,
         address: u64,
@@ -2579,6 +2595,7 @@ impl CalleeSource for CalleeNames {
             self,
             true,
             super::calls::TailInputs::BranchWrites,
+            super::callee_reads::BodyMode::Legacy,
         )
     }
 

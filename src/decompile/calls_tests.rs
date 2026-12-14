@@ -938,7 +938,7 @@ fn elf_integer_declarations_require_an_exact_import() {
         (call.args.len(), call.signature_evidence)
     };
     let current = profile::current();
-    let prior = profile::profile(current.id & !(1 << 114)).unwrap();
+    let prior = profile::profile(current.id & !((1 << 114) | profile::GENERATION_FIELD)).unwrap();
     for symbol in ["_ZdaPv", "_ZdlPv", "_ZSt20__throw_length_errorPKc"] {
         assert_eq!(recover(prior, symbol, true), (2, None));
         assert_eq!(recover(current, symbol, false), (2, None));
@@ -3788,7 +3788,8 @@ fn integer_limit_trims_only_written_surplus_above_a_proven_input() {
         };
         let current = profile::current();
         let temporary = || add(read(regs[2]), constant(2));
-        let prior = profile::profile(current.id & !(1 << 114)).unwrap();
+        let prior =
+            profile::profile(current.id & !((1 << 114) | profile::GENERATION_FIELD)).unwrap();
         assert_eq!(count(prior, 1, temporary()), 2);
         assert_eq!(count(current, 0, temporary()), 2);
         assert_eq!(count(current, 3, temporary()), 2);
@@ -3802,6 +3803,125 @@ fn integer_limit_trims_only_written_surplus_above_a_proven_input() {
         };
         assert_eq!(count(current, 1, load(based(sp, 16))), 2, "{abi:?}");
     }
+}
+
+#[test]
+fn generation_one_preserves_const_load_and_stack_addr_and_trims_via_mask() {
+    use crate::decompile::{callee_reads::CalleeArity, pipeline, profile};
+    struct Partial(u32);
+    impl CalleeSource for Partial {
+        fn input_arity(&self, _: u64, _: CallConvention) -> Option<CalleeArity> {
+            Some(CalleeArity {
+                reads: self.0,
+                ..Default::default()
+            })
+        }
+        fn integer_limit(&self, _: u64, _: CallConvention) -> Option<u8> {
+            Some(1)
+        }
+    }
+    let current = profile::current();
+    for (abi, format, arch) in [
+        (CallConvention::SysvAmd64, "elf", "x86_64"),
+        (CallConvention::MicrosoftX64, "pe", "x86_64"),
+        (CallConvention::Aapcs64, "elf", "aarch64"),
+    ] {
+        let regs = argument_registers(abi);
+        let sp = if abi == CallConvention::Aapcs64 {
+            "sp"
+        } else {
+            "rsp"
+        };
+        let callee_saved = if abi == CallConvention::Aapcs64 {
+            "x19"
+        } else {
+            "rbx"
+        };
+        let ret_reg = if abi == CallConvention::Aapcs64 {
+            "x0"
+        } else {
+            "rax"
+        };
+        let gen0 = profile::profile((current.id & !(u128::MAX << 115)) | (1u128 << 127)).unwrap();
+        let count_shared = |layer, reads, surplus| {
+            let ir = program(vec![
+                set(regs[0], 1),
+                write(regs[1], surplus),
+                write(callee_saved, read(regs[1])),
+                call(abi, None),
+                write(ret_reg, add(read(ret_reg), read(callee_saved))),
+                ret(),
+            ]);
+            let out = pipeline::native(
+                ir,
+                Some(side(format, arch)),
+                layer,
+                &Default::default(),
+                &Partial(reads),
+            );
+            out.emitted.unwrap().calls.calls[0].args.len()
+        };
+        // Generation 0 keeps shared constants and reloads; generation 1 trims
+        // them past the proven mask, keeps all stack-frame addresses (even
+        // when shared), and never promotes zero-read callees to empty.
+        assert_eq!(count_shared(gen0, 1, constant(0)), 2, "{abi:?}");
+        assert_eq!(count_shared(gen0, 1, load(based(sp, 16))), 2, "{abi:?}");
+        assert_eq!(count_shared(current, 1, constant(0)), 1, "{abi:?}");
+        assert_eq!(count_shared(current, 1, load(based(sp, 16))), 1, "{abi:?}");
+        assert_eq!(
+            count_shared(current, 1, add(read(sp), constant(0x40))),
+            2,
+            "{abi:?}"
+        );
+        assert_eq!(count_shared(current, 0, constant(0)), 2, "{abi:?}");
+    }
+
+    // Bitmask with high exposed register (e.g. x7/r9 exposed to an indirect
+    // call) still trims a provably dead lower register below the caller's count.
+    struct HighExposedMask(u32);
+    impl CalleeSource for HighExposedMask {
+        fn input_arity(&self, _: u64, _: CallConvention) -> Option<CalleeArity> {
+            Some(CalleeArity {
+                reads: 1,
+                ..Default::default()
+            })
+        }
+        fn refined_integer_mask(&self, _: u64, _: CallConvention) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+    // AArch64: x0 read (bit 0), x1..x2 dead (bits 1..2 = 0), x3..x7 exposed (0xf8).
+    let ir_a64_trim = program(vec![
+        set("x0", 1),
+        write("x1", add(read("x20"), constant(2))),
+        call(CallConvention::Aapcs64, None),
+        ret(),
+    ]);
+    let out_trim = pipeline::native(
+        ir_a64_trim,
+        Some(side("elf", "aarch64")),
+        current,
+        &Default::default(),
+        &HighExposedMask(0xf9),
+    );
+    assert_eq!(out_trim.emitted.unwrap().calls.calls[0].args.len(), 1);
+    // When the caller sets x3 (bit 3 = 1 in 0xf9), trimming must stop at 4.
+    let ir_a64_keep = program(vec![
+        set("x0", 1),
+        write("x1", add(read("x20"), constant(2))),
+        write("x2", add(read("x20"), constant(3))),
+        write("x3", add(read("x20"), constant(4))),
+        call(CallConvention::Aapcs64, None),
+        ret(),
+    ]);
+    let out_keep = pipeline::native(
+        ir_a64_keep,
+        Some(side("elf", "aarch64")),
+        current,
+        &Default::default(),
+        &HighExposedMask(0xf9),
+    );
+    assert_eq!(out_keep.emitted.unwrap().calls.calls[0].args.len(), 4);
 }
 
 #[test]

@@ -1156,6 +1156,18 @@ impl SemanticProfile {
         self.id & INTEGER_LIMITS_PROFILE_OFFSET != 0
     }
 
+    pub(crate) const fn generation(&self) -> u16 {
+        if self.id & GENERATION_MARKER != 0 {
+            ((self.id & !GENERATION_MARKER) >> 115) as u16
+        } else {
+            0
+        }
+    }
+
+    pub(crate) const fn has_refined_integer_limits(&self) -> bool {
+        self.has_integer_limits() && self.generation() >= 1
+    }
+
     pub(crate) const fn has_go_headers(&self) -> bool {
         self.id & GO_HEADERS_PROFILE_OFFSET != 0
     }
@@ -1930,13 +1942,14 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
 // remain intact so persisted keys and graph selections keep their ABI.
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
 const GENERATION_MARKER: ProfileId = 1 << 127;
-const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
-const CURRENT_GENERATION: u16 = 0;
+pub(crate) const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
+const CURRENT_GENERATION: u16 = 1;
 const fn generation_bits(number: u16) -> ProfileId {
     assert!(number < 4096);
     GENERATION_MARKER | ((number as ProfileId) << 115)
 }
 
+pub(crate) const GENERATION_ZERO_BITS: ProfileId = generation_bits(0);
 pub(crate) const CURRENT_GENERATION_BITS: ProfileId = generation_bits(CURRENT_GENERATION);
 pub(crate) const EXTENDED_OFFSETS: ProfileId = ProfileId::MAX << 77;
 pub(crate) const CURRENT_OFFSETS: ProfileId =
@@ -1955,9 +1968,13 @@ fn generation(id: ProfileId) -> Option<u16> {
 fn valid_proofs(id: ProfileId) -> bool {
     let unary = id & GENERATIONS;
     if unary == 0 {
-        return true;
+        return generation(id) == Some(0);
     }
     if id & ARGUMENT_EVIDENCE_PROFILE_OFFSET == 0 {
+        return false;
+    }
+    if generation(id).is_some_and(|number| number > 0) && unary & INTEGER_LIMITS_PROFILE_OFFSET == 0
+    {
         return false;
     }
     // Historic prefixes end with optional Go amd64 proofs. Integer
@@ -6156,7 +6173,10 @@ mod tests {
         let wide = current().id;
         assert_eq!(before_x64_call_evidence().id >> 64, 4095);
         assert_eq!(upstream_profile().id >> 64, 8191);
-        assert_eq!(wide >> 64, (1 << 63) | ((1 << 51) - 1));
+        assert_eq!(
+            wide >> 64,
+            (CURRENT_GENERATION_BITS >> 64) | ((1 << 51) - 1)
+        );
         assert_eq!(id_json(wide), format!("\"{wide}\""));
         assert_eq!(id_json(ProfileId::MAX), format!("\"{}\"", ProfileId::MAX));
         assert_eq!(id_json(ProfileId::from(u64::MAX)), u64::MAX.to_string());
@@ -6194,7 +6214,10 @@ mod tests {
         // layer. Bit 75 covers full stack stores and bit 76 adds x86-64
         // call evidence. The proof layers occupy bits 77 through 114.
         assert_eq!(profile(wide), Some(current()));
-        assert_eq!(profile(wide | 1 << 115), None);
+        assert_eq!(
+            profile((wide & !GENERATION_FIELD) | generation_bits(CURRENT_GENERATION + 1)),
+            None
+        );
         assert_eq!(profile(1 << 111 | NATIVE_HIR_PROFILE), None);
     }
 
@@ -7874,9 +7897,16 @@ mod tests {
             assert_eq!(read >> 127, 1);
             assert_eq!((read >> 115) & 4095, u128::from(number));
             assert_eq!(generation(read), Some(number));
-            assert_eq!(profile(read).is_some(), number == 0);
+            assert_eq!(profile(read).is_some(), number <= 1);
             assert_eq!(read & ((1 << 115) - 1), low);
         }
+        assert_eq!(generation(current().id), Some(1));
+        let gen0 = low | generation_bits(0);
+        let gen1 = low | generation_bits(1);
+        assert_ne!(
+            crate::decompile::callees::source_digest_for_profile(gen0),
+            crate::decompile::callees::source_digest_for_profile(gen1),
+        );
     }
 
     #[test]
@@ -7897,7 +7927,10 @@ mod tests {
                 }
             );
         }
-        assert_eq!(current().id, marker | base | (((1 << 20) - 1) << 95));
+        assert_eq!(
+            current().id,
+            CURRENT_GENERATION_BITS | base | (((1 << 20) - 1) << 95)
+        );
     }
 
     #[test]
