@@ -2730,3 +2730,95 @@ fn arm32_tail_calls_take_aapcs32_from_schema_61_only() {
         Some(CallConvention::SysvAmd64)
     );
 }
+
+#[test]
+fn go_inputs_recover_empty_spilled_and_panic_bounds_under_bit_77_only() {
+    use crate::decompile::profile;
+
+    // Encodes (Operand::Register("r12"), Operand::Constant(8)) for Go 1.26 panicBounds.
+    const PANIC_BOUNDS_R12_CONST8: u16 = 10_089;
+
+    struct GoFacts;
+    impl CalleeSource for GoFacts {
+        fn name(&self, address: u64) -> Option<String> {
+            match address {
+                0x9000 => Some("pkg.empty".to_owned()),
+                0x9010 => Some("pkg.two".to_owned()),
+                0x9020 => Some("runtime.panicBounds".to_owned()),
+                _ => None,
+            }
+        }
+        fn start(&self, address: u64) -> Option<Start> {
+            matches!(address, 0x9000 | 0x9010 | 0x9020).then_some(Start::Go)
+        }
+        fn go_empty_inputs(&self, address: u64) -> bool {
+            address == 0x9000
+        }
+        fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+            (address == 0x9010).then_some(2)
+        }
+        fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
+            (pc == 0x1001 && target == 0x9020).then_some(PANIC_BOUNDS_R12_CONST8)
+        }
+    }
+
+    let go_call = |target: u64, next: u64| Effect::AbiCall {
+        target: ControlTarget::Direct { address: target },
+        convention: CallConvention::GoInternalAmd64,
+        link_address: Some(next),
+        go_evidence: Some(Box::new(crate::analysis::GoCallEvidence {
+            layout: crate::go_pclntab::GoPclnLayout::Go120,
+            caller_entry: 0x1000,
+            caller_table_entry_file_offset: 0x100,
+            callee: None,
+            stack_callee: None,
+            abi: None,
+        })),
+    };
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    let run_go = |ir: FunctionIr, prof| {
+        crate::decompile::pipeline::native(
+            ir,
+            Some(side("elf", "x86_64")),
+            prof,
+            &options,
+            &GoFacts,
+        )
+    };
+    let current = profile::current();
+    let before = profile::before_go_inputs();
+
+    // 1. Empty Go input area drops spurious live register values at the call.
+    let empty_ir = program(vec![set("rax", 7), go_call(0x9000, 0x1002), ret()]);
+    let empty_before = text(&run_go(empty_ir.clone(), before));
+    let empty_now = text(&run_go(empty_ir, current));
+    assert!(empty_before.contains("pkg_empty(7)"), "{empty_before}");
+    assert!(empty_now.contains("pkg_empty();"), "{empty_now}");
+
+    // 2. Spilled Go inputs prove exact incoming register arguments forwarded from entry.
+    let spilled_ir = program(vec![go_call(0x9010, 0x1001), ret()]);
+    let spilled_before = text(&run_go(spilled_ir.clone(), before));
+    let spilled_now = text(&run_go(spilled_ir, current));
+    assert!(
+        !spilled_before.contains("pkg_two(rax, rbx)"),
+        "{spilled_before}"
+    );
+    assert!(spilled_now.contains("pkg_two(rax, rbx)"), "{spilled_now}");
+
+    // 3. Go 1.26 runtime.panicBounds reads PCDATA operands outside the ABI bank.
+    let mut bounds_ir = program(vec![set("r12", 5), go_call(0x9020, 0x1006), ret()]);
+    bounds_ir.blocks[0].instructions[1].size = 5;
+    let bounds_before = text(&run_go(bounds_ir.clone(), before));
+    let bounds_now = text(&run_go(bounds_ir, current));
+    assert!(
+        !bounds_before.contains("runtime_panicBounds(5, 8)"),
+        "{bounds_before}"
+    );
+    assert!(
+        bounds_now.contains("runtime_panicBounds(5, 8)"),
+        "{bounds_now}"
+    );
+}

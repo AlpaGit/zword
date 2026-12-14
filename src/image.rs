@@ -6771,7 +6771,33 @@ fn elf_go_call_index<Header: object::read::elf::FileHeader<Endian = object::Litt
     let mut go = GoSections::default();
     let mut text_index = None;
     for (index, section) in sections.enumerate() {
-        let Some(kind) = GoSectionKind::elf(sections.section_name(endian, section).ok()) else {
+        let name = sections.section_name(endian, section).ok();
+        if matches!(name, Some(b".rodata" | b".itablink")) && header.is_type_64() {
+            let flags = section.sh_flags(endian);
+            let slot = if name == Some(b".rodata") {
+                &mut go.arg_rodata
+            } else {
+                &mut go.itabs
+            };
+            *slot = Some(
+                if slot.is_some()
+                    || flags.contains(elf::SHF_WRITE)
+                    || flags.contains(elf::SHF_EXECINSTR)
+                {
+                    None
+                } else {
+                    checked_elf_go_section(
+                        GoSectionKind::ReadOnly,
+                        flags,
+                        segments,
+                        section.sh_addr(endian).into(),
+                        section.sh_size(endian).into(),
+                        section.file_range(endian),
+                    )
+                },
+            );
+        }
+        let Some(kind) = GoSectionKind::elf(name) else {
             continue;
         };
         let mapped = checked_elf_go_section(
@@ -6918,6 +6944,7 @@ struct GoNamedSection {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GoSectionKind {
     Text,
+    ReadOnly,
     Table,
     BuildInfo,
     Module,
@@ -6949,6 +6976,8 @@ impl GoSectionKind {
 
 #[derive(Default)]
 struct GoSections {
+    itabs: Option<Option<GoNamedSection>>,
+    arg_rodata: Option<Option<GoNamedSection>>,
     text: Option<Option<GoNamedSection>>,
     table: Option<Option<GoNamedSection>>,
     build_info: Option<Option<GoNamedSection>>,
@@ -6960,6 +6989,7 @@ impl GoSections {
     fn record(&mut self, kind: GoSectionKind, section: Option<GoNamedSection>) {
         let slot = match kind {
             GoSectionKind::Text => &mut self.text,
+            GoSectionKind::ReadOnly => &mut self.arg_rodata,
             GoSectionKind::Table => &mut self.table,
             GoSectionKind::BuildInfo => &mut self.build_info,
             GoSectionKind::Module => &mut self.module,
@@ -7018,13 +7048,21 @@ impl GoSections {
             }
             let mut code = text.vm.clone();
             let text_base = 8 + 2 * pointer_bytes..8 + 3 * pointer_bytes;
-            if matches!(
+            let needs_text = matches!(
                 bytes.get(..4),
                 Some(b"\xf0\xff\xff\xff" | b"\xf1\xff\xff\xff")
             ) && bytes
-                .get(text_base)
-                .is_some_and(|base| base.iter().all(|&byte| byte == 0))
-            {
+                .get(text_base.clone())
+                .is_some_and(|base| base.iter().all(|&byte| byte == 0));
+            let ro = self.arg_rodata.flatten().filter(|ro| {
+                bytes.starts_with(b"\xf1\xff\xff\xff\0\0\x01\x08")
+                    && ro.file.end <= length
+                    && ro.vm.end <= table.vm.start
+                    && text.vm.end <= ro.vm.start
+            });
+            let mut func_data = None;
+            let mut method_sections = None;
+            if needs_text || ro.is_some() {
                 const MAX_MODULE_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
                 let module = self.module.or(self.legacy_module).flatten();
                 let module = module.filter(|section| section.file.end <= length);
@@ -7035,7 +7073,7 @@ impl GoSections {
                         let contents = data
                             .read_bytes_at(module.file.start, size)
                             .map_err(|_| anyhow!("reading Go moduledata section"))?;
-                        crate::go_moduledata::find_text(
+                        crate::go_moduledata::find_module(
                             contents,
                             table.vm.start,
                             bytes,
@@ -7045,7 +7083,40 @@ impl GoSections {
                     .transpose()
                     .map(Option::flatten);
                 code = match module_text {
-                    Ok(Some(text)) => text,
+                    Ok(Some(module)) => {
+                        if let Some(ro) = ro
+                            && (needs_text
+                                || bytes.get(text_base) == Some(&module.text.start.to_le_bytes()))
+                            && let Some(range) = module.func_data(&table.vm, &ro.vm)
+                        {
+                            if let Some(links) = self.itabs.flatten()
+                                && links.file.end <= length
+                                && links.vm.end - links.vm.start <= 65536 * 8
+                                && ro.vm.end - ro.vm.start <= 32 * 1024 * 1024
+                                && module.matches_itabs(&ro.vm, &links.vm)
+                            {
+                                method_sections = Some((
+                                    ro.vm.start,
+                                    ro.file.clone(),
+                                    links.file,
+                                    module.text.start,
+                                ));
+                            }
+                            func_data = if table.vm.contains(&range.start) {
+                                usize::try_from(range.start - table.vm.start)
+                                    .ok()
+                                    .and_then(|at| bytes.get(at..))
+                            } else {
+                                data.read_bytes_at(
+                                    ro.file.start + (range.start - ro.vm.start),
+                                    range.end - range.start,
+                                )
+                                .ok()
+                            };
+                        }
+                        if needs_text { module.text } else { code }
+                    }
+                    _ if !needs_text => code,
                     failure => {
                         let start = runtime_text(&code).with_context(|| match failure {
                             Err(error) => format!("Go PCLN zero text base is unverified: {error:#}"),
@@ -7055,22 +7126,57 @@ impl GoSections {
                     }
                 };
             }
-            let parsed = go_pclntab::parse(bytes, code, limit)?;
+            let mut parsed = go_pclntab::parse(bytes, code, limit)?;
+            let build_info = self.build_info.flatten().filter(|section| {
+                section.vm.start.is_multiple_of(16)
+                    && section.file.end <= length
+                    && [&text, &table].into_iter().all(|other| {
+                        (section.file.end <= other.file.start
+                            || section.file.start >= other.file.end)
+                            && (section.vm.end <= other.vm.start
+                                || section.vm.start >= other.vm.end)
+                    })
+            });
+            // The inline release is at most 64 bytes after a 33-byte header.
+            let release = build_info
+                .as_ref()
+                .filter(|_| pointer_bytes == 8)
+                .and_then(|section| {
+                    let size = (section.file.end - section.file.start).min(97);
+                    data.read_bytes_at(section.file.start, size).ok()
+                });
+            if let Some(info) = release {
+                parsed.bounds = go_pclntab::bounds::index(&parsed, bytes, info);
+            }
+            if let Some(trace) = func_data {
+                let wrapper = release.and_then(go_pclntab::wrapper_id);
+                let supported_abi_type = release
+                    .and_then(|info| go_pclntab::inline_release(info, 8))
+                    .is_some_and(|(_, minor)| (20..=26).contains(&minor));
+                if let Some(data_bounds) = parsed.resolve_traces(bytes, trace, wrapper)
+                    && supported_abi_type
+                    && let Some((base, ro, links, text)) = method_sections
+                    && parsed
+                        .entries
+                        .iter()
+                        .any(|entry| entry.stack_candidate(bytes, &data_bounds).is_some())
+                    && let Ok(itabs) = data.read_bytes_at(links.start, links.end - links.start)
+                    && let Ok(types) = data.read_go_table(ro.start, ro.end - ro.start)
+                {
+                    go_pclntab::methods::resolve(
+                        &mut parsed.entries,
+                        bytes,
+                        &data_bounds,
+                        base,
+                        types,
+                        text,
+                        itabs,
+                    );
+                }
+            }
             let build_id_range = go_build_id_range(data, &text, &parsed);
-            let stack_abi_version = self
-                .build_info
-                .flatten()
-                .filter(|section| {
-                    pointer_bytes == 4
-                        && section.vm.start.is_multiple_of(16)
-                        && section.file.end <= length
-                        && [&text, &table].into_iter().all(|other| {
-                            (section.file.end <= other.file.start
-                                || section.file.start >= other.file.end)
-                                && (section.vm.end <= other.vm.start
-                                    || section.vm.start >= other.vm.end)
-                        })
-                })
+            let stack_abi_version = build_info
+                .filter(|_| pointer_bytes == 4)
                 .and_then(|section| {
                     const MAX_BUILD_INFO_BYTES: u64 = 64 * 1024;
                     let size = (section.file.end - section.file.start).min(MAX_BUILD_INFO_BYTES);

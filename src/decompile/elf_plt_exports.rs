@@ -95,6 +95,30 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner.darwin_stack_check_slot(slot)
     }
 
+    fn go_empty_inputs(&self, address: u64) -> bool {
+        self.inner.go_empty_inputs(address)
+    }
+
+    fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+        self.inner.go_spilled_inputs(address)
+    }
+
+    fn go_area_words(&self, address: u64) -> Option<u8> {
+        self.inner.go_area_words(address)
+    }
+
+    fn go_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.inner.go_frame(address)
+    }
+
+    fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        self.inner.go_input_groups(address)
+    }
+
+    fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
+        self.inner.go_panic_bounds(pc, target)
+    }
+
     fn name_evidence(&self, address: u64) -> Option<String> {
         self.inner.name_evidence(address)
     }

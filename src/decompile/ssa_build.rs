@@ -211,6 +211,29 @@ pub(super) fn build_with_float_sites(
     callee_overwrites_preserved: &[(u64, Vec<String>)],
     float_sites: &FloatSites,
 ) -> Result<Build, BuildError> {
+    build_with_go_inputs(
+        ir,
+        options,
+        objc_arc_calls,
+        darwin_stack_checks,
+        keeps_darwin_stack_check_x12,
+        callee_overwrites_preserved,
+        float_sites,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_with_go_inputs(
+    ir: &FunctionIr,
+    options: &BuildOptions,
+    objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
+    darwin_stack_checks: &BTreeMap<u64, u64>,
+    keeps_darwin_stack_check_x12: bool,
+    callee_overwrites_preserved: &[(u64, Vec<String>)],
+    float_sites: &FloatSites,
+    go_inputs: Option<&dyn super::calls::CalleeSource>,
+) -> Result<Build, BuildError> {
     if !supports_schema(ir.schema_version) {
         return Err(BuildError::UnsupportedSchema);
     }
@@ -227,7 +250,7 @@ pub(super) fn build_with_float_sites(
         callee_overwrites_preserved,
     );
     builder.float_sites = float_sites;
-    builder.collect().map_err(stop_error)?;
+    builder.collect(go_inputs).map_err(stop_error)?;
     builder.solve().map_err(BuildError::Limit)?;
     builder.place_phis().map_err(BuildError::Limit)?;
     builder.rename().map_err(stop_error)?;
@@ -3745,6 +3768,8 @@ struct Plan {
     defs: VarList,
     /// Bounded opaque writes or observed additional call clobbers.
     bounded: Vec<VarId>,
+    /// Trailing PCDATA reads in uses, outside the ABI argument bank.
+    bounds_reads: u8,
     /// Go's stack-growth call, whose continuation restarts the function:
     /// what follows it keeps nothing the call could have changed.
     restarts: bool,
@@ -4043,7 +4068,7 @@ struct Builder<'a> {
     /// First instruction index of each block.
     block_first: Vec<InsnIx>,
     insns: Vec<Insn>,
-    go_calls: Vec<(InsnIx, CallConvention)>,
+    go_calls: Vec<(InsnIx, CallConvention, Option<u16>)>,
     uses: BitMatrix,
     defs: BitMatrix,
     any_reads: BitMatrix,
@@ -4194,8 +4219,9 @@ impl<'a> Builder<'a> {
     }
 
     /// First pass over every reachable instruction.
-    fn collect(&mut self) -> Result<(), Stop> {
+    fn collect(&mut self, go_inputs: Option<&dyn super::calls::CalleeSource>) -> Result<(), Stop> {
         self.budget.enter(Stage::Liveness);
+        let mut go_spilled = 0u8;
         // One plan, one row and one single-instruction origin per reachable
         // instruction: made at their size instead of grown.
         let reachable: usize = self
@@ -4307,15 +4333,26 @@ impl<'a> Builder<'a> {
                     recorder.defs.clear();
                 }
                 if recorder.go_call
-                    && let Some(convention) =
+                    && let Some((convention, target)) =
                         instruction.effects.iter().find_map(|effect| match effect {
-                            Effect::AbiCall { convention, .. } if is_go_internal(*convention) => {
-                                Some(*convention)
-                            }
+                            Effect::AbiCall {
+                                convention, target, ..
+                            } if is_go_internal(*convention) => Some((*convention, target)),
                             _ => None,
                         })
                 {
-                    self.go_calls.push((index, convention));
+                    if convention == CallConvention::GoInternalAmd64
+                        && let ControlTarget::Direct { address } = target
+                        && let Some(n @ 1..=9) =
+                            go_inputs.and_then(|source| source.go_spilled_inputs(*address))
+                    {
+                        go_spilled = go_spilled.max(n);
+                    }
+                    let bounds = go_inputs.and_then(|source| {
+                        let address = super::calls::bounds_target(instruction)?;
+                        source.go_panic_bounds(instruction.address, address)
+                    });
+                    self.go_calls.push((index, convention, bounds));
                 }
                 plan.uses = std::mem::take(&mut recorder.uses);
                 plan.defs = std::mem::take(&mut recorder.defs);
@@ -4333,6 +4370,16 @@ impl<'a> Builder<'a> {
             }
         }
         self.block_first.push(self.insns.len() as InsnIx);
+        // A forwarding wrapper need never mention its unchanged inputs.
+        // Intern the proved prefix once before resolving tracked reads.
+        if go_spilled != 0 {
+            for root in super::calls::argument_registers(CallConvention::GoInternalAmd64)
+                .iter()
+                .take(usize::from(go_spilled))
+            {
+                self.vars.intern_register(root, &self.budget)?;
+            }
+        }
         self.resolve_late_reads()?;
         self.block_sets()
     }
@@ -4340,13 +4387,26 @@ impl<'a> Builder<'a> {
     /// Reads and bounds that depend on the complete variable set.
     fn resolve_late_reads(&mut self) -> Result<(), Stop> {
         // Go internal calls read every tracked register the ABI may pass.
-        for (index, convention) in std::mem::take(&mut self.go_calls) {
+        for (index, convention, bounds) in std::mem::take(&mut self.go_calls) {
             let plan = &mut self.plans[index as usize];
             for root in convention.input_registers() {
                 if let Some(var) = self.vars.lookup_register(root)
                     && !plan.uses.contains(&var)
                 {
                     plan.uses.push(var);
+                }
+            }
+            // Only the two encoded operands can add reads. Mark them live
+            // before pruning phis, even if a predecessor was visited later.
+            if let Some(pair) = bounds.and_then(crate::go_pclntab::bounds::decode) {
+                for operand in pair {
+                    if let crate::go_pclntab::bounds::Operand::Register(root) = operand
+                        && let Some(var) = self.vars.lookup_register(root)
+                        && !plan.uses.contains(&var)
+                    {
+                        plan.uses.push(var);
+                        plan.bounds_reads += 1;
+                    }
                 }
             }
         }
@@ -6082,6 +6142,22 @@ impl Sink for Builder<'_> {
                     written,
                     spare,
                 });
+            }
+        }
+        // Read the renaming stack before the call commits its clobbers.
+        // Keep the value on the call so SSA rewrites also update this use.
+        // An absent definition or a lazy clobber supplies no operand.
+        if convention == CallConvention::GoInternalAmd64 {
+            let plan = &self.plans[self.current as usize];
+            for &var in plan.uses.iter().rev().take(usize::from(plan.bounds_reads)) {
+                if let Some(&Reach::Value(value)) = self.stacks[usize::from(var)].last() {
+                    args.push(Arg {
+                        loc: ArgLoc::Register(var),
+                        value,
+                        written: true,
+                        spare: false,
+                    });
+                }
             }
         }
         Ok(args)

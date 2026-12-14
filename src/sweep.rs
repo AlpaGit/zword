@@ -1849,9 +1849,35 @@ fn with_x64_call_evidence(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// Go input recovery (bit 77) over the preceding key.
+/// Only the semantics and the callee answers change; non-Go functions drop
+/// bit 77 in `for_graph_with_callees`, so their stored artifacts keep their
+/// ids.
+fn with_go_inputs(mut key: ProfileKey) -> ProfileKey {
+    let semantic = semantic_profiles::with_go_inputs(semantic_profile_of(Some(&key)));
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+fn supports_aarch64_go_inputs(name: &str) -> bool {
+    matches!(
+        name,
+        ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE
+            | PE_AARCH64_SWEEP_PROFILE
+            | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+    )
+}
+
 fn newest_key_for_snapshot(name: &str, x64: bool) -> ProfileKey {
     if x64 {
-        with_x64_call_evidence(stack_store_newest_key(profile(name)))
+        with_go_inputs(with_x64_call_evidence(stack_store_newest_key(profile(
+            name,
+        ))))
+    } else if supports_aarch64_go_inputs(name) {
+        with_go_inputs(newest_key(profile(name)))
     } else {
         newest_key(profile(name))
     }
@@ -2950,8 +2976,14 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let conditions = source_conditions_semantic_key(key.clone());
     let has_new_layer = latest != previous_semantic;
     let has_previous_layer = previous_semantic != conditions;
+    let x64_call = stack_stores.clone().map(with_x64_call_evidence);
+    let go_inputs = x64_call
+        .clone()
+        .map(with_go_inputs)
+        .or_else(|| supports_aarch64_go_inputs(&key.name).then(|| with_go_inputs(newest.clone())));
     [
-        stack_stores.clone().map(with_x64_call_evidence),
+        go_inputs,
+        x64_call,
         stack_stores,
         leavew,
         (has_new_layer && newest != latest).then_some(newest),
@@ -4227,9 +4259,10 @@ fn prepare_earlier_sweep_without_snapshot(
         Ok(ImageSource::RawFirmware { view, .. }) if view.architecture == "arm" => {
             newest_key(profile(RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE))
         }
-        Ok(ImageSource::MachoSlice { parent, index }) => newest_key(profile(newest_macho_profile(
-            slice_is_arm64e_x1(parent, *index),
-        ))),
+        Ok(ImageSource::MachoSlice { parent, index }) => newest_key_for_snapshot(
+            newest_macho_profile(slice_is_arm64e_x1(parent, *index)),
+            false,
+        ),
         // Fileset and dyld cache views keep v117: neither reads the compact
         // unwind index (`Image::macho_cleanup`).
         Ok(ImageSource::Fileset { parent, .. } | ImageSource::Dyld { parent, .. })
@@ -5687,7 +5720,10 @@ impl SweepRunner {
         let (key, verified_image) = if capture.is_some() {
             // A captured draft is thin Mach-O arm64: v183 (v181 and earlier
             // before).
-            (newest_key(profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE)), None)
+            (
+                newest_key_for_snapshot(MACHO_BRANCH_PROOFS_SWEEP_PROFILE, false),
+                None,
+            )
         } else {
             verified_snapshot_sweep_profile(snapshot_path, binary_id)?
         };
@@ -5979,7 +6015,10 @@ impl SweepRunner {
                         || *key == metadata_starts_newest_key(profile(&key.name))
                         || *key == leavew_newest_key(profile(&key.name))
                         || *key == stack_store_newest_key(profile(&key.name))
+                        || *key
+                            == with_x64_call_evidence(stack_store_newest_key(profile(&key.name)))
                         || *key == newest_key_for_snapshot(&key.name, true)
+                        || *key == newest_key_for_snapshot(&key.name, false)
                         || *key == newest_key(profile(&key.name)))
             });
         let batched = manifest.has_batch_results();
@@ -8740,6 +8779,11 @@ mod tests {
                     assert!(super::semantic_profile_of(Some(&detached)).has_callee_types());
                     assert!(
                         detached == super::newest_key_for_snapshot(&key.name, true)
+                            || detached == super::newest_key_for_snapshot(&key.name, false)
+                            || detached
+                                == super::with_x64_call_evidence(super::stack_store_newest_key(
+                                    key.clone()
+                                ))
                             || detached == super::stack_store_newest_key(key.clone())
                             || detached == super::leavew_newest_key(key.clone())
                             || detached == super::latest_semantic_key(key.clone())
@@ -9024,6 +9068,8 @@ user-definitions
         let mut top_bit = 0;
         let mut wide = Vec::new();
         let mut evidence = Vec::new();
+        let mut go_x64 = Vec::new();
+        let mut go_arm64 = Vec::new();
         for key in &keys {
             let json = serde_json::to_string(key).unwrap();
             if key.semantic_profile & (1 << 75) != 0 {
@@ -9031,6 +9077,7 @@ user-definitions
                 let former = super::leavew_newest_key(base.clone());
                 assert!(keys.contains(&former));
                 let coverage = super::stack_store_newest_key(base);
+                let x64_call = super::with_x64_call_evidence(coverage.clone());
                 if key.semantic_profile & (1 << 76) == 0 {
                     assert_eq!(key, &coverage);
                     assert_eq!(key.semantic_profile, former.semantic_profile | (1 << 75));
@@ -9048,14 +9095,44 @@ user-definitions
                         Some(format!("sha256:{:x}", hash.finalize()))
                     );
                     wide.push(key.name.as_str());
-                } else {
+                } else if key.semantic_profile & (1 << 77) == 0 {
                     assert!(keys.contains(&coverage));
-                    assert_eq!(key, &super::newest_key_for_snapshot(&key.name, true));
+                    assert_eq!(key, &x64_call);
                     assert_eq!(key.semantic_profile, coverage.semantic_profile | (1 << 76));
                     assert_eq!(key.semantic_profile >> 64, (1 << 11) | (1 << 12));
                     assert_ne!(key.callee_sources, coverage.callee_sources);
                     evidence.push(key.name.as_str());
+                } else {
+                    assert!(keys.contains(&x64_call));
+                    assert_eq!(key, &super::newest_key_for_snapshot(&key.name, true));
+                    assert_eq!(key.semantic_profile, x64_call.semantic_profile | (1 << 77));
+                    assert_eq!(
+                        key.semantic_profile >> 64,
+                        (1 << 11) | (1 << 12) | (1 << 13)
+                    );
+                    assert_ne!(key.callee_sources, x64_call.callee_sources);
+                    go_x64.push(key.name.as_str());
                 }
+                assert!(json.contains(&format!(
+                    "\"semantic_profile\":\"{}\",",
+                    key.semantic_profile
+                )));
+                let reloaded: super::ProfileKey = serde_json::from_str(&json).unwrap();
+                assert_eq!(key, &reloaded);
+                assert!(serde_json::from_str::<U64ProfileKey>(&json).is_err());
+                let id = super::profile_id_for(limits, key).unwrap();
+                assert_eq!(id, super::profile_id_for(limits, &reloaded).unwrap());
+                assert_ne!(id, u64_profile_id_for(limits, &former));
+                continue;
+            }
+            if key.semantic_profile & (1 << 77) != 0 {
+                let former = super::newest_key(super::profile(&key.name));
+                assert!(keys.contains(&former));
+                assert_eq!(key, &super::newest_key_for_snapshot(&key.name, false));
+                assert_eq!(key.semantic_profile, former.semantic_profile | (1 << 77));
+                assert_eq!(key.semantic_profile >> 64, 1 << 13);
+                assert_ne!(key.callee_sources, former.callee_sources);
+                go_arm64.push(key.name.as_str());
                 assert!(json.contains(&format!(
                     "\"semantic_profile\":\"{}\",",
                     key.semantic_profile
@@ -9093,10 +9170,13 @@ user-definitions
         expected_wide.sort_unstable();
         wide.sort_unstable();
         evidence.sort_unstable();
+        go_x64.sort_unstable();
         assert_eq!(wide, expected_wide);
         assert_eq!(evidence, expected_wide);
+        assert_eq!(go_x64, expected_wide);
+        assert_eq!(go_arm64, [super::PE_AARCH64_SWEEP_PROFILE]);
         assert!(
-            keys.len() - wide.len() - evidence.len() > 500,
+            keys.len() - wide.len() - evidence.len() - go_x64.len() - go_arm64.len() > 500,
             "{}",
             keys.len()
         );
@@ -10953,7 +11033,16 @@ user-definitions
             assert_eq!(current.discovery_status, DiscoveryStatus::Complete);
             assert_eq!(current.candidate_count, old.candidate_count);
             assert_ne!(current.sweep_id, old.sweep_id);
-            assert_eq!(current.sweep_id, fixture.prepare_newest(successor).sweep_id);
+            let successor_key = newest_key_for_snapshot(successor, false);
+            assert_eq!(
+                current.sweep_id,
+                profile_id_for(
+                    plan_limits(DiscoveryLimits::default(), &successor_key),
+                    &successor_key
+                )
+                .unwrap()
+            );
+            assert_ne!(current.sweep_id, fixture.prepare_newest(successor).sweep_id);
             assert_eq!(old.sweep_id, fixture.prepare_newest(earlier).sweep_id);
             if index == 2 {
                 let refused = fixture.prepare_newest(MACHO_BRANCH_PROOFS_SWEEP_PROFILE);
@@ -12219,11 +12308,14 @@ user-definitions
         let snapshot = open_snapshot(&fixture.root, &fixture.binary_id)?;
         let (name, _, cpu) = snapshot_sweep_profile(&snapshot);
         let old = stack_store_newest_key(profile(name));
+        let evidence = with_x64_call_evidence(old.clone());
         let now = cpu.newest_key(name);
-        assert_eq!(now.semantic_profile, old.semantic_profile | (1 << 76));
-        assert_ne!(now.callee_sources, old.callee_sources);
+        assert_eq!(evidence.semantic_profile, old.semantic_profile | (1 << 76));
+        assert_eq!(now.semantic_profile, evidence.semantic_profile | (1 << 77));
+        assert_ne!(evidence.callee_sources, old.callee_sources);
+        assert_ne!(now.callee_sources, evidence.callee_sources);
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
-        assert!(keys.starts_with(&[now.clone(), old.clone()]));
+        assert!(keys.starts_with(&[now.clone(), evidence.clone(), old.clone()]));
         let limits = DiscoveryLimits::default();
         let previous = prepare_sweep_profile(
             &fixture.root,
@@ -12233,17 +12325,30 @@ user-definitions
             Some(&snapshot),
             || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
         )?;
+        let prior_go = prepare_sweep_profile(
+            &fixture.root,
+            &fixture.binary_id,
+            limits,
+            evidence.clone(),
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(&fixture.root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
         let latest = fixture.prepare();
         assert_eq!(
             previous.sweep_id,
             profile_id_for(plan_limits(limits, &old), &old)?
         );
         assert_eq!(
+            prior_go.sweep_id,
+            profile_id_for(plan_limits(limits, &evidence), &evidence)?
+        );
+        assert_eq!(
             latest.sweep_id,
             profile_id_for(plan_limits(limits, &now), &now)?
         );
-        assert_ne!(latest.sweep_id, previous.sweep_id);
-        for id in [&previous.sweep_id, &latest.sweep_id] {
+        assert_ne!(latest.sweep_id, prior_go.sweep_id);
+        assert_ne!(prior_go.sweep_id, previous.sweep_id);
+        for id in [&previous.sweep_id, &prior_go.sweep_id, &latest.sweep_id] {
             assert!(SweepRunner::open(&fixture.root, &fixture.binary_id, id)?.writable);
         }
         // No known call target is required. A call may be indirect, and an
@@ -12365,8 +12470,12 @@ user-definitions
         let fixture = Fixture::build_with_code(183, &code);
         let limits = DiscoveryLimits::default();
         let default = fixture.prepare();
-        assert_eq!(default.sweep_id, fixture.prepare_newest(v180).sweep_id);
-        assert_eq!(default.sweep_id, profile_id_for(limits, &key)?);
+        let default_key = newest_key_for_snapshot(v180, false);
+        assert_eq!(default.sweep_id, profile_id_for(limits, &default_key)?);
+        let prior = fixture.prepare_newest(v180);
+        assert_eq!(prior.sweep_id, profile_id_for(limits, &key)?);
+        assert_ne!(prior.sweep_id, default.sweep_id);
+        assert!(SweepRunner::open(&fixture.root, &fixture.binary_id, &prior.sweep_id)?.writable);
         let earlier = fixture.prepare_newest(v133);
         assert_eq!(earlier.sweep_id, profile_id_for(limits, &before)?);
         assert_ne!(earlier.sweep_id, default.sweep_id);

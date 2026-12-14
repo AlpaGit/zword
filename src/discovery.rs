@@ -4308,11 +4308,14 @@ mod tests {
                                 args_size_offset: 0,
                                 defer_return: None,
                                 arg_liveness: None,
+                                input_groups: None,
+                                stack_pair: None,
                             })
                             .collect(),
                         total: 3,
                         truncated: false,
                         invalid_names: false,
+                        bounds: None,
                     },
                 }),
                 ..FunctionSymbols::default()

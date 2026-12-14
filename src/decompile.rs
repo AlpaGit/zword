@@ -240,7 +240,7 @@ impl CallSiteEvidence {
     }
 }
 
-fn original_instruction<'a>(
+pub(super) fn original_instruction<'a>(
     ir: &'a FunctionIr,
     function: &hir::Function,
     instruction: origin::InsnIx,

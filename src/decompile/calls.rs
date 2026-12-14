@@ -166,6 +166,10 @@ pub enum SignatureEvidence {
     /// has no row for (`library_types::declared`), for a call bound to
     /// that library: the use-types layer only.
     DocumentedDeclaration,
+    /// Two implicit operands selected by Go 1.26 PCDATA. Only the register
+    /// operands have SSA values in args. The encoding includes literal
+    /// operands, the error code and signedness.
+    GoPanicBounds { encoded: u16 },
 }
 
 /// What a callee is known by.
@@ -480,6 +484,39 @@ pub trait CalleeSource {
         self.stack_argument_reads(address, convention)
     }
 
+    /// Whether a verified Go 1.20+ entry has an empty ABIInternal input area.
+    fn go_empty_inputs(&self, _address: u64) -> bool {
+        false
+    }
+
+    /// Full-width integer input registers proved by the Go amd64 stack
+    /// growth path and its entire argument area, in ABIInternal order.
+    fn go_spilled_inputs(&self, _address: u64) -> Option<u8> {
+        None
+    }
+
+    /// Word-aligned input and output area of an ordinary Go amd64 entry.
+    /// This alone proves neither argument count nor register assignment.
+    fn go_area_words(&self, _address: u64) -> Option<u8> {
+        None
+    }
+
+    /// Signature evidence from displaced, padded or aligned Go stack splits
+    /// or verified concrete stack method descriptors.
+    fn go_frame(&self, _address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        None
+    }
+
+    /// Bounded top-level Go multiword input boundaries from FUNCDATA slot 5.
+    fn go_input_groups(&self, _address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        None
+    }
+
+    /// Go 1.26 amd64 PCDATA at a direct panicBounds call, keyed by call PC.
+    fn go_panic_bounds(&self, _pc: u64, _target: u64) -> Option<u16> {
+        None
+    }
+
     /// Bit 76 asks for the byte extent of incoming stack reads, including
     /// reads that extend past a single word.
     fn stack_argument_widths(
@@ -741,18 +778,19 @@ pub fn function_convention(
     {
         return Some(CallConvention::MipsO32);
     }
-    let go = ir
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instructions)
-        .flat_map(|instruction| &instruction.effects)
-        .any(|effect| {
-            matches!(effect, Effect::AbiCall {
-                convention: CallConvention::GoInternalAmd64 | CallConvention::GoInternalArm64,
-                go_evidence: Some(evidence),
-                ..
-            } if evidence.caller_entry == ir.entry)
-        });
+    let go = side.go_forwarder
+        || ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .flat_map(|instruction| &instruction.effects)
+            .any(|effect| {
+                matches!(effect, Effect::AbiCall {
+                    convention: CallConvention::GoInternalAmd64 | CallConvention::GoInternalArm64,
+                    go_evidence: Some(evidence),
+                    ..
+                } if evidence.caller_entry == ir.entry)
+            });
     match go {
         true => go_register_convention(&side.architecture),
         false
@@ -1900,6 +1938,22 @@ impl RecoveredCall {
     }
 }
 
+pub fn float_argument_registers(convention: CallConvention) -> &'static [&'static str] {
+    match convention {
+        CallConvention::GoInternalAmd64 => super::abi::GO_INTERNAL_AMD64.fp_args,
+        CallConvention::GoInternalArm64 => super::abi::GO_INTERNAL_ARM64.fp_args,
+        _ => &[],
+    }
+}
+
+/// Copy the location with the call table. The descriptor proves a type
+/// even when an escaped address prevents replacing memory by a local.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StackAccess {
+    Objects(VarId),
+    Memory,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CallTable {
     pub calls: Vec<RecoveredCall>,
@@ -1912,6 +1966,9 @@ pub struct CallTable {
     /// from a table that names functions (`CalleeSource::defined_name`).
     /// A stub, a thunk or an inferred name keeps `sub_<entry>`.
     pub definition_name: Option<String>,
+    /// Physical arguments remain individually addressable in the IR.
+    pub(crate) go_input_groups: Option<crate::go_pclntab::GoGroups>,
+    pub(crate) go_stack_pair: Option<(StackAccess, u8)>,
     /// Constants printed as the strings and data names they point at.
     pub constants: super::literals::Constants,
     by_value: IdMap<ValueId, u32>,
@@ -3356,6 +3413,7 @@ fn passed_through<'a>(
     root: &str,
     callees: &dyn CalleeSource,
     calls_at: &BTreeSet<InsnIx>,
+    go_inputs: bool,
 ) -> Option<&'a Arg> {
     let var = register(function, root)?;
     let arg = site
@@ -3385,12 +3443,138 @@ fn passed_through<'a>(
         calls_at,
         false,
         false,
+        go_inputs,
         &mut StackEvidence::default(),
     );
     handed
         .iter()
         .any(|handed| handed.place == ArgPlace::Register(result))
         .then_some(arg)
+}
+
+fn input_reaches(
+    function: &Function,
+    id: ValueId,
+    register: VarId,
+    callees: &dyn CalleeSource,
+) -> bool {
+    // Walk each reaching definition once, including loop entry edges.
+    // Bound both the work and the stack even for a very wide join.
+    let mut work = [id; 64];
+    let (mut next, mut end) = (0, 1);
+    let mut grounded = false;
+    let mut edges = 0;
+    while next < end {
+        let value = function.value(work[next]);
+        next += 1;
+        // Taint also follows every candidate operand of a call. Here we
+        // need only the definition. Emission checks its dependencies.
+        match &value.op {
+            Op::Unknown { .. } => return false,
+            Op::Phi { inputs, .. } => {
+                if inputs.is_empty() || inputs.len() > work.len() - edges {
+                    return false;
+                }
+                edges += inputs.len();
+                for &(_, input) in inputs {
+                    if !work[..end].contains(&input) {
+                        let Some(slot) = work.get_mut(end) else {
+                            return false;
+                        };
+                        *slot = input;
+                        end += 1;
+                    }
+                }
+                continue;
+            }
+            Op::CallResult {
+                call,
+                loc: RetLoc::Live(source),
+            } if *source == register => {
+                let Op::Call(producer) = &function.value(*call).op else {
+                    return false;
+                };
+                if producer.convention != Some(CallConvention::GoInternalAmd64)
+                    || !matches!(producer.target, Target::Direct { address }
+                        if callees.start(address) == Some(Start::Go))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        grounded = true;
+    }
+    grounded
+}
+
+/// An indirect target may be a closure or an interface dispatch. Only a
+/// direct Go entry can supply the compiler's empty input area for this call.
+fn go_has_empty_inputs(site: &CallSite, callees: &dyn CalleeSource) -> bool {
+    let (Target::Direct { address }, Some(abi)) = (site.target, site.convention) else {
+        return false;
+    };
+    is_go_register_convention(abi)
+        && callees.start(address) == Some(Start::Go)
+        && callees.go_empty_inputs(address)
+}
+
+/// Both SSA liveness and recovery require the original direct call.
+pub(super) fn bounds_target(insn: &crate::ir::InstructionIr) -> Option<u64> {
+    let [
+        crate::ir::Effect::AbiCall {
+            target: crate::ir::ControlTarget::Direct { address: raw },
+            convention: CallConvention::GoInternalAmd64,
+            ..
+        },
+    ] = insn.effects.as_slice()
+    else {
+        return None;
+    };
+    (insn.size == 5).then_some(*raw)
+}
+
+fn panic_inputs(
+    function: &Function,
+    site: &CallSite,
+    insn: &crate::ir::InstructionIr,
+    callees: &dyn CalleeSource,
+) -> Option<(u16, Vec<RecoveredArg>)> {
+    use crate::go_pclntab::bounds::{Operand, decode};
+    let address = bounds_target(insn)?;
+    if site.target != (Target::Direct { address }) {
+        return None;
+    }
+    let encoded = callees.go_panic_bounds(insn.address, address)?;
+    let mut inputs = [None; 2];
+    let mut n = 0;
+    for operand in decode(encoded)? {
+        let Operand::Register(root) = operand else {
+            continue;
+        };
+        let var = register(function, root)?;
+        // SSA records explicit PCDATA reads alongside the ABI candidates.
+        // Select by physical register, including repeated uses of one value.
+        let value = site
+            .args
+            .iter()
+            .find(|arg| arg.loc == ArgLoc::Register(var))?
+            .value;
+        if !input_reaches(function, value, var, callees) {
+            return None;
+        }
+        inputs[n] = Some(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value,
+            confidence: Confidence::Medium,
+            float: None,
+        });
+        n += 1;
+    }
+    // The recovered call owns the register operands after the SSA walk.
+    let mut args = Vec::with_capacity(n);
+    args.extend(inputs.into_iter().flatten());
+    Some((encoded, args))
 }
 
 /// `further` is how many argument positions the further results the
@@ -3410,6 +3594,7 @@ fn arguments(
     calls_at: &BTreeSet<InsnIx>,
     valid_c: bool,
     call_boundaries: bool,
+    go_inputs: bool,
     stack: &mut StackEvidence<'_>,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
@@ -3425,6 +3610,45 @@ fn arguments(
     let registers = argument_registers(convention);
     if registers.is_empty() {
         return (Vec::new(), Source::Unknown);
+    }
+    if go_inputs
+        && convention == CallConvention::GoInternalAmd64
+        && prototype.is_none()
+        && let Target::Direct { address } = site.target
+        && let Some(n @ 1..=9) = callees.go_spilled_inputs(address)
+    {
+        // Check the prefix on the stack. Do not construct heuristic state
+        // for unused registers or allocate an argument list on failure.
+        let inputs = &mut [None; 9][..usize::from(n)];
+        for (slot, root) in inputs.iter_mut().zip(registers) {
+            let Some(var) = register(function, root) else {
+                break;
+            };
+            let Some(arg) = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))
+            else {
+                break;
+            };
+            if !input_reaches(function, arg.value, var, callees) {
+                break;
+            }
+            *slot = Some((var, arg.value));
+        }
+        if inputs.last().is_some_and(Option::is_some) {
+            // The recovered call owns the arguments after the SSA walk.
+            let mut args = Vec::with_capacity(inputs.len());
+            for &(var, value) in inputs.iter().flatten() {
+                args.push(RecoveredArg {
+                    place: ArgPlace::Register(var),
+                    value,
+                    confidence: Confidence::Medium,
+                    float: None,
+                });
+            }
+            return (args, Source::Summary);
+        }
     }
     // One entry per argument register: the value before the call, absent
     // when an earlier call or an unmodeled instruction left it unknown on
@@ -3557,7 +3781,7 @@ fn arguments(
         for (position, root) in registers.iter().enumerate().take(further).skip(args.len()) {
             let held = state[position]
                 .map(|(arg, _)| arg)
-                .or_else(|| passed_through(function, site, root, callees, calls_at));
+                .or_else(|| passed_through(function, site, root, callees, calls_at, go_inputs));
             let Some(arg) = held else {
                 break;
             };
@@ -4316,6 +4540,8 @@ fn describe(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    go_inputs: bool,
+    call_ir: Option<&crate::ir::FunctionIr>,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -4589,7 +4815,22 @@ fn describe(
     {
         stack.lookup = Some(&lookup);
     }
-    let (mut args, mut arity) = if contract_arg.is_some() || objc_arc.is_some() {
+    let bounds = if go_inputs
+        && !tail
+        && prototype.is_none()
+        && site.convention == Some(CallConvention::GoInternalAmd64)
+        && name.as_deref() == Some("runtime_panicBounds")
+    {
+        call_ir
+            .and_then(|ir| super::original_instruction(ir, function, instruction))
+            .and_then(|insn| panic_inputs(function, site, insn, callees))
+    } else {
+        None
+    };
+    let bounds_code = bounds.as_ref().map(|(encoded, _)| *encoded);
+    let (mut args, mut arity) = if let Some((_, inputs)) = bounds {
+        (inputs, Source::Summary)
+    } else if contract_arg.is_some() || objc_arc.is_some() {
         let argument = contract_arg
             .and_then(|root| register(function, root))
             .and_then(|var| {
@@ -4605,6 +4846,8 @@ fn describe(
                 })
             });
         (argument.into_iter().collect(), Source::Summary)
+    } else if go_inputs && prototype.is_none() && go_has_empty_inputs(site, callees) {
+        (Vec::new(), Source::Summary)
     } else {
         let (mut args, mut arity) = arguments(
             function,
@@ -4617,6 +4860,7 @@ fn describe(
             calls_at,
             valid_c,
             call_boundaries,
+            go_inputs,
             &mut stack,
         );
         if call_boundaries && !(prototype.is_some() && stack.incomplete) {
@@ -4784,7 +5028,12 @@ fn describe(
         arity = Source::Summary;
         inferred_arity = false;
     }
-    let (arg_strings, arg_symbols) = constant_arguments(&args, function, callees, &selector);
+    let (arg_strings, arg_symbols) = if bounds_code.is_some() {
+        // Bounds operands are always integer bounds, never string pointers.
+        (Vec::new(), Vec::new())
+    } else {
+        constant_arguments(&args, function, callees, &selector)
+    };
     let float_withheld = ambiguous_floats(function, site, &args);
     RecoveredCall {
         float_withheld,
@@ -4799,14 +5048,22 @@ fn describe(
         args,
         arity,
         inferred_arity,
-        signature_evidence: prototype.and_then(|prototype| match (arc_contracts, prototype.row) {
-            (true, row) if row == u32::MAX - 1 => Some(SignatureEvidence::ObjcArcRuntimeContract),
-            (true, row) if row == u32::MAX - 2 => Some(SignatureEvidence::DarwinRuntimeDeclaration),
-            (_, DECLARED_ROW) if declared.is_some() => {
-                Some(SignatureEvidence::DocumentedDeclaration)
-            }
-            _ => None,
-        }),
+        signature_evidence: if let Some(encoded) = bounds_code {
+            Some(SignatureEvidence::GoPanicBounds { encoded })
+        } else {
+            prototype.and_then(|prototype| match (arc_contracts, prototype.row) {
+                (true, row) if row == u32::MAX - 1 => {
+                    Some(SignatureEvidence::ObjcArcRuntimeContract)
+                }
+                (true, row) if row == u32::MAX - 2 => {
+                    Some(SignatureEvidence::DarwinRuntimeDeclaration)
+                }
+                (_, DECLARED_ROW) if declared.is_some() => {
+                    Some(SignatureEvidence::DocumentedDeclaration)
+                }
+                _ => None,
+            })
+        },
         incomplete_arguments,
         hide_arguments,
         show_objc_receiver,
@@ -5304,6 +5561,8 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        false,
+        None,
     )
 }
 
@@ -5326,6 +5585,8 @@ pub(super) fn recover_with_objc_arc(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    go_inputs: bool,
+    call_ir: Option<&crate::ir::FunctionIr>,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -5401,6 +5662,8 @@ pub(super) fn recover_with_objc_arc(
             floats_and_saves,
             cover_stores,
             x64_call_evidence,
+            go_inputs,
+            call_ir,
         );
         let index = table.calls.len() as u32;
         match value {

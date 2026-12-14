@@ -447,6 +447,10 @@ impl PassSet {
     /// Bit 76. Use stack argument widths and the revised ELF unwind
     /// evidence for x86-64 calls and their exception paths.
     pub const X64_CALL_EVIDENCE: Self = Self(1 << 68);
+    /// Bit 77. Recover Go ABIInternal inputs from empty input areas, stack
+    /// growth spills, forwarding jumps, bounded argument traces, concrete
+    /// stack method descriptors and Go 1.26 runtime.panicBounds PCDATA.
+    pub const GO_INPUTS: Self = Self(1 << 69);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -1022,6 +1026,10 @@ impl SemanticProfile {
         self.passes.contains(PassSet::X64_CALL_EVIDENCE)
     }
 
+    pub(crate) const fn has_go_inputs(&self) -> bool {
+        self.passes.contains(PassSet::GO_INPUTS)
+    }
+
     pub(crate) const fn has_simd_conversions(&self) -> bool {
         self.passes.contains(PassSet::SIMD_CONVERSIONS)
     }
@@ -1369,6 +1377,7 @@ const GUARDED_CLAMPS_PROFILE_OFFSET: ProfileId = 1 << 73;
 const SIMD_CONVERSIONS_PROFILE_OFFSET: ProfileId = 1 << 74;
 const STACK_STORE_COVERAGE_PROFILE_OFFSET: ProfileId = 1 << 75;
 const X64_CALL_EVIDENCE_PROFILE_OFFSET: ProfileId = 1 << 76;
+const GO_INPUTS_PROFILE_OFFSET: ProfileId = 1 << 77;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
@@ -1414,7 +1423,8 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | LINUX_EXIT_PROFILE_OFFSET
     | SIMD_CONVERSIONS_PROFILE_OFFSET
     | STACK_STORE_COVERAGE_PROFILE_OFFSET
-    | X64_CALL_EVIDENCE_PROFILE_OFFSET;
+    | X64_CALL_EVIDENCE_PROFILE_OFFSET
+    | GO_INPUTS_PROFILE_OFFSET;
 /// The twin offsets whose rows are made individually by `lazy_twin`.
 /// Each would double the number of combinations in `twins`. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
@@ -1976,6 +1986,9 @@ fn lazy_twin_shared(
         }
         if lazy & X64_CALL_EVIDENCE_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::X64_CALL_EVIDENCE);
+        }
+        if lazy & GO_INPUTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::GO_INPUTS);
         }
         if lazy & SIMD_CONVERSIONS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::SIMD_CONVERSIONS);
@@ -3194,7 +3207,69 @@ pub(crate) fn with_slot_calls_for_graph(
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
     static CURRENT: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
-    CURRENT.get_or_init(|| with_x64_call_evidence(before_x64_call_evidence()))
+    CURRENT.get_or_init(|| with_go_inputs(before_go_inputs()))
+}
+
+pub(crate) fn before_go_inputs() -> &'static SemanticProfile {
+    with_x64_call_evidence(before_x64_call_evidence())
+}
+
+pub(crate) fn with_go_inputs(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, GO_INPUTS_PROFILE_OFFSET, 0)
+}
+
+fn without_go_inputs(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, GO_INPUTS_PROFILE_OFFSET)
+}
+
+pub(crate) fn graph_has_go_call(graph: &crate::analysis::FunctionGraph) -> bool {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .any(|record| record.go_call.is_some())
+}
+
+fn graph_has_go_tail_evidence(
+    graph: &crate::analysis::FunctionGraph,
+    callees: &dyn super::calls::CalleeSource,
+) -> bool {
+    graph.blocks.iter().any(|block| {
+        let Some(last) = block.instructions.last() else {
+            return false;
+        };
+        if !matches!(last.flow.as_str(), "branch" | "conditional_branch") {
+            return false;
+        }
+        last.successors.iter().any(|&target| {
+            graph
+                .blocks
+                .binary_search_by_key(&target, |b| b.start)
+                .is_err()
+                && (callees.go_empty_inputs(target) || callees.go_spilled_inputs(target).is_some())
+        })
+    })
+}
+
+fn with_go_inputs_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+    callees: &dyn super::calls::CalleeSource,
+) -> &'static SemanticProfile {
+    if !matches!(graph.architecture.as_str(), "x86_64" | "aarch64") {
+        return base;
+    }
+    if graph_has_go_call(graph)
+        || callees.go_input_groups(graph.entry).is_some()
+        || callees.go_frame(graph.entry).is_some()
+        || callees.go_spilled_inputs(graph.entry).is_some()
+        || (graph.blocks.len() == 1 && callees.go_area_words(graph.entry).is_some())
+        || graph_has_go_tail_evidence(graph, callees)
+    {
+        with_go_inputs(base)
+    } else {
+        base
+    }
 }
 
 pub(crate) fn before_x64_call_evidence() -> &'static SemanticProfile {
@@ -3978,6 +4053,10 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.has_go_inputs() {
+        let base = for_graph_with_callees(without_go_inputs(requested), graph, callees);
+        return with_go_inputs_for_graph(base, graph, callees);
+    }
     if requested.has_x64_call_evidence() {
         let base = for_graph_with_callees(without_x64_call_evidence(requested), graph, callees);
         return with_x64_call_evidence_for_graph(base, graph);
@@ -4590,6 +4669,10 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.has_go_inputs() {
+        let base = for_graph(without_go_inputs(requested), graph);
+        return with_go_inputs_for_graph(base, graph, &super::calls::NoCallees);
+    }
     if requested.has_x64_call_evidence() {
         let base = for_graph(without_x64_call_evidence(requested), graph);
         return with_x64_call_evidence_for_graph(base, graph);
@@ -5145,7 +5228,8 @@ mod tests {
     fn ids_above_64_bits_have_one_string_form_that_u64_readers_refuse() {
         let wide = current().id;
         assert_eq!(before_x64_call_evidence().id >> 64, 4095);
-        assert_eq!(wide >> 64, 8191);
+        assert_eq!(before_go_inputs().id >> 64, 8191);
+        assert_eq!(wide >> 64, 16383);
         assert_eq!(id_json(wide), format!("\"{wide}\""));
         assert_eq!(id_json(ProfileId::MAX), format!("\"{}\"", ProfileId::MAX));
         assert_eq!(id_json(ProfileId::from(u64::MAX)), u64::MAX.to_string());
@@ -5180,11 +5264,11 @@ mod tests {
         // tail jumps through loaded pointers, bit 71 the landing pad layer,
         // bit 72 the layer of callers' later calls and overwrites of X1,
         // bit 73 the guarded clamp layer and bit 74 the SIMD conversion
-        // layer. Bit 75 covers full stack stores and bit 76 adds x86-64
-        // call evidence. Bit 77 remains free.
+        // layer. Bit 75 covers full stack stores, bit 76 adds x86-64
+        // call evidence, and bit 77 adds Go input recovery. Bit 78 remains free.
         assert_eq!(profile(wide), Some(current()));
-        assert_eq!(profile(wide | 1 << 77), None);
-        assert_eq!(profile(1 << 77 | NATIVE_HIR_PROFILE), None);
+        assert_eq!(profile(wide | 1 << 78), None);
+        assert_eq!(profile(1 << 78 | NATIVE_HIR_PROFILE), None);
     }
 
     /// Bit 64, the first above the former `u64` id, is the Darwin `exit`
@@ -5865,7 +5949,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            X64_CALL_EVIDENCE_PROFILE_OFFSET
+            GO_INPUTS_PROFILE_OFFSET
+                + X64_CALL_EVIDENCE_PROFILE_OFFSET
                 + STACK_STORE_COVERAGE_PROFILE_OFFSET
                 + SIMD_CONVERSIONS_PROFILE_OFFSET
                 + LINUX_EXIT_PROFILE_OFFSET
@@ -6455,6 +6540,7 @@ mod tests {
             let latest = for_graph(current(), &graph);
             assert_eq!(latest, with_x64_call_evidence_for_graph(now, &graph));
             assert_eq!(latest.has_x64_call_evidence(), architecture == "x86_64");
+            assert!(!latest.has_go_inputs());
         }
         // Legacy rows have no twin; an unknown id stays unknown.
         assert_eq!(with_constant_literals(legacy_for_ir(32)), legacy_for_ir(32));
@@ -6523,6 +6609,7 @@ mod tests {
             SIMD_CONVERSIONS_PROFILE_OFFSET,
             STACK_STORE_COVERAGE_PROFILE_OFFSET,
             X64_CALL_EVIDENCE_PROFILE_OFFSET,
+            GO_INPUTS_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -6575,7 +6662,8 @@ mod tests {
             | SIMD_CONVERSIONS_PROFILE_OFFSET
             | STACK_STORE_COVERAGE_PROFILE_OFFSET
             | X64_CALL_EVIDENCE_PROFILE_OFFSET;
-        let high = LAZY_OFFSETS & !special & !0xffff_ffff & !newest;
+        let go_layer = GO_INPUTS_PROFILE_OFFSET;
+        let high = LAZY_OFFSETS & !special & !go_layer & !0xffff_ffff & !newest;
         let subsets = |mask: ProfileId| {
             let mut all = Vec::new();
             let mut subset = mask;
@@ -6607,7 +6695,18 @@ mod tests {
         for layers in subsets(special) {
             combinations.extend([layers, layers | low, layers | newest]);
         }
-        combinations.push(LAZY_OFFSETS);
+        combinations.extend([
+            go_layer,
+            go_layer | low,
+            go_layer | high,
+            go_layer | newest,
+            go_layer | special,
+            LAZY_OFFSETS & !go_layer,
+            LAZY_OFFSETS,
+        ]);
+        for offset in offsets {
+            combinations.push(go_layer | offset);
+        }
         combinations.retain(|&lazy| lazy != 0);
         combinations.sort_unstable();
         combinations.dedup();
@@ -6878,6 +6977,7 @@ mod tests {
                     twin.has_x64_call_evidence(),
                     lazy & X64_CALL_EVIDENCE_PROFILE_OFFSET != 0
                 );
+                assert_eq!(twin.has_go_inputs(), lazy & GO_INPUTS_PROFILE_OFFSET != 0);
                 assert_eq!(twin.has_linux_exit(), lazy & LINUX_EXIT_PROFILE_OFFSET != 0);
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
@@ -7403,8 +7503,12 @@ mod tests {
         assert_eq!(coverage.id, simd.id | STACK_STORE_COVERAGE_PROFILE_OFFSET);
         assert_eq!(coverage.id, 0xfff_efff_ffff_ffff_b055);
         assert_eq!(profile(coverage.id), Some(coverage));
-        assert_eq!(current().id, coverage.id | X64_CALL_EVIDENCE_PROFILE_OFFSET);
-        assert_eq!(current().id, 0x1fff_efff_ffff_ffff_b055);
+        let evidence = before_go_inputs();
+        assert_eq!(evidence.id, coverage.id | X64_CALL_EVIDENCE_PROFILE_OFFSET);
+        assert_eq!(evidence.id, 0x1fff_efff_ffff_ffff_b055);
+        assert_eq!(profile(evidence.id), Some(evidence));
+        assert_eq!(current().id, evidence.id | GO_INPUTS_PROFILE_OFFSET);
+        assert_eq!(current().id, 0x3fff_efff_ffff_ffff_b055);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             shared.passes,
@@ -7442,11 +7546,13 @@ mod tests {
             simd.passes.union(PassSet::STACK_STORE_COVERAGE)
         );
         assert!(current().has_stack_store_coverage());
-        assert!(!coverage.has_x64_call_evidence() && current().has_x64_call_evidence());
+        assert!(!coverage.has_x64_call_evidence() && evidence.has_x64_call_evidence());
         assert_eq!(
-            current().passes,
+            evidence.passes,
             coverage.passes.union(PassSet::X64_CALL_EVIDENCE)
         );
+        assert!(!evidence.has_go_inputs() && current().has_go_inputs());
+        assert_eq!(current().passes, evidence.passes.union(PassSet::GO_INPUTS));
         assert!(!linux.has_simd_conversions());
         assert!(current().has_simd_conversions());
         assert!(current().has_arm_subtract_zero_selects());
@@ -7588,8 +7694,9 @@ mod tests {
             without_arm_shared_void_exit(before_leavew()),
             before_arm_shared_void_exit()
         );
+        assert_eq!(without_go_inputs(current()), before_go_inputs());
         assert_eq!(
-            without_x64_call_evidence(current()),
+            without_x64_call_evidence(before_go_inputs()),
             before_x64_call_evidence()
         );
         assert_eq!(

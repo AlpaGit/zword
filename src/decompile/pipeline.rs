@@ -67,6 +67,10 @@ pub struct GraphSideInfo {
     /// lists: they are entered under Go's register convention.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub go_tail_targets: Vec<u64>,
+    /// Verified Go amd64 forwarding wrapper that transfers a proved integer
+    /// input prefix to its single tail-jump target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub go_forwarder: bool,
     /// Direct callees and the registers outside the convention's preserved
     /// set each hands back unchanged, read from the callee's code by the
     /// analysis (see `crate::callee_effects`).
@@ -211,6 +215,7 @@ impl GraphSideInfo {
                 .collect(),
             tail_targets: Vec::new(),
             go_tail_targets: Vec::new(),
+            go_forwarder: false,
             darwin_stack_checks: Default::default(),
             terminal_noreturn_zero_args: Vec::new(),
             kept_across_calls: graph
@@ -1267,7 +1272,10 @@ pub(crate) fn current_profile_for_graph(
     graph: &FunctionGraph,
 ) -> &'static SemanticProfile {
     let requested = profile::current();
-    if profile::has_macho_callee_candidates(graph) {
+    if profile::has_macho_callee_candidates(graph)
+        || (matches!(graph.architecture.as_str(), "x86_64" | "aarch64")
+            && !profile::graph_has_go_call(graph))
+    {
         let callees = super::callees::for_binary(root, binary_id, None);
         profile::for_graph_with_callees(requested, graph, callees.as_ref())
     } else {
@@ -1618,6 +1626,9 @@ fn native_forked(
             }
             side.tail_targets = starts;
             side.go_tail_targets = go_tail_targets(&ir, side, callees);
+            if profile.has_go_inputs() {
+                side.go_forwarder = super::tailcall::go_forwarder(&ir, side, callees);
+            }
         }
         calls::assume_go_register_abi(&mut ir, side.as_ref());
         if let Some(side) = side.as_ref() {
@@ -1731,7 +1742,8 @@ fn native_forked(
     if let Some(side) = side.as_mut() {
         side.float_sites = sites.clone();
     }
-    let mut built = ssa_build::build_with_float_sites(
+    let go_inputs = (calls_pass && profile.has_go_inputs()).then_some(callees);
+    let mut built = ssa_build::build_with_go_inputs(
         &ir,
         options,
         &objc_arc_calls,
@@ -1740,6 +1752,7 @@ fn native_forked(
         side.as_ref()
             .map_or(&[][..], |side| &side.callee_overwrites_preserved),
         &sites,
+        go_inputs,
     );
     // Construction work spent on builds that were discarded for a retry,
     // charged against the function's budget with the kept build's own.
@@ -1805,6 +1818,8 @@ fn native_forked(
                 trimmed_side.tail_targets =
                     super::tailcall::trim_except(&mut again, callees, &kept, arm_starts);
                 trimmed_side.go_tail_targets = go_tail_targets(&again, &trimmed_side, callees);
+                trimmed_side.go_forwarder = profile.has_go_inputs()
+                    && super::tailcall::go_forwarder(&again, &trimmed_side, callees);
                 calls::assume_go_register_abi(&mut again, Some(&trimmed_side));
                 calls::assume_aapcs32_vfp(&mut again, Some(&trimmed_side));
                 crate::callee_effects::keep_across_calls(
@@ -1837,7 +1852,7 @@ fn native_forked(
                     retry_sites.second_returns = plan.returns.clone();
                 }
                 trimmed_side.float_sites = retry_sites.clone();
-                let Ok(mut retried) = ssa_build::build_with_float_sites(
+                let Ok(mut retried) = ssa_build::build_with_go_inputs(
                     &again,
                     &retry_options,
                     &objc_arc_calls,
@@ -1845,6 +1860,7 @@ fn native_forked(
                     keeps_stack_check_x12,
                     &trimmed_side.callee_overwrites_preserved,
                     &retry_sites,
+                    go_inputs,
                 ) else {
                     // Out of budget (or otherwise failed): keep the build
                     // already made, whose refused jumps stay explicit
@@ -1982,6 +1998,8 @@ fn native_forked(
                     profile.has_floats_and_saves(),
                     profile.has_stack_store_coverage(),
                     profile.has_x64_call_evidence(),
+                    profile.has_go_inputs(),
+                    profile.has_go_inputs().then_some(&ir),
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
@@ -2345,14 +2363,65 @@ fn typed_text(
         super::pair_results::unsettle(function, plan);
     }
     let convention = calls::function_convention(ir, side);
-    let mut summary = summary::summarize(
+    use crate::go_pclntab::GoFrame;
+    use crate::ir::CallConvention::{GoInternalAmd64, SysvAmd64};
+    // A restart is not an ordinary call. In a leaf the image default
+    // can therefore be the only convention available from calls.
+    let leaf_groups = if profile.has_go_inputs()
+        && convention == Some(SysvAmd64)
+        && let Some(groups) = callees.go_input_groups(function.entry)
+        && (matches!(
+            callees.go_frame(function.entry),
+            Some(GoFrame::Spills(n)) if usize::from(n) == groups.words()
+        ) || callees.go_spilled_inputs(function.entry).map(usize::from) == Some(groups.words()))
+    {
+        Some(groups)
+    } else {
+        None
+    };
+    let mut summary = summary::summarize_with_go_restart(
         function,
         &table,
         convention,
         profile.renders_float_parameters() || side.is_some_and(|side| side.arm32_vfp_arguments),
         profile.has_use_types(),
         profile.has_call_boundaries(),
+        leaf_groups.map(|g| g.words()),
     );
+    let frame = if profile.has_go_inputs() && convention == Some(GoInternalAmd64) {
+        callees.go_frame(function.entry)
+    } else {
+        None
+    };
+    if let Some(groups) = leaf_groups
+        && summary.convention == Some(GoInternalAmd64)
+    {
+        table.go_input_groups = Some(groups);
+    } else if let Some(GoFrame::Stack(bytes)) = frame
+        && unread.is_none()
+        && forgotten.is_empty()
+        && let Some(access) = summary::go_stack_pair(function, &mut summary, bytes, callees)
+    {
+        table.go_stack_pair = Some((access, bytes));
+    } else if profile.has_go_inputs()
+        && let Some(abi @ GoInternalAmd64) = convention
+        && let Some(groups) = callees.go_input_groups(function.entry)
+        && groups.words() == summary.params.len()
+        && summary
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .eq(calls::argument_registers(abi)[..groups.words()]
+                .iter()
+                .copied())
+        && (side.is_some_and(|s| s.go_forwarder)
+            || matches!(frame, Some(GoFrame::Spills(n)) if usize::from(n) == groups.words())
+            || callees.go_spilled_inputs(function.entry).map(usize::from) == Some(groups.words()))
+    {
+        // The slow path or the proved forwarder pins the physical
+        // registers. Only the independent trace record groups them.
+        table.go_input_groups = Some(groups);
+    }
     if unread.is_some() {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;

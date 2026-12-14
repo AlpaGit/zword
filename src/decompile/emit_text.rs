@@ -1376,8 +1376,14 @@ impl Printer<'_> {
                     .summary
                     .params
                     .iter()
-                    .any(|param| param.place == ParamPlace::Register(*var));
-                let kind = if parameter {
+                    .position(|param| param.place == ParamPlace::Register(*var));
+                let kind = if let Some((group, ..)) =
+                    parameter.and_then(|i| calls.go_input_groups?.field(i))
+                {
+                    self.token(line, group, TokenKind::Param, value.origin, value.basis);
+                    line.text.push('.');
+                    TokenKind::Field
+                } else if parameter.is_some() {
                     TokenKind::Param
                 } else {
                     TokenKind::Global
@@ -2915,6 +2921,24 @@ impl Printer<'_> {
 
     fn dereference(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
         let value = self.function.value(id);
+        if let Some((super::calls::StackAccess::Objects(sp), bytes)) = self.calls.go_stack_pair
+            && let Some(at) = super::calls::entry_stack_offset(self.function, address, sp)
+            && (8..8 + 2 * i64::from(bytes)).contains(&at)
+        {
+            let start = if at < 8 + i64::from(bytes) {
+                8
+            } else {
+                8 + i64::from(bytes)
+            };
+            self.cite(line, address);
+            self.token(line, "*", TokenKind::Operator, value.origin, value.basis);
+            let _ = write!(
+                line.text,
+                "(uint{bits}_t*)(stack_{start:x}.bytes + {})",
+                at - start
+            );
+            return;
+        }
         if let Some((base, field)) = self.types.and_then(|types| types.field(address, bits))
             && !(self.array_types
                 && self.tree.var(base).is_none()
@@ -3810,7 +3834,13 @@ impl Printer<'_> {
             self.stats.named_calls += 1;
         }
         let args = call.displayed_arguments();
-        if !args.is_empty() {
+        let bounds = match call.signature_evidence {
+            Some(super::calls::SignatureEvidence::GoPanicBounds { encoded }) => {
+                crate::go_pclntab::bounds::decode(encoded)
+            }
+            _ => None,
+        };
+        if bounds.is_some() || !args.is_empty() {
             self.stats.calls_with_arguments += 1;
         }
         let function = self.function;
@@ -3930,7 +3960,43 @@ impl Printer<'_> {
                 || (call.arity == Source::Heuristic
                     && args.is_empty()
                     && !(self.valid_c && call.inferred_arity)));
-        for (index, arg) in args.iter().enumerate() {
+        // PCDATA literals have no SSA register. Both operands are integers,
+        // including a register value that happens to equal a string address.
+        let ordinary = if let Some(pair) = bounds {
+            use crate::go_pclntab::bounds::Operand;
+            let mut registers = args.iter();
+            for (position, operand) in pair.into_iter().enumerate() {
+                if position != 0 {
+                    line.text.push_str(", ");
+                }
+                match operand {
+                    Operand::Constant(value) => self.token(
+                        line,
+                        &literal(u128::from(value)),
+                        TokenKind::Literal,
+                        site_origin,
+                        Basis::Derived,
+                    ),
+                    Operand::Register(_) => {
+                        if let Some(arg) = registers.next() {
+                            self.operand(line, arg.value, TERNARY + 1);
+                        } else {
+                            self.token(
+                                line,
+                                "/* unknown operand */",
+                                TokenKind::Unknown,
+                                site_origin,
+                                Basis::Unknown,
+                            );
+                        }
+                    }
+                }
+            }
+            &[][..]
+        } else {
+            args
+        };
+        for (index, arg) in ordinary.iter().enumerate() {
             if index > 0 {
                 line.text.push_str(", ");
             }
@@ -4063,7 +4129,7 @@ impl Printer<'_> {
         let has_arguments = !args.is_empty() || unknown_arguments;
         // Under the valid-C layer an unknown list is a comment: what
         // follows it needs no comma unless an argument is shown.
-        let listed = !args.is_empty() || (unknown_arguments && !self.valid_c);
+        let listed = bounds.is_some() || !args.is_empty() || (unknown_arguments && !self.valid_c);
         // The return register is no argument of the convention: it is
         // shown under its name, after the arguments.
         if let Some(carried) = carried {
@@ -4102,7 +4168,9 @@ impl Printer<'_> {
             None,
             call.assumption,
         );
-        if self.valid_c {
+        if bounds.is_some() {
+            line.text.push_str(" /* implicit bounds */");
+        } else if self.valid_c {
             // An empty list says nothing more than the header's count of
             // calls with inferred arguments.
             if self.explicit_call_arguments
@@ -5206,6 +5274,21 @@ impl Printer<'_> {
                 } else {
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
                 }
+                if let Some((access, bytes)) = self.calls.go_stack_pair {
+                    match access {
+                        super::calls::StackAccess::Objects(_) => {
+                            let _ = write!(line.text, " stack_{:x};", bytes + 8);
+                        }
+                        super::calls::StackAccess::Memory => {
+                            let _ = write!(
+                                line.text,
+                                " *(go_stack_{bytes}_t*)(entry_rsp + {:#x});",
+                                bytes + 8
+                            );
+                        }
+                    }
+                    return;
+                }
                 if let Some(value) = emit::returned(function, values)
                     && let Some(lane) = emit::float_returned_lane(function, values)
                 {
@@ -5562,7 +5645,8 @@ impl Printer<'_> {
         else {
             return None;
         };
-        if emit::pac_lr_return_target(self.function, *target).is_some()
+        if self.calls.go_stack_pair.is_some()
+            || emit::pac_lr_return_target(self.function, *target).is_some()
             || emit::pair_returned(self.function, values).is_some()
         {
             return None;
@@ -8073,6 +8157,17 @@ impl Printer<'_> {
         } else {
             "uint64_t"
         };
+        // Build the spelling once for the declaration, input and result.
+        let stack_type = self.calls.go_stack_pair.map(|(_, bytes)| {
+            let name = format!("go_stack_{bytes}_t");
+            let mut def = Line::new(0);
+            let _ = write!(
+                def.text,
+                "typedef struct {{ uint8_t bytes[{bytes}]; }} {name};"
+            );
+            self.push(def);
+            name
+        });
         let typed_return = self.types.and_then(|types| types.return_type());
         // The use-types layer: a function whose every return gives one
         // structure pointer variable (or 0) returns that pointer type.
@@ -8086,6 +8181,7 @@ impl Printer<'_> {
                 .spelling(super::inferred_types::Decl::Struct(index))
         });
         let returns = match self.summary.returns {
+            _ if let Some(name) = &stack_type => name.as_str(),
             // The pair-results layer: a return shows the second integer
             // return register's value beside the first, the two halves of
             // a 16-byte result.
@@ -8194,10 +8290,17 @@ impl Printer<'_> {
             None,
         );
         line.text.push('(');
-        let params = self.summary.params.clone();
+        let params = &self.summary.params;
         for (index, param) in params.iter().enumerate() {
-            if index > 0 {
+            let field = self
+                .calls
+                .go_input_groups
+                .and_then(|groups| groups.field(index));
+            if index > 0 && !matches!(field, Some((_, false, _))) {
                 line.text.push_str(", ");
+            }
+            if matches!(field, Some((_, true, _))) {
+                line.text.push_str("struct { ");
             }
             // A parameter in an XMM register is the whole register, as
             // the text reads it; a library type never replaces that.
@@ -8242,6 +8345,10 @@ impl Printer<'_> {
                     "uint64_t"
                 } else if float {
                     "uint128_t"
+                } else if matches!(param.place, ParamPlace::Stack { .. })
+                    && let Some(name) = &stack_type
+                {
+                    name
                 } else {
                     typed
                         .or(inferred.as_deref())
@@ -8254,13 +8361,46 @@ impl Printer<'_> {
             self.token(
                 &mut line,
                 renamed.unwrap_or(&param.name),
-                TokenKind::Param,
+                if field.is_some() {
+                    TokenKind::Field
+                } else {
+                    TokenKind::Param
+                },
                 EMPTY_ORIGIN,
                 Basis::Assumed,
             );
+            if let Some((group, _, last)) = field {
+                line.text.push_str("; ");
+                if last {
+                    line.text.push_str("} ");
+                    self.token(
+                        &mut line,
+                        group,
+                        TokenKind::Param,
+                        EMPTY_ORIGIN,
+                        Basis::Derived,
+                    );
+                }
+            }
         }
         line.text.push_str(") {");
         self.push(line);
+        if let (Some((access, bytes)), Some(name)) = (self.calls.go_stack_pair, stack_type) {
+            let mut result = Line::new(1);
+            if matches!(access, super::calls::StackAccess::Memory) {
+                result.text.push_str(
+                    "uint64_t entry_rsp = rsp; // stack_8 at entry rsp + 8, possible stack alias",
+                );
+            } else {
+                let _ = write!(
+                    result.text,
+                    "{name} stack_{:x}; // input at entry rsp + 8, result at entry rsp + {:#x}",
+                    bytes + 8,
+                    bytes + 8
+                );
+            }
+            self.push(result);
+        }
         // Variables shared by several blocks are declared here once the
         // body is printed: `declarations`.
         self.header_end = self.lines.len();

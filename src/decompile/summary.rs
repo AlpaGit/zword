@@ -16,7 +16,8 @@ use crate::ir::CallConvention;
 use crate::ssa::Variable;
 
 use super::calls::{
-    CallTable, argument_registers, entry_stack_offset, incoming_stack_base, stack_pointer,
+    CallTable, StackAccess, argument_registers, entry_stack_offset, float_argument_registers,
+    incoming_stack_base, stack_pointer,
 };
 use super::confidence::Confidence;
 use super::emit::{printed_operands, terminator_operands};
@@ -334,6 +335,199 @@ pub(super) fn real_uses(
 /// claimed between them. A floating-point position listed before a later
 /// one the body reads is its floating-point register with `Low`
 /// confidence, never the integer register of the same position.
+/// The trace gives boundaries and the restart identifies physical
+/// registers. Require the body itself to use exactly those entry words.
+fn go_register_prefix(function: &Function, used: &[bool], words: usize) -> bool {
+    let abi = CallConvention::GoInternalAmd64;
+    let mut mask = 0u16;
+    for (value, &used) in function.values.iter().zip(used) {
+        if used
+            && let Op::LiveIn(var) = value.op
+            && let Variable::Register { root } = &function.vars[usize::from(var)].variable
+        {
+            if let Some(index) = argument_registers(abi).iter().position(|&r| r == root) {
+                mask |= 1 << index;
+            } else if float_argument_registers(abi).contains(&root.as_str()) {
+                return false;
+            }
+        }
+    }
+    mask == (1 << words) - 1
+}
+
+/// Only accept a single ordinary exit. Its dominators must read the
+/// complete input, and that exit itself must write the entire result.
+/// Go may overlap the last two vector copies of a non-vector-sized slot.
+pub(super) fn go_stack_pair(
+    function: &Function,
+    summary: &mut FunctionSummary,
+    bytes: u8,
+    callees: &dyn super::calls::CalleeSource,
+) -> Option<StackAccess> {
+    let [receiver] = summary.params.as_slice() else {
+        return None;
+    };
+    if receiver.name != "rax"
+        || receiver.confidence != Confidence::Medium
+        || summary.return_count != 1
+        || summary.tail_call_count != 0
+        || !(80..=120).contains(&bytes)
+        || !bytes.is_multiple_of(8)
+    {
+        return None;
+    }
+    let sp = register(function, "rsp")?;
+    let exit = function
+        .blocks
+        .iter()
+        .position(|b| matches!(b.term, Terminator::Return { target: None, .. }))?;
+    let mut index = exit;
+    let mut loaded = 0u128;
+    let mut written = 0u128;
+    let width = i64::from(bytes);
+    for _ in 0..function.blocks.len() {
+        let block = function.blocks.get(index)?;
+        for &id in &block.body {
+            let value = function.value(id);
+            let (addr, bits, store) = match value.op {
+                Op::Load { addr, .. } => (addr, value.bits, false),
+                Op::Store { addr, v, .. } => (addr, function.value(v).bits, true),
+                _ => continue,
+            };
+            let Some(at) = entry_stack_offset(function, addr, sp) else {
+                continue;
+            };
+            let end = at.checked_add(i64::from(bits.div_ceil(8)))?;
+            if end <= 8 || at >= 8 + 2 * width {
+                continue;
+            }
+            let start = if store { 8 + width } else { 8 };
+            if at < start || end > start + width || !matches!(bits, 64 | 128) {
+                return None;
+            }
+            let mask = ((1u128 << (bits / 8)) - 1) << (at - start);
+            if !store {
+                loaded |= mask;
+            } else if index == exit {
+                written |= mask;
+            }
+        }
+        if index == 0 {
+            break;
+        }
+        index = block.idom as usize;
+    }
+    let full = (1u128 << bytes) - 1;
+    if index != 0 || loaded != full || written != full {
+        return None;
+    }
+    let access = if check_stack_uses(function, sp, width, callees).is_some() {
+        StackAccess::Objects(sp)
+    } else {
+        StackAccess::Memory
+    };
+    // The returned summary owns parameter names after this pass.
+    summary.params.push(Param {
+        place: ParamPlace::Stack { offset: 8 },
+        name: "stack_8".to_owned(),
+        confidence: Confidence::Medium,
+    });
+    summary.return_register = None;
+    summary.returns = Returns::Value;
+    Some(access)
+}
+
+/// Check every path, including blocks outside the exit's dominators.
+/// Copies in SSA share a value. Refuse an address as soon as its use
+/// would hide its origin, before a reload or merge can lose the offset.
+fn check_stack_uses(
+    function: &Function,
+    sp: VarId,
+    width: i64,
+    callees: &dyn super::calls::CalleeSource,
+) -> Option<()> {
+    use super::hir::{ArgLoc, Target};
+    let offset = |id| entry_stack_offset(function, id, sp);
+    let abi = CallConvention::GoInternalAmd64;
+    for block in &function.blocks {
+        for &id in block.phis.iter().chain(&block.body) {
+            let value = function.value(id);
+            let (addr, bits, start) = match &value.op {
+                Op::Load { addr, .. } => (*addr, value.bits, 8),
+                Op::Store { addr, v, .. } => {
+                    if offset(*v).is_some() {
+                        return None;
+                    }
+                    (*addr, function.value(*v).bits, 8 + width)
+                }
+                Op::Call(site) => {
+                    if let Target::Indirect { value } = site.target
+                        && offset(value).is_some()
+                    {
+                        return None;
+                    }
+                    for arg in &site.args {
+                        let ArgLoc::Register(var) = arg.loc;
+                        if var == sp || offset(arg.value).is_none_or(|at| at < 0) {
+                            continue;
+                        }
+                        if site.convention != Some(abi) {
+                            return None;
+                        }
+                        let Target::Direct { address } = site.target else {
+                            return None;
+                        };
+                        if callees.go_empty_inputs(address) {
+                            continue;
+                        }
+                        let n = match callees.go_frame(address) {
+                            Some(crate::go_pclntab::GoFrame::Spills(n)) => n,
+                            _ => callees.go_spilled_inputs(address)?,
+                        };
+                        if !argument_registers(abi)
+                            .get(usize::from(n)..)?
+                            .iter()
+                            .any(|r| function.var_is(var, r))
+                        {
+                            return None;
+                        }
+                    }
+                    continue;
+                }
+                Op::Cmp { .. } | Op::Flags { .. } => continue,
+                Op::Bin(..) if value.bits == 64 && offset(id).is_some() => continue,
+                Op::OpaqueEffect { memory: true, .. } => return None,
+                op => {
+                    let mut escapes = false;
+                    op.for_each_operand(|v| escapes |= offset(v).is_some());
+                    if escapes {
+                        return None;
+                    }
+                    continue;
+                }
+            };
+            if let Some(at) = offset(addr) {
+                let end = at.checked_add(i64::from(bits.div_ceil(8)))?;
+                if end > 8 && at < 8 + 2 * width && (at < start || end > start + width) {
+                    return None;
+                }
+            }
+        }
+        match &block.term {
+            Terminator::Return { values, .. } => {
+                for &(loc, v) in values {
+                    if loc != RetLoc::Preserved(sp) && offset(v).is_some_and(|at| at >= 0) {
+                        return None;
+                    }
+                }
+            }
+            Terminator::IndirectJump { .. } | Terminator::Unrecovered { .. } => return None,
+            _ => {}
+        }
+    }
+    Some(())
+}
+
 pub fn summarize(
     function: &Function,
     calls: &CallTable,
@@ -342,7 +536,32 @@ pub fn summarize(
     printed_stack_reads: bool,
     call_boundaries: bool,
 ) -> FunctionSummary {
+    summarize_with_go_restart(
+        function,
+        calls,
+        convention,
+        float_parameters,
+        printed_stack_reads,
+        call_boundaries,
+        None,
+    )
+}
+
+pub(super) fn summarize_with_go_restart(
+    function: &Function,
+    calls: &CallTable,
+    convention: Option<CallConvention>,
+    float_parameters: bool,
+    printed_stack_reads: bool,
+    call_boundaries: bool,
+    restart_words: Option<usize>,
+) -> FunctionSummary {
     let used = real_uses(function, calls, call_boundaries);
+    let convention = if restart_words.is_some_and(|n| go_register_prefix(function, &used, n)) {
+        Some(CallConvention::GoInternalAmd64)
+    } else {
+        convention
+    };
     let live_in = |var: VarId| {
         function
             .values

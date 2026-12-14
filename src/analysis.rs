@@ -8932,6 +8932,8 @@ mod tests {
             args_size_offset: table_offset + 12,
             defer_return: None,
             arg_liveness: None,
+            input_groups: None,
+            stack_pair: None,
         };
         let mut index = GoImageFunctions {
             table_file_offset: 0x200,
@@ -8944,6 +8946,7 @@ mod tests {
                 total: 2,
                 truncated: false,
                 invalid_names: false,
+                bounds: None,
             },
             build_id_range: None,
             recovery_non_code: Ok(Vec::new()),
@@ -9537,6 +9540,8 @@ mod tests {
             args_size_offset: address / 4 + 3,
             defer_return: None,
             arg_liveness: None,
+            input_groups: None,
+            stack_pair: None,
         };
         let index = GoImageFunctions {
             table_file_offset: 0x10000,
@@ -9558,6 +9563,7 @@ mod tests {
                 total: 8,
                 truncated: false,
                 invalid_names: false,
+                bounds: None,
             },
             build_id_range: None,
             recovery_non_code: Ok(Vec::new()),

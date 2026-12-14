@@ -2485,7 +2485,7 @@ fn derive_document(
         Some(blob) => {
             let bytes = storage.read_blob(blob)?;
             hasher.update(&bytes);
-            let log = match CalleeLog::decode(&bytes, manifest.address) {
+            let log = match CalleeLog::decode_for(&bytes, manifest.address, ordinary) {
                 Ok(log) => log,
                 Err(error) if callee_log::other_version(&bytes) => {
                     return Err(stale_unless_frozen(
@@ -3237,13 +3237,30 @@ mod callee_log {
     // Logs that actually answer the new query use version 5. Historical
     // logs retain version 4 and their exact byte representation.
     const DARWIN_STACK_CHECK_VERSION: u8 = 5;
+    // Logs that record Go input recovery answers (semantic bit 77) use
+    // version 6, or version 7 when paired with Darwin stack checks.
+    const GO_INPUTS_VERSION: u8 = 6;
+    const DARWIN_STACK_CHECK_GO_INPUTS_VERSION: u8 = 7;
+
+    const TAG_GO_EMPTY: u8 = 1;
+    const TAG_GO_SPILLS: u8 = 2;
+    const TAG_GO_AREA: u8 = 3;
+    const TAG_GO_GROUPS: u8 = 4;
+    const TAG_GO_FRAME: u8 = 5;
+    const TAG_GO_BOUNDS: u8 = 6;
 
     /// Whether `bytes` is a callee log of another version than this
     /// build's.
     pub(crate) fn other_version(bytes: &[u8]) -> bool {
-        bytes
-            .first()
-            .is_some_and(|&version| !matches!(version, VERSION | DARWIN_STACK_CHECK_VERSION))
+        bytes.first().is_some_and(|&version| {
+            !matches!(
+                version,
+                VERSION
+                    | DARWIN_STACK_CHECK_VERSION
+                    | GO_INPUTS_VERSION
+                    | DARWIN_STACK_CHECK_GO_INPUTS_VERSION
+            )
+        })
     }
     /// The longest name or library one entry may hold.
     const MAX_STRING_BYTES: u64 = 64 * 1024;
@@ -3253,6 +3270,7 @@ mod callee_log {
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
     pub(crate) struct CalleeLog {
         darwin_stack_checks: BTreeMap<u64, ()>,
+        go_inputs: BTreeMap<(u64, u8), u32>,
         names: BTreeMap<u64, String>,
         slot_names: BTreeMap<u64, String>,
         starts: BTreeMap<u64, Start>,
@@ -4159,18 +4177,34 @@ mod callee_log {
 
     impl CalleeLog {
         pub(crate) fn encode(&self, entry: u64) -> Result<Vec<u8>> {
-            let mut out = if self.darwin_stack_checks.is_empty() {
-                vec![VERSION]
-            } else {
-                let mut answers = vec![DARWIN_STACK_CHECK_VERSION];
-                push_varint(&mut answers, self.darwin_stack_checks.len() as u64);
+            let version = match (
+                self.darwin_stack_checks.is_empty(),
+                self.go_inputs.is_empty(),
+            ) {
+                (true, true) => VERSION,
+                (false, true) => DARWIN_STACK_CHECK_VERSION,
+                (true, false) => GO_INPUTS_VERSION,
+                (false, false) => DARWIN_STACK_CHECK_GO_INPUTS_VERSION,
+            };
+            let mut out = vec![version];
+            if !self.darwin_stack_checks.is_empty() {
+                push_varint(&mut out, self.darwin_stack_checks.len() as u64);
                 let mut previous = entry;
                 for &slot in self.darwin_stack_checks.keys() {
-                    push_varint(&mut answers, zigzag(slot.wrapping_sub(previous) as i64));
+                    push_varint(&mut out, zigzag(slot.wrapping_sub(previous) as i64));
                     previous = slot;
                 }
-                answers
-            };
+            }
+            if !self.go_inputs.is_empty() {
+                push_varint(&mut out, self.go_inputs.len() as u64);
+                let mut previous = entry;
+                for (&(address, tag), &value) in &self.go_inputs {
+                    push_varint(&mut out, zigzag(address.wrapping_sub(previous) as i64));
+                    out.push(tag);
+                    push_varint(&mut out, u64::from(value));
+                    previous = address;
+                }
+            }
             push_names(&mut out, &self.names, entry);
             push_names(&mut out, &self.slot_names, entry);
             push_starts(&mut out, &self.starts, entry);
@@ -4217,16 +4251,83 @@ mod callee_log {
             Ok(out)
         }
 
+        pub(crate) fn decode_for(
+            bytes: &[u8],
+            entry: u64,
+            profile: &crate::decompile::profile::SemanticProfile,
+        ) -> Result<Self> {
+            let log = Self::decode(bytes, entry)?;
+            ensure!(
+                log.go_inputs.is_empty() || profile.has_go_inputs(),
+                "Go input answers require the Go inputs semantic layer"
+            );
+            Ok(log)
+        }
+
         pub(crate) fn decode(bytes: &[u8], entry: u64) -> Result<Self> {
             let mut input = Reader(bytes);
-            let darwin_stack_checks = match input.byte()? {
-                VERSION => BTreeMap::new(),
-                DARWIN_STACK_CHECK_VERSION => {
-                    let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
-                    ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
-                    slots
+            let version = input.byte()?;
+            let has_darwin = matches!(
+                version,
+                DARWIN_STACK_CHECK_VERSION | DARWIN_STACK_CHECK_GO_INPUTS_VERSION
+            );
+            let has_go = matches!(
+                version,
+                GO_INPUTS_VERSION | DARWIN_STACK_CHECK_GO_INPUTS_VERSION
+            );
+            ensure!(
+                matches!(
+                    version,
+                    VERSION
+                        | DARWIN_STACK_CHECK_VERSION
+                        | GO_INPUTS_VERSION
+                        | DARWIN_STACK_CHECK_GO_INPUTS_VERSION
+                ),
+                "unsupported callee answer version"
+            );
+            let darwin_stack_checks = if has_darwin {
+                let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
+                ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
+                slots
+            } else {
+                BTreeMap::new()
+            };
+            let go_inputs = if has_go {
+                let count = input.count()?;
+                ensure!(count > 0, "empty Go input answers");
+                let mut entries = BTreeMap::new();
+                let mut previous_address = entry;
+                let mut previous_key: Option<(u64, u8)> = None;
+                for _ in 0..count {
+                    let delta = unzigzag(input.varint()?);
+                    let address = previous_address.wrapping_add(delta as u64);
+                    let tag = input.byte()?;
+                    let value =
+                        u32::try_from(input.varint()?).context("Go input value is too large")?;
+                    let valid = match tag {
+                        TAG_GO_EMPTY => value == 0,
+                        TAG_GO_SPILLS | TAG_GO_AREA => (1..=9).contains(&value),
+                        TAG_GO_GROUPS => crate::go_pclntab::GoGroups::from_mask(value).is_some(),
+                        TAG_GO_FRAME => crate::go_pclntab::GoFrame::decode(value).is_some(),
+                        TAG_GO_BOUNDS => u16::try_from(value)
+                            .ok()
+                            .and_then(crate::go_pclntab::bounds::decode)
+                            .is_some(),
+                        _ => false,
+                    };
+                    ensure!(valid, "callee answer has an invalid Go input record");
+                    let key = (address, tag);
+                    ensure!(
+                        previous_key.is_none_or(|prev| key > prev),
+                        "Go input answers are not in key order"
+                    );
+                    previous_key = Some(key);
+                    previous_address = address;
+                    entries.insert(key, value);
                 }
-                _ => bail!("unsupported callee answer version"),
+                entries
+            } else {
+                BTreeMap::new()
             };
             let names = read_keyed(&mut input, entry, Reader::string)?;
             let slot_names = read_keyed(&mut input, entry, Reader::string)?;
@@ -4275,6 +4376,7 @@ mod callee_log {
             ensure!(input.0.is_empty(), "callee answers have trailing bytes");
             Ok(Self {
                 darwin_stack_checks,
+                go_inputs,
                 names,
                 slot_names,
                 starts,
@@ -4295,6 +4397,37 @@ mod callee_log {
     impl CalleeSource for CalleeLog {
         fn darwin_stack_check_slot(&self, slot: u64) -> bool {
             self.darwin_stack_checks.contains_key(&slot)
+        }
+
+        fn go_empty_inputs(&self, address: u64) -> bool {
+            self.go_inputs.get(&(address, TAG_GO_EMPTY)) == Some(&0)
+        }
+
+        fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+            let value = *self.go_inputs.get(&(address, TAG_GO_SPILLS))?;
+            u8::try_from(value).ok().filter(|n| (1..=9).contains(n))
+        }
+
+        fn go_area_words(&self, address: u64) -> Option<u8> {
+            let value = *self.go_inputs.get(&(address, TAG_GO_AREA))?;
+            u8::try_from(value).ok().filter(|n| (1..=9).contains(n))
+        }
+
+        fn go_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+            let value = *self.go_inputs.get(&(address, TAG_GO_FRAME))?;
+            crate::go_pclntab::GoFrame::decode(value)
+        }
+
+        fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+            let value = *self.go_inputs.get(&(address, TAG_GO_GROUPS))?;
+            crate::go_pclntab::GoGroups::from_mask(value)
+        }
+
+        fn go_panic_bounds(&self, pc: u64, _: u64) -> Option<u16> {
+            let value = *self.go_inputs.get(&(pc, TAG_GO_BOUNDS))?;
+            u16::try_from(value)
+                .ok()
+                .filter(|&encoded| crate::go_pclntab::bounds::decode(encoded).is_some())
         }
 
         fn name(&self, address: u64) -> Option<String> {
@@ -4514,6 +4647,7 @@ mod callee_log {
         /// recorded (the same-answers layer). Before it a recorded run was
         /// told no to each, and keeps that text.
         same_answers: bool,
+        go_inputs: bool,
     }
 
     impl<'a> Recording<'a> {
@@ -4522,6 +4656,7 @@ mod callee_log {
                 inner,
                 log: RefCell::default(),
                 same_answers: false,
+                go_inputs: false,
             }
         }
 
@@ -4535,6 +4670,7 @@ mod callee_log {
         ) -> Self {
             Self {
                 same_answers: profile.has_same_callee_answers(),
+                go_inputs: profile.has_go_inputs(),
                 ..Self::new(inner)
             }
         }
@@ -5097,6 +5233,91 @@ mod callee_log {
         /// and HIR) depends on it.
         fn landing_pad_graph(&self, pad: u64) -> Option<Arc<crate::analysis::FunctionGraph>> {
             self.inner.landing_pad_graph(pad)
+        }
+
+        fn go_empty_inputs(&self, address: u64) -> bool {
+            if !self.go_inputs {
+                return false;
+            }
+            let answer = self.inner.go_empty_inputs(address);
+            if answer {
+                self.log
+                    .borrow_mut()
+                    .go_inputs
+                    .insert((address, TAG_GO_EMPTY), 0);
+            }
+            answer
+        }
+
+        fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+            if !self.go_inputs {
+                return None;
+            }
+            let answer = self
+                .inner
+                .go_spilled_inputs(address)
+                .filter(|n| (1..=9).contains(n))?;
+            self.log
+                .borrow_mut()
+                .go_inputs
+                .insert((address, TAG_GO_SPILLS), u32::from(answer));
+            Some(answer)
+        }
+
+        fn go_area_words(&self, address: u64) -> Option<u8> {
+            if !self.go_inputs {
+                return None;
+            }
+            let answer = self
+                .inner
+                .go_area_words(address)
+                .filter(|n| (1..=9).contains(n))?;
+            self.log
+                .borrow_mut()
+                .go_inputs
+                .insert((address, TAG_GO_AREA), u32::from(answer));
+            Some(answer)
+        }
+
+        fn go_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+            if !self.go_inputs {
+                return None;
+            }
+            let answer = self.inner.go_frame(address)?;
+            let encoded = answer.encode();
+            crate::go_pclntab::GoFrame::decode(encoded)?;
+            self.log
+                .borrow_mut()
+                .go_inputs
+                .insert((address, TAG_GO_FRAME), encoded);
+            Some(answer)
+        }
+
+        fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+            if !self.go_inputs {
+                return None;
+            }
+            let answer = self.inner.go_input_groups(address)?;
+            let mask = u32::from(answer.mask());
+            let canonical = crate::go_pclntab::GoGroups::from_mask(mask)?;
+            self.log
+                .borrow_mut()
+                .go_inputs
+                .insert((address, TAG_GO_GROUPS), mask);
+            Some(canonical)
+        }
+
+        fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
+            if !self.go_inputs {
+                return None;
+            }
+            let encoded = self.inner.go_panic_bounds(pc, target)?;
+            crate::go_pclntab::bounds::decode(encoded)?;
+            self.log
+                .borrow_mut()
+                .go_inputs
+                .insert((pc, TAG_GO_BOUNDS), u32::from(encoded));
+            Some(encoded)
         }
     }
 }
@@ -8152,11 +8373,12 @@ mod tests {
             "{name}"
         );
 
-        // Bits 64 to 74 are the Darwin `exit`, TCHANGE, floating-point
+        // Bits 64 to 77 are the Darwin `exit`, TCHANGE, floating-point
         // slice, X1-past-branches, slot-call, A64 gaps, tail-pointer,
-        // landing pad, caller call-read, guarded clamp and SIMD conversion
-        // layers. The ARM32 subtract-to-zero select (62) and Linux exit
-        // (59) layers are also part of the current dispatcher.
+        // landing pad, caller call-read, guarded clamp, SIMD conversion,
+        // stack-store coverage, x86-64 call evidence and Go inputs layers.
+        // The ARM32 subtract-to-zero select (62) and Linux exit (59)
+        // layers are also part of the current dispatcher.
         assert_eq!(
             profile::current().id,
             x1.id
@@ -8175,6 +8397,7 @@ mod tests {
                 | 1 << 74
                 | 1 << 75
                 | 1 << 76
+                | 1 << 77
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());
         assert!(
@@ -8183,7 +8406,7 @@ mod tests {
             "{}",
             name.display()
         );
-        let wide = x1.id | 1 << 77;
+        let wide = x1.id | 1 << 78;
         let new = GOLDEN_MANIFEST.replace(
             "\"semantic_profile\":35,",
             &format!("\"semantic_profile\":\"{wide}\","),
@@ -8972,6 +9195,121 @@ mod tests {
             read_decompilation_page(&root, binary, address, id, 0, 128).map(|_| ())
         })?;
         Ok(())
+    }
+
+    #[test]
+    fn go_inputs_callee_log_roundtrips_and_is_refused_under_prior_profiles() {
+        use crate::decompile::calls::CalleeSource;
+        use crate::decompile::profile;
+        use crate::go_pclntab::{GoFrame, GoGroups};
+
+        // Encodes (Operand::Register("r12"), Operand::Constant(8)) for Go 1.26 panicBounds.
+        const PANIC_BOUNDS_R12_CONST8: u16 = 10_089;
+        const ENTRY: u64 = 0x1000;
+
+        struct FakeGoSource {
+            darwin: bool,
+        }
+        impl CalleeSource for FakeGoSource {
+            fn darwin_stack_check_slot(&self, slot: u64) -> bool {
+                self.darwin && slot == 0x4000
+            }
+            fn go_empty_inputs(&self, address: u64) -> bool {
+                address == 0x2000
+            }
+            fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+                (address == 0x2010).then_some(3)
+            }
+            fn go_area_words(&self, address: u64) -> Option<u8> {
+                (address == 0x2020).then_some(5)
+            }
+            fn go_frame(&self, address: u64) -> Option<GoFrame> {
+                match address {
+                    0x2030 => Some(GoFrame::Spills(4)),
+                    0x2038 => Some(GoFrame::Stack(88)),
+                    _ => None,
+                }
+            }
+            fn go_input_groups(&self, address: u64) -> Option<GoGroups> {
+                (address == 0x2040).then(|| GoGroups::from_mask(0b101).unwrap())
+            }
+            fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
+                (pc == 0x3000 && target == 0x9020).then_some(PANIC_BOUNDS_R12_CONST8)
+            }
+        }
+
+        let current = profile::current();
+        let before = profile::before_go_inputs();
+        let plain = FakeGoSource { darwin: false };
+
+        // Recording under `before_go_inputs` ignores Go answers and stays on v4.
+        let isolated = Recording::for_profile(&plain, before);
+        assert!(!isolated.go_empty_inputs(0x2000));
+        assert_eq!(isolated.go_spilled_inputs(0x2010), None);
+        assert_eq!(isolated.go_area_words(0x2020), None);
+        assert_eq!(isolated.go_frame(0x2030), None);
+        assert_eq!(isolated.go_input_groups(0x2040), None);
+        assert_eq!(isolated.go_panic_bounds(0x3000, 0x9020), None);
+        let isolated_bytes = isolated.into_log().encode(ENTRY).unwrap();
+        assert_eq!(isolated_bytes.first().copied(), Some(4));
+        assert!(CalleeLog::decode_for(&isolated_bytes, ENTRY, before).is_ok());
+
+        // Recording under `current` writes journal version 6 and round-trips cleanly.
+        let recorded = Recording::for_profile(&plain, current);
+        assert!(recorded.go_empty_inputs(0x2000));
+        assert!(!recorded.go_empty_inputs(0x2004));
+        assert_eq!(recorded.go_spilled_inputs(0x2010), Some(3));
+        assert_eq!(recorded.go_area_words(0x2020), Some(5));
+        assert_eq!(recorded.go_frame(0x2030), Some(GoFrame::Spills(4)));
+        assert_eq!(recorded.go_frame(0x2038), Some(GoFrame::Stack(88)));
+        assert_eq!(recorded.go_input_groups(0x2040), GoGroups::from_mask(0b101));
+        assert_eq!(
+            recorded.go_panic_bounds(0x3000, 0x9020),
+            Some(PANIC_BOUNDS_R12_CONST8)
+        );
+        let v6_bytes = recorded.into_log().encode(ENTRY).unwrap();
+        assert_eq!(v6_bytes.first().copied(), Some(6));
+        assert!(CalleeLog::decode_for(&v6_bytes, ENTRY, before).is_err());
+
+        let replayed = CalleeLog::decode_for(&v6_bytes, ENTRY, current).unwrap();
+        assert!(replayed.go_empty_inputs(0x2000));
+        assert!(!replayed.go_empty_inputs(0x2004));
+        assert_eq!(replayed.go_spilled_inputs(0x2010), Some(3));
+        assert_eq!(replayed.go_area_words(0x2020), Some(5));
+        assert_eq!(replayed.go_frame(0x2030), Some(GoFrame::Spills(4)));
+        assert_eq!(replayed.go_frame(0x2038), Some(GoFrame::Stack(88)));
+        assert_eq!(replayed.go_input_groups(0x2040), GoGroups::from_mask(0b101));
+        assert_eq!(
+            replayed.go_panic_bounds(0x3000, 0x9020),
+            Some(PANIC_BOUNDS_R12_CONST8)
+        );
+
+        // Combining Darwin stack-check evidence with Go inputs uses version 7.
+        let both = FakeGoSource { darwin: true };
+        let recorded_v7 = Recording::for_profile(&both, current);
+        assert!(recorded_v7.darwin_stack_check_slot(0x4000));
+        assert_eq!(
+            recorded_v7.go_panic_bounds(0x3000, 0x9020),
+            Some(PANIC_BOUNDS_R12_CONST8)
+        );
+        let v7_bytes = recorded_v7.into_log().encode(ENTRY).unwrap();
+        assert_eq!(v7_bytes.first().copied(), Some(7));
+        assert!(CalleeLog::decode_for(&v7_bytes, ENTRY, before).is_err());
+        let v7_replayed = CalleeLog::decode_for(&v7_bytes, ENTRY, current).unwrap();
+        assert!(v7_replayed.darwin_stack_check_slot(0x4000));
+        assert_eq!(
+            v7_replayed.go_panic_bounds(0x3000, 0x9020),
+            Some(PANIC_BOUNDS_R12_CONST8)
+        );
+
+        // Trailing garbage or an unknown Go tag is rejected.
+        let mut bad_trailing = v6_bytes.clone();
+        bad_trailing.push(0x99);
+        assert!(CalleeLog::decode_for(&bad_trailing, ENTRY, current).is_err());
+        let mut bad_tag = v6_bytes;
+        let last = bad_tag.len() - 1;
+        bad_tag[last] = 0xfe;
+        assert!(CalleeLog::decode_for(&bad_tag, ENTRY, current).is_err());
     }
 
     /// Storage breakdown of a swept store, by container column, with the
