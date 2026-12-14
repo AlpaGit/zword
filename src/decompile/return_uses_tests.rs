@@ -1006,3 +1006,118 @@ fn an_incomplete_aarch64_code_read_leaves_no_call_order() {
     });
     assert!(order.is_none());
 }
+
+#[test]
+fn go_unread_result_follows_gopclntab_void_caller_and_guards_extra_regs_and_calls() {
+    const BASE: u64 = 0x1000;
+    let build_go_index = |after: &[u8], extra: &[(u64, &[u8])]| {
+        let mut idx = CallerIndex::scan(code(BASE, after, extra), &[], None, 0);
+        idx.set_functions(vec![
+            (BASE, BASE + 0x80),
+            (BASE + CALLEE, BASE + CALLEE + 0x20),
+        ]);
+        idx.functions_from_go = true;
+        idx
+    };
+
+    // 1. Caller does `call f; ret` and is proven void by Go metadata: f is unread.
+    let idx = build_go_index(&[0xc3], &[]);
+    let ok = idx.unread_result_go(BASE + CALLEE, &|pc| pc == BASE, &|_| false);
+    assert!(
+        ok.is_some(),
+        "known-void Go caller should prove callee unread"
+    );
+    // Same bytes, but caller is known non-void: must reject.
+    assert!(
+        idx.unread_result_go(BASE + CALLEE, &|_| false, &|pc| pc == BASE)
+            .is_none()
+    );
+    // Legacy non-Go `unread_result_handed_on` ignores `.gopclntab` boundaries.
+    assert!(idx.unread_result_handed_on(BASE + CALLEE).is_none());
+
+    // 2. Caller ignores RAX (`xor eax, eax`) but reads RBX (`test rbx, rbx; ret`):
+    // Go multi-register return `_, err := f()` must not be erased.
+    let idx_rbx = build_go_index(&[0x31, 0xc0, 0x48, 0x85, 0xdb, 0xc3], &[]);
+    assert!(
+        idx_rbx
+            .unread_result_go(BASE + CALLEE, &|pc| pc == BASE, &|_| false)
+            .is_none(),
+        "reading secondary Go return register RBX must reject unread"
+    );
+
+    // 3. Caller ignores RAX (`xor eax, eax`), leaves RBX live, and returns from an
+    // unknown caller: RBX may be forwarded as a secondary return, so must reject.
+    let idx_fwd_rbx = build_go_index(&[0x31, 0xc0, 0xc3], &[]);
+    assert!(
+        idx_fwd_rbx
+            .unread_result_go(BASE + CALLEE, &|_| false, &|_| false)
+            .is_none(),
+        "returning with RBX live to unknown caller must reject"
+    );
+    // Same bytes when caller is known void: safe because caller returns nothing.
+    assert!(
+        idx_fwd_rbx
+            .unread_result_go(BASE + CALLEE, &|pc| pc == BASE, &|_| false)
+            .is_some()
+    );
+
+    // 4. Caller calls f then does an indirect call `call rdx; ret` while RAX is live:
+    // in Go ABIInternal, RAX is arg 0 of the indirect callee, so must reject.
+    let idx_ind = build_go_index(&[0xff, 0xd2, 0xc3], &[]);
+    assert!(
+        idx_ind
+            .unread_result_go(BASE + CALLEE, &|pc| pc == BASE, &|_| false)
+            .is_none(),
+        "indirect call while Go return registers are live must reject"
+    );
+
+    // 5. Caller overwrites RAX (`xor eax, eax`), leaves RBX live, and calls direct
+    // helper at BASE + 0x180 which reads RBX (`test rbx, rbx; ret`): must reject.
+    let mut after_call = vec![0x31, 0xc0];
+    after_call.extend_from_slice(&call(BASE + 7, BASE + 0x180));
+    after_call.push(0xc3);
+    let idx_dir = build_go_index(&after_call, &[(0x180, &[0x48, 0x85, 0xdb, 0xc3])]);
+    assert!(
+        idx_dir
+            .unread_result_go(BASE + CALLEE, &|pc| pc == BASE, &|_| false)
+            .is_none(),
+        "direct callee reading live RBX as Go arg 1 must reject"
+    );
+
+    // 6. Direct callee with a Go stack-split prologue that only spills RAX
+    // (`cmp rsp, [r14+0x10]; jbe stub; ret; stub: mov [rsp+8], rax; nop [rax]; call morestack; jmp entry`):
+    // overwriting RAX before calling it clears RBX..R11, while leaving RAX live rejects.
+    let mut split_callee = vec![
+        0x49, 0x3b, 0x66, 0x10, // cmp rsp, [r14 + 0x10]
+        0x76, 0x01, // jbe +1 (to stub at +7)
+        0xc3, // ret
+        // stub at BASE + 0x187:
+        0x48, 0x89, 0x44, 0x24, 0x08, // mov [rsp + 8], rax
+        0x0f, 0x1f, 0x40, 0x00, // nop [rax] (must NOT count as reading RAX)
+    ];
+    let morestack_call_at = BASE + 0x180 + split_callee.len() as u64;
+    split_callee.extend_from_slice(&call(morestack_call_at, BASE + 0x1e0));
+    let jmp_back_at = BASE + 0x180 + split_callee.len() as u64;
+    let rel_back = (BASE + 0x180).wrapping_sub(jmp_back_at + 2) as i8 as u8;
+    split_callee.extend_from_slice(&[0xeb, rel_back]); // jmp short entry
+    // Caller overwrites RAX, calls split_callee, then returns from unknown caller.
+    let idx_split_ok = build_go_index(&after_call, &[(0x180, &split_callee), (0x1e0, &[0xc3])]);
+    assert!(
+        idx_split_ok
+            .unread_result_go(BASE + CALLEE, &|_| false, &|_| false)
+            .is_some(),
+        "Go stack-split callee spilling only RAX must clear RBX..R11 after RAX is overwritten"
+    );
+    // Same split_callee called WITHOUT overwriting RAX: must reject because RAX is spilled.
+    let mut call_with_rax = Vec::new();
+    call_with_rax.extend_from_slice(&call(BASE + 5, BASE + 0x180));
+    call_with_rax.push(0xc3);
+    let idx_split_read =
+        build_go_index(&call_with_rax, &[(0x180, &split_callee), (0x1e0, &[0xc3])]);
+    assert!(
+        idx_split_read
+            .unread_result_go(BASE + CALLEE, &|pc| pc == BASE, &|_| false)
+            .is_none(),
+        "Go stack-split callee spilling RAX must reject when RAX is still live"
+    );
+}

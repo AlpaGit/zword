@@ -271,6 +271,21 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.unread_result_handed_on(address)
     }
 
+    fn unread_result_go(
+        &self,
+        address: u64,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        self.inner.unread_result_go(address)
+    }
+
+    fn native_aot_return(&self, address: u64) -> Option<super::calls::ManagedReturn> {
+        self.inner.native_aot_return(address)
+    }
+
+    fn go_return(&self, address: u64) -> Option<crate::go_pclntab::GoReturn> {
+        self.inner.go_return(address)
+    }
+
     fn string_at(&self, address: u64) -> Option<(String, bool)> {
         self.inner.string_at(address)
     }

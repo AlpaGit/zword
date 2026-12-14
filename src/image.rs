@@ -8108,9 +8108,15 @@ impl GoSections {
             let mut func_data = None;
             let mut method_sections = None;
             let mut receiver_sections = None;
+            let mut inittasks_slice = None;
+            let mut module_region = None;
             if needs_text || ro.is_some() {
                 const MAX_MODULE_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
-                let module = self.module.or(self.legacy_module).flatten();
+                let module = self
+                    .module
+                    .as_ref()
+                    .or(self.legacy_module.as_ref())
+                    .and_then(|section| section.as_ref());
                 let module = module.filter(|section| section.file.end <= length);
                 let module_text = module
                     .map(|module| {
@@ -8119,6 +8125,7 @@ impl GoSections {
                         let contents = data
                             .read_bytes_at(module.file.start, size)
                             .map_err(|_| anyhow!("reading Go moduledata section"))?;
+                        module_region = Some((module.vm.start, contents));
                         crate::go_moduledata::find_module(
                             contents,
                             table.vm.start,
@@ -8135,6 +8142,7 @@ impl GoSections {
                                 || bytes.get(text_base) == Some(&module.text.start.to_le_bytes()))
                             && let Some(range) = module.func_data(&table.vm, &ro.vm)
                         {
+                            inittasks_slice = module.inittasks_slice(&ro.vm);
                             if let Some(links) = self.typelinks.flatten()
                                 && links.file.end <= length
                                 && links.vm.end - links.vm.start <= 131072 * 4
@@ -8213,42 +8221,95 @@ impl GoSections {
             if let Some(trace) = func_data {
                 let wrapper = release.and_then(go_pclntab::wrapper_id);
                 let resolved = parsed.resolve_traces(bytes, trace, wrapper);
+                let ro_meta = receiver_sections
+                    .as_ref()
+                    .or(method_sections.as_ref())
+                    .map(|(base, ro_file, _, text)| (*base, ro_file.clone(), *text));
+                let types_bytes = ro_meta.as_ref().and_then(|(_, ro_file, _)| {
+                    data.read_go_table(ro_file.start, ro_file.end - ro_file.start)
+                        .ok()
+                });
+                let typelinks_bytes = receiver_sections.as_ref().and_then(|(_, _, links, _)| {
+                    data.read_bytes_at(links.start, links.end - links.start)
+                        .ok()
+                });
+                let itablinks_bytes = method_sections.as_ref().and_then(|(_, _, links, _)| {
+                    data.read_bytes_at(links.start, links.end - links.start)
+                        .ok()
+                });
                 if let Some(data_bounds) = resolved.as_ref()
-                    && let Some((base, ro, links, text)) = receiver_sections
+                    && let Some((base, _, _, text)) = receiver_sections.as_ref()
                     && let Some(wrapper) = wrapper
-                    && let Ok(links) = data.read_bytes_at(links.start, links.end - links.start)
-                    && let Ok(types) = data.read_go_table(ro.start, ro.end - ro.start)
+                    && let Some(links) = typelinks_bytes
+                    && let Some(types) = types_bytes
                 {
                     go_pclntab::methods::receivers(
                         &mut parsed.entries,
                         bytes,
                         data_bounds,
-                        base,
+                        *base,
                         types,
-                        text,
+                        *text,
                         links,
                         wrapper,
                     );
                 }
                 if let Some(data_bounds) = resolved
-                    && let Some((base, ro, links, text)) = method_sections
+                    && let Some((base, _, _, text)) = method_sections.as_ref()
                     && parsed.entries.iter().any(|entry| {
                         entry
                             .stack_candidate(bytes, &data_bounds.legacy())
                             .is_some()
                     })
-                    && let Ok(itabs) = data.read_bytes_at(links.start, links.end - links.start)
-                    && let Ok(types) = data.read_go_table(ro.start, ro.end - ro.start)
+                    && let Some(itabs) = itablinks_bytes
+                    && let Some(types) = types_bytes
                 {
                     go_pclntab::methods::resolve(
                         &mut parsed.entries,
                         bytes,
                         &data_bounds,
+                        *base,
+                        types,
+                        *text,
+                        itabs,
+                    );
+                }
+                if !parsed.truncated
+                    && let Some((base, _, text)) = ro_meta
+                    && let Some(types) = types_bytes
+                {
+                    let inittasks_region = if let Some((ptr, _)) = inittasks_slice
+                        && module_region.is_none_or(|(start, bytes)| {
+                            ptr < start || ptr >= start.saturating_add(bytes.len() as u64)
+                        })
+                        && let Some(noptr) = self
+                            .legacy_module
+                            .as_ref()
+                            .and_then(|section| section.as_ref())
+                        && noptr.file.end <= length
+                        && noptr.vm.contains(&ptr)
+                        && noptr.file.end - noptr.file.start <= 4 * 1024 * 1024
+                    {
+                        data.read_bytes_at(noptr.file.start, noptr.file.end - noptr.file.start)
+                            .ok()
+                            .map(|bytes| (noptr.vm.start, bytes))
+                    } else {
+                        module_region
+                    };
+                    let returns = go_pclntab::methods::returns(
+                        &parsed.entries,
                         base,
                         types,
                         text,
-                        itabs,
+                        typelinks_bytes,
+                        itablinks_bytes,
+                        inittasks_slice,
+                        inittasks_region,
+                        wrapper,
                     );
+                    if !returns.is_empty() {
+                        parsed.returns = Some(std::sync::Arc::new(returns));
+                    }
                 }
             }
             let build_id_range = go_build_id_range(data, &text, &parsed);

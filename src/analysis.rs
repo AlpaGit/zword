@@ -11196,6 +11196,7 @@ mod tests {
             table: GoTable {
                 assembly: Default::default(),
                 bounds: None,
+                returns: None,
                 layout: GoPclnLayout::Go120,
                 entries: vec![
                     entry(caller, 0x40, "main.caller"),
@@ -11842,6 +11843,7 @@ mod tests {
             table: GoTable {
                 assembly: Default::default(),
                 bounds: None,
+                returns: None,
                 layout: GoPclnLayout::Go120,
                 entries: vec![
                     row(0x1000, "main.caller", 0),

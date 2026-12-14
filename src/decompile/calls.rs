@@ -37,7 +37,7 @@ use super::stack_arguments::StackWidths;
 #[path = "calls_i386.rs"]
 pub(super) mod i386;
 pub(super) mod managed;
-pub use managed::ManagedSignature;
+pub use managed::{ManagedReturn, ManagedSignature};
 
 /// Most stack arguments one call shows.
 pub const MAX_STACK_ARGUMENTS: usize = 12;
@@ -495,6 +495,12 @@ pub trait CalleeSource {
         None
     }
 
+    /// Verified NativeAOT ReadyToRun return classification (generation 5),
+    /// independent of generic or struct parameter restrictions.
+    fn native_aot_return(&self, _address: u64) -> Option<ManagedReturn> {
+        None
+    }
+
     /// A static void method with no parameters or generic context.
     /// Separate from library prototypes so older profiles never query it.
     fn native_aot_empty(&self, _address: u64) -> bool {
@@ -518,6 +524,11 @@ pub trait CalleeSource {
     /// An ordinary compiled Go120 entry on ELF amd64, excluding ABI wrappers.
     fn go_compiled_entry(&self, _address: u64) -> bool {
         false
+    }
+
+    /// Verified Go return-presence contract from runtime metadata (generation 5).
+    fn go_return(&self, _address: u64) -> Option<crate::go_pclntab::GoReturn> {
+        None
     }
 
     fn go_legacy_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
@@ -942,6 +953,14 @@ pub trait CalleeSource {
     /// unread_result_handed_on`). The answer must be a function of the
     /// image and the address alone.
     fn unread_result_handed_on(
+        &self,
+        _address: u64,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        None
+    }
+
+    /// Go ABIInternal amd64 variant of `unread_result_handed_on` (generation 5).
+    fn unread_result_go(
         &self,
         _address: u64,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
@@ -2523,6 +2542,10 @@ pub struct CallTable {
     pub definition_name: Option<String>,
     /// Register order and result declared for this function itself.
     pub(crate) managed: Option<ManagedSignature>,
+    /// Verified ReadyToRun return classification for this function (generation 5).
+    pub(crate) managed_return: Option<ManagedReturn>,
+    /// Verified Go return-presence contract for this function (generation 5).
+    pub(crate) go_return: Option<crate::go_pclntab::GoReturn>,
     /// Physical arguments remain individually addressable in the IR.
     pub(crate) go_input_groups: Option<crate::go_pclntab::GoGroups>,
     pub(crate) go_stack_pair: Option<(StackAccess, u8)>,

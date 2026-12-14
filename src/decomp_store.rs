@@ -4832,6 +4832,12 @@ mod callee_log {
     const SYSV_DEMANDED_MASK: u8 = 58;
     const WIN64_DEMANDED_MASK: u8 = 59;
     const AAPCS64_DEMANDED_MASK: u8 = 60;
+    const RETURN_RECOVERY_VERSION: u8 = 48;
+    const DARWIN_STACK_CHECK_RETURN_RECOVERY_VERSION: u8 = 49;
+    const MANAGED_RETURN: u8 = 61;
+    const GO_RETURN: u8 = 62;
+    const GO_UNREAD_BIT: u32 = 4;
+    const MANAGED_INPUT_ARITY: u8 = 63;
 
     fn limit_tag(convention: CallConvention) -> Option<u8> {
         match convention {
@@ -4859,7 +4865,7 @@ mod callee_log {
             _ => None,
         }
     }
-    use crate::decompile::calls::ManagedSignature;
+    use crate::decompile::calls::{ManagedReturn, ManagedSignature};
     const MAX_CONVENTION_TAG: u8 = 35;
     /// The last shown-arity tag (`shown_arity_tag`).
     const MAX_SHOWN_ARITY_TAG: u8 = 38;
@@ -4977,6 +4983,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
                     | DEMANDED_MASK_VERSION
                     | DARWIN_STACK_CHECK_DEMANDED_MASK_VERSION
+                    | RETURN_RECOVERY_VERSION
+                    | DARWIN_STACK_CHECK_RETURN_RECOVERY_VERSION
             )
         })
     }
@@ -6190,7 +6198,7 @@ mod callee_log {
                     let flags = input.byte()?;
                     let conv_tag = flags >> 2;
                     let max_tag = if allow_call_evidence {
-                        AAPCS64_DEMANDED_MASK
+                        MANAGED_INPUT_ARITY
                     } else if shown_arity {
                         MAX_SHOWN_ARITY_TAG
                     } else {
@@ -6209,6 +6217,11 @@ mod callee_log {
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
                         match conv_tag {
+                            MANAGED_INPUT_ARITY => reads <= 0x3f,
+                            GO_RETURN =>
+                                flags & 3 == 3 && (1..=6).contains(&reads) && (reads & 3) <= 2,
+                            MANAGED_RETURN =>
+                                flags & 3 == 3 && ManagedReturn::decode(reads).is_some(),
                             SYSV_DEMANDED_MASK => flags & 3 == 0 && reads < 0x3f,
                             WIN64_DEMANDED_MASK => flags & 3 == 0 && reads < 0xf,
                             AAPCS64_DEMANDED_MASK => flags & 3 == 0 && reads < 0xff,
@@ -6950,6 +6963,9 @@ mod callee_log {
                     SYSV_DEMANDED_MASK | WIN64_DEMANDED_MASK | AAPCS64_DEMANDED_MASK => {
                         profile.has_demanded_header_arity()
                     }
+                    MANAGED_RETURN | GO_RETURN | MANAGED_INPUT_ARITY => {
+                        profile.has_return_recovery()
+                    }
                     _ => tag < GO_AMD64_INPUTS,
                 })
         }
@@ -7137,6 +7153,12 @@ mod callee_log {
             let shown = late && self.extension.has_shown_arity();
             let input_tag = self.extension.highest_input_tag();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if input_tag.is_some_and(|tag| tag >= MANAGED_RETURN) => {
+                    RETURN_RECOVERY_VERSION
+                }
+                (true, false) if input_tag.is_some_and(|tag| tag >= MANAGED_RETURN) => {
+                    DARWIN_STACK_CHECK_RETURN_RECOVERY_VERSION
+                }
                 (true, true) if input_tag.is_some_and(|tag| tag >= SYSV_DEMANDED_MASK) => {
                     DEMANDED_MASK_VERSION
                 }
@@ -7294,6 +7316,10 @@ mod callee_log {
                 version,
                 GO_HEADER_VERSION | DARWIN_STACK_CHECK_GO_HEADER_VERSION
             );
+            let return_recovery = matches!(
+                version,
+                RETURN_RECOVERY_VERSION | DARWIN_STACK_CHECK_RETURN_RECOVERY_VERSION
+            );
             let demanded_masks = matches!(
                 version,
                 DEMANDED_MASK_VERSION | DARWIN_STACK_CHECK_DEMANDED_MASK_VERSION
@@ -7303,7 +7329,8 @@ mod callee_log {
                 POSSIBLE_MASK_VERSION | DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
             );
             let limits = matches!(version, LIMIT_VERSION | DARWIN_STACK_CHECK_LIMIT_VERSION);
-            let go_inputs = demanded_masks
+            let go_inputs = return_recovery
+                || demanded_masks
                 || possible_masks
                 || limits
                 || header
@@ -7376,6 +7403,7 @@ mod callee_log {
                 | LIMIT_VERSION
                 | POSSIBLE_MASK_VERSION
                 | DEMANDED_MASK_VERSION
+                | RETURN_RECOVERY_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7398,6 +7426,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_LIMIT_VERSION
                 | DARWIN_STACK_CHECK_POSSIBLE_MASK_VERSION
                 | DARWIN_STACK_CHECK_DEMANDED_MASK_VERSION
+                | DARWIN_STACK_CHECK_RETURN_RECOVERY_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7513,7 +7542,11 @@ mod callee_log {
             let input_tag = extension.highest_input_tag();
             ensure!(
                 go_inputs == input_tag.is_some()
-                    && demanded_masks == input_tag.is_some_and(|tag| tag >= SYSV_DEMANDED_MASK)
+                    && return_recovery == input_tag.is_some_and(|tag| tag >= MANAGED_RETURN)
+                    && demanded_masks
+                        == input_tag.is_some_and(|tag| (SYSV_DEMANDED_MASK
+                            ..=AAPCS64_DEMANDED_MASK)
+                            .contains(&tag))
                     && possible_masks
                         == input_tag.is_some_and(|tag| (SYSV_POSSIBLE_MASK
                             ..=AAPCS64_POSSIBLE_MASK)
@@ -7711,6 +7744,15 @@ mod callee_log {
             )
         }
 
+        fn native_aot_return(&self, address: u64) -> Option<ManagedReturn> {
+            ManagedReturn::decode(
+                self.extension
+                    .callee_arities
+                    .get(&(address, MANAGED_RETURN))?
+                    .reads,
+            )
+        }
+
         fn go_copy_entry(&self, address: u64) -> bool {
             self.extension
                 .callee_arities
@@ -7732,6 +7774,16 @@ mod callee_log {
                 .callee_arities
                 .get(&(address, GO_ENTRY_KIND))
                 .is_some_and(|fact| fact.reads == COMPILED)
+        }
+
+        fn go_return(&self, address: u64) -> Option<crate::go_pclntab::GoReturn> {
+            crate::go_pclntab::GoReturn::decode(
+                self.extension
+                    .callee_arities
+                    .get(&(address, GO_RETURN))?
+                    .reads
+                    & 3,
+            )
         }
 
         fn go_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
@@ -7802,6 +7854,24 @@ mod callee_log {
             address: u64,
             convention: CallConvention,
         ) -> Option<CalleeArity> {
+            self.shown_arity(address, convention)
+        }
+
+        fn managed_input_arity(
+            &self,
+            address: u64,
+            convention: CallConvention,
+        ) -> Option<CalleeArity> {
+            if convention == CallConvention::SysvAmd64
+                && let Some(arity) = self
+                    .extension
+                    .callee_arities
+                    .get(&(address, MANAGED_INPUT_ARITY))
+                    .copied()
+            {
+                return Some(arity);
+            }
+            // Fall back to legacy shown_arity for cold replay of generation 3 and 4 stores.
             self.shown_arity(address, convention)
         }
 
@@ -7924,6 +7994,27 @@ mod callee_log {
         }
 
         fn unread_result_handed_on(&self, address: u64) -> Option<Arc<UnreadResult>> {
+            if self
+                .extension
+                .callee_arities
+                .get(&(address, GO_RETURN))
+                .is_some_and(|fact| fact.reads & GO_UNREAD_BIT != 0)
+            {
+                return None;
+            }
+            let json = self.extension.handed_on.get(&address)?;
+            serde_json::from_str(json).ok().map(Arc::new)
+        }
+
+        fn unread_result_go(&self, address: u64) -> Option<Arc<UnreadResult>> {
+            if !self
+                .extension
+                .callee_arities
+                .get(&(address, GO_RETURN))
+                .is_some_and(|fact| fact.reads & GO_UNREAD_BIT != 0)
+            {
+                return None;
+            }
             let json = self.extension.handed_on.get(&address)?;
             serde_json::from_str(json).ok().map(Arc::new)
         }
@@ -8069,6 +8160,10 @@ mod callee_log {
         /// recorded (the same-answers layer). Before it a recorded run was
         /// told no to each, and keeps that text.
         same_answers: bool,
+        /// Whether generation 5 return-recovery tags (61..=63, including
+        /// `MANAGED_INPUT_ARITY`) are active; false when resuming generation
+        /// 3 or 4 plans so their recorded `CalleeLog` bytes stay identical.
+        return_recovery: bool,
     }
 
     impl<'a> Recording<'a> {
@@ -8124,7 +8219,10 @@ mod callee_log {
         /// A recording that gives and keeps every answer.
         #[cfg(test)]
         pub(crate) fn new(inner: &'a dyn CalleeSource) -> Self {
-            Self::with_every_answer(inner, true)
+            Self {
+                return_recovery: true,
+                ..Self::with_every_answer(inner, true)
+            }
         }
 
         /// A recording for a run under `profile`.
@@ -8134,6 +8232,7 @@ mod callee_log {
         ) -> Self {
             Self {
                 same_answers: profile.has_same_callee_answers(),
+                return_recovery: profile.has_return_recovery(),
                 ..Self::with_every_answer(
                     inner,
                     crate::decompile::callees::records_every_answer(profile),
@@ -8147,6 +8246,7 @@ mod callee_log {
                 every_answer,
                 log: RefCell::default(),
                 same_answers: false,
+                return_recovery: false,
             }
         }
 
@@ -8663,6 +8763,19 @@ mod callee_log {
             Some(signature)
         }
 
+        fn native_aot_return(&self, address: u64) -> Option<ManagedReturn> {
+            let ret = self.inner.native_aot_return(address)?;
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, MANAGED_RETURN),
+                CalleeArity {
+                    reads: ret.encode(),
+                    exact: true,
+                    exact_extended: true,
+                },
+            );
+            Some(ret)
+        }
+
         fn go_copy_entry(&self, address: u64) -> bool {
             if !self.inner.go_copy_entry(address) {
                 return false;
@@ -8704,6 +8817,22 @@ mod callee_log {
                 },
             );
             true
+        }
+
+        fn go_return(&self, address: u64) -> Option<crate::go_pclntab::GoReturn> {
+            let ret = self.inner.go_return(address)?;
+            let mut log = self.log.borrow_mut();
+            let entry = log
+                .extension
+                .callee_arities
+                .entry((address, GO_RETURN))
+                .or_insert(CalleeArity {
+                    reads: 0,
+                    exact: true,
+                    exact_extended: true,
+                });
+            entry.reads = (entry.reads & GO_UNREAD_BIT) | ret.encode();
+            Some(ret)
         }
 
         fn go_legacy_assembly(
@@ -8874,7 +9003,19 @@ mod callee_log {
             convention: CallConvention,
         ) -> Option<CalleeArity> {
             let answer = self.inner.managed_input_arity(address, convention);
-            self.record_shown_arity(address, convention, answer);
+            if self.return_recovery && convention == CallConvention::SysvAmd64 {
+                if let Some(arity) = answer
+                    && arity.reads <= 0x3f
+                {
+                    self.log
+                        .borrow_mut()
+                        .extension
+                        .callee_arities
+                        .insert((address, MANAGED_INPUT_ARITY), arity);
+                }
+            } else {
+                self.record_shown_arity(address, convention, answer);
+            }
             answer
         }
 
@@ -9185,6 +9326,30 @@ mod callee_log {
                     .extension
                     .handed_on
                     .insert(address, json);
+            }
+            answer
+        }
+
+        fn unread_result_go(&self, address: u64) -> Option<Arc<UnreadResult>> {
+            if !self.same_answers {
+                return None;
+            }
+            let answer = self.inner.unread_result_go(address);
+            if let Some(unread) = &answer
+                && let Ok(json) = serde_json::to_string(&**unread)
+            {
+                let mut log = self.log.borrow_mut();
+                log.extension.handed_on.insert(address, json);
+                let entry = log
+                    .extension
+                    .callee_arities
+                    .entry((address, GO_RETURN))
+                    .or_insert(CalleeArity {
+                        reads: 0,
+                        exact: true,
+                        exact_extended: true,
+                    });
+                entry.reads |= GO_UNREAD_BIT;
             }
             answer
         }
@@ -11992,6 +12157,164 @@ mod tests {
                 let prior = profile::profile((1_u128 << (95 + row)) - 0x4fab - (1 << 60)).unwrap();
                 assert!(CalleeLog::decode_for(&bytes, ENTRY, prior).is_err());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn managed_input_arity_log_rejects_pre_gen3_profile() -> Result<()> {
+        use crate::decompile::{callee_reads::CalleeArity, calls::CalleeSource, profile};
+        use crate::ir::CallConvention;
+        struct Runtime;
+        impl CalleeSource for Runtime {
+            fn managed_input_arity(
+                &self,
+                address: u64,
+                convention: CallConvention,
+            ) -> Option<CalleeArity> {
+                (address == ENTRY && convention == CallConvention::SysvAmd64).then_some(
+                    CalleeArity {
+                        reads: 0,
+                        exact: true,
+                        exact_extended: true,
+                    },
+                )
+            }
+        }
+        let source = Recording::new(&Runtime);
+        assert_eq!(
+            source.managed_input_arity(ENTRY, CallConvention::SysvAmd64),
+            Some(CalleeArity {
+                reads: 0,
+                exact: true,
+                exact_extended: true,
+            })
+        );
+        let bytes = source.into_log().encode_v2(ENTRY)?;
+        let current = profile::current();
+        let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
+        assert_eq!(
+            replay.managed_input_arity(ENTRY, CallConvention::SysvAmd64),
+            Some(CalleeArity {
+                reads: 0,
+                exact: true,
+                exact_extended: true,
+            })
+        );
+        let gen2 = profile::profile(
+            (current.id & !profile::GENERATION_FIELD) | profile::GENERATION_TWO_BITS,
+        )
+        .unwrap();
+        assert!(
+            CalleeLog::decode_for(&bytes, ENTRY, gen2).is_err(),
+            "BodyMode::Managed input arity must not decode under pre-generation-3 profiles"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn return_recovery_answers_replay_only_in_generation_five() -> Result<()> {
+        use crate::decompile::{
+            calls::{CalleeSource, ManagedReturn},
+            profile,
+            return_uses::UnreadResult,
+        };
+        use crate::go_pclntab::GoReturn;
+        struct Runtime;
+        impl CalleeSource for Runtime {
+            fn native_aot_return(&self, pc: u64) -> Option<ManagedReturn> {
+                (pc == ENTRY).then_some(ManagedReturn::Integer)
+            }
+            fn go_return(&self, pc: u64) -> Option<GoReturn> {
+                match pc {
+                    x if x == ENTRY + 1 => Some(GoReturn::Void),
+                    x if x == ENTRY + 2 => Some(GoReturn::NonVoid),
+                    _ => None,
+                }
+            }
+            fn unread_result_go(&self, pc: u64) -> Option<Arc<UnreadResult>> {
+                (pc == ENTRY + 3).then(|| {
+                    Arc::new(UnreadResult {
+                        calls: vec![ENTRY + 0x20],
+                        jumps: Vec::new(),
+                        float_handed_on: false,
+                        vector: None,
+                        handed_on: vec![ENTRY + 0x40],
+                    })
+                })
+            }
+            fn darwin_stack_check_slot(&self, _: u64) -> bool {
+                true
+            }
+        }
+        let current = profile::current();
+        let gen4 = profile::profile(
+            (current.id & !profile::GENERATION_FIELD) | profile::GENERATION_FOUR_BITS,
+        )
+        .unwrap();
+        for darwin in [false, true] {
+            let source = Recording::for_profile(&Runtime, current);
+            if darwin {
+                assert!(source.darwin_stack_check_slot(ENTRY));
+            }
+            assert_eq!(
+                source.native_aot_return(ENTRY),
+                Some(ManagedReturn::Integer)
+            );
+            assert_eq!(source.go_return(ENTRY + 1), Some(GoReturn::Void));
+            assert_eq!(source.go_return(ENTRY + 2), Some(GoReturn::NonVoid));
+            assert!(source.unread_result_go(ENTRY + 3).is_some());
+            let bytes = source.into_log().encode_v2(ENTRY)?;
+            assert!(
+                CalleeLog::decode_for(&bytes, ENTRY, gen4).is_err(),
+                "generation 5 return recovery answers must be rejected under generation 4"
+            );
+            let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
+            assert_eq!(
+                replay.native_aot_return(ENTRY),
+                Some(ManagedReturn::Integer)
+            );
+            assert_eq!(replay.go_return(ENTRY + 1), Some(GoReturn::Void));
+            assert_eq!(replay.go_return(ENTRY + 2), Some(GoReturn::NonVoid));
+            assert_eq!(replay.go_return(ENTRY + 3), None);
+            assert!(replay.unread_result_go(ENTRY + 3).is_some());
+            assert!(replay.unread_result_handed_on(ENTRY + 3).is_none());
+        }
+        // Resuming a generation 4 plan records managed_input_arity in legacy
+        // format so generation 4 artifacts stay byte-identical with 24a4baf.
+        {
+            use crate::decompile::callee_reads::CalleeArity;
+            use crate::ir::CallConvention;
+            struct ManagedOnly;
+            impl CalleeSource for ManagedOnly {
+                fn managed_input_arity(
+                    &self,
+                    address: u64,
+                    convention: CallConvention,
+                ) -> Option<CalleeArity> {
+                    (address == ENTRY && convention == CallConvention::SysvAmd64).then_some(
+                        CalleeArity {
+                            reads: 1,
+                            exact: true,
+                            exact_extended: true,
+                        },
+                    )
+                }
+            }
+            let gen4_rec = Recording::for_profile(&ManagedOnly, gen4);
+            assert!(
+                gen4_rec
+                    .managed_input_arity(ENTRY, CallConvention::SysvAmd64)
+                    .is_some()
+            );
+            let gen4_bytes = gen4_rec.into_log().encode_v2(ENTRY)?;
+            let gen4_replay = CalleeLog::decode_for(&gen4_bytes, ENTRY, gen4)?;
+            assert_eq!(
+                gen4_replay
+                    .managed_input_arity(ENTRY, CallConvention::SysvAmd64)
+                    .map(|a| a.reads),
+                Some(1)
+            );
         }
         Ok(())
     }

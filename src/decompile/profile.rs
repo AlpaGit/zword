@@ -1180,6 +1180,10 @@ impl SemanticProfile {
         self.has_integer_limits() && self.generation() >= 4
     }
 
+    pub(crate) const fn has_return_recovery(&self) -> bool {
+        self.has_integer_limits() && self.generation() >= 5
+    }
+
     pub(crate) const fn has_go_headers(&self) -> bool {
         self.id & GO_HEADERS_PROFILE_OFFSET != 0
     }
@@ -1955,7 +1959,7 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
 const GENERATION_MARKER: ProfileId = 1 << 127;
 pub(crate) const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
-const CURRENT_GENERATION: u16 = 4;
+const CURRENT_GENERATION: u16 = 5;
 const fn generation_bits(number: u16) -> ProfileId {
     assert!(number < 4096);
     GENERATION_MARKER | ((number as ProfileId) << 115)
@@ -1965,6 +1969,7 @@ pub(crate) const GENERATION_ZERO_BITS: ProfileId = generation_bits(0);
 pub(crate) const GENERATION_ONE_BITS: ProfileId = generation_bits(1);
 pub(crate) const GENERATION_TWO_BITS: ProfileId = generation_bits(2);
 pub(crate) const GENERATION_THREE_BITS: ProfileId = generation_bits(3);
+pub(crate) const GENERATION_FOUR_BITS: ProfileId = generation_bits(4);
 pub(crate) const CURRENT_GENERATION_BITS: ProfileId = generation_bits(CURRENT_GENERATION);
 pub(crate) const EXTENDED_OFFSETS: ProfileId = ProfileId::MAX << 77;
 pub(crate) const CURRENT_OFFSETS: ProfileId =
@@ -7904,7 +7909,7 @@ mod tests {
     #[test]
     fn binary_generation_round_trips_the_full_counter() {
         let low = current().id & ((1 << 115) - 1);
-        for number in [0, 1, 2, 3, 4, 100, 4095] {
+        for number in [0, 1, 2, 3, 4, 5, 100, 4095] {
             let id = low | generation_bits(number);
             let json = id_json(id);
             let read =
@@ -7921,6 +7926,7 @@ mod tests {
         let gen2 = low | generation_bits(2);
         let gen3 = low | generation_bits(3);
         let gen4 = low | generation_bits(4);
+        let gen5 = low | generation_bits(5);
         assert_ne!(
             crate::decompile::callees::source_digest_for_profile(gen0),
             crate::decompile::callees::source_digest_for_profile(gen1),
@@ -7936,6 +7942,10 @@ mod tests {
         assert_ne!(
             crate::decompile::callees::source_digest_for_profile(gen3),
             crate::decompile::callees::source_digest_for_profile(gen4),
+        );
+        assert_ne!(
+            crate::decompile::callees::source_digest_for_profile(gen4),
+            crate::decompile::callees::source_digest_for_profile(gen5),
         );
     }
 

@@ -184,7 +184,19 @@ fn native_aot_terminal_transfer_preserves_wrapper_inputs() {
         before.contains("rsi") && before.contains("sub_9000("),
         "{before}"
     );
-    assert_eq!(render(profile::current()), before);
+    let gen4 = profile::profile(
+        (profile::current().id & !profile::GENERATION_FIELD) | profile::GENERATION_FOUR_BITS,
+    )
+    .unwrap();
+    assert_eq!(render(gen4), before);
+    // Generation 5 recovers the void return of the tail-called NativeAOT target
+    // while keeping the wrapper's own inputs intact.
+    let current = render(profile::current());
+    assert!(
+        current.contains("void sub_0(uint64_t rdi, uint64_t rsi)")
+            && current.contains("sub_9000(rdi, rdi, rsi)"),
+        "{current}"
+    );
 }
 
 #[test]
@@ -1386,4 +1398,216 @@ fn constant_data_answers_only_what_no_rule_reads_as_an_address() {
     assert_eq!(data.value(0x2a_8854, 8), None);
     assert_eq!(data.value(0x2a_8840, 128), None);
     assert_eq!(ConstantData::default().value(0x2a_8840, 32), None);
+}
+
+#[test]
+fn native_aot_generic_owner_recovers_void_and_noreturn_nonvoid() {
+    use crate::decompile::emit::tests::{side, text};
+    use crate::decompile::ssa_build::tests::{
+        block, constant, function, instruction, straight_line, write,
+    };
+    use crate::decompile::{pipeline, profile, ssa_build};
+    use crate::ir::{ControlTarget, Effect, LiftStatus};
+
+    // Generic owner name "T`1" is rejected by simple_owner (table.managed = None),
+    // but generation 5 still recovers return contracts from ReadyToRun metadata:
+    // 0x9000 returns System.Void and 0x9008 returns TypeReference T`1 (NonVoid).
+    let mut elf = managed_fixture();
+    elf[0x30c..0x310].copy_from_slice(b"\x06T`1");
+    // Method 0x9008 signature at 0x378: return handle (0x08 << 7 | 0x3d) = 0x43d -> (0x43d << 2) | 1 = 0x10f5.
+    elf[0x37a..0x37c].copy_from_slice(&[0xf5, 0x10]);
+    let bytes: Arc<[u8]> = Arc::from(elf);
+    let image = Image::open_snapshot_bytes(Path::new("managed-gen"), Arc::clone(&bytes)).unwrap();
+    let names = CalleeNames::build_with_tables(&image, Some(CalleeTables::Compact(&bytes)));
+
+    // 0x9000 writes rax = 9 before ret; System.Void must discard the leftover return.
+    let mut ir_void = straight_line(vec![
+        instruction(0x9000, LiftStatus::Exact, vec![write("rax", constant(9))]),
+        instruction(
+            0x9005,
+            LiftStatus::Exact,
+            vec![Effect::Return { stack_pop_bytes: 0 }],
+        ),
+    ]);
+    ir_void.entry = 0x9000;
+    ir_void.blocks[0].start = 0x9000;
+    let out_void = pipeline::native(
+        ir_void,
+        Some(side("elf", "x86_64")),
+        profile::current(),
+        &ssa_build::BuildOptions::default(),
+        &names,
+    );
+    let txt_void = text(&out_void);
+    assert!(
+        txt_void.contains("void sub_9000()") && !txt_void.contains("return 9"),
+        "{txt_void}"
+    );
+
+    // 0x9008 ends in a noreturn call; TypeReference return must render non-void header.
+    let mut ir_throw = function(vec![block(
+        0x9008,
+        &[],
+        vec![Effect::Call {
+            target: ControlTarget::Direct { address: 0x8800 },
+        }],
+    )]);
+    ir_throw.entry = 0x9008;
+    let out_throw = pipeline::native(
+        ir_throw,
+        Some(side("elf", "x86_64")),
+        profile::current(),
+        &ssa_build::BuildOptions::default(),
+        &names,
+    );
+    let txt_throw = text(&out_throw);
+    assert!(txt_throw.contains("uint64_t sub_9008()"), "{txt_throw}");
+}
+
+#[test]
+fn native_aot_single_register_return_clears_rdx_partial() {
+    use crate::decompile::emit::tests::{side, text};
+    use crate::decompile::ssa_build::tests::{constant, instruction, straight_line, write};
+    use crate::decompile::{DecompilationStatus, pipeline, profile, ssa_build};
+    use crate::ir::{Effect, LiftStatus};
+
+    // Generic owner "T`1" with method 0x9000 returning System.Object (single integer register).
+    let mut elf = managed_fixture();
+    elf[0x30c..0x310].copy_from_slice(b"\x06T`1");
+    elf[0x328..0x32f].copy_from_slice(b"\x0cObject");
+    let bytes: Arc<[u8]> = Arc::from(elf);
+    let image = Image::open_snapshot_bytes(Path::new("managed-obj"), Arc::clone(&bytes)).unwrap();
+    let names = CalleeNames::build_with_tables(&image, Some(CalleeTables::Compact(&bytes)));
+
+    // Write rax = 7 and an unused value rdx = 9 (explicit destination `mov edx, 9`).
+    let mut i0 = instruction(0x9000, LiftStatus::Exact, vec![write("rax", constant(7))]);
+    i0.bytes = "b807000000".into();
+    let mut i1 = instruction(0x9005, LiftStatus::Exact, vec![write("rdx", constant(9))]);
+    i1.bytes = "ba09000000".into();
+    let mut i2 = instruction(
+        0x900a,
+        LiftStatus::Exact,
+        vec![Effect::Return { stack_pop_bytes: 0 }],
+    );
+    i2.bytes = "c3".into();
+    let mut ir = straight_line(vec![i0, i1, i2]);
+    ir.entry = 0x9000;
+    ir.blocks[0].start = 0x9000;
+    let out = pipeline::native(
+        ir,
+        Some(side("elf", "x86_64")),
+        profile::current(),
+        &ssa_build::BuildOptions::default(),
+        &names,
+    );
+    let rendered = text(&out);
+    assert_eq!(
+        out.decompilation.status,
+        DecompilationStatus::Complete,
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("return 7") && !rendered.contains("left in rdx"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn go_return_contracts_recover_void_nonvoid_and_caller_cascade() {
+    use crate::decompile::emit::tests::{side, text};
+    use crate::decompile::ssa_build::tests::{constant, instruction, straight_line, write};
+    use crate::decompile::{pipeline, profile, ssa_build};
+    use crate::go_pclntab::GoReturn;
+    use crate::ir::{ControlTarget, Effect, LiftStatus};
+
+    struct GoMeta;
+    impl CalleeSource for GoMeta {
+        fn name(&self, address: u64) -> Option<String> {
+            match address {
+                0x1000 => Some("pkg.VoidFn".to_owned()),
+                0x2000 => Some("pkg.IdFn".to_owned()),
+                0x3000 => Some("pkg.CallerFn".to_owned()),
+                _ => None,
+            }
+        }
+        fn go_return(&self, address: u64) -> Option<GoReturn> {
+            match address {
+                0x1000 => Some(GoReturn::Void),
+                0x2000 => Some(GoReturn::NonVoid),
+                _ => None,
+            }
+        }
+    }
+
+    // 1. GoReturn::Void discards leftover rax = 7.
+    let mut ir_void = straight_line(vec![
+        instruction(0x1000, LiftStatus::Exact, vec![write("rax", constant(7))]),
+        instruction(
+            0x1005,
+            LiftStatus::Exact,
+            vec![Effect::Return { stack_pop_bytes: 0 }],
+        ),
+    ]);
+    ir_void.entry = 0x1000;
+    ir_void.blocks[0].start = 0x1000;
+    let out_void = pipeline::native(
+        ir_void,
+        Some(side("elf", "x86_64")),
+        profile::current(),
+        &ssa_build::BuildOptions::default(),
+        &GoMeta,
+    );
+    let txt_void = text(&out_void);
+    assert!(
+        txt_void.contains("void sub_1000()") && !txt_void.contains("return 7"),
+        "{txt_void}"
+    );
+
+    // 2. GoReturn::NonVoid on identity `ret` (Returns::Nothing) renders non-void header.
+    let mut ir_id = straight_line(vec![instruction(
+        0x2000,
+        LiftStatus::Exact,
+        vec![Effect::Return { stack_pop_bytes: 0 }],
+    )]);
+    ir_id.entry = 0x2000;
+    ir_id.blocks[0].start = 0x2000;
+    let out_id = pipeline::native(
+        ir_id,
+        Some(side("elf", "x86_64")),
+        profile::current(),
+        &ssa_build::BuildOptions::default(),
+        &GoMeta,
+    );
+    let txt_id = text(&out_id);
+    assert!(txt_id.contains("uint64_t sub_2000()"), "{txt_id}");
+
+    // 3. Caller of GoReturn::Void forgets leftover rax from the void call.
+    let mut ir_caller = straight_line(vec![
+        instruction(
+            0x3000,
+            LiftStatus::Exact,
+            vec![Effect::Call {
+                target: ControlTarget::Direct { address: 0x1000 },
+            }],
+        ),
+        instruction(
+            0x3005,
+            LiftStatus::Exact,
+            vec![Effect::Return { stack_pop_bytes: 0 }],
+        ),
+    ]);
+    ir_caller.entry = 0x3000;
+    ir_caller.blocks[0].start = 0x3000;
+    let out_caller = pipeline::native(
+        ir_caller,
+        Some(side("elf", "x86_64")),
+        profile::current(),
+        &ssa_build::BuildOptions::default(),
+        &GoMeta,
+    );
+    let txt_caller = text(&out_caller);
+    assert!(
+        txt_caller.contains("void sub_3000()") && !txt_caller.contains("return "),
+        "{txt_caller}"
+    );
 }

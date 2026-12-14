@@ -224,10 +224,83 @@ impl GoPclnLayout {
     }
 }
 
+/// Verified Go return-presence contract from runtime metadata (`typelinks`,
+/// `itablinks`, `inittasks`, or compiler-synthesized `deferwrap`/`gowrap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GoReturn {
+    Void = 1,
+    NonVoid = 2,
+}
+
+impl GoReturn {
+    pub(crate) const fn encode(self) -> u32 {
+        self as u32
+    }
+
+    pub(crate) const fn decode(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Void),
+            2 => Some(Self::NonVoid),
+            _ => None,
+        }
+    }
+}
+
+/// Compact sorted table of verified Go return contracts (9 bytes per entry;
+/// empty on non-Go images so zero bytes are allocated there).
+#[derive(Debug, Default)]
+pub(crate) struct GoReturns {
+    pcs: Vec<u64>,
+    kinds: Vec<GoReturn>,
+}
+
+impl GoReturns {
+    pub(crate) fn from_rows(mut rows: Vec<(u64, GoReturn)>) -> Self {
+        if rows.is_empty() {
+            return Self::default();
+        }
+        rows.sort_unstable_by_key(|&(pc, _)| pc);
+        // Parallel arrays keep memory at 9 bytes per entry instead of 16.
+        let mut pcs = Vec::with_capacity(rows.len());
+        let mut kinds = Vec::with_capacity(rows.len());
+        let mut i = 0;
+        while i < rows.len() {
+            let (pc, kind) = rows[i];
+            i += 1;
+            let mut conflict = false;
+            while i < rows.len() && rows[i].0 == pc {
+                if rows[i].1 != kind {
+                    conflict = true;
+                }
+                i += 1;
+            }
+            if !conflict {
+                pcs.push(pc);
+                kinds.push(kind);
+            }
+        }
+        pcs.shrink_to_fit();
+        kinds.shrink_to_fit();
+        Self { pcs, kinds }
+    }
+
+    pub(crate) fn lookup(&self, pc: u64) -> Option<GoReturn> {
+        let index = self.pcs.binary_search(&pc).ok()?;
+        Some(self.kinds[index])
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pcs.is_empty()
+    }
+}
+
 pub(crate) struct GoTable {
     pub assembly: assembly::Index,
     // The pinned image and concurrent call recovery share one sparse index.
     pub bounds: Option<std::sync::Arc<bounds::Index>>,
+    // Shared across threads between Image and CalleeNames; None on non-Go images.
+    pub returns: Option<std::sync::Arc<GoReturns>>,
     pub layout: GoPclnLayout,
     pub entries: Vec<GoFunction>,
     pub total: usize,
@@ -707,6 +780,7 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
     Ok(GoTable {
         assembly: assembly::Index::default(),
         bounds: None,
+        returns: None,
         layout,
         entries,
         total,

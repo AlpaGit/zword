@@ -1753,6 +1753,28 @@ fn native_with_scratch(
             super::xmm_results::hidden(&ir, &super::xmm_results::Sites::NONE, convention, observed)
         })
         .unwrap_or_default();
+    // Generation 5: verified ReadyToRun/Go metadata that proves a function
+    // never returns a floating-point register eliminates false XMM0 leftovers.
+    if calls_pass
+        && profile.has_return_recovery()
+        && let Some(convention) = calls::function_convention(&ir, side.as_ref())
+    {
+        let no_float_return = (profile.has_managed_abi()
+            && convention == crate::ir::CallConvention::SysvAmd64
+            && callees.native_aot_return(ir.entry).is_some_and(|ret| {
+                matches!(
+                    ret,
+                    calls::ManagedReturn::Void | calls::ManagedReturn::Integer
+                )
+            }))
+            || (matches!(
+                convention,
+                crate::ir::CallConvention::GoInternalAmd64 | crate::ir::CallConvention::SysvAmd64
+            ) && callees.go_return(ir.entry) == Some(crate::go_pclntab::GoReturn::Void));
+        if no_float_return {
+            float_hidden.retain(|entry| entry.kind != IssueKind::FloatReturnNotRendered);
+        }
+    }
     // The pair-results layer: the returns at which the builder observes
     // the second integer return register, and what the evidence says of
     // it (`pair_results`).
@@ -1761,6 +1783,15 @@ fn native_with_scratch(
             return None;
         }
         let convention = calls::function_convention(ir, Some(side?))?;
+        if profile.has_return_recovery()
+            && profile.has_managed_abi()
+            && convention == crate::ir::CallConvention::SysvAmd64
+            && callees
+                .native_aot_return(ir.entry)
+                .is_some_and(|ret| ret.is_void() || ret.is_single_register())
+        {
+            return None;
+        }
         super::pair_results::plan(
             ir,
             convention,
@@ -2514,6 +2545,7 @@ enum Purpose {
 /// `void` exactly when the summary returns nothing, the readable
 /// declarations find a `void` return (`readable_declarations::void_return`)
 /// or every caller ignores the result.
+#[allow(clippy::too_many_arguments)]
 fn signature_needs_text(
     function: &hir::Function,
     summary: &FunctionSummary,
@@ -2522,6 +2554,7 @@ fn signature_needs_text(
     profile: &'static SemanticProfile,
     unread: bool,
     mixed_parameters: bool,
+    non_void_contract: bool,
 ) -> bool {
     let (Some(types), Some(side)) = (types, side) else {
         return false;
@@ -2558,11 +2591,16 @@ fn signature_needs_text(
     if params.iter().any(Option::is_some) {
         return true;
     }
-    let void = matches!(summary.returns, summary::Returns::Nothing)
-        || unread
-        || (profile.has_readable_declarations()
-            && super::readable_declarations::void_return(function, summary, types.void_exits())
-                .is_some());
+    let void = !non_void_contract
+        && (matches!(summary.returns, summary::Returns::Nothing)
+            || unread
+            || (profile.has_readable_declarations()
+                && super::readable_declarations::void_return(
+                    function,
+                    summary,
+                    types.void_exits(),
+                )
+                .is_some()));
     typed.is_some() != void
 }
 
@@ -2651,11 +2689,32 @@ fn typed_text(
     {
         table.managed = callees.native_aot_signature(function.entry);
     }
+    if profile.has_return_recovery()
+        && profile.has_managed_abi()
+        && convention == Some(crate::ir::CallConvention::SysvAmd64)
+    {
+        table.managed_return = callees.native_aot_return(function.entry);
+    }
+    if profile.has_return_recovery()
+        && matches!(
+            convention,
+            Some(crate::ir::CallConvention::GoInternalAmd64 | crate::ir::CallConvention::SysvAmd64)
+        )
+    {
+        table.go_return = callees.go_return(function.entry);
+    }
     let managed_void = table
         .managed
-        .is_some_and(|sig| sig.result() == calls::managed::Class::Void);
+        .is_some_and(|sig| sig.result() == calls::managed::Class::Void)
+        || table
+            .managed_return
+            .is_some_and(calls::ManagedReturn::is_void);
+    let go_void = table.go_return == Some(crate::go_pclntab::GoReturn::Void);
+    let has_return_contract =
+        table.managed.is_some() || table.managed_return.is_some() || table.go_return.is_some();
     // Filter only the observations at a return. Keep the lifted writes,
     // preserved registers and memory effects. Never synthesize a value.
+    let mut dropped_load_returns: Vec<hir::ValueId> = Vec::new();
     if let Some(signature) = table.managed {
         use hir::{RetLoc, Terminator};
         let integer = signature.result() == calls::managed::Class::Integer;
@@ -2675,10 +2734,70 @@ fn typed_text(
         if changed {
             function.recount();
         }
+    } else if let Some(ret) = table.managed_return {
+        use calls::ManagedReturn;
+        use hir::{RetLoc, Terminator};
+        if !matches!(ret, ManagedReturn::NonVoid) {
+            let integer = matches!(ret, ManagedReturn::Integer);
+            let vector = matches!(ret, ManagedReturn::Single | ManagedReturn::Double);
+            let mut changed = false;
+            let values_ref = &function.values;
+            for block in &mut function.blocks {
+                if let Terminator::Return { values, .. } = &mut block.term {
+                    let prior = values.len();
+                    values.retain(|&(loc, val)| {
+                        let keep = match loc {
+                            RetLoc::Integer(_) => integer,
+                            RetLoc::Vector(_) => vector,
+                            RetLoc::Second(_) => false,
+                            _ => true,
+                        };
+                        if !keep && managed_void && matches!(loc, RetLoc::Integer(_)) {
+                            // Preserve null-check dereference parameters (e.g. `mov eax, [rdi+8]; ret`)
+                            // whose only sink was the discarded return register.
+                            let mut cur = val;
+                            for _ in 0..4 {
+                                match values_ref.get(cur as usize).map(|v| &v.op) {
+                                    Some(&Op::Ext { v, .. } | &Op::Extract { v, .. }) => cur = v,
+                                    Some(Op::Load { .. }) => {
+                                        dropped_load_returns.push(val);
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                        keep
+                    });
+                    changed |= values.len() != prior;
+                }
+            }
+            if changed {
+                function.recount();
+            }
+        }
+    } else if go_void {
+        use hir::{RetLoc, Terminator};
+        let mut changed = false;
+        for block in &mut function.blocks {
+            if let Terminator::Return { values, .. } = &mut block.term {
+                let prior = values.len();
+                values.retain(|(loc, _)| {
+                    !matches!(
+                        loc,
+                        RetLoc::Integer(_) | RetLoc::Vector(_) | RetLoc::Second(_)
+                    )
+                });
+                changed |= values.len() != prior;
+            }
+        }
+        if changed {
+            function.recount();
+        }
     }
     // A void callee's leftover register is no result.
     let forgotten = match side {
-        Some(side) if profile.has_readable_declarations() && table.managed.is_none() => {
+        Some(side) if profile.has_readable_declarations() && !has_return_contract => {
             let results = super::library_types::void_call_results(
                 function,
                 &table,
@@ -2686,6 +2805,7 @@ fn typed_text(
                 &side.format,
                 &side.architecture,
                 callee_types,
+                profile.has_return_recovery(),
             );
             super::readable_declarations::forget_void_results(function, &results)
         }
@@ -2694,7 +2814,7 @@ fn typed_text(
     // The return-types layer: a result every caller in the
     // image ignores is no result.
     let unread =
-        (table.managed.is_none() && profile.has_return_types() && profile.has_library_types())
+        (!has_return_contract && profile.has_return_types() && profile.has_library_types())
             .then(|| {
                 super::return_uses::forget_unread_result(
                     ir,
@@ -2702,6 +2822,7 @@ fn typed_text(
                     callees,
                     profile.has_source_structure(),
                     profile.has_call_boundaries(),
+                    profile.has_return_recovery(),
                 )
             })
             .flatten();
@@ -2745,6 +2866,23 @@ fn typed_text(
         profile.has_call_boundaries(),
         profile.has_demanded_header_arity(),
     );
+    if !dropped_load_returns.is_empty() {
+        let mut steps = 0usize;
+        while let Some(id) = dropped_load_returns.pop() {
+            steps += 1;
+            if steps > 64 {
+                break;
+            }
+            let idx = id as usize;
+            if idx >= used.len() || used[idx] {
+                continue;
+            }
+            used[idx] = true;
+            function.values[idx]
+                .op
+                .for_each_operand(|u| dropped_load_returns.push(u));
+        }
+    }
     let bound = profile.has_go_headers()
         && matches!(convention, Some(GoInternalAmd64 | SysvAmd64))
         && summary::bind_header(function, &mut table, callees, &mut used).is_some();
@@ -2793,6 +2931,7 @@ fn typed_text(
     {
         table.go_input_groups = Some(groups);
     } else if let Some(GoFrame::Stack(bytes)) = frame
+        && !go_void
         && unread.is_none()
         && forgotten.is_empty()
         && let Some(access) =
@@ -2822,7 +2961,7 @@ fn typed_text(
         // registers. Only the independent trace record groups them.
         table.go_input_groups = Some(groups);
     }
-    if managed_void || unread.is_some() {
+    if managed_void || go_void || unread.is_some() {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
     }
@@ -2890,7 +3029,7 @@ fn typed_text(
     };
     let jump_tables = side.map_or(&[][..], |side| &side.jump_tables[..]);
     let types = side.filter(|_| profile.has_library_types()).map(|side| {
-        let mut typing = super::library_types::infer_all(
+        let mut typing = super::library_types::infer_all_with_return_recovery(
             function,
             &table,
             callees,
@@ -2904,11 +3043,14 @@ fn typed_text(
             profile.has_array_types(),
             profile.has_use_types(),
             profile.has_entry_spill_types(),
+            profile.has_return_recovery(),
         );
         typing.forgot_void_results(forgotten.clone());
         typing.unread_by_callers(unread.clone());
         typing
     });
+    let non_void_contract = table.managed_return.is_some_and(|ret| !ret.is_void())
+        || table.go_return == Some(crate::go_pclntab::GoReturn::NonVoid);
     if purpose == Purpose::Signature
         && !signature_needs_text(
             function,
@@ -2918,6 +3060,7 @@ fn typed_text(
             profile,
             unread.is_some(),
             mixed_parameters,
+            non_void_contract,
         )
     {
         return TypedText {

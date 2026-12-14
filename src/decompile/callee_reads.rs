@@ -1380,12 +1380,18 @@ pub(crate) fn signature_of_text(
     let function = function?;
     let convention = super::calls::convention_for_image(format, architecture)?;
     let (params, typed) = typing.body_types(function, convention);
-    let void = matches!(emitted.summary.returns, super::summary::Returns::Nothing)
-        || decompilation
-            .library_types
-            .as_ref()
-            .and_then(|types| types.returns.as_ref())
-            .is_some_and(|returns| returns.ty == "void");
+    let non_void_contract = emitted
+        .calls
+        .managed_return
+        .is_some_and(|ret| !ret.is_void())
+        || emitted.calls.go_return == Some(crate::go_pclntab::GoReturn::NonVoid);
+    let void = !non_void_contract
+        && (matches!(emitted.summary.returns, super::summary::Returns::Nothing)
+            || decompilation
+                .library_types
+                .as_ref()
+                .and_then(|types| types.returns.as_ref())
+                .is_some_and(|returns| returns.ty == "void"));
     let returns = match typed {
         _ if float_result => BodyReturn::Unknown,
         Some(ty) if !void => BodyReturn::Typed(ty),
@@ -3726,6 +3732,9 @@ pub struct StoredReads {
     /// The same answers where a caller may hand the result on (the
     /// source-structure layer), by entry.
     unread_handed_on: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
+    /// Go ABIInternal amd64 unread-result answers (generation 5), by entry;
+    /// empty on non-Go images so zero bytes are allocated there.
+    unread_go: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
     /// The profiles signatures were asked under, in the order first asked.
     asked: Mutex<Vec<ProfileId>>,
     /// The image's ARM32 direct-call index (the called-starts layer),
@@ -3890,6 +3899,7 @@ impl StoredReads {
             second: Mutex::new(HashMap::new()),
             closed: Mutex::new(HashMap::new()),
             unread_handed_on: Mutex::new(HashMap::new()),
+            unread_go: Mutex::new(HashMap::new()),
             asked: Mutex::new(Vec::new()),
             arm32_calls: Mutex::new(None),
             arm32_tail_entries: Mutex::new(None),
@@ -4478,6 +4488,39 @@ impl StoredReads {
             .unwrap_or_else(|error| error.into_inner());
         if unread.len() < MAX_CACHED {
             unread.insert(entry, found.clone());
+        }
+        found
+    }
+
+    /// Go ABIInternal amd64 variant of `unread_result_handed_on` (generation 5),
+    /// cached once per process.
+    pub fn unread_result_go(
+        &self,
+        entry: u64,
+        is_known_void: &dyn Fn(u64) -> bool,
+        is_known_nonvoid: &dyn Fn(u64) -> bool,
+    ) -> Option<Arc<UnreadResult>> {
+        if let Some(known) = self
+            .unread_go
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&entry)
+        {
+            return known.as_ref().map(Arc::clone);
+        }
+        let index = self.caller_index()?;
+        let found = index
+            .unread_result_go(entry, is_known_void, is_known_nonvoid)
+            .map(Arc::new);
+        if self.capture_failed() {
+            return found;
+        }
+        let mut unread = self
+            .unread_go
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if unread.len() < MAX_CACHED {
+            unread.insert(entry, found.as_ref().map(Arc::clone));
         }
         found
     }

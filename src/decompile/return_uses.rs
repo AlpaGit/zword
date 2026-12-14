@@ -73,6 +73,9 @@ const MAX_GUARD_ROWS: usize = 1 << 22;
 /// Call sites one answer checks: a function called from more places gets
 /// none.
 pub const MAX_CALL_SITES: usize = 64;
+/// Call sites checked for compiled Go ABIInternal functions in generation 5:
+/// covers heavily-called runtime helpers (unlockSlow, unlock2, printunlock).
+const MAX_GO_CALL_SITES: usize = 512;
 /// Jumps to the entry one answer lists.
 pub const MAX_JUMPS: usize = 16;
 /// Instructions followed after one call site, on all paths together.
@@ -152,6 +155,9 @@ pub struct CallerIndex {
     /// sorted and without the parts a function runs in another's frame:
     /// where a caller that hands a result on starts.
     functions: Vec<(u64, u64)>,
+    /// True when `functions` was populated from `.gopclntab` instead of
+    /// `.eh_frame`, so legacy generations (0 to 4) ignore it.
+    functions_from_go: bool,
 }
 
 /// The executable bytes of a [`CallerIndex`]: held whole, or, for an image
@@ -1140,14 +1146,27 @@ impl CallerIndex {
         index.taken.shrink_to_fit();
         if pe.is_none() {
             let facts = image.unwind_facts();
-            index.set_functions(
-                facts
-                    .ranges
+            let mut functions: Vec<(u64, u64)> = facts
+                .ranges
+                .iter()
+                .filter(|(start, _)| !facts.fragments.contains_key(start))
+                .map(|(&start, &end)| (start, end))
+                .collect();
+            if functions.is_empty()
+                && let Some(go) = image.go_call_index()
+                && !go.table.truncated
+            {
+                // Go ELF binaries lack .eh_frame; keep .gopclntab boundaries
+                // isolated to generation 5 Go return recovery.
+                functions = go
+                    .table
+                    .entries
                     .iter()
-                    .filter(|(start, _)| !facts.fragments.contains_key(start))
-                    .map(|(&start, &end)| (start, end))
-                    .collect(),
-            );
+                    .map(|entry| (entry.address, entry.end))
+                    .collect();
+                index.functions_from_go = true;
+            }
+            index.set_functions(functions);
         }
         Some(index)
     }
@@ -1164,6 +1183,21 @@ impl CallerIndex {
 
     /// The start of the function whose range holds `address`.
     fn function_of(&self, address: u64) -> Option<u64> {
+        if self.functions_from_go {
+            return None;
+        }
+        self.range_of(address)
+    }
+
+    /// The start of the Go function whose `.gopclntab` range holds `address`.
+    fn go_function_of(&self, address: u64) -> Option<u64> {
+        if !self.functions_from_go {
+            return None;
+        }
+        self.range_of(address)
+    }
+
+    fn range_of(&self, address: u64) -> Option<u64> {
         let at = self
             .functions
             .partition_point(|(start, _)| *start <= address);
@@ -1266,6 +1300,375 @@ impl CallerIndex {
             vector: None,
             handed_on: Vec::new(),
         })
+    }
+
+    /// Go ABIInternal AMD64 variant of `unread_result_handed_on` (generation 5):
+    /// uses `.gopclntab` function boundaries, stops immediately when a caller
+    /// that returns RAX is already proven void by Go runtime metadata, rejects
+    /// callers that read any extra Go integer return register (RBX..R11) before
+    /// writing it, excludes RDX (closure context), and inspects up to
+    /// `MAX_GO_CALL_SITES` direct call sites.
+    pub fn unread_result_go(
+        &self,
+        entry: u64,
+        is_known_void: &dyn Fn(u64) -> bool,
+        is_known_nonvoid: &dyn Fn(u64) -> bool,
+    ) -> Option<UnreadResult> {
+        let mut asking = Vec::new();
+        let mut split_cache: FastHashMap<u64, Option<u16>> = FastHashMap::default();
+        self.unread_go_handed_on(
+            entry,
+            GO_LIVE_ALL,
+            &mut asking,
+            &mut split_cache,
+            is_known_void,
+            is_known_nonvoid,
+        )
+    }
+
+    fn unread_go_handed_on(
+        &self,
+        entry: u64,
+        initial_live: u16,
+        asking: &mut Vec<u64>,
+        split_cache: &mut FastHashMap<u64, Option<u16>>,
+        is_known_void: &dyn Fn(u64) -> bool,
+        is_known_nonvoid: &dyn Fn(u64) -> bool,
+    ) -> Option<UnreadResult> {
+        if asking.len() > MAX_HANDED_ON_DEPTH
+            || asking.contains(&entry)
+            || (initial_live & GO_RAX != 0 && is_known_nonvoid(entry))
+            || self.taken.binary_search(&entry).is_ok()
+        {
+            return None;
+        }
+        let sites = self.calls.targeting(entry);
+        if sites.is_empty() || sites.len() > MAX_GO_CALL_SITES {
+            return None;
+        }
+        let jumps = self.jumps.targeting(entry);
+        if jumps.len() > MAX_JUMPS {
+            return None;
+        }
+        let mut calls = Vec::with_capacity(sites.len());
+        let mut handed_on = Vec::new();
+        let mut float_handed_on = false;
+        let mut factory = InstructionInfoFactory::new();
+        let mut callees: FastHashMap<(u64, u16), Option<u16>> = FastHashMap::default();
+        let mut returns = Vec::new();
+        for (_, next) in sites.iter() {
+            let call = next - 5;
+            returns.clear();
+            let (outcome, handed_mask) = self.walk_go(
+                next,
+                initial_live,
+                &mut factory,
+                split_cache,
+                &mut callees,
+                &mut returns,
+            )?;
+            float_handed_on |= outcome.float_handed_on;
+            if handed_mask != 0 {
+                let caller = self.go_function_of(call)?;
+                if returns
+                    .iter()
+                    .any(|&at| self.go_function_of(at) != Some(caller))
+                {
+                    return None;
+                }
+                if is_known_void(caller) {
+                    handed_on.push(caller);
+                } else if handed_mask & GO_RAX != 0 && is_known_nonvoid(caller) {
+                    return None;
+                } else {
+                    asking.push(entry);
+                    let above = self.unread_go_handed_on(
+                        caller,
+                        handed_mask,
+                        asking,
+                        split_cache,
+                        is_known_void,
+                        is_known_nonvoid,
+                    );
+                    asking.pop();
+                    let above = above?;
+                    float_handed_on |= above.float_handed_on;
+                    handed_on.push(caller);
+                }
+            }
+            calls.push(call);
+        }
+        calls.sort_unstable();
+        calls.dedup();
+        handed_on.sort_unstable();
+        handed_on.dedup();
+        let mut jumps: Vec<u64> = jumps.iter().map(|(_, jump)| jump).collect();
+        jumps.sort_unstable();
+        jumps.dedup();
+        Some(UnreadResult {
+            calls,
+            jumps,
+            float_handed_on,
+            handed_on,
+            vector: None,
+        })
+    }
+
+    fn walk_go(
+        &self,
+        start: u64,
+        initial_live: u16,
+        factory: &mut InstructionInfoFactory,
+        split_cache: &mut FastHashMap<u64, Option<u16>>,
+        callees: &mut FastHashMap<(u64, u16), Option<u16>>,
+        returns: &mut Vec<u64>,
+    ) -> Option<(Outcome, u16)> {
+        let mut outcome = Outcome::default();
+        let mut handed_mask = 0u16;
+        let mut seen: FastHashSet<(u64, u16)> = FastHashSet::default();
+        let mut work: Vec<(u64, u16)> = vec![(start, initial_live)];
+        let mut steps = 0usize;
+        while let Some((mut address, mut live)) = work.pop() {
+            loop {
+                if live == 0 || !seen.insert((address, live)) {
+                    break;
+                }
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return None;
+                }
+                let (bytes, length) = self.code.window(address)?;
+                let mut decoder =
+                    Decoder::with_ip(64, &bytes[..length], address, DecoderOptions::NONE);
+                let instruction = decoder.decode();
+                if instruction.code() == iced_x86::Code::INVALID {
+                    return None;
+                }
+                live = step_go(factory, &instruction, live)?;
+                match instruction.flow_control() {
+                    FlowControl::Next => address = instruction.next_ip(),
+                    FlowControl::ConditionalBranch => {
+                        work.push((near_target(&instruction)?, live));
+                        address = instruction.next_ip();
+                    }
+                    FlowControl::UnconditionalBranch => address = near_target(&instruction)?,
+                    FlowControl::Exception => break,
+                    FlowControl::Interrupt if instruction.mnemonic() == Mnemonic::Int3 => break,
+                    // In Go ABIInternal, all live return registers are also argument
+                    // registers. An indirect or external call may consume any of them.
+                    FlowControl::IndirectCall => return None,
+                    FlowControl::Call => {
+                        let target = near_target(&instruction)
+                            .filter(|target| self.code.contains(*target))?;
+                        if let Some(reads) =
+                            self.cached_go_stack_split_reads(target, factory, split_cache)
+                        {
+                            if reads & live != 0 {
+                                return None;
+                            }
+                            live = 0;
+                        } else {
+                            let key = (target, live);
+                            let kept = if let Some(&cached) = callees.get(&key) {
+                                cached?
+                            } else {
+                                let found =
+                                    self.walk_go_callee(target, live, 0, factory, split_cache);
+                                callees.insert(key, found);
+                                found?
+                            };
+                            live = kept;
+                        }
+                        address = instruction.next_ip();
+                    }
+                    FlowControl::Return => {
+                        let int_live = live & GO_INT_ALL;
+                        if int_live != 0 {
+                            returns.push(address);
+                            handed_mask |= int_live;
+                        }
+                        if live & (GO_XMM0 | GO_ST0) != 0 {
+                            outcome.float_handed_on = true;
+                        }
+                        break;
+                    }
+                    FlowControl::IndirectBranch
+                    | FlowControl::Interrupt
+                    | FlowControl::XbeginXabortXend => return None,
+                }
+            }
+        }
+        Some((outcome, handed_mask))
+    }
+
+    fn cached_go_stack_split_reads(
+        &self,
+        target: u64,
+        factory: &mut InstructionInfoFactory,
+        split_cache: &mut FastHashMap<u64, Option<u16>>,
+    ) -> Option<u16> {
+        if let Some(&cached) = split_cache.get(&target) {
+            return cached;
+        }
+        let reads = self.go_stack_split_reads(target, factory);
+        split_cache.insert(target, reads);
+        reads
+    }
+
+    /// Inspect a Go ABIInternal AMD64 stack-split prologue at `target`:
+    /// `cmp rsp, [r14 + 0x10]; jbe stub` or `lea r12, [rsp - N]; cmp r12, [r14 + 0x10]; jbe stub`,
+    /// where `stub` spills every live register input before `call morestack*`,
+    /// reloads them and jumps back to `target`. Returns the bitmask of
+    /// `GO_LIVE_ALL` registers spilled before the call, or `None` if `target`
+    /// has no verified stack-split stub.
+    fn go_stack_split_reads(
+        &self,
+        target: u64,
+        factory: &mut InstructionInfoFactory,
+    ) -> Option<u16> {
+        const MAX_SPLIT_STUB_INSNS: usize = 48;
+        let is_g_stackguard0_cmp = |ins: &Instruction, reg: Register| -> bool {
+            ins.mnemonic() == Mnemonic::Cmp
+                && ins.op_count() == 2
+                && ins.op0_kind() == OpKind::Register
+                && ins.op0_register() == reg
+                && ins.op1_kind() == OpKind::Memory
+                && ins.memory_base() == Register::R14
+                && ins.memory_index() == Register::None
+                && ins.memory_displacement64() == 0x10
+        };
+        let i0 = self.decode_at(target)?;
+        let jbe_ip = if is_g_stackguard0_cmp(&i0, Register::RSP) {
+            i0.next_ip()
+        } else if i0.mnemonic() == Mnemonic::Lea
+            && i0.op_count() == 2
+            && i0.op0_kind() == OpKind::Register
+            && i0.op0_register() == Register::R12
+            && i0.op1_kind() == OpKind::Memory
+            && i0.memory_base() == Register::RSP
+            && i0.memory_index() == Register::None
+        {
+            let i1 = self.decode_at(i0.next_ip())?;
+            if !is_g_stackguard0_cmp(&i1, Register::R12) {
+                return None;
+            }
+            i1.next_ip()
+        } else {
+            return None;
+        };
+        let jbe = self.decode_at(jbe_ip)?;
+        if jbe.mnemonic() != Mnemonic::Jbe {
+            return None;
+        }
+        let mut pc = near_target(&jbe)?;
+        let mut reads = 0u16;
+        let mut after_call = false;
+        for _ in 0..MAX_SPLIT_STUB_INSNS {
+            let ins = self.decode_at(pc)?;
+            match ins.flow_control() {
+                FlowControl::Next => {
+                    if !after_call && !matches!(ins.mnemonic(), Mnemonic::Nop | Mnemonic::Fnop) {
+                        for used in factory.info(&ins).used_registers() {
+                            if matches!(
+                                used.access(),
+                                OpAccess::Read
+                                    | OpAccess::CondRead
+                                    | OpAccess::ReadWrite
+                                    | OpAccess::ReadCondWrite
+                            ) {
+                                reads |= go_result_bit(used.register());
+                            }
+                        }
+                    }
+                    pc = ins.next_ip();
+                }
+                FlowControl::Call if !after_call => {
+                    near_target(&ins).filter(|t| self.code.contains(*t))?;
+                    after_call = true;
+                    pc = ins.next_ip();
+                }
+                FlowControl::UnconditionalBranch if after_call => {
+                    return (near_target(&ins) == Some(target)).then_some(reads);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Bounded check of a direct callee without a verified stack-split stub
+    /// reached while Go return registers in `initial` are still live: returns
+    /// `None` if any path may read a register in `initial` (including via a
+    /// nested call or unresolved branch), or the bitmask of `initial`
+    /// registers that can survive untouched to a `ret`.
+    fn walk_go_callee(
+        &self,
+        start: u64,
+        initial: u16,
+        depth: usize,
+        factory: &mut InstructionInfoFactory,
+        split_cache: &mut FastHashMap<u64, Option<u16>>,
+    ) -> Option<u16> {
+        let mut kept = 0u16;
+        let mut seen: FastHashSet<(u64, u16)> = FastHashSet::default();
+        let mut work: Vec<(u64, u16)> = vec![(start, initial)];
+        let mut steps = 0usize;
+        while let Some((mut address, mut live)) = work.pop() {
+            loop {
+                if live == 0 || !seen.insert((address, live)) {
+                    break;
+                }
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return None;
+                }
+                let (bytes, length) = self.code.window(address)?;
+                let mut decoder =
+                    Decoder::with_ip(64, &bytes[..length], address, DecoderOptions::NONE);
+                let instruction = decoder.decode();
+                if instruction.code() == iced_x86::Code::INVALID {
+                    return None;
+                }
+                live = step_go(factory, &instruction, live)?;
+                match instruction.flow_control() {
+                    FlowControl::Next => address = instruction.next_ip(),
+                    FlowControl::ConditionalBranch => {
+                        work.push((near_target(&instruction)?, live));
+                        address = instruction.next_ip();
+                    }
+                    FlowControl::UnconditionalBranch => address = near_target(&instruction)?,
+                    FlowControl::Exception => break,
+                    FlowControl::Interrupt if instruction.mnemonic() == Mnemonic::Int3 => break,
+                    FlowControl::Return => {
+                        kept |= live;
+                        break;
+                    }
+                    FlowControl::Call => {
+                        let target = near_target(&instruction)
+                            .filter(|target| self.code.contains(*target))?;
+                        if let Some(reads) =
+                            self.cached_go_stack_split_reads(target, factory, split_cache)
+                        {
+                            if reads & live != 0 {
+                                return None;
+                            }
+                            live = 0;
+                        } else if depth + 1 < MAX_CALL_DEPTH {
+                            live =
+                                self.walk_go_callee(target, live, depth + 1, factory, split_cache)?;
+                        } else {
+                            return None;
+                        }
+                        address = instruction.next_ip();
+                    }
+                    FlowControl::IndirectCall
+                    | FlowControl::IndirectBranch
+                    | FlowControl::Interrupt
+                    | FlowControl::XbeginXabortXend => return None,
+                }
+            }
+        }
+        Some(kept)
     }
 
     /// As `unread_result`, where a caller that returns while RAX still
@@ -1958,6 +2361,7 @@ impl CodeScan {
             taken,
             arm32: None,
             functions: Vec::new(),
+            functions_from_go: false,
         }
     }
 }
@@ -2103,6 +2507,91 @@ const XMM0: u8 = 4;
 const XMM1: u8 = 8;
 const ST0: u8 = 16;
 const LIVE_ALL: u8 = RAX | RDX | XMM0 | XMM1 | ST0;
+
+/// Go ABIInternal AMD64 result register bits: RAX, XMM0, ST0, plus the eight
+/// secondary integer return registers (RBX, RCX, RDI, RSI, R8..R11). RDX is
+/// the closure context register, never a return register.
+const GO_RAX: u16 = 1 << 0;
+const GO_XMM0: u16 = 1 << 1;
+const GO_ST0: u16 = 1 << 2;
+const GO_RBX: u16 = 1 << 3;
+const GO_RCX: u16 = 1 << 4;
+const GO_RDI: u16 = 1 << 5;
+const GO_RSI: u16 = 1 << 6;
+const GO_R8: u16 = 1 << 7;
+const GO_R9: u16 = 1 << 8;
+const GO_R10: u16 = 1 << 9;
+const GO_R11: u16 = 1 << 10;
+const GO_INT_ALL: u16 =
+    GO_RAX | GO_RBX | GO_RCX | GO_RDI | GO_RSI | GO_R8 | GO_R9 | GO_R10 | GO_R11;
+const GO_LIVE_ALL: u16 = GO_INT_ALL | GO_XMM0 | GO_ST0;
+
+fn go_result_bit(register: Register) -> u16 {
+    if register.is_st() {
+        return GO_ST0;
+    }
+    match register.full_register() {
+        Register::RAX => GO_RAX,
+        Register::ZMM0 => GO_XMM0,
+        Register::RBX => GO_RBX,
+        Register::RCX => GO_RCX,
+        Register::RDI => GO_RDI,
+        Register::RSI => GO_RSI,
+        Register::R8 => GO_R8,
+        Register::R9 => GO_R9,
+        Register::R10 => GO_R10,
+        Register::R11 => GO_R11,
+        _ => 0,
+    }
+}
+
+fn go_overwritten_bit(register: Register) -> u16 {
+    match register {
+        Register::RAX | Register::EAX => GO_RAX,
+        Register::XMM0 | Register::YMM0 | Register::ZMM0 => GO_XMM0,
+        Register::RBX | Register::EBX => GO_RBX,
+        Register::RCX | Register::ECX => GO_RCX,
+        Register::RDI | Register::EDI => GO_RDI,
+        Register::RSI | Register::ESI => GO_RSI,
+        Register::R8 | Register::R8D => GO_R8,
+        Register::R9 | Register::R9D => GO_R9,
+        Register::R10 | Register::R10D => GO_R10,
+        Register::R11 | Register::R11D => GO_R11,
+        _ => 0,
+    }
+}
+
+fn step_go(
+    factory: &mut InstructionInfoFactory,
+    instruction: &Instruction,
+    live: u16,
+) -> Option<u16> {
+    let mnemonic = instruction.mnemonic();
+    if matches!(mnemonic, Mnemonic::Nop) {
+        return Some(live);
+    }
+    if matches!(
+        mnemonic,
+        Mnemonic::Syscall | Mnemonic::Sysenter | Mnemonic::Int | Mnemonic::Into
+    ) {
+        return None;
+    }
+    let info = factory.info(instruction);
+    let mut after = live;
+    for used in info.used_registers() {
+        if go_result_bit(used.register()) & live == 0 {
+            continue;
+        }
+        match used.access() {
+            OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+                return None;
+            }
+            OpAccess::Write => after &= !go_overwritten_bit(used.register()),
+            _ => {}
+        }
+    }
+    Some(after)
+}
 
 /// The bit of a register the walk follows.
 fn result_bit(register: Register) -> u8 {
@@ -2290,6 +2779,7 @@ pub(crate) fn forget_unread_result(
     callees: &dyn CalleeSource,
     handed_on: bool,
     call_boundaries: bool,
+    go_return_recovery: bool,
 ) -> Option<UnreadResult> {
     let mut shows = false;
     let mut shows_pair = false;
@@ -2319,7 +2809,12 @@ pub(crate) fn forget_unread_result(
     // callers that all ignore it does not read it either.
     // The handed-on answer holds whenever the plain one does; a source that
     // gives only the plain one keeps it.
-    let unread = if handed_on {
+    let use_go_unread = go_return_recovery
+        && callees.go_compiled_entry(function.entry)
+        && callees.go_return(function.entry).is_none();
+    let unread = if use_go_unread {
+        callees.unread_result_go(function.entry)?
+    } else if handed_on {
         callees
             .unread_result_handed_on(function.entry)
             .or_else(|| callees.unread_result(function.entry))?
@@ -2330,7 +2825,7 @@ pub(crate) fn forget_unread_result(
     // caller that exports itself hands the result on to, has callers the
     // image does not show.
     if call_boundaries
-        && (called_outside(callees, function.entry, &unread.handed_on)
+        && (called_outside_with(callees, function.entry, &unread.handed_on, use_go_unread)
             || (shows_pair && rdx_forwarded_outside(callees, function.entry)))
     {
         return None;
@@ -2365,9 +2860,25 @@ pub(crate) fn forget_unread_result(
 /// modules. Their callers outside the image may read the result, so the
 /// call sites the image shows are not evidence that it is unread.
 pub(crate) fn called_outside(callees: &dyn CalleeSource, entry: u64, handed_on: &[u64]) -> bool {
+    called_outside_with(callees, entry, handed_on, false)
+}
+
+fn called_outside_with(
+    callees: &dyn CalleeSource,
+    entry: u64,
+    handed_on: &[u64],
+    go_return_recovery: bool,
+) -> bool {
     let mut remaining = MAX_EXPORT_CHECKS;
     callees.exported_entry(entry)
-        || exported_above(callees, handed_on, RAX, MAX_HANDED_ON_DEPTH, &mut remaining)
+        || exported_above(
+            callees,
+            handed_on,
+            RAX,
+            MAX_HANDED_ON_DEPTH,
+            &mut remaining,
+            go_return_recovery,
+        )
 }
 
 const RDX_FORWARDING: SecondResultView = SecondResultView {
@@ -2384,7 +2895,7 @@ pub(crate) fn rdx_forwarded_outside(callees: &dyn CalleeSource, entry: u64) -> b
     matches!(
         callees.second_result(entry, RDX_FORWARDING).as_deref(),
         Some(SecondResult::Forwarded { callers })
-            if exported_above(callees, callers, RDX, MAX_HANDED_ON_DEPTH, &mut remaining)
+            if exported_above(callees, callers, RDX, MAX_HANDED_ON_DEPTH, &mut remaining, false)
     )
 }
 
@@ -2400,14 +2911,23 @@ fn exported_above(
     register: u8,
     depth: usize,
     remaining: &mut usize,
+    go_return_recovery: bool,
 ) -> bool {
     callers.iter().any(|&caller| {
         if depth == 0 || *remaining == 0 || callees.exported_entry(caller) {
             return true;
         }
         *remaining -= 1;
-        let mut above =
-            |next: &[u64]| exported_above(callees, next, register, depth - 1, remaining);
+        let mut above = |next: &[u64]| {
+            exported_above(
+                callees,
+                next,
+                register,
+                depth - 1,
+                remaining,
+                go_return_recovery,
+            )
+        };
         if register == RDX {
             match callees.second_result(caller, RDX_FORWARDING).as_deref() {
                 // A local read takes priority over any other callers
@@ -2416,6 +2936,13 @@ fn exported_above(
                 Some(SecondResult::Forwarded { callers }) => above(callers),
                 _ => false,
             }
+        } else if go_return_recovery {
+            if callees.go_return(caller) == Some(crate::go_pclntab::GoReturn::Void) {
+                return false;
+            }
+            callees
+                .unread_result_go(caller)
+                .is_none_or(|answer| above(&answer.handed_on))
         } else {
             callees
                 .unread_result_handed_on(caller)

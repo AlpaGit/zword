@@ -3,7 +3,7 @@
 //! module pointer and section directory, never a scan for magic bytes.
 //! See dotnet/runtime StackTraceMethodMappingNode and NativeFormatReaderGen.
 
-use crate::decompile::calls::{ManagedSignature, managed::Class};
+use crate::decompile::calls::{ManagedReturn, ManagedSignature, managed::Class};
 use crate::nav_format::{Details, Layout, Region, Source};
 
 #[cfg(test)]
@@ -33,6 +33,7 @@ fn offset(region: &Region, address: u64, size: u64) -> Option<u64> {
 struct Row {
     pc: u64,
     signature: Option<ManagedSignature>,
+    return_kind: Option<ManagedReturn>,
     legacy_void: bool,
     legacy_scalar: bool,
 }
@@ -65,6 +66,10 @@ impl Entries {
 
     pub(super) fn signature(&self, pc: u64) -> Option<ManagedSignature> {
         self.lookup(pc)?.signature
+    }
+
+    pub(super) fn return_kind(&self, pc: u64) -> Option<ManagedReturn> {
+        self.lookup(pc)?.return_kind
     }
 }
 
@@ -426,6 +431,185 @@ fn declaration(data: &[u8], mut sig: &[u8]) -> Option<ManagedSignature> {
     ManagedSignature::new(result, instance, params)
 }
 
+/// Classify a NativeFormat return type handle for generation 5 return recovery,
+/// handling generic owners, generic methods, and non-register parameters.
+/// Only marks a type single-register when its ABI representation cannot spill
+/// into RDX; structs, type variables, and external TypeReferences stay NonVoid.
+fn classify_return(data: &[u8], handle: u32) -> Option<ManagedReturn> {
+    classify_return_bounded(data, handle, 0)
+}
+
+fn classify_return_bounded(data: &[u8], handle: u32, depth: u8) -> Option<ManagedReturn> {
+    if depth >= 8 {
+        return None;
+    }
+    if core_type(data, handle, b"Void")? {
+        return Some(ManagedReturn::Void);
+    }
+    if let Some(class) = classify(data, handle) {
+        return Some(match class {
+            Class::Void => ManagedReturn::Void,
+            Class::Integer => ManagedReturn::Integer,
+            Class::Single => ManagedReturn::Single,
+            Class::Double => ManagedReturn::Double,
+        });
+    }
+    match handle & 127 {
+        TYPE_DEFINITION => {
+            let mut ty = record(data, handle >> 7)?;
+            let flags = number(&mut ty)?;
+            let base = number(&mut ty)?;
+            number(&mut ty)?;
+            let name = string(data, number(&mut ty)?)?;
+            if name.is_empty() || name.len() > 1024 || base == handle {
+                return None;
+            }
+            if base == 0 {
+                return Some(
+                    if flags & 0x20 != 0 || core_type(data, handle, b"Object")? {
+                        ManagedReturn::Integer
+                    } else {
+                        ManagedReturn::NonVoid
+                    },
+                );
+            }
+            if core_type(data, base, b"Enum")? {
+                return Some(ManagedReturn::Integer);
+            }
+            if core_type(data, base, b"ValueType")? {
+                return Some(ManagedReturn::NonVoid);
+            }
+            // A class inheriting from a generic class (TypeSpecification 0x3c) is
+            // still a managed reference, unless its base chain leads to ValueType.
+            let mut cur = base;
+            for _ in 0..32 {
+                match cur & 127 {
+                    TYPE_DEFINITION => {
+                        let mut bty = record(data, cur >> 7)?;
+                        let bflags = number(&mut bty)?;
+                        let next = number(&mut bty)?;
+                        number(&mut bty)?;
+                        let bname = string(data, number(&mut bty)?)?;
+                        if bname.is_empty() || next == cur {
+                            break;
+                        }
+                        if core_type(data, cur, b"ValueType")? {
+                            return Some(ManagedReturn::NonVoid);
+                        }
+                        if next == 0 {
+                            if bflags & 0x20 != 0 || core_type(data, cur, b"Object")? {
+                                return Some(ManagedReturn::Integer);
+                            }
+                            break;
+                        }
+                        cur = next;
+                    }
+                    0x3e => {
+                        let mut spec = record(data, cur >> 7)?;
+                        let sig = number(&mut spec)?;
+                        if sig & 127 != 0x3c {
+                            break;
+                        }
+                        let mut inst = record(data, sig >> 7)?;
+                        let generic_type = number(&mut inst)?;
+                        if generic_type == cur {
+                            break;
+                        }
+                        cur = generic_type;
+                    }
+                    _ => break,
+                }
+            }
+            Some(ManagedReturn::NonVoid)
+        }
+        0x3e => {
+            let mut ty = record(data, handle >> 7)?;
+            let sig = number(&mut ty)?;
+            match sig & 127 {
+                // Array, ByReference, Pointer, SZArray: always a single pointer.
+                1 | 2 | 0x32 | 0x37 => {
+                    let mut spec = record(data, sig >> 7)?;
+                    let inner = number(&mut spec)?;
+                    record(data, inner >> 7)?;
+                    if sig & 127 == 1 && !(1..=32).contains(&number(&mut spec)?) {
+                        return None;
+                    }
+                    Some(ManagedReturn::Integer)
+                }
+                // Generic instantiation (TypeInstantiationSignature): reference type
+                // if its generic definition derives from Object, else NonVoid struct.
+                0x3c => {
+                    let mut inst = record(data, sig >> 7)?;
+                    let generic_type = number(&mut inst)?;
+                    record(data, generic_type >> 7)?;
+                    match classify_return_bounded(data, generic_type, depth + 1) {
+                        Some(ManagedReturn::Void) => None,
+                        Some(ManagedReturn::Integer) => Some(ManagedReturn::Integer),
+                        Some(_) => Some(ManagedReturn::NonVoid),
+                        None => None,
+                    }
+                }
+                // TypeVariable (0x3f) and MethodTypeVariable (0x2c):
+                // in .NET generics, T is never System.Void, but may be a multi-reg struct.
+                0x2c | 0x3f => {
+                    record(data, sig >> 7)?;
+                    Some(ManagedReturn::NonVoid)
+                }
+                _ => None,
+            }
+        }
+        TYPE_REFERENCE => {
+            let mut ty = record(data, handle >> 7)?;
+            let parent = number(&mut ty)?;
+            record(data, parent >> 7)?;
+            let name = string(data, number(&mut ty)?)?;
+            if name.is_empty() || name.len() > 1024 || name == b"Void" {
+                return None;
+            }
+            Some(ManagedReturn::NonVoid)
+        }
+        _ => None,
+    }
+}
+
+fn declaration_return(data: &[u8], mut sig: &[u8]) -> Option<ManagedReturn> {
+    match number(&mut sig)? {
+        0 | 0x20 => {}
+        _ => return None,
+    }
+    let generic_count = number(&mut sig)?;
+    if generic_count > 64 {
+        return None;
+    }
+    let result = classify_return(data, number(&mut sig)?)?;
+    let count = usize::try_from(number(&mut sig)?).ok()?;
+    if count > 256 {
+        return None;
+    }
+    for _ in 0..count {
+        number(&mut sig)?;
+    }
+    if number(&mut sig)? != 0 {
+        return None;
+    }
+    Some(result)
+}
+
+fn valid_owner_record(data: &[u8], owner: u32) -> bool {
+    matches!(owner >> 25, TYPE_DEFINITION | TYPE_REFERENCE | 0x3e)
+        && record(data, owner & 0x01ff_ffff).is_some()
+}
+
+fn merge_return(a: Option<ManagedReturn>, b: Option<ManagedReturn>) -> Option<ManagedReturn> {
+    if a == b {
+        return a;
+    }
+    match (a?, b?) {
+        (ManagedReturn::Void, _) | (_, ManagedReturn::Void) => None,
+        _ => Some(ManagedReturn::NonVoid),
+    }
+}
+
 struct Budgets {
     current: usize,
     void: usize,
@@ -483,8 +667,10 @@ fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Entrie
         legacy_valid: true,
     };
     let (mut raw, mut start) = (0, 0);
+    let mut owner_ok = false;
     let mut named = None;
     let mut signature = None;
+    let mut return_kind = None;
     let (mut void, mut scalar) = (false, false);
     for _ in 0..count {
         let flags = *bytes.split_off_first()?;
@@ -495,6 +681,7 @@ fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Entrie
             budgets.apply(data, raw, &mut rows[start..]);
             start = rows.len();
             raw = word(&mut bytes)?;
+            owner_ok = valid_owner_record(data, raw);
         }
         if flags & 2 != 0 {
             named = string(data, number(&mut bytes)?).map(|s| !s.is_empty());
@@ -504,6 +691,7 @@ fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Entrie
             void = false;
             scalar = false;
             signature = None;
+            return_kind = declaration_return(data, sig);
             if flags & 8 != 0 {
                 number(&mut bytes)?; // method instantiation
             } else {
@@ -531,6 +719,7 @@ fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Entrie
         rows.push(Row {
             pc,
             signature: signature.filter(|_| valid),
+            return_kind: return_kind.filter(|_| valid && owner_ok),
             legacy_void: valid && void,
             legacy_scalar: valid && scalar,
         });
@@ -550,11 +739,16 @@ fn decode(data: &[u8], address: u64, map: &[u8], code: &Region) -> Option<Entrie
             if row.signature != rows[i].signature {
                 row.signature = None;
             }
+            row.return_kind = merge_return(row.return_kind, rows[i].return_kind);
             i += 1;
         }
         row.legacy_void &= legacy_valid;
         row.legacy_scalar &= legacy_valid;
-        if row.signature.is_some() || row.legacy_void || row.legacy_scalar {
+        if row.signature.is_some()
+            || row.return_kind.is_some()
+            || row.legacy_void
+            || row.legacy_scalar
+        {
             rows[kept] = row;
             kept += 1;
         }

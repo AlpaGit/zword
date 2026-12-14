@@ -265,6 +265,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_direct_demanded_mask() {
         hasher.update(b"\0demanded-mask-direct/v1");
     }
+    if semantic.has_return_recovery() {
+        hasher.update(b"\0return-recovery/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -1073,6 +1076,7 @@ pub struct CalleeNames {
     bounded_frames: Vec<(u64, Option<crate::go_pclntab::GoFrame>)>,
     go_copy: Option<crate::go_pclntab::assembly::DuffCopy>,
     go_bounds: Option<Arc<crate::go_pclntab::bounds::Index>>,
+    go_returns: Option<Arc<crate::go_pclntab::GoReturns>>,
     native_aot_empty: native_aot::Entries,
     slots: HashMap<u64, Entry>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
@@ -2204,6 +2208,10 @@ impl CalleeSource for CalleeNames {
         self.native_aot_empty.signature(address)
     }
 
+    fn native_aot_return(&self, address: u64) -> Option<calls::ManagedReturn> {
+        self.native_aot_empty.return_kind(address)
+    }
+
     fn native_aot_empty(&self, address: u64) -> bool {
         self.native_aot_empty.void(address)
     }
@@ -2660,6 +2668,10 @@ impl CalleeSource for CalleeNames {
             .is_some_and(|entry| entry.go_compiled)
     }
 
+    fn go_return(&self, address: u64) -> Option<crate::go_pclntab::GoReturn> {
+        self.go_returns.as_ref()?.lookup(address)
+    }
+
     fn go_legacy_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
         match self.functions.get(&address)?.go_proof? {
             go_spills::Proof::Assembly { legacy, .. } => legacy,
@@ -2845,6 +2857,20 @@ impl CalleeSource for CalleeNames {
         address: u64,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         self.reads.as_ref()?.unread_result_handed_on(address)
+    }
+
+    fn unread_result_go(
+        &self,
+        address: u64,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        let returns = self.go_returns.as_deref();
+        self.reads.as_ref()?.unread_result_go(
+            address,
+            &|pc| returns.is_some_and(|r| r.lookup(pc) == Some(crate::go_pclntab::GoReturn::Void)),
+            &|pc| {
+                returns.is_some_and(|r| r.lookup(pc) == Some(crate::go_pclntab::GoReturn::NonVoid))
+            },
+        )
     }
 
     fn string_at(&self, address: u64) -> Option<(String, bool)> {
@@ -5061,6 +5087,9 @@ impl Builder {
         let go_bounds = go
             .filter(|_| amd64)
             .and_then(|index| index.table.bounds.as_ref().map(Arc::clone));
+        let go_returns = go
+            .filter(|_| amd64 && image.info.format == "elf")
+            .and_then(|index| index.table.returns.as_ref().map(Arc::clone));
         let mut records = go.map_or(&[][..], |index| index.table.entries.as_slice());
         // Only ambiguous traces need a separate entry, in address order.
         let mut bounded_frames = Vec::new();
@@ -5164,6 +5193,7 @@ impl Builder {
             bounded_frames,
             go_copy,
             go_bounds,
+            go_returns,
             native_aot_empty: self.native_aot_empty,
             slots,
             objc_arc_registers: self.objc_arc_registers,

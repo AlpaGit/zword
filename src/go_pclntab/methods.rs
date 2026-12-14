@@ -435,6 +435,357 @@ pub(crate) fn resolve(
     Some(())
 }
 
+/// Byte offset from an `abi.Type` start to its trailing `abi.UncommonType`
+/// header on 64-bit Go 1.20+ (kinds from `internal/abi/type.go`).
+const fn uncommon_offset(kind_low: u8) -> usize {
+    match kind_low {
+        25 => 80, // StructType
+        22 => 56, // PtrType
+        23 => 56, // SliceType
+        17 => 72, // ArrayType
+        18 => 64, // ChanType
+        19 => 56, // FuncType
+        20 => 80, // InterfaceType
+        21 => 88, // MapType
+        _ => 48,  // basic Type
+    }
+}
+
+fn is_compiler_void_wrapper_name(name: &str) -> bool {
+    let Some(suffix) = name
+        .rsplit_once(".deferwrap")
+        .or_else(|| name.rsplit_once(".gowrap"))
+        .map(|(_, digits)| digits)
+    else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn read_vm<'a>(regions: &[(u64, &'a [u8])], va: u64, len: usize) -> Option<&'a [u8]> {
+    for &(base, bytes) in regions {
+        if let Some(delta) = va.checked_sub(base)
+            && let Ok(at) = usize::try_from(delta)
+            && let Some(slice) = bytes.get(at..).and_then(|s| s.get(..len))
+        {
+            return Some(slice);
+        }
+    }
+    None
+}
+
+/// Recover verified void/non-void return contracts for compiled Go120 amd64
+/// functions from four independent runtime sources:
+/// 1. `typelinks` + BFS over type references (`ptrToThis`, `Elem`, struct fields,
+///    map key/value, `itab._type`) -> `uncommonType.methods` (`ifn`/`tfn`) -> `abi.FuncType.outCount`.
+/// 2. `itablinks` -> `InterfaceType.Methods[j].Typ` (`outCount`) + `itab.fun[j]`.
+/// 3. `moduledata.inittasks` (`[]*initTask`, validated all-or-nothing).
+/// 4. Compiler-synthesized `.deferwrap<N>` and `.gowrap<N>` wrappers (`FuncIDWrapper`,
+///    `flag == 0`, `args_size == 0`), whose runtime contracts are `func()`.
+///
+/// Any PC with conflicting answers is discarded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn returns(
+    entries: &[GoFunction],
+    base: u64,
+    data: &[u8],
+    text: u64,
+    typelinks: Option<&[u8]>,
+    itablinks: Option<&[u8]>,
+    inittasks: Option<(u64, u64)>,
+    module_region: Option<(u64, &[u8])>,
+    wrapper: Option<u8>,
+) -> super::GoReturns {
+    const MAX_TYPES: usize = 131_072;
+    const MAX_METHODS: usize = 262_144;
+    let types = Types { base, data, text };
+    let mut rows: Vec<(u64, super::GoReturn)> = Vec::new();
+    let is_compiled = |pc: u64| {
+        entries
+            .binary_search_by_key(&pc, |e| e.address)
+            .ok()
+            .is_some_and(|i| entries[i].flag == 0)
+    };
+    let mut record = |pc: u64, non_void: bool| {
+        if is_compiled(pc) {
+            rows.push((
+                pc,
+                if non_void {
+                    super::GoReturn::NonVoid
+                } else {
+                    super::GoReturn::Void
+                },
+            ));
+        }
+    };
+
+    // 1 & 2. Type graph BFS from typelinks and itablinks, plus itab method slots.
+    if !data.is_empty() && (typelinks.is_some() || itablinks.is_some()) {
+        // Bitset over 4-byte aligned offsets in `.rodata` (temporary, dropped on return).
+        let bit_words = (data.len() / 4 + 1).div_ceil(64);
+        let mut visited = vec![0u64; bit_words];
+        let mut work: Vec<usize> = Vec::new();
+        let push_off = |off: usize, visited: &mut [u64], work: &mut Vec<usize>| {
+            if !off.is_multiple_of(4) || off + 48 > data.len() || work.len() >= MAX_TYPES {
+                return;
+            }
+            let idx = off / 4;
+            let mask = 1u64 << (idx % 64);
+            let slot = &mut visited[idx / 64];
+            if *slot & mask == 0 {
+                *slot |= mask;
+                work.push(off);
+            }
+        };
+        if let Some(links) = typelinks
+            && let (chunks, []) = links.as_chunks::<4>()
+        {
+            for link in chunks {
+                if let Some(off) = offset(link, 0) {
+                    push_off(off, &mut visited, &mut work);
+                }
+            }
+        }
+        if let Some(links) = itablinks
+            && let (tables, []) = links.as_chunks::<8>()
+        {
+            let mut itab_budget = MAX_METHODS;
+            for link in tables {
+                let Some(tab_va) = word(link, 0) else {
+                    continue;
+                };
+                let Some(tab) = types.at(tab_va) else {
+                    continue;
+                };
+                let (Some(inter_va), Some(typ_va)) = (word(tab, 0), word(tab, 8)) else {
+                    continue;
+                };
+                for va in [inter_va, typ_va] {
+                    if let Some(off) = va.checked_sub(base).and_then(|d| usize::try_from(d).ok()) {
+                        push_off(off, &mut visited, &mut work);
+                    }
+                }
+                let Some(inter) = types.at(inter_va) else {
+                    continue;
+                };
+                if inter.get(23).is_none_or(|&k| k & 31 != 20) {
+                    continue;
+                }
+                let Some(methods) = types.slice(inter, 56, 8) else {
+                    continue;
+                };
+                let mlen = methods.len() / 8;
+                if mlen > 256 || itab_budget < mlen {
+                    continue;
+                }
+                itab_budget -= mlen;
+                for (j, m) in methods.as_chunks::<8>().0.iter().enumerate() {
+                    let Some(mtyp_o) = offset(m, 4) else {
+                        continue;
+                    };
+                    let Some(mtyp) = data.get(mtyp_o..) else {
+                        continue;
+                    };
+                    if mtyp.get(23).is_none_or(|&k| k & 31 != 19) {
+                        continue;
+                    }
+                    let Some(out_cnt) = count(mtyp, 50) else {
+                        continue;
+                    };
+                    if let Some(fpc) = word(tab, 24 + j * 8) {
+                        record(fpc, (out_cnt & 0x7fff) > 0);
+                    }
+                }
+            }
+        }
+
+        let mut types_seen = 0usize;
+        let mut methods_seen = 0usize;
+        while let Some(toff) = work.pop() {
+            types_seen += 1;
+            if types_seen > MAX_TYPES {
+                break;
+            }
+            let Some(ty) = data.get(toff..) else {
+                continue;
+            };
+            if ty.len() < 48 {
+                continue;
+            }
+            let tflag = ty[20];
+            let kind = ty[23] & 31;
+            if let Some(ptr_to_this) = offset(ty, 44)
+                && ptr_to_this > 0
+            {
+                push_off(ptr_to_this, &mut visited, &mut work);
+            }
+            let push_va = |va: u64, visited: &mut [u64], work: &mut Vec<usize>| {
+                if let Some(off) = va.checked_sub(base).and_then(|d| usize::try_from(d).ok()) {
+                    push_off(off, visited, work);
+                }
+            };
+            match kind {
+                17 | 18 | 22 | 23 => {
+                    if let Some(elem_va) = word(ty, 48) {
+                        push_va(elem_va, &mut visited, &mut work);
+                    }
+                }
+                21 => {
+                    if let Some(k_va) = word(ty, 48) {
+                        push_va(k_va, &mut visited, &mut work);
+                    }
+                    if let Some(v_va) = word(ty, 56) {
+                        push_va(v_va, &mut visited, &mut work);
+                    }
+                }
+                25 => {
+                    if let Some(fields) = types.slice(ty, 56, 24) {
+                        for field in fields.as_chunks::<24>().0 {
+                            if let Some(ft_va) = word(field, 8) {
+                                push_va(ft_va, &mut visited, &mut work);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if tflag & 1 == 0 {
+                continue;
+            }
+            let uoff = toff + uncommon_offset(kind);
+            let Some(uncommon) = data.get(uoff..) else {
+                continue;
+            };
+            let (Some(mcount), Some(moff)) = (count(uncommon, 4), offset(uncommon, 8)) else {
+                continue;
+            };
+            if mcount == 0 || mcount > 4096 || methods_seen + mcount > MAX_METHODS {
+                continue;
+            }
+            let Some(methods) = uncommon.get(moff..).and_then(|s| s.get(..mcount * 16)) else {
+                continue;
+            };
+            methods_seen += mcount;
+            for m in methods.as_chunks::<16>().0 {
+                let Some(name_o) = offset(m, 0) else {
+                    continue;
+                };
+                if data
+                    .get(name_o..)
+                    .and_then(|n| n.get(1))
+                    .is_none_or(|&len| len == 0)
+                {
+                    continue;
+                }
+                let Some(mtyp_o) = offset(m, 4) else {
+                    continue;
+                };
+                let Some(mtyp) = data.get(mtyp_o..) else {
+                    continue;
+                };
+                if mtyp.get(23).is_none_or(|&k| k & 31 != 19) {
+                    continue;
+                }
+                let Some(out_cnt) = count(mtyp, 50) else {
+                    continue;
+                };
+                let non_void = (out_cnt & 0x7fff) > 0;
+                for slot in [8, 12] {
+                    if let Some(fn_o) = offset(m, slot)
+                        && fn_o > 0
+                        && let Some(fpc) = text.checked_add(fn_o as u64)
+                    {
+                        record(fpc, non_void);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. `moduledata.inittasks`: every package init function has signature `func()`.
+    // Validate all tasks before publishing any PC.
+    if let Some((ptr, len)) = inittasks {
+        let mut regions: [(u64, &[u8]); 2] = [(base, data), (0, &[])];
+        let rslice = if let Some(m) = module_region {
+            regions[1] = m;
+            &regions[..]
+        } else {
+            &regions[..1]
+        };
+        if let Ok(byte_len) = usize::try_from(len.saturating_mul(8))
+            && let Some(arr) = read_vm(rslice, ptr, byte_len)
+        {
+            let mut task_pcs: Vec<u64> = Vec::new();
+            let mut valid = true;
+            for chunk in arr.as_chunks::<8>().0 {
+                let Some(tva) = word(chunk, 0) else {
+                    valid = false;
+                    break;
+                };
+                let Some(hdr) = read_vm(rslice, tva, 8) else {
+                    valid = false;
+                    break;
+                };
+                let state = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let nfns = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+                if state != 0 || nfns > 512 {
+                    valid = false;
+                    break;
+                }
+                if nfns == 0 {
+                    continue;
+                }
+                let Some(fns) = read_vm(rslice, tva.saturating_add(8), nfns * 8) else {
+                    valid = false;
+                    break;
+                };
+                for fchunk in fns.as_chunks::<8>().0 {
+                    let Some(fpc) = word(fchunk, 0) else {
+                        valid = false;
+                        break;
+                    };
+                    let Ok(idx) = entries.binary_search_by_key(&fpc, |e| e.address) else {
+                        valid = false;
+                        break;
+                    };
+                    let entry = &entries[idx];
+                    if entry.flag != 0 || entry.args_size != Some(0) {
+                        valid = false;
+                        break;
+                    }
+                    task_pcs.push(fpc);
+                }
+                if !valid {
+                    break;
+                }
+            }
+            if valid {
+                for fpc in task_pcs {
+                    rows.push((fpc, super::GoReturn::Void));
+                }
+            }
+        }
+    }
+
+    // 4. Compiler-synthesized `.deferwrap<N>` and `.gowrap<N>` wrappers (`func()`).
+    if let Some(wrapper_id) = wrapper {
+        for entry in entries {
+            if entry.flag == 0
+                && entry.func_id == wrapper_id
+                && entry.args_size == Some(0)
+                && entry
+                    .name
+                    .as_deref()
+                    .is_some_and(is_compiler_void_wrapper_name)
+            {
+                rows.push((entry.address, super::GoReturn::Void));
+            }
+        }
+    }
+
+    super::GoReturns::from_rows(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,5 +971,106 @@ mod tests {
             conflict[at] ^= 1;
             assert_eq!(check(&conflict, &args, &[0; 8], "p.T.M"), None, "{at}");
         }
+    }
+
+    #[test]
+    fn go_returns_recovers_typelinks_itab_inittasks_wrappers_and_drops_conflicts() {
+        let mut data = [0u8; 1024];
+        fn put64(data: &mut [u8], at: usize, n: u64) {
+            data[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        }
+        fn put32(data: &mut [u8], at: usize, n: u32) {
+            data[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        // Offset 0: StructType (kind 25, uncommon at +80) with 2 methods:
+        //   method 0 -> 0x1040 (outCount=0 -> Void)
+        //   method 1 -> 0x1080 (outCount=1 -> NonVoid)
+        data[20] = 1; // TFlagUncommon
+        data[23] = 25; // Struct
+        // UncommonType at 80: mcount=2 at +4, moff=16 at +8 -> methods at 96
+        data[84] = 2;
+        put32(&mut data, 88, 16);
+        // Method 0 at 96: name=300, mtyp=320, ifn=0x40, tfn=0x40
+        put32(&mut data, 96, 300);
+        put32(&mut data, 100, 320);
+        put32(&mut data, 104, 0x40);
+        put32(&mut data, 108, 0x40);
+        // Method 1 at 112: name=304, mtyp=400, ifn=0x80, tfn=0x140 (conflict with method 2)
+        put32(&mut data, 112, 304);
+        put32(&mut data, 116, 400);
+        put32(&mut data, 120, 0x80);
+        put32(&mut data, 124, 0x140);
+        // Names at 300 and 304
+        data[300..303].copy_from_slice(&[0, 1, b'V']);
+        data[304..307].copy_from_slice(&[0, 1, b'R']);
+        // FuncType Void at 320 (kind 19, outCount at +50 = 0)
+        data[320 + 23] = 19;
+        // FuncType NonVoid at 400 (kind 19, outCount at +50 = 1)
+        data[400 + 23] = 19;
+        data[400 + 50] = 1;
+        // Itab at 512: inter=560, typ=0, fun[0]=0x140 (Void -> conflicts with 0x140 NonVoid above)
+        put64(&mut data, 512, 0x2000 + 560);
+        put64(&mut data, 520, 0x2000);
+        put64(&mut data, 536, 0x1140);
+        // InterfaceType at 560 (kind 20, methods slice at +56: ptr=640, len=1, cap=1)
+        data[560 + 23] = 20;
+        put64(&mut data, 560 + 56, 0x2000 + 640);
+        put64(&mut data, 560 + 64, 1);
+        put64(&mut data, 560 + 72, 1);
+        // imethod at 640: name=300, typ=320 (Void)
+        put32(&mut data, 640, 300);
+        put32(&mut data, 644, 320);
+        // inittasks slice at 700: 1 task pointer -> task at 720 (state=0, nfns=1, fn=0x10c0)
+        put64(&mut data, 700, 0x2000 + 720);
+        put32(&mut data, 720, 0);
+        put32(&mut data, 724, 1);
+        put64(&mut data, 728, 0x10c0);
+
+        let mk = |addr: u64, name: &str, func_id: u8, flag: u8, args: u32| GoFunction {
+            address: addr,
+            end: addr + 0x20,
+            table_offset: 0,
+            name: Some(name.to_owned()),
+            func_id,
+            func_id_offset: 40,
+            flag,
+            flag_offset: 41,
+            args_size: Some(args),
+            args_size_offset: 8,
+            defer_return: None,
+            arg_liveness: None,
+            input_groups: None,
+            header: None,
+            stack_pair: None,
+            legacy_groups: None,
+            legacy_stack_pair: None,
+        };
+        let entries = [
+            mk(0x1040, "p.T.V", 0, 0, 8),
+            mk(0x1080, "p.T.R", 0, 0, 8),
+            mk(0x10c0, "p.init.0", 0, 0, 0),
+            mk(0x1100, "p.F.deferwrap1", 23, 0, 0),
+            mk(0x1120, "p.asmfn", 0, 4, 0),
+            mk(0x1140, "p.T.Conflict", 0, 0, 8),
+        ];
+        let typelinks = 0u32.to_le_bytes();
+        let itablinks = (0x2000u64 + 512).to_le_bytes();
+        let found = returns(
+            &entries,
+            0x2000,
+            &data,
+            0x1000,
+            Some(&typelinks),
+            Some(&itablinks),
+            Some((0x2000 + 700, 1)),
+            None,
+            Some(23),
+        );
+        assert_eq!(found.lookup(0x1040), Some(super::super::GoReturn::Void));
+        assert_eq!(found.lookup(0x1080), Some(super::super::GoReturn::NonVoid));
+        assert_eq!(found.lookup(0x10c0), Some(super::super::GoReturn::Void));
+        assert_eq!(found.lookup(0x1100), Some(super::super::GoReturn::Void));
+        assert_eq!(found.lookup(0x1120), None);
+        assert_eq!(found.lookup(0x1140), None);
     }
 }

@@ -2096,10 +2096,10 @@ fn generation_three_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
-fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+fn generation_four_key(key: ProfileKey) -> ProfileKey {
     let mut key = with_elf_x64_refined_discovery(unary_integer_limit_key(key));
     key.semantic_profile = (key.semantic_profile & !semantic_profiles::GENERATION_FIELD)
-        | semantic_profiles::CURRENT_GENERATION_BITS;
+        | semantic_profiles::GENERATION_FOUR_BITS;
     // Generation 4 avoids redundant refined fallback under demanded_v2, hardens
     // NativeAOT .dotnet_eh_table decoding, and enables v205 ELF x86-64 discovery.
     crate::decompile::callees::source_digest_for_profile(key.semantic_profile)
@@ -2107,14 +2107,31 @@ fn integer_limit_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
-// Check every field, including discovery marker and callee digest. Match generation 4,
-// generation 3, generation 2, generation 1, generation 0, and the original unary key.
+fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+    let mut key = with_elf_x64_refined_discovery(unary_integer_limit_key(key));
+    key.semantic_profile = (key.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+        | semantic_profiles::CURRENT_GENERATION_BITS;
+    // Generation 5 adds verified Go ABIInternal and NativeAOT ReadyToRun return recovery.
+    crate::decompile::callees::source_digest_for_profile(key.semantic_profile)
+        .clone_into(key.callee_sources.get_or_insert_with(String::new));
+    key
+}
+
+// Check every field, including discovery marker and callee digest. Match generations 5 and 4
+// under v205 discovery, then generations 3 to 0 and the original unary key under v125.
 fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if *key == latest {
         return true;
     }
     if latest.semantic_profile & semantic_profiles::GENERATION_FIELD == 0 {
         return false;
+    }
+    latest.semantic_profile = (latest.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+        | semantic_profiles::GENERATION_FOUR_BITS;
+    crate::decompile::callees::source_digest_for_profile(latest.semantic_profile)
+        .clone_into(latest.callee_sources.get_or_insert_with(String::new));
+    if *key == latest {
+        return true;
     }
     if latest.discovery.as_deref() == Some(ELF_X64_REFINED_DISCOVERY) {
         latest.discovery = Some(STUB_PADDING_DISCOVERY.to_owned());
@@ -3900,6 +3917,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         // Each candidate plan needs its own digest.
         headers.clone().map(integer_limit_key),
         arm_integer_limits(&key.name).then(|| integer_limit_key(newest.clone())),
+        headers.clone().map(generation_four_key),
+        arm_integer_limits(&key.name).then(|| generation_four_key(newest.clone())),
         headers.clone().map(generation_three_key),
         arm_integer_limits(&key.name).then(|| generation_three_key(newest.clone())),
         headers.clone().map(generation_two_key),
@@ -13866,7 +13885,12 @@ user-definitions
                 new.semantic_profile & semantic_profiles::GENERATION_FIELD,
                 semantic_profiles::CURRENT_GENERATION_BITS
             );
-            let mut gen3 = new.clone();
+            let mut gen4 = new.clone();
+            gen4.semantic_profile = (gen4.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+                | semantic_profiles::GENERATION_FOUR_BITS;
+            crate::decompile::callees::source_digest_for_profile(gen4.semantic_profile)
+                .clone_into(gen4.callee_sources.get_or_insert_with(String::new));
+            let mut gen3 = gen4.clone();
             if gen3.discovery.as_deref() == Some(ELF_X64_REFINED_DISCOVERY) {
                 gen3.discovery = Some(STUB_PADDING_DISCOVERY.to_owned());
             }
@@ -13891,13 +13915,15 @@ user-definitions
                 .clone_into(gen0.callee_sources.get_or_insert_with(String::new));
             let mut old = gen0.clone();
             old.semantic_profile &= !semantic_profiles::GENERATION_FIELD;
-            assert_ne!(new.callee_sources, gen3.callee_sources);
+            assert_ne!(new.callee_sources, gen4.callee_sources);
+            assert_ne!(gen4.callee_sources, gen3.callee_sources);
             assert_ne!(gen3.callee_sources, gen2.callee_sources);
             assert_ne!(gen2.callee_sources, gen1.callee_sources);
             assert_ne!(gen1.callee_sources, gen0.callee_sources);
             assert_eq!(gen0.callee_sources, old.callee_sources);
             let keys: Vec<_> = detached_semantic_keys(profile(name)).collect();
             assert!(keys.contains(&new));
+            assert!(keys.contains(&gen4));
             assert!(keys.contains(&gen3));
             assert!(keys.contains(&gen2));
             assert!(keys.contains(&gen1));
@@ -13946,6 +13972,7 @@ user-definitions
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
         assert!(keys.starts_with(&[
             now.clone(),
+            generation_four_key(old.clone()),
             generation_three_key(old.clone()),
             generation_two_key(old.clone()),
             generation_one_key(old.clone()),

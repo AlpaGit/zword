@@ -5514,6 +5514,7 @@ mod tests {
                     table: GoTable {
                         assembly: Default::default(),
                         bounds: None,
+                        returns: None,
                         layout: GoPclnLayout::Go120,
                         entries: (0..3)
                             .map(|row| GoFunction {

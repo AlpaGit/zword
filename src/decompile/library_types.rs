@@ -831,6 +831,9 @@ struct Pass<'a> {
     /// an argument register joins its loads to that value
     /// (`Pass::entry_spills`).
     spills: bool,
+    /// Generation 5 return recovery: verified Go/NativeAOT metadata void
+    /// contracts on direct callees.
+    return_recovery: bool,
 }
 
 /// The width of the integer type `ty` points at, if it is a pointer to one.
@@ -952,6 +955,41 @@ pub fn infer_all(
     use_types: bool,
     spills: bool,
 ) -> Typing {
+    infer_all_with_return_recovery(
+        function,
+        table,
+        callees,
+        format,
+        architecture,
+        readable,
+        declarations,
+        named,
+        propagated,
+        callee_types,
+        arrays,
+        use_types,
+        spills,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn infer_all_with_return_recovery(
+    function: &Function,
+    table: &CallTable,
+    callees: &dyn CalleeSource,
+    format: &str,
+    architecture: &str,
+    readable: bool,
+    declarations: bool,
+    named: bool,
+    propagated: bool,
+    callee_types: Option<&'static SemanticProfile>,
+    arrays: bool,
+    use_types: bool,
+    spills: bool,
+    return_recovery: bool,
+) -> Typing {
     let Some(abi) = AbiId::default_for(format, architecture) else {
         return Typing::default();
     };
@@ -986,6 +1024,7 @@ pub fn infer_all(
         scales_steps: callee_types.is_some_and(SemanticProfile::scales_typed_pointer_steps),
         use_types: use_types && arrays && propagated && named && declarations && readable,
         spills: spills && use_types && arrays && propagated && named && declarations && readable,
+        return_recovery,
     };
     if propagated && named && declarations && readable {
         pass.bodies = pass.collect_bodies(callee_types);
@@ -1014,6 +1053,7 @@ pub fn void_call_results(
     format: &str,
     architecture: &str,
     callee_types: Option<&'static SemanticProfile>,
+    return_recovery: bool,
 ) -> Vec<(ValueId, VoidCallee)> {
     let Some(abi) = AbiId::default_for(format, architecture) else {
         return Vec::new();
@@ -1040,8 +1080,9 @@ pub fn void_call_results(
         scales_steps: callee_types.is_some_and(SemanticProfile::scales_typed_pointer_steps),
         use_types: false,
         spills: false,
+        return_recovery,
     };
-    pass.bodies = pass.collect_bodies(callee_types);
+    pass.bodies = pass.collect_bodies_for_void(callee_types);
     let tails_void = function.blocks.iter().enumerate().all(|(index, block)| {
         !matches!(block.term, Terminator::TailCall { .. })
             || table
@@ -1275,6 +1316,30 @@ impl<'a> Pass<'a> {
     /// it was given.
     fn void_callee(&self, call: &RecoveredCall) -> Option<VoidCallee> {
         let Some((signature, _, source)) = self.signature(call) else {
+            if self.return_recovery
+                && let Some(target) = self.body_target(call)
+            {
+                if let Some(ret) = self.callees.go_return(target) {
+                    return (ret == crate::go_pclntab::GoReturn::Void).then(|| VoidCallee {
+                        name: call
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("sub_{target:x}")),
+                        by_symbol: false,
+                        from_body: false,
+                    });
+                }
+                if let Some(ret) = self.callees.native_aot_return(target) {
+                    return ret.is_void().then(|| VoidCallee {
+                        name: call
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("sub_{target:x}")),
+                        by_symbol: false,
+                        from_body: false,
+                    });
+                }
+            }
             let body = self.body_of(call)?;
             let x86_64 = matches!(
                 self.convention,
@@ -1327,6 +1392,44 @@ impl<'a> Pass<'a> {
     /// distinct targets of direct calls that no prototype types, in
     /// call-table order. Each is read under `profile`, the profile without
     /// this layer, so no answer depends on another's.
+    /// Like `collect_bodies`, skipping callees whose return contract is already
+    /// resolved by generation 5 Go or NativeAOT metadata when only void status
+    /// is needed (`void_call_results`).
+    fn collect_bodies_for_void(
+        &self,
+        profile: Option<&'static SemanticProfile>,
+    ) -> HashMap<u64, Arc<BodySignature>> {
+        let mut bodies = HashMap::default();
+        let Some(profile) = profile else {
+            return bodies;
+        };
+        let mut asked: Vec<u64> = Vec::new();
+        for call in &self.table.calls {
+            let Some(target) = self.body_target(call) else {
+                continue;
+            };
+            if self.return_recovery
+                && (self.callees.go_return(target).is_some()
+                    || self.callees.native_aot_return(target).is_some())
+            {
+                continue;
+            }
+            if asked.contains(&target) {
+                continue;
+            }
+            if asked.len() >= MAX_BODY_SIGNATURES {
+                break;
+            }
+            asked.push(target);
+            if let Some(body) = self.callees.body_signature(target, profile)
+                && !body.is_empty()
+            {
+                bodies.insert(target, body);
+            }
+        }
+        bodies
+    }
+
     fn collect_bodies(
         &self,
         profile: Option<&'static SemanticProfile>,

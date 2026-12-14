@@ -63,6 +63,24 @@ impl Module<'_> {
             && count.checked_mul(8) == Some(links.end - links.start)
     }
 
+    /// Go 1.21+ amd64 `moduledata.inittasks` (`[]*initTask`), eleven words
+    /// after `itablinks` (`itablinks`, `ptab`, `pluginpath`, `pkghashes`).
+    pub(crate) fn inittasks_slice(&self, ro: &Range<u64>) -> Option<(u64, u64)> {
+        let at = if ro.contains(&word(self.record.get(..41 * 8)?, 40, 8)) {
+            58
+        } else {
+            59
+        };
+        let record = self.record.get(..(at + 3) * 8)?;
+        if word(record, 37, 8) != ro.start || word(record, 38, 8) != ro.end {
+            return None;
+        }
+        let ptr = word(record, at, 8);
+        let len = word(record, at + 1, 8);
+        let cap = word(record, at + 2, 8);
+        (ptr != 0 && len == cap && (1..=8192).contains(&len)).then_some((ptr, len))
+    }
+
     /// Go 1.20+ amd64. New linkers put go.func.* after the function
     /// records. Older ones keep it within the read-only type data.
     pub(crate) fn func_data(&self, pcln: &Range<u64>, ro: &Range<u64>) -> Option<Range<u64>> {

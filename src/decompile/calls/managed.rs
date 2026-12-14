@@ -13,6 +13,44 @@ pub(crate) enum Class {
     Double,
 }
 
+/// Verified return classification from NativeAOT ReadyToRun stack-trace metadata,
+/// decoupled from register-only parameter restrictions so generic and struct-taking
+/// methods retain their exact void/non-void return contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ManagedReturn {
+    Void = 1,
+    Integer = 2,
+    Single = 3,
+    Double = 4,
+    NonVoid = 5,
+}
+
+impl ManagedReturn {
+    pub(crate) const fn encode(self) -> u32 {
+        self as u32
+    }
+
+    pub(crate) const fn decode(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Void),
+            2 => Some(Self::Integer),
+            3 => Some(Self::Single),
+            4 => Some(Self::Double),
+            5 => Some(Self::NonVoid),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn is_void(self) -> bool {
+        matches!(self, Self::Void)
+    }
+
+    pub(crate) const fn is_single_register(self) -> bool {
+        matches!(self, Self::Integer | Self::Single | Self::Double)
+    }
+}
+
 /// Two bits per location in declaration order, result first. Bit 30
 /// identifies an implicit receiver. Bit 31 keeps even void() nonzero.
 /// Copy one word between the image index, call recovery and replay.

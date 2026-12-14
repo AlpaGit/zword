@@ -290,6 +290,21 @@ impl CalleeSource for ElfPltExports<'_> {
             .is_some_and(|proofs| proofs.go_compiled_entry(address))
     }
 
+    fn go_return(&self, address: u64) -> Option<crate::go_pclntab::GoReturn> {
+        self.proofs?.go_return(address)
+    }
+
+    fn native_aot_return(&self, address: u64) -> Option<super::calls::ManagedReturn> {
+        self.proofs?.native_aot_return(address)
+    }
+
+    fn unread_result_go(
+        &self,
+        address: u64,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        self.proofs?.unread_result_go(address)
+    }
+
     fn go_legacy_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
         self.proofs?.go_legacy_assembly(address)
     }

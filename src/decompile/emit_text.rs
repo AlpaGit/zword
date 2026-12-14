@@ -8713,6 +8713,20 @@ impl Printer<'_> {
                 super::calls::managed::Class::Single => "uint32_t",
                 _ => scalar_type,
             },
+            Returns::NoReturn | Returns::Nothing
+                if let Some(ret) = self.calls.managed_return
+                    && !ret.is_void() =>
+            {
+                match ret {
+                    super::calls::ManagedReturn::Single => "uint32_t",
+                    _ => scalar_type,
+                }
+            }
+            Returns::NoReturn | Returns::Nothing
+                if self.calls.go_return == Some(crate::go_pclntab::GoReturn::NonVoid) =>
+            {
+                scalar_type
+            }
             Returns::Nothing | Returns::NoReturn => "void",
         };
         // Returns that show XMM0: the function returns its lane when every
@@ -9882,7 +9896,12 @@ fn emit_with(
         super::structure_loops::entry_tests(function, var_of, nodes, label_used);
     }
     let void_return = types
-        .filter(|_| profile.has_readable_declarations() && calls.managed.is_none())
+        .filter(|_| {
+            profile.has_readable_declarations()
+                && calls.managed.is_none()
+                && calls.managed_return.is_none()
+                && calls.go_return.is_none()
+        })
         .and_then(|types| {
             super::readable_declarations::void_return(function, summary, types.void_exits())
         });
