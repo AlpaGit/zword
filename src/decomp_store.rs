@@ -6954,6 +6954,18 @@ mod callee_log {
                 })
         }
 
+        pub(crate) fn unwind_entries_match(
+            &self,
+            profile: &crate::decompile::profile::SemanticProfile,
+        ) -> bool {
+            profile.has_native_aot_eh()
+                || !self
+                    .extension
+                    .unwind_entries
+                    .values()
+                    .any(|json| crate::decompile::unwind_parts::is_dotnet_eh_json(json))
+        }
+
         /// Whether a declared start (code 3) appears only in a log of a
         /// profile that asks for it (bit 92).
         pub(crate) fn declared_starts_match(&self, static_jump_targets: bool) -> bool {
@@ -7235,6 +7247,10 @@ mod callee_log {
             ensure!(
                 log.go_inputs_match(profile),
                 "recorded Go inputs belong to another layer"
+            );
+            ensure!(
+                log.unwind_entries_match(profile),
+                "recorded NativeAOT unwind entries belong to another layer"
             );
             Ok(log)
         }
@@ -8852,6 +8868,16 @@ mod callee_log {
             answer
         }
 
+        fn managed_input_arity(
+            &self,
+            address: u64,
+            convention: CallConvention,
+        ) -> Option<CalleeArity> {
+            let answer = self.inner.managed_input_arity(address, convention);
+            self.record_shown_arity(address, convention, answer);
+            answer
+        }
+
         fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
             let n = self
                 .inner
@@ -9030,11 +9056,16 @@ mod callee_log {
         }
 
         fn unwind_entry(&self, entry: u64) -> Option<Arc<UnwindEntry>> {
-            self.unwind_entry_for(entry, false)
+            self.unwind_entry_for(entry, false, false)
         }
 
-        fn unwind_entry_for(&self, entry: u64, x64_evidence: bool) -> Option<Arc<UnwindEntry>> {
-            let answer = self.inner.unwind_entry_for(entry, x64_evidence);
+        fn unwind_entry_for(
+            &self,
+            entry: u64,
+            x64_evidence: bool,
+            dotnet_eh: bool,
+        ) -> Option<Arc<UnwindEntry>> {
+            let answer = self.inner.unwind_entry_for(entry, x64_evidence, dotnet_eh);
             if let Some(found) = &answer
                 && let Ok(json) = serde_json::to_string(&**found)
             {

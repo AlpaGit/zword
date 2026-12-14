@@ -129,6 +129,76 @@ pub enum PartEvidence {
         /// The row's original UnwindData, including the indirect bit.
         unwind_data: u32,
     },
+    /// A NativeAOT Unix funclet (catch, finally, fault or filter) whose
+    /// `.dotnet_eh_table` entry names its enclosing main method.
+    DotnetFunclet {
+        /// True for a filter funclet (header flags low bits == 2), false for a
+        /// catch, finally or fault handler funclet (low bits == 1).
+        filter: bool,
+        lsda: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lsda_file_offset: Option<u64>,
+        main_start: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        main_end: Option<u64>,
+    },
+}
+
+/// Entry-state ABI of one landing pad routine.
+/// `Copy` so it travels cheaply alongside pad addresses without allocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PadAbi {
+    /// Standard x86-64 ELF Itanium C++ / Rust personality routine.
+    #[default]
+    Itanium,
+    /// NativeAOT `RhpCallCatchFunclet`: `rdi` = exception object, callee-saved
+    /// registers (`rbx`, `rbp`, `r12` to `r15`) restored from the main frame.
+    DotnetCatch,
+    /// NativeAOT `RhpCallFinallyFunclet`: callee-saved registers (`rbx`, `rbp`,
+    /// `r12` to `r15`) restored from the main frame; no exception in `rdi`.
+    DotnetFinally,
+    /// NativeAOT `RhpCallFilterFunclet`: `rdi` = exception object, `rbp`
+    /// restored from the main frame.
+    DotnetFilter,
+    /// Intersection when a single NativeAOT pad is referenced by incompatible
+    /// clause kinds (for example a filter and a finally sharing an entry).
+    DotnetShared,
+}
+
+impl PadAbi {
+    pub(crate) const fn is_itanium(&self) -> bool {
+        matches!(self, Self::Itanium)
+    }
+
+    const fn merge(self, other: Self) -> Self {
+        if self as u8 == other as u8 {
+            return self;
+        }
+        match (self, other) {
+            (Self::DotnetCatch, Self::DotnetFinally) | (Self::DotnetFinally, Self::DotnetCatch) => {
+                Self::DotnetFinally
+            }
+            (Self::DotnetCatch, Self::DotnetFilter) | (Self::DotnetFilter, Self::DotnetCatch) => {
+                Self::DotnetFilter
+            }
+            _ => Self::DotnetShared,
+        }
+    }
+}
+
+/// Whether a serialized `UnwindEntry` JSON payload contains NativeAOT
+/// `.dotnet_eh_table` data that only generation 3 and later profiles may replay.
+pub(crate) fn is_dotnet_eh_json(json: &str) -> bool {
+    if !json.contains("dotnet") {
+        return false;
+    }
+    serde_json::from_str::<UnwindEntry>(json).is_ok_and(|entry| {
+        matches!(entry.part, Some(PartEvidence::DotnetFunclet { .. }))
+            || entry.exceptions.as_ref().is_some_and(|table| {
+                table.dotnet || table.pads.iter().any(|pad| !pad.abi.is_itanium())
+            })
+    })
 }
 
 /// An ELF function's exception table.
@@ -155,6 +225,9 @@ pub struct ExceptionTable {
     /// The stop is the LSDA of another part sharing this action table.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub split_header: bool,
+    /// True when the table was decoded from NativeAOT `.dotnet_eh_table`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dotnet: bool,
 }
 
 /// One landing pad and what leads there.
@@ -173,11 +246,16 @@ pub struct LandingPad {
     pub catch_all: bool,
     #[serde(default)]
     pub filters: u32,
+    #[serde(default, skip_serializing_if = "PadAbi::is_itanium")]
+    pub abi: PadAbi,
 }
 
 impl LandingPad {
     /// What runs at the pad, as the action chains name it.
     fn kind(&self) -> &'static str {
+        if self.abi == PadAbi::DotnetFilter {
+            return "filter";
+        }
         let catches = self.catches > 0 || self.catch_all;
         match (catches, self.cleanup, self.filters > 0) {
             (true, true, _) => "catch and cleanup",
@@ -275,9 +353,13 @@ pub(crate) struct ElfRows {
     /// (LSDA address, row) for parts. LLVM can leave the pads in the
     /// hot function, so LPStart alone does not identify the next header.
     part_headers: Vec<(u64, usize)>,
+    /// Verified NativeAOT `__managedcode` and `.dotnet_eh_table` bounds when
+    /// present in the ELF image; `None` on every non-NativeAOT image.
+    dotnet: Option<crate::image::DotnetEhLayout>,
     /// The landing pads that lie outside the row whose exception table
     /// names them, by pad: read on the first question about a part.
-    pad_owners: [std::sync::Mutex<Option<OwnerScan>>; 2],
+    /// Slot 0: legacy, slot 1: x64_evidence, slot 2: x64_evidence + dotnet_eh.
+    pad_owners: [std::sync::Mutex<Option<OwnerScan>>; 3],
 }
 
 /// The row's FDE and CIE were read, and the FDE starts at the row.
@@ -288,12 +370,16 @@ const ROW_PART: u8 = 2;
 const ROW_LSDA: u8 = 4;
 /// The FDE has an LSDA pointer this reader could not decode.
 const ROW_BAD_POINTER: u8 = 8;
+/// The FDE is a managed NativeAOT row (inside `__managedcode`, `zLR` CIE
+/// without personality routine, LSDA inside `.dotnet_eh_table`).
+const ROW_DOTNET_EH: u8 = 16;
 
 impl ElfRows {
     /// The rows of the unwind index, each FDE read once (the CIEs once
     /// each): what [`Self::entry`] and [`UnwindIndex::owner`] answer from
     /// without reading again.
     fn read(image: &Image, rows: Vec<(u64, u64)>) -> Option<Self> {
+        let dotnet = image.elf_dotnet_eh_layout();
         let mut cies = unwind_fragments::CieCache::default();
         let mut facts = Vec::with_capacity(rows.len());
         let mut owner_tables = Vec::new();
@@ -324,7 +410,18 @@ impl ElfRows {
                     Ok(address) if flags & ROW_PART != 0 => {
                         part_headers.push((address, facts.len()))
                     }
-                    Ok(address) => owner_tables.push(address),
+                    Ok(address) => {
+                        if let Some(layout) = dotnet
+                            && !description.has_personality
+                            && start >= layout.managed_code.0
+                            && description.end <= layout.managed_code.1
+                            && address >= layout.eh_table.0
+                            && address < layout.eh_table.1
+                        {
+                            flags |= ROW_DOTNET_EH;
+                        }
+                        owner_tables.push(address);
+                    }
                     Err(_) => flags |= ROW_BAD_POINTER,
                 }
             }
@@ -336,6 +433,7 @@ impl ElfRows {
             facts,
             owner_tables,
             part_headers,
+            dotnet,
             pad_owners: Default::default(),
         })
     }
@@ -352,15 +450,28 @@ impl ElfRows {
     }
     /// Keep each profile's complete, partial or failed answer once per
     /// image. Cancellation and verified-capture failures are per request.
-    fn pad_owners(&self, image: &Image, x64_evidence: bool) -> OwnerScan {
-        let mut held = self.pad_owners[usize::from(x64_evidence)]
+    fn pad_owners(&self, image: &Image, x64_evidence: bool, dotnet_eh: bool) -> OwnerScan {
+        let dotnet_eh = dotnet_eh && self.dotnet.is_some();
+        let slot = if !x64_evidence {
+            0
+        } else if dotnet_eh {
+            2
+        } else {
+            1
+        };
+        let mut held = self.pad_owners[slot]
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(known) = &*held {
             return known.clone();
         }
-        let found =
-            self.scan_pad_owners(image, MAX_OWNER_LSDA_BYTES, MAX_OWNER_STEPS, x64_evidence);
+        let found = self.scan_pad_owners(
+            image,
+            MAX_OWNER_LSDA_BYTES,
+            MAX_OWNER_STEPS,
+            x64_evidence,
+            dotnet_eh,
+        );
         if super::cancel::requested() || matches!(found, Err(OWNER_CANCELLED)) {
             return Err(OWNER_CANCELLED);
         }
@@ -377,6 +488,7 @@ impl ElfRows {
         mut read_bytes: usize,
         mut steps: usize,
         x64_evidence: bool,
+        dotnet_eh: bool,
     ) -> OwnerScan {
         let mut tables = BTreeMap::new();
         let mut candidates = MAX_OWNER_FDES;
@@ -407,6 +519,11 @@ impl ElfRows {
                 continue;
             }
             let lsda = *addresses.next().ok_or(OWNER_FDE_UNREAD)?;
+            if dotnet_eh && flags & ROW_DOTNET_EH != 0 {
+                // NativeAOT `.dotnet_eh_table` entries are not Itanium C++ LSDAs;
+                // managed funclets already carry their own explicit main-method link.
+                continue;
+            }
             let end = start.saturating_add(u64::from(length));
             // An explicit LPStart makes pads independent of the FDE
             // start. Its length still decides where the rows stop.
@@ -527,8 +644,9 @@ impl ElfRows {
         image: &Image,
         range: std::ops::Range<u64>,
         x64_evidence: bool,
+        dotnet_eh: bool,
     ) -> Result<Option<PadOwner>, &'static str> {
-        let index = self.pad_owners(image, x64_evidence)?;
+        let index = self.pad_owners(image, x64_evidence, dotnet_eh)?;
         if let Some((first, reason)) = index.missing_from
             && first < range.end
         {
@@ -626,7 +744,7 @@ impl UnwindIndex {
 
     #[cfg(test)]
     pub(crate) fn entry(&self, image: &Image, entry: u64) -> Option<UnwindEntry> {
-        self.entry_for(image, entry, true)
+        self.entry_for(image, entry, true, true)
     }
 
     /// See `CalleeSource::unwind_entry_for`.
@@ -635,9 +753,10 @@ impl UnwindIndex {
         image: &Image,
         entry: u64,
         x64_evidence: bool,
+        dotnet_eh: bool,
     ) -> Option<UnwindEntry> {
         match self {
-            Self::Elf(rows) => elf_entry(rows, image, entry, x64_evidence),
+            Self::Elf(rows) => elf_entry(rows, image, entry, x64_evidence, dotnet_eh),
             Self::Pe(rows) => rows.entry(image, entry),
         }
     }
@@ -670,15 +789,29 @@ impl UnwindIndex {
     }
 }
 
-fn elf_entry(elf: &ElfRows, image: &Image, entry: u64, x64_evidence: bool) -> Option<UnwindEntry> {
+fn elf_entry(
+    elf: &ElfRows,
+    image: &Image,
+    entry: u64,
+    x64_evidence: bool,
+    dotnet_eh: bool,
+) -> Option<UnwindEntry> {
     let (index, start, fde) = elf.row_at(entry)?;
     // Only a part or a row with an exception table has anything to say.
-    if start != entry || elf.facts[index].1 & (ROW_PART | ROW_LSDA) == 0 {
+    let row_flags = elf.facts[index].1;
+    if start != entry || row_flags & (ROW_PART | ROW_LSDA) == 0 {
         return None;
     }
     let description = unwind_fragments::describe(start, fde, |at, limit| read(image, at, limit))?;
+    if dotnet_eh
+        && row_flags & ROW_DOTNET_EH != 0
+        && let Some(layout) = elf.dotnet
+        && let Some(Ok(lsda)) = description.lsda
+    {
+        return dotnet_eh_entry(elf, image, start, fde, &description, lsda, layout);
+    }
     let part = description.mid_frame.map(|rule| {
-        let owner = elf.pad_owner(image, start..description.end, x64_evidence);
+        let owner = elf.pad_owner(image, start..description.end, x64_evidence, dotnet_eh);
         PartEvidence::ElfMidFrame {
             rule,
             pad_owner: owner.ok().flatten(),
@@ -703,6 +836,304 @@ fn elf_entry(elf: &ElfRows, image: &Image, entry: u64, x64_evidence: bool) -> Op
         record_file_offset: file_offset(image, fde),
         part,
         exceptions,
+    })
+}
+
+/// NativePrimitiveDecoder::ReadUnsigned (dotnet/runtime UnixNativeCodeManager).
+/// Low tag bits count extra bytes; 0x0f precedes a full 32-bit little-endian word.
+fn read_native_unsigned(bytes: &mut &[u8]) -> Option<u32> {
+    let first = *bytes.split_off_first()?;
+    let extra = first.trailing_ones();
+    if extra >= 4 {
+        let raw = bytes.split_off(..4)?;
+        return Some(u32::from_le_bytes(raw.try_into().ok()?));
+    }
+    let mut value = u32::from(first);
+    for shift in 1..=extra {
+        value |= u32::from(*bytes.split_off_first()?) << (8 * shift);
+    }
+    Some(value >> (extra + 1))
+}
+
+/// Decode one NativeAOT `.dotnet_eh_table` entry according to `UnixNativeCodeManager`:
+/// - `flags & 0x03 != 0`: funclet (`1` = catch/finally/fault, `2` = filter),
+///   carrying relative pointers to its owner main LSDA and main method start.
+/// - `flags & 0x03 == 0` and `flags & 0x04 == 0`: main method with GCInfo only
+///   and zero exception clauses (returns `None`).
+/// - `flags & 0x03 == 0` and `flags & 0x04 != 0`: main method with EH clauses at
+///   `(lsda + ptr_off) + rel32`, where `ptr_off = 1 + 4 * ((flags & 0x10) != 0)`.
+fn dotnet_eh_entry(
+    elf: &ElfRows,
+    image: &Image,
+    start: u64,
+    fde: u64,
+    description: &unwind_fragments::FdeDescription,
+    lsda: u64,
+    layout: crate::image::DotnetEhLayout,
+) -> Option<UnwindEntry> {
+    const FUNCLET_MASK: u8 = 0x03;
+    const HAS_EH_INFO: u8 = 0x04;
+    const HAS_ASSOCIATED_DATA: u8 = 0x10;
+    const KNOWN_FLAGS: u8 = 0x1f;
+
+    let unread_entry = |reason: &str| -> Option<UnwindEntry> {
+        Some(UnwindEntry {
+            start,
+            end: description.end,
+            record: Some(fde),
+            record_file_offset: file_offset(image, fde),
+            part: None,
+            exceptions: Some(ExceptionTable {
+                lsda: Some(lsda),
+                lsda_file_offset: file_offset(image, lsda),
+                unread: Some(reason.to_owned()),
+                pads: Vec::new(),
+                rows: 0,
+                stopped_at: None,
+                split_header: false,
+                dotnet: true,
+            }),
+        })
+    };
+
+    let avail = usize::try_from(layout.eh_table.1.saturating_sub(lsda))
+        .unwrap_or(9)
+        .min(9);
+    let head = read_up_to(image, lsda, avail.max(1));
+    let Some(&flags) = head.first() else {
+        return unread_entry("the NativeAOT .dotnet_eh_table entry is not in mapped bytes");
+    };
+    let funclet_kind = flags & FUNCLET_MASK;
+    if flags & !KNOWN_FLAGS != 0 || funclet_kind == 3 {
+        return unread_entry("unsupported NativeAOT .dotnet_eh_table header flags");
+    }
+
+    if funclet_kind != 0 {
+        if head.len() < 9 {
+            return unread_entry("truncated NativeAOT funclet header in .dotnet_eh_table");
+        }
+        let main_lsda_rel = i32::from_le_bytes(head[1..5].try_into().ok()?);
+        let main_code_rel = i32::from_le_bytes(head[5..9].try_into().ok()?);
+        let Some(main_lsda) = lsda
+            .checked_add(1)
+            .and_then(|at| at.checked_add_signed(i64::from(main_lsda_rel)))
+        else {
+            return unread_entry("NativeAOT funclet main LSDA pointer overflows");
+        };
+        let Some(main_start) = start.checked_sub_signed(i64::from(main_code_rel)) else {
+            return unread_entry("NativeAOT funclet main method offset overflows");
+        };
+        if !(layout.eh_table.0..layout.eh_table.1).contains(&main_lsda)
+            || !(layout.managed_code.0..layout.managed_code.1).contains(&main_start)
+        {
+            return unread_entry("NativeAOT funclet owner lies outside managed sections");
+        }
+        let main_end = elf.row_at(main_start).and_then(|(idx, row_start, _)| {
+            let (len, row_flags) = elf.facts[idx];
+            (row_start == main_start && row_flags & ROW_READ != 0)
+                .then(|| main_start.saturating_add(u64::from(len)))
+        });
+        return Some(UnwindEntry {
+            start,
+            end: description.end,
+            record: Some(fde),
+            record_file_offset: file_offset(image, fde),
+            part: Some(PartEvidence::DotnetFunclet {
+                filter: funclet_kind == 2,
+                lsda,
+                lsda_file_offset: file_offset(image, lsda),
+                main_start,
+                main_end,
+            }),
+            exceptions: None,
+        });
+    }
+
+    if flags & HAS_EH_INFO == 0 {
+        return None;
+    }
+
+    let ptr_off = 1 + if flags & HAS_ASSOCIATED_DATA != 0 {
+        4
+    } else {
+        0
+    };
+    if head.len() < ptr_off + 4 {
+        return unread_entry("truncated NativeAOT EHInfo pointer in .dotnet_eh_table");
+    }
+    let eh_rel = i32::from_le_bytes(head[ptr_off..ptr_off + 4].try_into().ok()?);
+    let Some(eh_info_va) = lsda
+        .checked_add(ptr_off as u64)
+        .and_then(|at| at.checked_add_signed(i64::from(eh_rel)))
+    else {
+        return unread_entry("NativeAOT EHInfo pointer overflows");
+    };
+    let eh_bytes = read_up_to(image, eh_info_va, unwind_fragments::MAX_LSDA_BYTES);
+    if eh_bytes.is_empty() {
+        return unread_entry("NativeAOT EHInfo blob is not in mapped bytes");
+    }
+    let mut cur = eh_bytes.as_slice();
+    let Some(clause_count) = read_native_unsigned(&mut cur) else {
+        return unread_entry("NativeAOT EHInfo clause count does not read");
+    };
+    if clause_count as usize > unwind_fragments::MAX_LSDA_ROWS {
+        return unread_entry(unwind_fragments::LSDA_ROW_LIMIT);
+    }
+
+    let mut pads: BTreeMap<u64, LandingPad> = BTreeMap::new();
+    let mut rows = 0_u32;
+    let in_managed = |addr: u64| addr >= layout.managed_code.0 && addr < layout.managed_code.1;
+    let mut record_pad = |pad_addr: u64,
+                          try_range: (u64, u64),
+                          abi: PadAbi,
+                          cleanup: bool,
+                          catch: bool,
+                          filter: bool| {
+        rows = rows.saturating_add(1);
+        let entry = pads.entry(pad_addr).or_insert_with(|| LandingPad {
+            address: pad_addr,
+            sites: Vec::new(),
+            more_sites: 0,
+            cleanup: false,
+            catches: 0,
+            catch_all: false,
+            filters: 0,
+            abi,
+        });
+        entry.abi = entry.abi.merge(abi);
+        if entry.sites.len() < MAX_SITES {
+            entry.sites.push(try_range);
+        } else {
+            entry.more_sites = entry.more_sites.saturating_add(1);
+        }
+        entry.cleanup |= cleanup;
+        if catch {
+            entry.catches = entry.catches.saturating_add(1);
+        }
+        if filter {
+            entry.filters = entry.filters.saturating_add(1);
+        }
+    };
+
+    for _ in 0..clause_count {
+        let (Some(try_off), Some(len_and_kind)) = (
+            read_native_unsigned(&mut cur),
+            read_native_unsigned(&mut cur),
+        ) else {
+            return unread_entry("NativeAOT EHInfo clause header is truncated");
+        };
+        let kind = len_and_kind & 3;
+        let try_len = len_and_kind >> 2;
+        let Some(try_start) = start.checked_add(u64::from(try_off)) else {
+            return unread_entry("NativeAOT EHInfo try range overflows");
+        };
+        let Some(try_end) = try_start.checked_add(u64::from(try_len)) else {
+            return unread_entry("NativeAOT EHInfo try range overflows");
+        };
+        if try_start < layout.managed_code.0 || try_end > layout.managed_code.1 {
+            return unread_entry("NativeAOT EHInfo try range lies outside __managedcode");
+        }
+        match kind {
+            0 => {
+                // EH_CLAUSE_TYPED (catch): handler offset + rel32 MethodTable pointer.
+                let Some(handler_off) = read_native_unsigned(&mut cur) else {
+                    return unread_entry("NativeAOT catch clause handler offset is truncated");
+                };
+                if cur.split_off(..4).is_none() {
+                    return unread_entry("NativeAOT catch clause type pointer is truncated");
+                }
+                let Some(handler) = start.checked_add(u64::from(handler_off)) else {
+                    return unread_entry("NativeAOT catch handler address overflows");
+                };
+                if !in_managed(handler) {
+                    return unread_entry("NativeAOT catch handler lies outside __managedcode");
+                }
+                record_pad(
+                    handler,
+                    (try_start, try_end),
+                    PadAbi::DotnetCatch,
+                    false,
+                    true,
+                    false,
+                );
+            }
+            1 => {
+                // EH_CLAUSE_FAULT / finally: handler offset.
+                let Some(handler_off) = read_native_unsigned(&mut cur) else {
+                    return unread_entry("NativeAOT finally clause handler offset is truncated");
+                };
+                let Some(handler) = start.checked_add(u64::from(handler_off)) else {
+                    return unread_entry("NativeAOT finally handler address overflows");
+                };
+                if !in_managed(handler) {
+                    return unread_entry("NativeAOT finally handler lies outside __managedcode");
+                }
+                record_pad(
+                    handler,
+                    (try_start, try_end),
+                    PadAbi::DotnetFinally,
+                    true,
+                    false,
+                    false,
+                );
+            }
+            2 => {
+                // EH_CLAUSE_FILTER: handler offset + filter offset.
+                let (Some(handler_off), Some(filter_off)) = (
+                    read_native_unsigned(&mut cur),
+                    read_native_unsigned(&mut cur),
+                ) else {
+                    return unread_entry("NativeAOT filter clause offsets are truncated");
+                };
+                let (Some(handler), Some(filter)) = (
+                    start.checked_add(u64::from(handler_off)),
+                    start.checked_add(u64::from(filter_off)),
+                ) else {
+                    return unread_entry("NativeAOT filter clause addresses overflow");
+                };
+                if !in_managed(handler) || !in_managed(filter) {
+                    return unread_entry("NativeAOT filter clause lies outside __managedcode");
+                }
+                record_pad(
+                    filter,
+                    (try_start, try_end),
+                    PadAbi::DotnetFilter,
+                    false,
+                    false,
+                    true,
+                );
+                record_pad(
+                    handler,
+                    (try_start, try_end),
+                    PadAbi::DotnetCatch,
+                    false,
+                    true,
+                    false,
+                );
+            }
+            _ => return unread_entry("unsupported NativeAOT EHInfo clause kind"),
+        }
+    }
+
+    if pads.is_empty() {
+        return None;
+    }
+    Some(UnwindEntry {
+        start,
+        end: description.end,
+        record: Some(fde),
+        record_file_offset: file_offset(image, fde),
+        part: None,
+        exceptions: Some(ExceptionTable {
+            lsda: Some(eh_info_va),
+            lsda_file_offset: file_offset(image, eh_info_va),
+            unread: None,
+            pads: pads.into_values().collect(),
+            rows,
+            stopped_at: None,
+            split_header: false,
+            dotnet: true,
+        }),
     })
 }
 
@@ -872,6 +1303,7 @@ fn exception_table(
         rows: 0,
         stopped_at: None,
         split_header: false,
+        dotnet: false,
     };
     let address = match lsda {
         Ok(address) => address,
@@ -898,6 +1330,7 @@ fn exception_table(
             catches: 0,
             catch_all: false,
             filters: 0,
+            abi: PadAbi::Itanium,
         });
         if entry.sites.len() < MAX_SITES {
             entry.sites.push((row.protected_start, row.protected_end));
@@ -939,6 +1372,7 @@ fn exception_table(
             x64_evidence,
         )
         .unwrap_or(false),
+        dotnet: false,
     }
 }
 
@@ -1150,7 +1584,11 @@ pub(super) fn report(
     }
     let mut report = Report::default();
     if let Some(entry) = callees
-        .unwind_entry_for(graph.entry, profile.has_x64_call_evidence())
+        .unwind_entry_for(
+            graph.entry,
+            profile.has_x64_call_evidence(),
+            profile.has_native_aot_eh(),
+        )
         .filter(|entry| entry.start == graph.entry)
     {
         from_unwind_entry(&mut report, &entry, graph, callees);
@@ -1252,6 +1690,41 @@ fn from_unwind_entry(
                 Some(entry.start),
                 format!(
                     "unwind part of the function at 0x{primary_start:x}: decompiled alone, its entry state is that function's frame, which this text does not show"
+                ),
+            ));
+            report.part = true;
+        }
+        Some(PartEvidence::DotnetFunclet {
+            filter,
+            lsda,
+            lsda_file_offset,
+            main_start,
+            main_end,
+        }) => {
+            let owner = owner_name(*main_start, callees);
+            let kind = if *filter { "filter" } else { "handler" };
+            report.lines.push(format!(
+                "{PART_NOTE}NativeAOT {kind} funclet of the function at 0x{main_start:x}{owner}, decompiled alone from 0x{:x}: partial, it runs in that function's frame",
+                entry.start
+            ));
+            let fde = entry.record.unwrap_or_default();
+            let fde_place = entry
+                .record_file_offset
+                .map_or_else(String::new, |offset| format!(" (file offset 0x{offset:x})"));
+            let lsda_place = lsda_file_offset
+                .map_or_else(String::new, |offset| format!(" (file offset 0x{offset:x})"));
+            let owner_span = main_end.map_or_else(String::new, |end| format!("..0x{end:x}"));
+            report.lines.push(format!(
+                "// observed: the FDE at 0x{fde:x}{fde_place} covers 0x{:x}..0x{:x} and its .dotnet_eh_table entry at 0x{lsda:x}{lsda_place} names the main method 0x{main_start:x}{owner_span}",
+                entry.start, entry.end
+            ));
+            report.lines.push(
+                "// inferred: it runs in that function's frame (rbp is the enclosing method's frame pointer): what it reads before writing is that function's state, not arguments".to_owned(),
+            );
+            report.unknowns.push((
+                Some(entry.start),
+                format!(
+                    "unwind part of the function at 0x{main_start:x}: decompiled alone, its entry state is that function's frame, which this text does not show"
                 ),
             ));
             report.part = true;
@@ -1430,12 +1903,12 @@ pub(super) struct Pads {
 
 impl Pads {
     /// The pads to show after the body, at most [`MAX_PAD_ROUTINES`], in
-    /// address order.
-    pub(super) fn to_show(&self) -> impl Iterator<Item = u64> + '_ {
+    /// address order, with each pad's entry ABI.
+    pub(super) fn to_show(&self) -> impl Iterator<Item = (u64, PadAbi)> + '_ {
         self.pads
             .iter()
             .take(MAX_PAD_ROUTINES)
-            .map(|pad| pad.address)
+            .map(|pad| (pad.address, pad.abi))
     }
 
     /// The pad's kind, and where its code is.
@@ -1459,6 +1932,23 @@ impl Pads {
         } else {
             String::new()
         };
+        let inferred = match pad.abi {
+            PadAbi::Itanium => {
+                "// inferred: the unwinder enters it in this function's frame as the raising call left it, rax = the exception object (struct _Unwind_Exception *), edx = the selector of the clause that matched (0 for a cleanup), as the C++ personality routine sets them; its rsp is this frame's at that call, not the entry rsp of the body"
+            }
+            PadAbi::DotnetCatch => {
+                "// inferred: NativeAOT RhpCallCatchFunclet calls it with rdi = the caught managed exception object and rbp, rbx, r12 to r15 restored from this function's frame; its rsp is the funclet's own call frame"
+            }
+            PadAbi::DotnetFinally => {
+                "// inferred: NativeAOT RhpCallFinallyFunclet calls it with rbp, rbx, r12 to r15 restored from this function's frame; its rsp is the funclet's own call frame"
+            }
+            PadAbi::DotnetFilter => {
+                "// inferred: NativeAOT RhpCallFilterFunclet calls it with rdi = the managed exception object and rbp restored from this function's frame; its rsp is the funclet's own call frame"
+            }
+            PadAbi::DotnetShared => {
+                "// inferred: NativeAOT calls this funclet with rbp restored from this function's frame; its rsp is the funclet's own call frame"
+            }
+        };
         vec![
             format!(
                 "{ROUTINE_NOTE}0x{:x}: code of this function that only the unwinder enters, shown as a routine of its own",
@@ -1469,7 +1959,7 @@ impl Pads {
                 self.at,
                 pad.kind()
             ),
-            "// inferred: the unwinder enters it in this function's frame as the raising call left it, rax = the exception object (struct _Unwind_Exception *), edx = the selector of the clause that matched (0 for a cleanup), as the C++ personality routine sets them; its rsp is this frame's at that call, not the entry rsp of the body".to_owned(),
+            inferred.to_owned(),
         ]
     }
 }

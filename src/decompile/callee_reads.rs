@@ -61,6 +61,9 @@ pub(crate) enum BodyMode {
     Legacy,
     Refined,
     Demanded,
+    /// Generation 3 NativeAOT: same CFG bounds as Legacy, plus verified
+    /// ReadyToRun integer-register signatures in `prototype_integer_mask_for`.
+    Managed,
 }
 
 impl BodyMode {
@@ -72,6 +75,11 @@ impl BodyMode {
     #[inline]
     pub(crate) const fn is_demanded(self) -> bool {
         matches!(self, Self::Demanded)
+    }
+
+    #[inline]
+    pub(crate) const fn is_managed(self) -> bool {
+        matches!(self, Self::Managed)
     }
 }
 
@@ -1586,7 +1594,7 @@ fn analyze_arity_with_callees(
     mode: BodyMode,
 ) -> Option<BodyArity> {
     let (limits, analysis_profile) = match mode {
-        BodyMode::Legacy => (LIMITS, pinned_analysis_profile(image)),
+        BodyMode::Legacy | BodyMode::Managed => (LIMITS, pinned_analysis_profile(image)),
         BodyMode::Refined | BodyMode::Demanded => (
             LIMITS_REFINED,
             PLAN_ANALYSIS
@@ -3112,6 +3120,24 @@ fn prototype_integer_mask_for(
             (1u32 << int_count) - 1
         });
     }
+    if elf_mode.is_managed()
+        && convention == CallConvention::SysvAmd64
+        && let Callee::Address(address) = *callee
+        && let Some(sig) = callees.native_aot_signature(address)
+    {
+        let mut gpr = 0_u32;
+        let mut all_int = true;
+        for (_, float) in sig.registers() {
+            if float.is_some() {
+                all_int = false;
+                break;
+            }
+            gpr += 1;
+        }
+        if all_int && gpr <= 6 {
+            return Some(if gpr == 0 { 0 } else { (1_u32 << gpr) - 1 });
+        }
+    }
     if elf_mode.is_refined() {
         return declared_elf_integer_mask(callees, callee, convention, elf_mode.is_demanded());
     }
@@ -4200,16 +4226,19 @@ impl StoredReads {
     /// What the unwind tables say about the function start `entry` (the
     /// unwind-parts layer), see `CalleeSource::unwind_entry`.
     pub fn unwind_entry(&self, entry: u64) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
-        self.unwind_entry_for(entry, true)
+        self.unwind_entry_for(entry, true, true)
     }
 
     pub(crate) fn unwind_entry_for(
         &self,
         entry: u64,
         x64_evidence: bool,
+        dotnet_eh: bool,
     ) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
         let (image, index) = self.unwind_index()?;
-        let found = index.entry_for(image, entry, x64_evidence).map(Arc::new);
+        let found = index
+            .entry_for(image, entry, x64_evidence, dotnet_eh)
+            .map(Arc::new);
         (image.capture_failure().is_none())
             .then_some(found)
             .flatten()

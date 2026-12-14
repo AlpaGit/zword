@@ -242,13 +242,19 @@ pub(crate) enum ShownArity {
     /// direct tail-call and zero-arg possible-mask trimming, indirect dispatch
     /// register exclusion, and verified ELF C++ allocator declarations.
     HeaderArityV2,
+    /// Generation 3 NativeAOT EH and managed-signature arity propagation:
+    /// `.dotnet_eh_table` decoding plus exact arity propagation across
+    /// verified ReadyToRun managed signatures.
+    NativeAotEh,
 }
 
 impl ShownArity {
     /// The rules of `profile`.
     pub(crate) const fn of(profile: &super::profile::SemanticProfile) -> Self {
         if profile.has_argument_evidence() && profile.has_strict_shown_arity() {
-            if profile.has_demanded_header_arity() {
+            if profile.has_native_aot_eh() {
+                Self::NativeAotEh
+            } else if profile.has_demanded_header_arity() {
                 Self::HeaderArityV2
             } else if profile.has_refined_integer_limits() {
                 Self::RefinedIntegerLimits
@@ -274,6 +280,17 @@ impl ShownArity {
         }
     }
 
+    const fn is_header_arity_v2(self) -> bool {
+        matches!(self, Self::HeaderArityV2 | Self::NativeAotEh)
+    }
+
+    const fn is_refined_limits(self) -> bool {
+        matches!(
+            self,
+            Self::RefinedIntegerLimits | Self::HeaderArityV2 | Self::NativeAotEh
+        )
+    }
+
     const fn strict(self) -> bool {
         matches!(self, Self::Strict) || self.argument_evidence()
     }
@@ -289,6 +306,7 @@ impl ShownArity {
                 | Self::IntegerLimits
                 | Self::RefinedIntegerLimits
                 | Self::HeaderArityV2
+                | Self::NativeAotEh
         )
     }
 
@@ -564,11 +582,14 @@ pub trait CalleeSource {
     }
 
     /// Whether to apply the x86-64 evidence layer to ELF landing-pad
-    /// ownership and split headers. Replay already holds the selected answer.
+    /// ownership and split headers, and whether to decode NativeAOT
+    /// `.dotnet_eh_table` entries (generation 3). Replay already holds the
+    /// selected answer.
     fn unwind_entry_for(
         &self,
         entry: u64,
         _x64_evidence: bool,
+        _dotnet_eh: bool,
     ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
         self.unwind_entry(entry)
     }
@@ -726,6 +747,17 @@ pub trait CalleeSource {
         convention: CallConvention,
     ) -> Option<super::callee_reads::CalleeArity> {
         self.strict_shown_arity(address, convention)
+    }
+
+    /// Generation 3 strict arity: identical to `input_arity` on non-NativeAOT
+    /// images; on NativeAOT SysV AMD64 images, also propagates verified
+    /// ReadyToRun integer-register signatures across wrappers and thunks.
+    fn managed_input_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.input_arity(address, convention)
     }
 
     /// Upper bound on integer positions, independent of other argument banks.
@@ -4768,6 +4800,7 @@ fn arguments(
             | ShownArity::IntegerLimits
             | ShownArity::RefinedIntegerLimits
             | ShownArity::HeaderArityV2
+            | ShownArity::NativeAotEh
     ) && extended_abi_arity
         && convention == CallConvention::GoInternalAmd64
         && prototype.is_none()
@@ -4787,6 +4820,7 @@ fn arguments(
             | ShownArity::IntegerLimits
             | ShownArity::RefinedIntegerLimits
             | ShownArity::HeaderArityV2
+            | ShownArity::NativeAotEh
     ) && let Some(n) = go_words
         && let Some(args) = go_register_inputs(function, site, callees, &registers[..n], None)
     {
@@ -4856,7 +4890,7 @@ fn arguments(
             // not evidence of an argument. Under generation 2, an indirect
             // call's target register (or a vtable base loaded in arg 1+)
             // is dispatch state, not a heuristic argument.
-            let demanded_v2 = shown_arity == ShownArity::HeaderArityV2;
+            let demanded_v2 = shown_arity.is_header_arity_v2();
             let (dispatch_target, dispatch_base) = if demanded_v2
                 && resolved_address.is_none()
                 && !is_go_register_convention(convention)
@@ -4957,7 +4991,11 @@ fn arguments(
             Target::Indirect { .. } => resolved_address,
         }
         && reads_are_asked(convention)
-        && let Some(arity) = if matches!(
+        && let Some(arity) = if shown_arity == ShownArity::NativeAotEh
+            && super::callee_reads::has_shown_arity(convention)
+        {
+            callees.managed_input_arity(address, convention)
+        } else if matches!(
             shown_arity,
             ShownArity::InputProofs
                 | ShownArity::IntegerLimits
@@ -4985,8 +5023,8 @@ fn arguments(
         // parameter. Keep the heuristic source, never manufacture a
         // prefix or infer an empty list from a register bound unless
         // generation 2 proved zero possible integer inputs (`possible == 0`).
-        let demanded_v2 = shown_arity == ShownArity::HeaderArityV2;
-        let refined_limits = shown_arity == ShownArity::RefinedIntegerLimits || demanded_v2;
+        let demanded_v2 = shown_arity.is_header_arity_v2();
+        let refined_limits = shown_arity.is_refined_limits();
         let sp = refined_limits
             .then(|| stack_pointer(convention).and_then(|root| register(function, root)))
             .flatten();
@@ -5182,7 +5220,7 @@ fn arguments(
             }
         }
     } else if callee_arity
-        && shown_arity == ShownArity::HeaderArityV2
+        && shown_arity.is_header_arity_v2()
         && source == Source::Heuristic
         && prototype.is_none()
         && let Target::Direct { address } = site.target
@@ -6665,6 +6703,7 @@ fn describe(
                         ShownArity::IntegerLimits
                             | ShownArity::RefinedIntegerLimits
                             | ShownArity::HeaderArityV2
+                            | ShownArity::NativeAotEh
                     ) {
                         super::library_types::declared::elf_pointer(name)
                     } else {
@@ -6672,17 +6711,14 @@ fn describe(
                     }
                 })
                 .or_else(|| {
-                    if matches!(
-                        shown_arity,
-                        ShownArity::RefinedIntegerLimits | ShownArity::HeaderArityV2
-                    ) {
+                    if shown_arity.is_refined_limits() {
                         super::library_types::declared::elf_unwind(name)
                     } else {
                         None
                     }
                 })
                 .or_else(|| {
-                    if shown_arity == ShownArity::HeaderArityV2 {
+                    if shown_arity.is_header_arity_v2() {
                         super::library_types::declared::elf_allocator(name)
                     } else {
                         None
@@ -6694,19 +6730,19 @@ fn describe(
                 })
         }
         (Some("elf"), None, Some(name), Some(Callee::Slot(slot)))
-            if matches!(
-                shown_arity,
-                ShownArity::RefinedIntegerLimits | ShownArity::HeaderArityV2
-            ) && matches!(
-                site.convention,
-                Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
-            ) && callees.data_slot_name(slot).is_none() =>
+            if shown_arity.is_refined_limits()
+                && matches!(
+                    site.convention,
+                    Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
+                )
+                && callees.data_slot_name(slot).is_none() =>
         {
             super::library_types::declared::row("elf", name)
                 .or_else(|| super::library_types::declared::elf_pointer(name))
                 .or_else(|| super::library_types::declared::elf_unwind(name))
                 .or_else(|| {
-                    (shown_arity == ShownArity::HeaderArityV2)
+                    shown_arity
+                        .is_header_arity_v2()
                         .then(|| super::library_types::declared::elf_allocator(name))
                         .flatten()
                 })
@@ -6896,6 +6932,7 @@ fn describe(
                     | ShownArity::IntegerLimits
                     | ShownArity::RefinedIntegerLimits
                     | ShownArity::HeaderArityV2
+                    | ShownArity::NativeAotEh
             ) && prototype.is_none(),
         )
     {

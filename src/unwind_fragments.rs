@@ -322,6 +322,10 @@ pub(crate) struct FdeDescription {
     /// address, `Err` with why the pointer could not be decoded. `None`
     /// when the FDE names none.
     pub lsda: Option<Result<u64, &'static str>>,
+    /// Whether the FDE's CIE declares a personality routine (`P` augmentation).
+    /// Standard Itanium C++ and Rust LSDAs name a personality routine; NativeAOT
+    /// `.dotnet_eh_table` entries use a `zLR` CIE with no personality routine.
+    pub has_personality: bool,
 }
 
 pub(crate) const UNSUPPORTED_LSDA_POINTER: &str =
@@ -372,6 +376,7 @@ pub(crate) fn describe_with(
         lsda: entry
             .lsda
             .then(|| entry.lsda_address.ok_or(UNSUPPORTED_LSDA_POINTER)),
+        has_personality: cie.has_personality,
     })
 }
 
@@ -415,6 +420,8 @@ struct Cie {
     /// Whether the augmentation starts with `z` (an augmentation data
     /// length precedes the FDE's instructions).
     has_length: bool,
+    /// Whether the augmentation contains `P` (a personality routine pointer).
+    has_personality: bool,
     /// The CIE starts with the standard rules for the CFA and return address.
     standard_entry: bool,
     /// Those rules are the whole initial state, including any padding.
@@ -525,6 +532,7 @@ fn parse_cie_of(bytes: &[u8], x86_64_frame: bool) -> Option<Cie> {
     }
     let mut pointer_encoding = 0;
     let mut lsda_encoding = None;
+    let mut has_personality = false;
     let has_length = augmentation.first() == Some(&b'z');
     if has_length {
         let data_end = cursor.uleb_span()?;
@@ -540,6 +548,7 @@ fn parse_cie_of(bytes: &[u8], x86_64_frame: bool) -> Option<Cie> {
                 b'R' => pointer_encoding = aug.u8()?,
                 b'L' => lsda_encoding = Some(aug.u8()?),
                 b'P' => {
+                    has_personality = true;
                     let encoding = aug.u8()?;
                     aug.skip(pointer_size(encoding)?)?;
                 }
@@ -566,6 +575,7 @@ fn parse_cie_of(bytes: &[u8], x86_64_frame: bool) -> Option<Cie> {
         pointer_encoding,
         lsda_encoding,
         has_length,
+        has_personality,
         standard_entry,
         known_entry,
     })
@@ -1540,6 +1550,7 @@ mod tests {
         let cie_indirect = Cie {
             pointer_encoding: 0x9b, // DW_EH_PE_indirect | pcrel | sdata4
             lsda_encoding: None,
+            has_personality: false,
             has_length: false,
             standard_entry: true,
             known_entry: true,
@@ -1554,6 +1565,7 @@ mod tests {
         let cie_ok = Cie {
             pointer_encoding: 0x1b,
             lsda_encoding: None,
+            has_personality: false,
             has_length: false,
             standard_entry: true,
             known_entry: true,

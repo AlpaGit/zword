@@ -171,8 +171,9 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         &self,
         entry: u64,
         x64_evidence: bool,
+        dotnet_eh: bool,
     ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
-        self.inner.unwind_entry_for(entry, x64_evidence)
+        self.inner.unwind_entry_for(entry, x64_evidence, dotnet_eh)
     }
 
     fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
@@ -337,6 +338,14 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         convention: CallConvention,
     ) -> Option<super::callee_reads::CalleeArity> {
         self.inner.input_arity(address, convention)
+    }
+
+    fn managed_input_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.inner.managed_input_arity(address, convention)
     }
 
     fn local_plt_target(&self, address: u64) -> Option<u64> {

@@ -501,7 +501,20 @@ pub(super) fn real_uses(
     calls: &CallTable,
     call_boundaries: bool,
 ) -> Vec<bool> {
-    real_uses_with(function, calls, true, call_boundaries, false)
+    real_uses_with(function, calls, true, call_boundaries, false, None)
+}
+
+/// Like [`real_uses`], excluding stores already proven by `emit::hide_saves`
+/// to be dead stack-alignment pushes (`Kind::HiddenSave` of a `LiveIn` in
+/// `tree.hidden_pushes`). Any other read of the same register remains live.
+pub(super) fn real_uses_excluding_alignment_pushes(
+    function: &Function,
+    calls: &CallTable,
+    call_boundaries: bool,
+    tree: &super::emit::Tree,
+) -> Vec<bool> {
+    let skip = (!tree.hidden_pushes.is_empty()).then_some(tree);
+    real_uses_with(function, calls, true, call_boundaries, false, skip)
 }
 
 pub(super) fn real_uses_for_profile(
@@ -510,11 +523,28 @@ pub(super) fn real_uses_for_profile(
     call_boundaries: bool,
     demanded: bool,
 ) -> Vec<bool> {
-    real_uses_with(function, calls, true, call_boundaries, demanded)
+    real_uses_with(function, calls, true, call_boundaries, demanded, None)
 }
 
 fn real_uses_without_stores(function: &Function, calls: &CallTable) -> Vec<bool> {
-    real_uses_with(function, calls, false, false, false)
+    real_uses_with(function, calls, false, false, false, None)
+}
+
+fn is_hidden_alignment_push(function: &Function, id: ValueId, tree: &super::emit::Tree) -> bool {
+    if tree.kind.get(id as usize) != Some(&super::emit::Kind::HiddenSave) {
+        return false;
+    }
+    let Op::Store { v, .. } = function.value(id).op else {
+        return false;
+    };
+    let Op::LiveIn(var) = function.value(v).op else {
+        return false;
+    };
+    matches!(
+        function.vars.get(usize::from(var)).map(|v| &v.variable),
+        Some(crate::ssa::Variable::Register { root })
+            if tree.hidden_pushes.iter().any(|name| name == root)
+    )
 }
 
 #[inline]
@@ -543,6 +573,7 @@ fn real_uses_with(
     include_stores: bool,
     call_boundaries: bool,
     demanded: bool,
+    skip_alignment_pushes: Option<&super::emit::Tree>,
 ) -> Vec<bool> {
     let passed = |arg: &super::calls::RecoveredArg| {
         arg.confidence == Confidence::Low
@@ -573,6 +604,8 @@ fn real_uses_with(
         for &id in &block.body {
             if function.is_root(id)
                 && (include_stores || !matches!(function.value(id).op, Op::Store { .. }))
+                && !skip_alignment_pushes
+                    .is_some_and(|tree| is_hidden_alignment_push(function, id, tree))
             {
                 mark(id, &mut used, &mut work);
             }

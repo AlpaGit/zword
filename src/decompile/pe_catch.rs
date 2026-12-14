@@ -715,12 +715,23 @@ pub(super) fn undefined_live_ins(
     function: Option<&super::hir::Function>,
     emitted: Option<&super::pipeline::Emitted>,
     call_boundaries: bool,
+    ignore_alignment_pushes: bool,
     defined: &[&str],
 ) -> Option<Vec<String>> {
     use super::hir::Op;
     use crate::ssa::Variable;
     let function = function?;
-    let used = super::summary::real_uses(function, &emitted?.calls, call_boundaries);
+    let emitted = emitted?;
+    let used = if ignore_alignment_pushes {
+        super::summary::real_uses_excluding_alignment_pushes(
+            function,
+            &emitted.calls,
+            call_boundaries,
+            &emitted.tree,
+        )
+    } else {
+        super::summary::real_uses(function, &emitted.calls, call_boundaries)
+    };
     let mut names = BTreeSet::new();
     let demand = std::cell::OnceCell::new();
     for (id, value) in function.values.iter().enumerate() {

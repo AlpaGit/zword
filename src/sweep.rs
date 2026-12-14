@@ -2060,18 +2060,28 @@ fn generation_one_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
-fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+fn generation_two_key(key: ProfileKey) -> ProfileKey {
     let mut key = unary_integer_limit_key(key);
     key.semantic_profile = (key.semantic_profile & !semantic_profiles::GENERATION_FIELD)
-        | semantic_profiles::CURRENT_GENERATION_BITS;
+        | semantic_profiles::GENERATION_TWO_BITS;
     // Generation 2 refines header and callee arity and carries its own callee digest.
     crate::decompile::callees::source_digest_for_profile(key.semantic_profile)
         .clone_into(key.callee_sources.get_or_insert_with(String::new));
     key
 }
 
-// Check every field, including the callee digest. Match generation 2,
-// generation 1, generation 0, and the original unary key, each with its own digest.
+fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+    let mut key = unary_integer_limit_key(key);
+    key.semantic_profile = (key.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+        | semantic_profiles::CURRENT_GENERATION_BITS;
+    // Generation 3 decodes NativeAOT .dotnet_eh_table unwind entries and carries its own callee digest.
+    crate::decompile::callees::source_digest_for_profile(key.semantic_profile)
+        .clone_into(key.callee_sources.get_or_insert_with(String::new));
+    key
+}
+
+// Check every field, including the callee digest. Match generation 3,
+// generation 2, generation 1, generation 0, and the original unary key, each with its own digest.
 fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if *key == latest {
         return true;
@@ -2079,19 +2089,18 @@ fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if latest.semantic_profile & semantic_profiles::GENERATION_FIELD == 0 {
         return false;
     }
-    latest.semantic_profile = (latest.semantic_profile & !semantic_profiles::GENERATION_FIELD)
-        | semantic_profiles::GENERATION_ONE_BITS;
-    crate::decompile::callees::source_digest_for_profile(latest.semantic_profile)
-        .clone_into(latest.callee_sources.get_or_insert_with(String::new));
-    if *key == latest {
-        return true;
-    }
-    latest.semantic_profile = (latest.semantic_profile & !semantic_profiles::GENERATION_FIELD)
-        | semantic_profiles::GENERATION_ZERO_BITS;
-    crate::decompile::callees::source_digest_for_profile(latest.semantic_profile)
-        .clone_into(latest.callee_sources.get_or_insert_with(String::new));
-    if *key == latest {
-        return true;
+    for bits in [
+        semantic_profiles::GENERATION_TWO_BITS,
+        semantic_profiles::GENERATION_ONE_BITS,
+        semantic_profiles::GENERATION_ZERO_BITS,
+    ] {
+        latest.semantic_profile =
+            (latest.semantic_profile & !semantic_profiles::GENERATION_FIELD) | bits;
+        crate::decompile::callees::source_digest_for_profile(latest.semantic_profile)
+            .clone_into(latest.callee_sources.get_or_insert_with(String::new));
+        if *key == latest {
+            return true;
+        }
     }
     latest.semantic_profile &= !semantic_profiles::GENERATION_FIELD;
     *key == latest
@@ -3860,6 +3869,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         // Each candidate plan needs its own digest.
         headers.clone().map(integer_limit_key),
         arm_integer_limits(&key.name).then(|| integer_limit_key(newest.clone())),
+        headers.clone().map(generation_two_key),
+        arm_integer_limits(&key.name).then(|| generation_two_key(newest.clone())),
         headers.clone().map(generation_one_key),
         arm_integer_limits(&key.name).then(|| generation_one_key(newest.clone())),
         headers.clone().map(generation_zero_key),
@@ -13818,6 +13829,11 @@ user-definitions
                 new.semantic_profile & semantic_profiles::GENERATION_FIELD,
                 semantic_profiles::CURRENT_GENERATION_BITS
             );
+            let mut gen2 = new.clone();
+            gen2.semantic_profile = (gen2.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+                | semantic_profiles::GENERATION_TWO_BITS;
+            crate::decompile::callees::source_digest_for_profile(gen2.semantic_profile)
+                .clone_into(gen2.callee_sources.get_or_insert_with(String::new));
             let mut gen1 = new.clone();
             gen1.semantic_profile = (gen1.semantic_profile & !semantic_profiles::GENERATION_FIELD)
                 | semantic_profiles::GENERATION_ONE_BITS;
@@ -13830,11 +13846,13 @@ user-definitions
                 .clone_into(gen0.callee_sources.get_or_insert_with(String::new));
             let mut old = gen0.clone();
             old.semantic_profile &= !semantic_profiles::GENERATION_FIELD;
-            assert_ne!(new.callee_sources, gen1.callee_sources);
+            assert_ne!(new.callee_sources, gen2.callee_sources);
+            assert_ne!(gen2.callee_sources, gen1.callee_sources);
             assert_ne!(gen1.callee_sources, gen0.callee_sources);
             assert_eq!(gen0.callee_sources, old.callee_sources);
             let keys: Vec<_> = detached_semantic_keys(profile(name)).collect();
             assert!(keys.contains(&new));
+            assert!(keys.contains(&gen2));
             assert!(keys.contains(&gen1));
             assert!(keys.contains(&gen0));
             assert!(keys.contains(&old));
@@ -13881,6 +13899,7 @@ user-definitions
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
         assert!(keys.starts_with(&[
             now.clone(),
+            generation_two_key(old.clone()),
             generation_one_key(old.clone()),
             generation_zero_key(old.clone()),
             unary_integer_limit_key(old.clone()),

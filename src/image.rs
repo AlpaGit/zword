@@ -48,6 +48,14 @@ pub(crate) use pe_eh::{
     exception_directory_reads_alike as pe_x64_exception_directory_reads_alike,
     exception_directory_rows as pe_x64_exception_directory_rows,
 };
+
+/// Structural bounds of a NativeAOT ELF64 x86-64 image (`__managedcode` and
+/// `.dotnet_eh_table`), verified once per image against `__modules`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DotnetEhLayout {
+    pub managed_code: (u64, u64),
+    pub eh_table: (u64, u64),
+}
 pub use ps3_ppu::{PpuDescriptor, PpuElfPage};
 
 pub const MAX_MAPPED_BYTE_READ: usize = 4096;
@@ -5221,6 +5229,113 @@ impl Image {
             .lock()
             .map_err(|_| anyhow!("file lock poisoned"))?;
         crate::discovery::elf_plt::read_stub_sections(&mut *file)
+    }
+
+    /// Structural bounds of a NativeAOT ELF64 x86-64 image (`__managedcode`
+    /// and `.dotnet_eh_table`), verified against a unique ReadyToRun header
+    /// referenced by `__modules` and against the image's mapped LOAD segments.
+    /// Returns `None` on every non-NativeAOT image without retaining any index.
+    pub(crate) fn elf_dotnet_eh_layout(&self) -> Option<DotnetEhLayout> {
+        use object::read::{
+            ReadCache,
+            elf::{FileHeader, SectionHeader},
+        };
+        if self.info.format != "elf" || self.info.architecture != "x86_64" {
+            return None;
+        }
+        let (modules, managed_code, eh_table) = {
+            let mut file = self.file.lock().ok()?;
+            let cache = ReadCache::new(&mut *file);
+            let data = &cache;
+            let endian = object::LittleEndian;
+            let header = object::elf::FileHeader64::<object::LittleEndian>::parse(data).ok()?;
+            if !header.is_little_endian()
+                || header.e_machine(endian) != object::elf::EM_X86_64
+                || !matches!(
+                    header.e_type(endian),
+                    object::elf::ET_EXEC | object::elf::ET_DYN
+                )
+                || !(1..=4096).contains(&header.e_shnum(endian))
+            {
+                return None;
+            }
+            let sections = header.section_headers(endian, data).ok()?;
+            let str_idx = header.section_strings_index(endian, data).ok()?;
+            if sections.get(str_idx.0).is_none_or(|section| {
+                section.sh_type(endian) != object::elf::SHT_STRTAB
+                    || section.sh_size(endian) > 256 * 1024
+            }) {
+                return None;
+            }
+            let strings = header.section_strings(endian, data, sections).ok()?;
+            let mut modules = None;
+            let mut managed_code = None;
+            let mut eh_table = None;
+            for section in sections {
+                let slot = match section.name(endian, strings).ok()? {
+                    b"__modules" => &mut modules,
+                    b"__managedcode" => &mut managed_code,
+                    b".dotnet_eh_table" => &mut eh_table,
+                    _ => continue,
+                };
+                if slot.is_some() {
+                    return None;
+                }
+                let addr = section.sh_addr(endian);
+                let off = section.sh_offset(endian);
+                let size = section.sh_size(endian);
+                let flags = section.sh_flags(endian);
+                let kind = section.sh_type(endian);
+                *slot = Some((addr, off, size, flags, kind));
+            }
+            (modules?, managed_code?, eh_table?)
+        };
+        let check_sec = |sec: (
+            u64,
+            u64,
+            u64,
+            object::elf::SectionFlags,
+            object::elf::SectionType,
+        ),
+                         want_exec: bool,
+                         allow_write: bool|
+         -> Option<(u64, u64)> {
+            let (addr, off, size, flags, kind) = sec;
+            if kind != object::elf::SHT_PROGBITS
+                || size == 0
+                || !flags.contains(object::elf::SHF_ALLOC)
+                || flags.contains(object::elf::SHF_EXECINSTR) != want_exec
+                || (!allow_write && flags.contains(object::elf::SHF_WRITE))
+            {
+                return None;
+            }
+            let end = addr.checked_add(size)?;
+            if !self.has_file_mapping(addr, size, Some(off)) {
+                return None;
+            }
+            Some((addr, end))
+        };
+        if modules.2 != 8 {
+            return None;
+        }
+        let (mod_va, _) = check_sec(modules, false, true)?;
+        let managed = check_sec(managed_code, true, false)?;
+        let table = check_sec(eh_table, false, false)?;
+        let mod_bytes = self.read_mapped_bytes(mod_va, 8).ok()?;
+        let rtr_va = u64::from_le_bytes(mod_bytes.bytes.as_slice().try_into().ok()?);
+        if self.is_executable_address(rtr_va) {
+            return None;
+        }
+        let rtr_head = self.read_mapped_bytes(rtr_va, 16).ok()?;
+        if rtr_head.bytes.get(..4) != Some(b"RTR\0".as_slice())
+            || rtr_head.bytes.get(14..16) != Some([24_u8, 1_u8].as_slice())
+        {
+            return None;
+        }
+        Some(DotnetEhLayout {
+            managed_code: managed,
+            eh_table: table,
+        })
     }
 
     pub(crate) fn elf_dynamic_bytes(&self) -> Result<Option<(Vec<u8>, u8)>> {

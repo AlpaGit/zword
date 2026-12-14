@@ -259,6 +259,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_demanded_header_arity() {
         hasher.update(b"\0header-arity/v2");
     }
+    if semantic.has_native_aot_eh() {
+        hasher.update(b"\0native-aot-eh/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2338,15 +2341,18 @@ impl CalleeSource for CalleeNames {
     }
 
     fn unwind_entry(&self, entry: u64) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
-        self.unwind_entry_for(entry, false)
+        self.unwind_entry_for(entry, false, false)
     }
 
     fn unwind_entry_for(
         &self,
         entry: u64,
         x64_evidence: bool,
+        dotnet_eh: bool,
     ) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
-        self.reads.as_ref()?.unwind_entry_for(entry, x64_evidence)
+        self.reads
+            .as_ref()?
+            .unwind_entry_for(entry, x64_evidence, dotnet_eh)
     }
 
     fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
@@ -2613,6 +2619,26 @@ impl CalleeSource for CalleeNames {
             super::calls::TailInputs::BranchWrites,
             super::callee_reads::BodyMode::Legacy,
         )
+    }
+
+    fn managed_input_arity(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        if self.native_aot_empty.has_managed_code()
+            && convention == crate::ir::CallConvention::SysvAmd64
+        {
+            return self.reads.as_ref()?.shown_arity_with(
+                address,
+                convention,
+                self,
+                true,
+                super::calls::TailInputs::BranchWrites,
+                super::callee_reads::BodyMode::Managed,
+            );
+        }
+        self.input_arity(address, convention)
     }
 
     fn go_copy_entry(&self, address: u64) -> bool {

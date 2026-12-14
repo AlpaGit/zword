@@ -484,7 +484,7 @@ fn an_unread_owner_table_rules_out_even_a_unique_jump_owner() {
         // table's known LPStart ruled out this part.
         let entry = answers
             .index
-            .entry_for(&image, CHECK_RANGE_COLD, false)
+            .entry_for(&image, CHECK_RANGE_COLD, false, false)
             .unwrap();
         let mut report = Report::default();
         from_unwind_entry(&mut report, &entry, &graph, &answers);
@@ -578,7 +578,7 @@ fn a_single_table_row_or_chain_limit_does_not_discard_other_tables() {
             panic!("expected ELF");
         };
         elf.owner_tables[0] = lsda;
-        let scan = elf.pad_owners(&image, true).unwrap();
+        let scan = elf.pad_owners(&image, true, false).unwrap();
         assert_eq!(scan.missing_from, Some((SPLIT_COLD + 11, reason)));
         assert_eq!(scan.owners.len(), 1);
         assert_eq!(scan.owners[0].start, SPLIT);
@@ -621,11 +621,11 @@ fn omitted_lpstart_does_not_spend_the_explicit_owner_budget() {
     many.extend([row(SPLIT), row(SPLIT_COLD)]);
     let elf = ElfRows::read(&image, many).unwrap();
     assert_eq!(
-        elf.scan_pad_owners(&image, MAX_OWNER_LSDA_BYTES, MAX_OWNER_STEPS, false),
+        elf.scan_pad_owners(&image, MAX_OWNER_LSDA_BYTES, MAX_OWNER_STEPS, false, false),
         Err(OWNER_READ_LIMIT)
     );
     let owners = &elf
-        .scan_pad_owners(&image, MAX_OWNER_LSDA_BYTES, MAX_OWNER_STEPS, true)
+        .scan_pad_owners(&image, MAX_OWNER_LSDA_BYTES, MAX_OWNER_STEPS, true, false)
         .unwrap()
         .owners;
     assert_eq!(owners.len(), 1);
@@ -639,13 +639,13 @@ fn short_explicit_lsda_fits_its_actual_read_budget() {
         panic!("expected ELF");
     };
     let owners = &elf
-        .scan_pad_owners(&image, 64, MAX_OWNER_STEPS, true)
+        .scan_pad_owners(&image, 64, MAX_OWNER_STEPS, true, false)
         .unwrap()
         .owners;
     assert_eq!(owners.len(), 1);
     assert_eq!(owners[0].start, SPLIT);
     assert_eq!(
-        elf.scan_pad_owners(&image, 16, MAX_OWNER_STEPS, true),
+        elf.scan_pad_owners(&image, 16, MAX_OWNER_STEPS, true, false),
         Err(OWNER_READ_LIMIT)
     );
 }
@@ -665,11 +665,11 @@ fn owner_scan_grows_the_shared_table_for_a_cold_only_action() {
     };
     // One local probe, then a 64-byte prefix and only its missing suffix.
     assert_eq!(
-        elf.scan_pad_owners(&image, 65, MAX_OWNER_STEPS, true),
+        elf.scan_pad_owners(&image, 65, MAX_OWNER_STEPS, true, false),
         Err(OWNER_READ_LIMIT)
     );
     let scan = elf
-        .scan_pad_owners(&image, 129, MAX_OWNER_STEPS, true)
+        .scan_pad_owners(&image, 129, MAX_OWNER_STEPS, true, false)
         .unwrap();
     assert_eq!(scan.missing_from, None);
     assert_eq!(scan.owners.len(), 1);
@@ -691,7 +691,7 @@ fn llvm_split_header_can_point_to_pads_in_the_hot_fragment() {
     let index = UnwindIndex::build(&image).unwrap();
     assert!(
         !index
-            .entry_for(&image, SPLIT, false)
+            .entry_for(&image, SPLIT, false, false)
             .unwrap()
             .exceptions
             .unwrap()
@@ -750,7 +750,7 @@ fn shared_lsdas_reuse_pads_only_for_matching_fde_lengths() {
         let UnwindIndex::Elf(elf) = UnwindIndex::build(&image).unwrap() else {
             panic!("expected an ELF index");
         };
-        let single_read = elf.scan_pad_owners(&image, READ_CHUNK, MAX_OWNER_STEPS, false);
+        let single_read = elf.scan_pad_owners(&image, READ_CHUNK, MAX_OWNER_STEPS, false, false);
         if length == 8 {
             let owners = single_read.unwrap();
             assert_eq!(owners.owners.len(), 2);
@@ -761,34 +761,41 @@ fn shared_lsdas_reuse_pads_only_for_matching_fde_lengths() {
             // Two rows (including the stop), one row in the shared cold
             // header and two visits to the pad, including the cache hit.
             assert_eq!(
-                elf.scan_pad_owners(&image, READ_CHUNK, 3, false),
+                elf.scan_pad_owners(&image, READ_CHUNK, 3, false, false),
                 Err(unwind_fragments::LSDA_WORK_LIMIT)
             );
             assert_eq!(
-                elf.scan_pad_owners(&image, READ_CHUNK, 4, false),
+                elf.scan_pad_owners(&image, READ_CHUNK, 4, false, false),
                 Err(unwind_fragments::LSDA_WORK_LIMIT)
             );
             assert_eq!(
-                elf.scan_pad_owners(&image, READ_CHUNK, 5, false).unwrap(),
+                elf.scan_pad_owners(&image, READ_CHUNK, 5, false, false)
+                    .unwrap(),
                 owners
             );
             assert_eq!(
-                elf.scan_pad_owners(&image, 64, 4, true),
+                elf.scan_pad_owners(&image, 64, 4, true, false),
                 Err(unwind_fragments::LSDA_WORK_LIMIT)
             );
-            assert_eq!(elf.scan_pad_owners(&image, 64, 5, true).unwrap(), owners);
+            assert_eq!(
+                elf.scan_pad_owners(&image, 64, 5, true, false).unwrap(),
+                owners
+            );
             let part = SPLIT_COLD..SPLIT_COLD + 10;
-            assert_eq!(elf.pad_owner(&image, part.clone(), false), Ok(None));
-            assert_eq!(elf.pad_owner(&image, part, true), Err(OWNER_AMBIGUOUS));
+            assert_eq!(elf.pad_owner(&image, part.clone(), false, false), Ok(None));
+            assert_eq!(
+                elf.pad_owner(&image, part, true, false),
+                Err(OWNER_AMBIGUOUS)
+            );
         } else {
             assert_eq!(single_read, Err(OWNER_READ_LIMIT));
             let owners = elf
-                .scan_pad_owners(&image, 2 * READ_CHUNK, MAX_OWNER_STEPS, false)
+                .scan_pad_owners(&image, 2 * READ_CHUNK, MAX_OWNER_STEPS, false, false)
                 .unwrap();
             assert_eq!(owners.owners.len(), 1);
             assert_eq!(owners.owners[0].start, SPLIT);
             assert_eq!(
-                elf.scan_pad_owners(&image, 128, MAX_OWNER_STEPS, true)
+                elf.scan_pad_owners(&image, 128, MAX_OWNER_STEPS, true, false)
                     .unwrap(),
                 owners
             );
@@ -880,6 +887,7 @@ fn the_index_reads_landing_pads_parts_and_the_rows_they_belong_to() {
             catches: 0,
             catch_all: false,
             filters: 0,
+            abi: PadAbi::Itanium,
         }]
     );
     // The cold part: its first rule, and no table names a pad in it.
@@ -940,9 +948,14 @@ impl CalleeSource for Answers<'_> {
         self.index.entry(self.image, entry).map(Arc::new)
     }
 
-    fn unwind_entry_for(&self, entry: u64, x64_evidence: bool) -> Option<Arc<UnwindEntry>> {
+    fn unwind_entry_for(
+        &self,
+        entry: u64,
+        x64_evidence: bool,
+        dotnet_eh: bool,
+    ) -> Option<Arc<UnwindEntry>> {
         self.index
-            .entry_for(self.image, entry, x64_evidence)
+            .entry_for(self.image, entry, x64_evidence, dotnet_eh)
             .map(Arc::new)
     }
 
@@ -1663,4 +1676,591 @@ fn the_observed_call_site_count_includes_ranges_omitted_per_pad() {
     landing_pads(&mut report, &entry, &table, &graph);
     let observed = report.pads.unwrap().observed;
     assert!(observed.contains("and 2 more"), "{observed}");
+}
+
+/// Build a minimal NativeAOT ELF64 x86-64 image with `__modules`, `.rodata`
+/// (ReadyToRun v16 header), `__managedcode`, `.dotnet_eh_table`, `.data`
+/// (holding `__ehinfo`), `.eh_frame_hdr`, and `.eh_frame` (using a `zLR` CIE
+/// without personality routine, matching UnixNativeCodeManager).
+fn dotnet_aot_elf() -> (Vec<u8>, DotnetFixtureAddrs) {
+    const CODE_VA: u64 = 0x40_1000;
+    const CODE_OFF: usize = 0x1000;
+    const CODE_SIZE: usize = 0x120;
+    const RODATA_VA: u64 = 0x40_2000;
+    const RODATA_OFF: usize = 0x2000;
+    const EH_TABLE_VA: u64 = 0x40_2100;
+    const EH_TABLE_OFF: usize = 0x2100;
+    const EH_HDR_VA: u64 = 0x40_2200;
+    const EH_HDR_OFF: usize = 0x2200;
+    const EH_FRAME_VA: u64 = 0x40_2300;
+    const EH_FRAME_OFF: usize = 0x2300;
+    const DATA_VA: u64 = 0x40_3000;
+    const DATA_OFF: usize = 0x3000;
+    const MODULES_VA: u64 = 0x40_3100;
+    const MODULES_OFF: usize = 0x3100;
+
+    let addrs = DotnetFixtureAddrs {
+        no_eh: CODE_VA,
+        with_eh: CODE_VA + 0x20,
+        catch_funclet: CODE_VA + 0x40,
+        finally_funclet: CODE_VA + 0x50,
+        filter_funclet: CODE_VA + 0x60,
+        filter_handler: CODE_VA + 0x70,
+        assoc_eh: CODE_VA + 0x80,
+        assoc_funclet: CODE_VA + 0x90,
+        false_complete: CODE_VA + 0xa0,
+        false_complete_pad: CODE_VA + 0xb0,
+        helper: CODE_VA + 0xc0,
+        thunk: CODE_VA + 0xd0,
+        check_cctor: CODE_VA + 0xe0,
+        declared_init: CODE_VA + 0xf8,
+        thunk_caller: CODE_VA + 0x100,
+    };
+
+    let mut code = vec![0xcc_u8; CODE_SIZE];
+    let mut put = |at: u64, bytes: &[u8]| {
+        let i = (at - CODE_VA) as usize;
+        code[i..i + bytes.len()].copy_from_slice(bytes);
+    };
+    // no_eh: xor eax, eax; ret
+    put(addrs.no_eh, &[0x31, 0xc0, 0xc3]);
+    // with_eh: push rbp; mov rbp, rsp; call helper; xor eax, eax; pop rbp; ret
+    let rel_helper = (addrs.helper as i64 - (addrs.with_eh + 4 + 5) as i64) as i32;
+    let mut with_eh_code = vec![0x55, 0x48, 0x89, 0xe5, 0xe8];
+    with_eh_code.extend(rel_helper.to_le_bytes());
+    with_eh_code.extend([0x31, 0xc0, 0x5d, 0xc3]);
+    put(addrs.with_eh, &with_eh_code);
+    // catch_funclet: mov rax, rdi; ret (reads rdi = exception object)
+    put(addrs.catch_funclet, &[0x48, 0x89, 0xf8, 0xc3]);
+    // finally_funclet: push rax (stack-alignment push); mov qword ptr [rbp - 8], 0; add rsp, 8; ret
+    put(
+        addrs.finally_funclet,
+        &[
+            0x50, 0x48, 0xc7, 0x45, 0xf8, 0, 0, 0, 0, 0x48, 0x83, 0xc4, 0x08, 0xc3,
+        ],
+    );
+    // filter_funclet: mov eax, dword ptr [rdi]; xor eax, dword ptr [rbp - 8]; ret
+    put(addrs.filter_funclet, &[0x8b, 0x07, 0x33, 0x45, 0xf8, 0xc3]);
+    // filter_handler: mov rax, rdi; ret
+    put(addrs.filter_handler, &[0x48, 0x89, 0xf8, 0xc3]);
+    // assoc_eh: push rbp; mov rbp, rsp; nop; pop rbp; ret
+    put(addrs.assoc_eh, &[0x55, 0x48, 0x89, 0xe5, 0x90, 0x5d, 0xc3]);
+    // assoc_funclet: mov qword ptr [rbp - 8], 1; ret
+    put(
+        addrs.assoc_funclet,
+        &[0x48, 0xc7, 0x45, 0xf8, 1, 0, 0, 0, 0xc3],
+    );
+    // false_complete: push rbp; mov rbp, rsp; pop rbp; ret (mirrors 0x171a90)
+    put(addrs.false_complete, &[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]);
+    // false_complete_pad: push rax; mov qword ptr [rbp - 8], rax; add rsp, 8; ret
+    // (alignment push PLUS real read of undefined rax -> must stay partial!)
+    put(
+        addrs.false_complete_pad,
+        &[0x50, 0x48, 0x89, 0x45, 0xf8, 0x48, 0x83, 0xc4, 0x08, 0xc3],
+    );
+    // helper: ret
+    put(addrs.helper, &[0xc3]);
+    // thunk (__GetGCStaticBase shape): mov edi, 1; mov esi, 2; jmp check_cctor
+    let rel_cctor = (addrs.check_cctor as i64 - (addrs.thunk + 15) as i64) as i32;
+    let mut thunk_code = vec![0xbf, 1, 0, 0, 0, 0xbe, 2, 0, 0, 0, 0xe9];
+    thunk_code.extend(rel_cctor.to_le_bytes());
+    put(addrs.thunk, &thunk_code);
+    // check_cctor: push rbx; mov rbx, rsi; call declared_init; mov rax, rbx; pop rbx; ret
+    let rel_decl = (addrs.declared_init as i64 - (addrs.check_cctor + 9) as i64) as i32;
+    let mut cctor_code = vec![0x53, 0x48, 0x89, 0xf3, 0xe8];
+    cctor_code.extend(rel_decl.to_le_bytes());
+    cctor_code.extend([0x48, 0x89, 0xd8, 0x5b, 0xc3]);
+    put(addrs.check_cctor, &cctor_code);
+    // declared_init: call *%rdi; ret (unresolved indirect call in body,
+    // so only the verified ManagedSignature void(rdi) proves exact arity)
+    put(addrs.declared_init, &[0xff, 0xd7, 0xc3]);
+    // thunk_caller: call thunk; ret
+    let rel_thunk = (addrs.thunk as i64 - (addrs.thunk_caller + 5) as i64) as i32;
+    let mut caller_code = vec![0xe8];
+    caller_code.extend(rel_thunk.to_le_bytes());
+    caller_code.push(0xc3);
+    put(addrs.thunk_caller, &caller_code);
+
+    // NativePrimitiveDecoder 1-byte unsigned helper (for values < 128).
+    let enc_u = |v: u32| -> u8 {
+        assert!(v < 128);
+        (v << 1) as u8
+    };
+
+    // Build __ehinfo blobs in .data.
+    let mut data_sec = Vec::new();
+    // 1) with_eh: 3 clauses (catch, finally, filter)
+    let with_eh_info_va = DATA_VA + data_sec.len() as u64;
+    data_sec.push(enc_u(3));
+    // clause 0: typed catch (kind=0), try 4..9, handler = catch_funclet - with_eh = 0x20
+    data_sec.push(enc_u(4));
+    data_sec.push(enc_u(5 << 2));
+    data_sec.push(enc_u((addrs.catch_funclet - addrs.with_eh) as u32));
+    data_sec.extend(0_i32.to_le_bytes()); // type ptr rel32
+    // clause 1: fault/finally (kind=1), try 4..9, handler = finally_funclet - with_eh = 0x30
+    data_sec.push(enc_u(4));
+    data_sec.push(enc_u((5 << 2) | 1));
+    data_sec.push(enc_u((addrs.finally_funclet - addrs.with_eh) as u32));
+    // clause 2: filter (kind=2), try 4..9, handler = filter_handler - with_eh = 0x50, filter = filter_funclet - with_eh = 0x40
+    data_sec.push(enc_u(4));
+    data_sec.push(enc_u((5 << 2) | 2));
+    data_sec.push(enc_u((addrs.filter_handler - addrs.with_eh) as u32));
+    data_sec.push(enc_u((addrs.filter_funclet - addrs.with_eh) as u32));
+
+    // 2) assoc_eh: 1 clause (finally)
+    let assoc_eh_info_va = DATA_VA + data_sec.len() as u64;
+    data_sec.push(enc_u(1));
+    data_sec.push(enc_u(4));
+    data_sec.push(enc_u((1 << 2) | 1));
+    data_sec.push(enc_u((addrs.assoc_funclet - addrs.assoc_eh) as u32));
+
+    // 3) false_complete: 1 clause (finally)
+    let false_complete_eh_va = DATA_VA + data_sec.len() as u64;
+    data_sec.push(enc_u(1));
+    data_sec.push(enc_u(4));
+    data_sec.push(enc_u((1 << 2) | 1));
+    data_sec.push(enc_u(
+        (addrs.false_complete_pad - addrs.false_complete) as u32,
+    ));
+
+    // Build .dotnet_eh_table entries.
+    let mut eh_table = Vec::new();
+    // no_eh: flags=0x00 + GCInfo bytes that fail Itanium LSDA ("unsupported call-site encoding")
+    let lsda_no_eh = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.extend([0x00, 0x68, 0x00, 0x00, 0x26, 0x02]);
+    // with_eh: flags=0x04 + rel32(with_eh_info_va)
+    let lsda_with_eh = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.push(0x04);
+    let field = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.extend(((with_eh_info_va as i64 - field as i64) as i32).to_le_bytes());
+    eh_table.extend([0x00, 0x01]);
+    // catch_funclet: flags=0x01 + rel32(lsda_with_eh) + rel32(catch_funclet - with_eh)
+    let lsda_catch = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.push(0x01);
+    let field = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.extend(((lsda_with_eh as i64 - field as i64) as i32).to_le_bytes());
+    eh_table.extend(((addrs.catch_funclet - addrs.with_eh) as i32).to_le_bytes());
+    // finally_funclet: flags=0x01
+    let lsda_finally = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.push(0x01);
+    let field = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.extend(((lsda_with_eh as i64 - field as i64) as i32).to_le_bytes());
+    eh_table.extend(((addrs.finally_funclet - addrs.with_eh) as i32).to_le_bytes());
+    // filter_funclet: flags=0x02 (filter funclet!)
+    let lsda_filter = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.push(0x02);
+    let field = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.extend(((lsda_with_eh as i64 - field as i64) as i32).to_le_bytes());
+    eh_table.extend(((addrs.filter_funclet - addrs.with_eh) as i32).to_le_bytes());
+    // filter_handler: flags=0x01
+    let lsda_filter_h = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.push(0x01);
+    let field = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.extend(((lsda_with_eh as i64 - field as i64) as i32).to_le_bytes());
+    eh_table.extend(((addrs.filter_handler - addrs.with_eh) as i32).to_le_bytes());
+    // assoc_eh: flags=0x14 (HasAssociatedData | HasEHInfo) + 4-byte assoc rel32 + rel32(assoc_eh_info_va)
+    let lsda_assoc_eh = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.push(0x14);
+    eh_table.extend(0_i32.to_le_bytes()); // associated data rel32
+    let field = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.extend(((assoc_eh_info_va as i64 - field as i64) as i32).to_le_bytes());
+    // assoc_funclet: flags=0x01
+    let lsda_assoc_f = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.push(0x01);
+    let field = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.extend(((lsda_assoc_eh as i64 - field as i64) as i32).to_le_bytes());
+    eh_table.extend(((addrs.assoc_funclet - addrs.assoc_eh) as i32).to_le_bytes());
+    // false_complete: flags=0x04 + rel32(false_complete_eh_va) + padding bytes so
+    // Itanium parse_lsda (LPStart=udata8=0x04, 8-byte addr, TType=0xff, site=0x01, len=0)
+    // accidentally parses 0 rows and marks it Complete without showing the handler!
+    let lsda_false_complete = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.push(0x04);
+    let field = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.extend(((false_complete_eh_va as i64 - field as i64) as i32).to_le_bytes());
+    eh_table.extend([0x00, 0x00, 0x00, 0x00, 0xff, 0x01, 0x00]);
+    // false_complete_pad: flags=0x01
+    let lsda_false_complete_pad = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.push(0x01);
+    let field = EH_TABLE_VA + eh_table.len() as u64;
+    eh_table.extend(((lsda_false_complete as i64 - field as i64) as i32).to_le_bytes());
+    eh_table.extend(((addrs.false_complete_pad - addrs.false_complete) as i32).to_le_bytes());
+
+    // Build .eh_frame at EH_FRAME_VA with CIE "zLR" (no personality 'P').
+    let mut frames_bytes = Vec::new();
+    let push_entry = |buf: &mut Vec<u8>, mut body: Vec<u8>| {
+        while !(body.len() + 4).is_multiple_of(8) {
+            body.push(0);
+        }
+        buf.extend((body.len() as u32).to_le_bytes());
+        buf.extend(body);
+    };
+    let cie_va = EH_FRAME_VA;
+    let mut cie_body = vec![0, 0, 0, 0, 1];
+    cie_body.extend_from_slice(b"zLR\0");
+    cie_body.extend([1, 0x78, 16, 2, 0x1b, 0x1b, 0x0c, 7, 8, 0x90, 1]);
+    push_entry(&mut frames_bytes, cie_body);
+
+    let mut rows = Vec::new();
+    for (begin, len, lsda) in [
+        (addrs.no_eh, 3_u64, lsda_no_eh),
+        (addrs.with_eh, 13, lsda_with_eh),
+        (addrs.catch_funclet, 4, lsda_catch),
+        (addrs.finally_funclet, 14, lsda_finally),
+        (addrs.filter_funclet, 6, lsda_filter),
+        (addrs.filter_handler, 4, lsda_filter_h),
+        (addrs.assoc_eh, 7, lsda_assoc_eh),
+        (addrs.assoc_funclet, 9, lsda_assoc_f),
+        (addrs.false_complete, 6, lsda_false_complete),
+        (addrs.false_complete_pad, 10, lsda_false_complete_pad),
+    ] {
+        let at = EH_FRAME_VA + frames_bytes.len() as u64;
+        let mut body = ((at + 4 - cie_va) as u32).to_le_bytes().to_vec();
+        body.extend(((begin as i64 - (at + 8) as i64) as i32).to_le_bytes());
+        body.extend((len as u32).to_le_bytes());
+        body.push(4);
+        let field = at + 4 + body.len() as u64;
+        body.extend(((lsda as i64 - field as i64) as i32).to_le_bytes());
+        push_entry(&mut frames_bytes, body);
+        rows.push((begin, at));
+    }
+    frames_bytes.extend([0, 0, 0, 0]);
+
+    // .eh_frame_hdr at EH_HDR_VA.
+    let mut header = vec![1, 0x1b, 0x03, 0x3b];
+    header.extend(((EH_FRAME_VA as i64 - (EH_HDR_VA + 4) as i64) as i32).to_le_bytes());
+    header.extend((rows.len() as u32).to_le_bytes());
+    for &(begin, fde) in &rows {
+        header.extend(((begin as i64 - EH_HDR_VA as i64) as i32).to_le_bytes());
+        header.extend(((fde as i64 - EH_HDR_VA as i64) as i32).to_le_bytes());
+    }
+
+    // Minimal ReadyToRun v16 header in .rodata at RODATA_VA, pointed to by __modules.
+    let mut rodata = vec![0_u8; 0x40];
+    rodata[..8].copy_from_slice(b"RTR\0\x10\0\0\0");
+    rodata[14..16].copy_from_slice(&[24, 1]);
+
+    let mut b = vec![0_u8; 0x3800];
+    let put_b =
+        |b: &mut Vec<u8>, at: usize, bytes: &[u8]| b[at..at + bytes.len()].copy_from_slice(bytes);
+    let le16 = |b: &mut Vec<u8>, at: usize, v: u16| put_b(b, at, &v.to_le_bytes());
+    let le32 = |b: &mut Vec<u8>, at: usize, v: u32| put_b(b, at, &v.to_le_bytes());
+    let le64 = |b: &mut Vec<u8>, at: usize, v: u64| put_b(b, at, &v.to_le_bytes());
+    put_b(&mut b, 0, b"\x7fELF\x02\x01\x01");
+    le16(&mut b, 16, 2); // ET_EXEC
+    le16(&mut b, 18, 62); // EM_X86_64
+    le32(&mut b, 20, 1);
+    le64(&mut b, 24, addrs.no_eh);
+    le64(&mut b, 32, 0x40); // e_phoff
+    le64(&mut b, 40, 0x3400); // e_shoff
+    le16(&mut b, 52, 64);
+    le16(&mut b, 54, 56);
+    le16(&mut b, 56, 4); // 4 program headers
+    le16(&mut b, 58, 64);
+    le16(&mut b, 60, 9); // 9 section headers
+    le16(&mut b, 62, 8); // shstrndx = 8
+    for (index, (kind, flags, offset, address, size)) in [
+        (
+            1_u32,
+            5_u32,
+            0_u64,
+            0x40_0000_u64,
+            (CODE_OFF + CODE_SIZE) as u64,
+        ),
+        (1, 4, RODATA_OFF as u64, RODATA_VA, 0x600),
+        (1, 6, DATA_OFF as u64, DATA_VA, 0x200),
+        (
+            0x6474_e550,
+            4,
+            EH_HDR_OFF as u64,
+            EH_HDR_VA,
+            header.len() as u64,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = 0x40 + index * 56;
+        le32(&mut b, at, kind);
+        le32(&mut b, at + 4, flags);
+        le64(&mut b, at + 8, offset);
+        le64(&mut b, at + 16, address);
+        le64(&mut b, at + 24, address);
+        le64(&mut b, at + 32, size);
+        le64(&mut b, at + 40, size);
+        le64(&mut b, at + 48, if kind == 1 { 0x1000 } else { 4 });
+    }
+    put_b(&mut b, CODE_OFF, &code);
+    put_b(&mut b, RODATA_OFF, &rodata);
+    put_b(&mut b, EH_TABLE_OFF, &eh_table);
+    put_b(&mut b, EH_HDR_OFF, &header);
+    put_b(&mut b, EH_FRAME_OFF, &frames_bytes);
+    put_b(&mut b, DATA_OFF, &data_sec);
+    put_b(&mut b, MODULES_OFF, &RODATA_VA.to_le_bytes());
+
+    let names = [
+        "",
+        "__managedcode",
+        ".rodata",
+        ".dotnet_eh_table",
+        ".eh_frame_hdr",
+        ".eh_frame",
+        ".data",
+        "__modules",
+        ".shstrtab",
+    ];
+    let mut shstrtab = Vec::new();
+    let mut offsets = Vec::new();
+    for name in names {
+        offsets.push(shstrtab.len() as u32);
+        shstrtab.extend_from_slice(name.as_bytes());
+        shstrtab.push(0);
+    }
+    put_b(&mut b, 0x3300, &shstrtab);
+    let sections: [(u32, u64, u64, u64, u64); 9] = [
+        (0, 0, 0, 0, 0),
+        (1, 6, CODE_VA, CODE_OFF as u64, CODE_SIZE as u64),
+        (1, 2, RODATA_VA, RODATA_OFF as u64, rodata.len() as u64),
+        (
+            1,
+            2,
+            EH_TABLE_VA,
+            EH_TABLE_OFF as u64,
+            eh_table.len() as u64,
+        ),
+        (1, 2, EH_HDR_VA, EH_HDR_OFF as u64, header.len() as u64),
+        (
+            1,
+            2,
+            EH_FRAME_VA,
+            EH_FRAME_OFF as u64,
+            frames_bytes.len() as u64,
+        ),
+        (1, 3, DATA_VA, DATA_OFF as u64, data_sec.len() as u64),
+        (1, 3, MODULES_VA, MODULES_OFF as u64, 8),
+        (3, 0, 0, 0x3300, shstrtab.len() as u64),
+    ];
+    for (index, (kind, flags, address, offset, size)) in sections.into_iter().enumerate() {
+        let at = 0x3400 + index * 64;
+        le32(&mut b, at, offsets[index]);
+        le32(&mut b, at + 4, kind);
+        le64(&mut b, at + 8, flags);
+        le64(&mut b, at + 16, address);
+        le64(&mut b, at + 24, offset);
+        le64(&mut b, at + 32, size);
+        le64(&mut b, at + 48, 8);
+    }
+    (b, addrs)
+}
+
+#[derive(Clone, Copy)]
+struct DotnetFixtureAddrs {
+    no_eh: u64,
+    with_eh: u64,
+    catch_funclet: u64,
+    finally_funclet: u64,
+    filter_funclet: u64,
+    filter_handler: u64,
+    assoc_eh: u64,
+    assoc_funclet: u64,
+    false_complete: u64,
+    false_complete_pad: u64,
+    helper: u64,
+    thunk: u64,
+    check_cctor: u64,
+    declared_init: u64,
+    thunk_caller: u64,
+}
+
+#[test]
+fn dotnet_eh_table_no_eh_main_method_is_complete() {
+    let (bytes, addrs) = dotnet_aot_elf();
+    let scratch = crate::strings::fixtures::Scratch::new("dotnet-no-eh");
+    let path = crate::strings::fixtures::write(&scratch.0, &bytes);
+    let image = Image::open(&path).unwrap();
+    let answers = Answers {
+        image: &image,
+        index: UnwindIndex::build(&image).unwrap(),
+        pads: true,
+    };
+    let graph = crate::analysis::analyze_function(&image, addrs.no_eh, PAD_LIMITS).unwrap();
+    let output =
+        pipeline::run_owned_with(graph, &Context::for_profile(profile::current()), &answers);
+    assert_eq!(
+        output.decompilation.status,
+        DecompilationStatus::Complete,
+        "managed main method with HasEHInfo=0 must be complete; unknowns={:?}",
+        output.decompilation.unknowns
+    );
+    assert!(output.decompilation.unknowns.is_empty());
+}
+
+#[test]
+fn dotnet_eh_table_catch_finally_filter_and_funclet_parts() {
+    let (bytes, addrs) = dotnet_aot_elf();
+    let scratch = crate::strings::fixtures::Scratch::new("dotnet-eh-clauses");
+    let path = crate::strings::fixtures::write(&scratch.0, &bytes);
+    let image = Image::open(&path).unwrap();
+    let answers = Answers {
+        image: &image,
+        index: UnwindIndex::build(&image).unwrap(),
+        pads: true,
+    };
+    let ctx = Context::for_profile(profile::current());
+
+    // 1. Main method with catch, finally, and filter clauses completes with all 4 pads shown.
+    let g_with = crate::analysis::analyze_function(&image, addrs.with_eh, PAD_LIMITS).unwrap();
+    let out_with = pipeline::run_owned_with(g_with, &ctx, &answers);
+    let text_with = out_with.decompilation.text();
+    assert_eq!(
+        out_with.decompilation.status,
+        DecompilationStatus::Complete,
+        "with_eh should be complete; unknowns={:?}\n{text_with}",
+        out_with.decompilation.unknowns
+    );
+    assert!(text_with.contains(SHOWN_NOTE), "{text_with}");
+    for pad in [
+        addrs.catch_funclet,
+        addrs.finally_funclet,
+        addrs.filter_funclet,
+        addrs.filter_handler,
+    ] {
+        assert!(
+            text_with.contains(&format!("landing_pad_{pad:x}")),
+            "missing landing_pad_{pad:x} in:\n{text_with}"
+        );
+    }
+
+    // 2. Main method with HasAssociatedData | HasEHInfo (flags=0x14) skips 4-byte assoc ptr.
+    let g_assoc = crate::analysis::analyze_function(&image, addrs.assoc_eh, PAD_LIMITS).unwrap();
+    let out_assoc = pipeline::run_owned_with(g_assoc, &ctx, &answers);
+    assert_eq!(
+        out_assoc.decompilation.status,
+        DecompilationStatus::Complete,
+        "assoc_eh should be complete; unknowns={:?}",
+        out_assoc.decompilation.unknowns
+    );
+    assert!(
+        out_assoc
+            .decompilation
+            .text()
+            .contains(&format!("landing_pad_{:x}", addrs.assoc_funclet))
+    );
+
+    // 3. Standalone catch and filter funclets are unwind parts of with_eh (partial, low confidence).
+    for funclet in [addrs.catch_funclet, addrs.filter_funclet] {
+        let g = crate::analysis::analyze_function(&image, funclet, PAD_LIMITS).unwrap();
+        let out = pipeline::run_owned_with(g, &ctx, &answers);
+        let text = out.decompilation.text();
+        assert_eq!(out.decompilation.status, DecompilationStatus::Partial);
+        assert!(text.contains(PART_NOTE), "{text}");
+        assert!(
+            text.contains(&format!("0x{:x}", addrs.with_eh)),
+            "funclet must name owner 0x{:x}:\n{text}",
+            addrs.with_eh
+        );
+        assert!(!text.contains(TABLE_NOTE), "{text}");
+    }
+
+    // 4. Soundness: bytes that look like a 0-row Itanium LSDA must still show the NativeAOT handler,
+    // and a real read of undefined rax after a stack-alignment push must still keep it partial.
+    let g_fc = crate::analysis::analyze_function(&image, addrs.false_complete, PAD_LIMITS).unwrap();
+    let out_fc = pipeline::run_owned_with(g_fc, &ctx, &answers);
+    let text_fc = out_fc.decompilation.text();
+    assert_eq!(out_fc.decompilation.status, DecompilationStatus::Partial);
+    assert!(
+        text_fc.contains(&format!("landing_pad_{:x}", addrs.false_complete_pad)),
+        "false_complete must show its NativeAOT handler:\n{text_fc}"
+    );
+    assert!(
+        out_fc
+            .decompilation
+            .unknowns
+            .iter()
+            .any(|u| u.reason.contains("reads rax before writing it")),
+        "real read of undefined rax after push rax must stay partial: {:?}",
+        out_fc.decompilation.unknowns
+    );
+}
+
+#[test]
+fn generation_three_native_aot_signature_propagates_exact_zero_arg_thunk() {
+    use crate::decompile::calls::{ManagedSignature, managed::Class};
+    let (bytes, addrs) = dotnet_aot_elf();
+    let scratch = crate::strings::fixtures::Scratch::new("dotnet-thunk");
+    let path = crate::strings::fixtures::write(&scratch.0, &bytes);
+    let image = Image::open(&path).unwrap();
+    let reads =
+        crate::decompile::callee_reads::StoredReads::with_image(Image::open(&path).unwrap());
+    struct ThunkCallees {
+        reads: crate::decompile::callee_reads::StoredReads,
+        addrs: DotnetFixtureAddrs,
+    }
+    impl CalleeSource for ThunkCallees {
+        fn native_aot_signature(&self, address: u64) -> Option<ManagedSignature> {
+            (address == self.addrs.declared_init)
+                .then(|| ManagedSignature::new(Class::Void, false, &[Class::Integer]))
+                .flatten()
+        }
+        fn input_arity(
+            &self,
+            address: u64,
+            convention: crate::ir::CallConvention,
+        ) -> Option<crate::decompile::callee_reads::CalleeArity> {
+            self.reads.shown_arity_with(
+                address,
+                convention,
+                self,
+                true,
+                crate::decompile::calls::TailInputs::BranchWrites,
+                crate::decompile::callee_reads::BodyMode::Legacy,
+            )
+        }
+        fn managed_input_arity(
+            &self,
+            address: u64,
+            convention: crate::ir::CallConvention,
+        ) -> Option<crate::decompile::callee_reads::CalleeArity> {
+            self.reads.shown_arity_with(
+                address,
+                convention,
+                self,
+                true,
+                crate::decompile::calls::TailInputs::BranchWrites,
+                crate::decompile::callee_reads::BodyMode::Managed,
+            )
+        }
+    }
+    let callees = ThunkCallees { reads, addrs };
+    let graph = crate::analysis::analyze_function(&image, addrs.thunk_caller, PAD_LIMITS).unwrap();
+    let out = pipeline::run_owned_with(graph, &Context::for_profile(profile::current()), &callees);
+    let text = out.decompilation.text();
+    assert!(
+        text.contains(&format!("sub_{:x}()", addrs.thunk)) && !text.contains("unknown arguments"),
+        "zero-arg thunk over declared NativeAOT callee must render 0 args:\n{text}"
+    );
+}
+
+#[test]
+fn dotnet_eh_json_gated_to_generation_three() {
+    let (bytes, addrs) = dotnet_aot_elf();
+    let scratch = crate::strings::fixtures::Scratch::new("dotnet-gen-gate");
+    let path = crate::strings::fixtures::write(&scratch.0, &bytes);
+    let image = Image::open(&path).unwrap();
+    let index = UnwindIndex::build(&image).unwrap();
+    let entry = index
+        .entry_for(&image, addrs.with_eh, true, true)
+        .expect("with_eh entry");
+    let json = serde_json::to_string(&entry).unwrap();
+    assert!(is_dotnet_eh_json(&json));
+    let funclet = index
+        .entry_for(&image, addrs.catch_funclet, true, true)
+        .expect("catch_funclet entry");
+    let funclet_json = serde_json::to_string(&funclet).unwrap();
+    assert!(is_dotnet_eh_json(&funclet_json));
+    // Under generation 2 (dotnet_eh = false), the table falls back to Itanium parsing.
+    let legacy = index
+        .entry_for(&image, addrs.with_eh, true, false)
+        .expect("legacy entry");
+    let legacy_json = serde_json::to_string(&legacy).unwrap();
+    assert!(!is_dotnet_eh_json(&legacy_json));
 }

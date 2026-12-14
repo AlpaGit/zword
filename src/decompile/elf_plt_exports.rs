@@ -172,8 +172,9 @@ impl CalleeSource for ElfPltExports<'_> {
         &self,
         entry: u64,
         x64_evidence: bool,
+        dotnet_eh: bool,
     ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
-        self.inner.unwind_entry_for(entry, x64_evidence)
+        self.inner.unwind_entry_for(entry, x64_evidence, dotnet_eh)
     }
 
     fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
@@ -265,6 +266,14 @@ impl CalleeSource for ElfPltExports<'_> {
         convention: CallConvention,
     ) -> Option<super::callee_reads::CalleeArity> {
         self.proofs?.input_arity(address, convention)
+    }
+
+    fn managed_input_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.proofs?.managed_input_arity(address, convention)
     }
 
     fn go_copy_entry(&self, address: u64) -> bool {

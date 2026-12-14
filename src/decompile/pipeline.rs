@@ -636,19 +636,40 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
     })
 }
 
-/// On x86-64 ELF the personality sets RAX and RDX. The unwinder restores
-/// the stack pointer and the callee-saved registers at the guarded call.
-/// System V preserves the MXCSR controls (`mxcsr`). The cumulative flags
-/// have their own volatile root (`mxcsr_status`).
-fn elf_pad_live_ins(profile: &SemanticProfile) -> &'static [&'static str] {
-    const DEFINED: [&str; 10] = [
+/// Registers defined at entry to an x86-64 ELF landing pad or NativeAOT
+/// funclet. For Itanium C++ / Rust, the personality sets RAX and RDX and the
+/// unwinder restores RSP and callee-saved registers. For NativeAOT, the
+/// runtime's `RhpCallCatchFunclet`, `RhpCallFinallyFunclet`, and
+/// `RhpCallFilterFunclet` helpers restore the enclosing frame pointer (and
+/// callee-saved registers for catch/finally) and pass the exception in RDI for
+/// catch and filter funclets.
+fn elf_pad_live_ins(
+    profile: &SemanticProfile,
+    abi: super::unwind_parts::PadAbi,
+) -> &'static [&'static str] {
+    use super::unwind_parts::PadAbi;
+    const ITANIUM: [&str; 10] = [
         "rax", "rdx", "rsp", "rbx", "rbp", "r12", "r13", "r14", "r15", "mxcsr",
     ];
-    if profile.has_x64_call_evidence() {
-        &DEFINED
-    } else {
-        // Older plans diagnosed an undefined read of the control fields.
-        &DEFINED[..DEFINED.len() - 1]
+    const DOTNET_CATCH: [&str; 9] = [
+        "rdi", "rsp", "rbx", "rbp", "r12", "r13", "r14", "r15", "mxcsr",
+    ];
+    const DOTNET_FINALLY: [&str; 8] = ["rsp", "rbx", "rbp", "r12", "r13", "r14", "r15", "mxcsr"];
+    const DOTNET_FILTER: [&str; 4] = ["rdi", "rsp", "rbp", "mxcsr"];
+    const DOTNET_SHARED: [&str; 3] = ["rsp", "rbp", "mxcsr"];
+    match abi {
+        PadAbi::Itanium => {
+            if profile.has_x64_call_evidence() {
+                &ITANIUM
+            } else {
+                // Older plans diagnosed an undefined read of the control fields.
+                &ITANIUM[..ITANIUM.len() - 1]
+            }
+        }
+        PadAbi::DotnetCatch => &DOTNET_CATCH,
+        PadAbi::DotnetFinally => &DOTNET_FINALLY,
+        PadAbi::DotnetFilter => &DOTNET_FILTER,
+        PadAbi::DotnetShared => &DOTNET_SHARED,
     }
 }
 
@@ -659,6 +680,7 @@ fn check_pad_live_ins(owner: &mut Decompilation, address: u64, routine: &Output,
         routine.hir.as_ref().or_else(|| routine.ssa.hir()),
         routine.emitted.as_deref(),
         routine.profile.has_call_boundaries(),
+        routine.profile.has_native_aot_eh(),
         defined,
     ) {
         None => owner.unknown(
@@ -714,7 +736,7 @@ fn with_unwind_parts(
             .sum();
         let budget = own.saturating_mul(4).max(8192);
         let mut spent = 0_usize;
-        for pad in pads.to_show() {
+        for (pad, abi) in pads.to_show() {
             let routine = if !renders {
                 Err("the function's own text is a fallback".to_owned())
             } else if super::cancel::ambient_cancelled() {
@@ -745,7 +767,7 @@ fn with_unwind_parts(
                                     &mut output.decompilation,
                                     pad,
                                     &routine,
-                                    elf_pad_live_ins(profile),
+                                    elf_pad_live_ins(profile, abi),
                                 );
                                 Ok(routine.decompilation)
                             }
