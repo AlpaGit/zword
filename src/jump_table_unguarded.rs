@@ -86,6 +86,8 @@ pub(super) fn infer(
                 continue;
             }
             Step::Load if is_row_load(&instruction, destination, base) => {
+                // An FS/GS base or 32-bit address calculation changes the table.
+                super::decode(record)?;
                 selector = instruction.memory_index().full_register();
                 load = Some((at, instruction.ip()));
                 step = Step::Lea;
@@ -507,6 +509,24 @@ pub(super) mod tests {
             "mask-frozen",
         )?;
         assert!(frozen.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_masked_table_requires_plain_addressing_at_the_row_load() -> anyhow::Result<()> {
+        let mut code = masked_code([0x83, 0xe0, 0x03]);
+        // A NOP before movsxd keeps the jump and all four cases at the
+        // same addresses as when a prefix occupies that byte.
+        code.insert(12, 0x90);
+        let rows = rows_to(&CASES.map(|address| address + 1));
+        let mut found = [false; 4];
+        for (slot, byte) in found.iter_mut().zip([0x90, 0x64, 0x65, 0x67]) {
+            code[12] = byte;
+            let image = build_elf(&code, code.len() as u64, &rows);
+            let (_, table) = analyzed(&image, 0x40_1014, AnalysisProfile::Current, "address")?;
+            *slot = table.is_some();
+        }
+        assert_eq!(found, [true, false, false, false], "NOP, FS, GS, addr32");
         Ok(())
     }
 
