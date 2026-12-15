@@ -874,9 +874,11 @@ fn evidence(
     // The call-boundaries layer: callers outside the image may read what
     // an exported function leaves in either register.
     let outside = || call_boundaries && callees.exported_entry(entry);
+    let queries = super::callees::ResultQueries::new(callees, profile);
+    let proofs = queries.source(view.strict);
     let positive = view
         .strict
-        .then(|| callees.second_result(entry, view))
+        .then(|| proofs.second_result(entry, view))
         .flatten();
     if matches!(positive.as_deref(), Some(SecondResult::SearchIncomplete)) {
         // Preserve the absence of a proof in the journal. An unfinished
@@ -889,7 +891,7 @@ fn evidence(
         && view.strict
         && (view.past_branches || profile.has_checked_origins())
         && positive.is_none()
-        && callees.result_proof(entry, super::calls::ResultProof::ReadRdxViaSlot);
+        && proofs.result_proof(entry, super::calls::ResultProof::ReadRdxViaSlot);
     if slot_read
         || (view.strict
             && matches!(
@@ -901,8 +903,8 @@ fn evidence(
                 )
             ))
     {
-        let conflict = callees.unread_result(entry, true).is_some()
-            || callees.unread_result_handed_on(entry, true).is_some();
+        let conflict = proofs.unread_result(entry, true).is_some()
+            || proofs.unread_result_handed_on(entry, true).is_some();
         return Some((
             if conflict || (slot_read && !view.past_branches) {
                 Evidence::Conflict
@@ -912,7 +914,7 @@ fn evidence(
             false,
         ));
     }
-    if callees
+    if proofs
         .unread_result(entry, view.strict)
         .is_some_and(|unread| {
             own_jumps(&unread.jumps)
@@ -934,7 +936,7 @@ fn evidence(
     let answer = if view.strict {
         positive
     } else {
-        callees.second_result(entry, view)
+        proofs.second_result(entry, view)
     };
     match answer.as_deref() {
         Some(SecondResult::ReadPastBranch { .. })
@@ -973,7 +975,7 @@ fn evidence(
         None if register_proofs
             && view.strict
             && !outside()
-            && callees.result_proof(entry, super::calls::ResultProof::UnreadRdx) =>
+            && proofs.result_proof(entry, super::calls::ResultProof::UnreadRdx) =>
         {
             None
         }

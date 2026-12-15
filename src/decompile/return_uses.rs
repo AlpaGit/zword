@@ -3767,12 +3767,13 @@ pub(crate) fn forget_unread_result(
     ir: &FunctionIr,
     function: &mut Function,
     callees: &dyn CalleeSource,
-    handed_on: bool,
-    call_boundaries: bool,
-    go_return_recovery: bool,
-    strict: bool,
+    profile: &super::profile::SemanticProfile,
     pair_plan: Option<&super::pair_results::Plan>,
 ) -> Option<UnreadResult> {
+    let handed_on = profile.has_source_structure();
+    let call_boundaries = profile.has_call_boundaries();
+    let go_return_recovery = profile.has_return_recovery();
+    let strict = profile.strict_returns();
     if strict
         && pair_plan.is_some_and(|plan| plan.evidence != super::pair_results::Evidence::Unknown)
     {
@@ -3813,14 +3814,16 @@ pub(crate) fn forget_unread_result(
     let use_go_unread = go_return_recovery
         && callees.go_compiled_entry(function.entry)
         && callees.go_return(function.entry).is_none();
+    let queries = super::callees::ResultQueries::new(callees, profile);
+    let proofs = queries.source(strict);
     let unread = if use_go_unread {
-        callees.unread_result_go(function.entry, strict)?
+        proofs.unread_result_go(function.entry, strict)?
     } else if handed_on {
-        callees
+        proofs
             .unread_result_handed_on(function.entry, strict)
-            .or_else(|| callees.unread_result(function.entry, strict))?
+            .or_else(|| proofs.unread_result(function.entry, strict))?
     } else {
-        callees.unread_result(function.entry, strict)?
+        proofs.unread_result(function.entry, strict)?
     };
     // The call-boundaries layer: a function the image exports, or one a
     // caller that exports itself hands the result on to, has callers the

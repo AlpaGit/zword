@@ -846,6 +846,8 @@ pub(crate) fn excuse(
     let call_boundaries = profile.has_call_boundaries();
     let explicit_call_arguments = profile.has_explicit_call_arguments();
     let return_precision = profile.has_return_precision();
+    let queries = super::callees::ResultQueries::new(callees, profile);
+    let proofs = queries.source(profile.strict_returns());
     let untouched = |entry: &Hidden| entry.origins & WRITTEN == 0 && !entry.read;
     let supported_conv = matches!(
         convention,
@@ -943,7 +945,7 @@ pub(crate) fn excuse(
                 return *go_unread_float.get_or_insert_with(|| {
                     callees.go_compiled_entry(function.entry)
                         && !callees.exported_entry(function.entry)
-                        && callees
+                        && proofs
                             .unread_result_go(function.entry, true)
                             .is_some_and(|u| {
                                 !u.float_handed_on
@@ -955,8 +957,7 @@ pub(crate) fn excuse(
             if !untouched(entry) {
                 return false;
             }
-            if *unread_float
-                .get_or_insert_with(|| callees.unread_float_result(function.entry, true))
+            if *unread_float.get_or_insert_with(|| proofs.unread_float_result(function.entry, true))
             {
                 return true;
             }
@@ -967,7 +968,7 @@ pub(crate) fn excuse(
                 )
                 && entry.register == 0
                 && *unread_xmm0.get_or_insert_with(|| {
-                    callees.result_proof(function.entry, super::calls::ResultProof::UnreadXmm0)
+                    proofs.result_proof(function.entry, super::calls::ResultProof::UnreadXmm0)
                 })
             {
                 return true;
@@ -1015,7 +1016,7 @@ pub(crate) fn excuse(
             {
                 let go_unread = *go_unread_float.get_or_insert_with(|| {
                     callees.go_compiled_entry(function.entry)
-                        && callees
+                        && proofs
                             .unread_result_go(function.entry, profile.strict_returns())
                             .is_some_and(|unread| {
                                 !unread.float_handed_on
@@ -1074,7 +1075,7 @@ pub(crate) fn excuse(
             // caller, so it rules nothing out.
             IssueKind::FloatReturnNotRendered => {
                 let caller_unread = *unread.get_or_insert_with(|| {
-                    callees
+                    proofs
                         .unread_result(function.entry, profile.strict_returns())
                         .is_some_and(|unread| {
                             !unread.float_handed_on
@@ -1093,7 +1094,7 @@ pub(crate) fn excuse(
                     return false;
                 }
                 if *unread_float.get_or_insert_with(|| {
-                    callees.unread_float_result(function.entry, profile.strict_returns())
+                    proofs.unread_float_result(function.entry, profile.strict_returns())
                 }) {
                     return true;
                 }

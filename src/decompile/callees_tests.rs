@@ -174,6 +174,17 @@ fn audit71_map_name_alone_does_not_make_a_void_contract() {
         rec.uncertain_result(f.address),
         Some(calls::ResultRisk::Discard)
     );
+    // A caller reads the body without a journal. Its frozen signature
+    // must agree with the same function decompiled as a sweep candidate.
+    let old = crate::decompile::profile::profile(
+        (profile.id & !crate::decompile::profile::GENERATION_FIELD) | (1 << 127) | (11 << 115),
+    )
+    .unwrap();
+    let recorded = crate::decomp_store::Recording::for_profile(&names, old);
+    let direct = crate::decompile::pipeline::read_signature(graph.clone(), old, &names);
+    let pinned = crate::decompile::pipeline::read_signature(graph, old, &recorded);
+    assert!(pinned.is_some());
+    assert_eq!(direct, pinned);
 }
 
 #[test]

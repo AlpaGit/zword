@@ -79,6 +79,10 @@ impl<'a> ElfPltExports<'a> {
 }
 
 impl CalleeSource for ElfPltExports<'_> {
+    fn prior_proofs(&self) -> Option<super::callees::PriorProofs<'_>> {
+        self.proofs?.prior_proofs()
+    }
+
     fn is_import_stub(&self, address: u64) -> bool {
         self.export(address).is_none() && self.inner.is_import_stub(address)
     }

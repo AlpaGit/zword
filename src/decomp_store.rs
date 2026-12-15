@@ -8565,11 +8565,7 @@ mod callee_log {
         ) -> Self {
             Self {
                 same_answers: profile.has_same_callee_answers(),
-                prior: if profile.has_integer_limits() && !profile.has_checked_origins() {
-                    inner.prior_proofs()
-                } else {
-                    None
-                },
+                prior: crate::decompile::callees::PriorProofs::for_profile(inner, profile),
                 return_recovery: profile.has_return_recovery(),
                 ..Self::with_every_answer(
                     inner,

@@ -1661,7 +1661,9 @@ pub(super) fn report(
         return None;
     }
     let mut report = Report::default();
-    if let Some(entry) = callees
+    let queries = super::callees::ResultQueries::new(callees, profile);
+    if let Some(entry) = queries
+        .source(profile.has_native_aot_eh())
         .unwind_entry_for(
             graph.entry,
             profile.has_x64_call_evidence(),

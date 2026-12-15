@@ -2760,7 +2760,9 @@ fn go_result(
 ) -> Option<crate::go_pclntab::GoReturn> {
     callees.go_return(entry).or_else(|| {
         (profile.has_register_discard_proofs()
-            && callees.result_proof(entry, calls::ResultProof::GoMapInitializer))
+            && super::callees::ResultQueries::new(callees, profile)
+                .source(true)
+                .result_proof(entry, calls::ResultProof::GoMapInitializer))
         .then_some(crate::go_pclntab::GoReturn::Void)
     })
 }
@@ -2955,18 +2957,7 @@ fn typed_text(
         && !forwarded_uncertain
         && profile.has_return_types()
         && profile.has_library_types())
-    .then(|| {
-        super::return_uses::forget_unread_result(
-            ir,
-            function,
-            callees,
-            profile.has_source_structure(),
-            profile.has_call_boundaries(),
-            profile.has_return_recovery(),
-            profile.strict_returns(),
-            pair_plan,
-        )
-    })
+    .then(|| super::return_uses::forget_unread_result(ir, function, callees, profile, pair_plan))
     .flatten();
     // A return those layers left no value names no second
     // register either.
@@ -2999,7 +2990,11 @@ fn typed_text(
         && (forwarded_uncertain || {
             // A possible RDX read also contradicts a bare return. A weak
             // discard alone only casts doubt on a displayed scalar.
-            let risk = std::cell::LazyCell::new(|| callees.uncertain_result(function.entry));
+            let risk = std::cell::LazyCell::new(|| {
+                super::callees::ResultQueries::new(callees, profile)
+                    .source(true)
+                    .uncertain_result(function.entry)
+            });
             // A live register on return can just be a temporary. If
             // interprocedural analysis could not see these operations,
             // its silence cannot establish the result's location or width.

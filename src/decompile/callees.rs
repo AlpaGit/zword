@@ -2228,7 +2228,45 @@ impl std::fmt::Debug for DyldView {
 /// unwind index. Keep the older caller index out of current answer caches.
 pub struct PriorProofs<'a>(&'a CalleeNames);
 
-impl PriorProofs<'_> {
+/// Nested signature reads and the signature fork can use the live names
+/// directly. Bind only the proof queries to the requested generation.
+/// A journal already does this itself and must see every query.
+pub(crate) struct ResultQueries<'a> {
+    inner: &'a dyn CalleeSource,
+    prior: Option<PriorProofs<'a>>,
+}
+
+impl<'a> ResultQueries<'a> {
+    pub(crate) fn new(
+        inner: &'a dyn CalleeSource,
+        profile: &super::profile::SemanticProfile,
+    ) -> Self {
+        Self {
+            inner,
+            prior: PriorProofs::for_profile(inner, profile),
+        }
+    }
+
+    pub(crate) fn source(&self, strict: bool) -> &dyn CalleeSource {
+        match &self.prior {
+            Some(prior) if strict => prior,
+            _ => self.inner,
+        }
+    }
+}
+
+impl<'a> PriorProofs<'a> {
+    pub(crate) fn for_profile(
+        inner: &'a dyn CalleeSource,
+        profile: &super::profile::SemanticProfile,
+    ) -> Option<Self> {
+        if profile.has_integer_limits() && !profile.has_checked_origins() {
+            inner.prior_proofs()
+        } else {
+            None
+        }
+    }
+
     fn index(&self) -> Option<Arc<super::return_uses::CallerIndex>> {
         self.0.reads.as_ref()?.prior_callers()
     }
