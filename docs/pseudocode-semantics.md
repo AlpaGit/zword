@@ -304,7 +304,31 @@ For Go 1.24 and 1.26 the compiler generates `package.map.init.N` helpers with an
 
 The binary counter in bits 115 to 126 holds eleven under marker bit 127. The source digest adds `result-registers-and-map-init/v1`. Extended tags 75 through 78 record, in order, the XMM0 discard, the RDX discard, the generated Go initializer and the RDX reader through a relocated word. Journals with any of these answers use version 58, or 59 with Darwin stack checks. Generations zero through ten reject them. Journals without these answers retain the shortest applicable earlier encoding.
 
-Cold lookup with or without a snapshot enumerates the same v206 generation range, from the current counter down to nine. The reader checks the callee digest and discovery marker for each candidate, then continues with the earlier discovery rules. A generation ten key carrying the current digest is invalid.
+Cold lookup with or without a snapshot enumerates the same v206 generation range, from eleven down to nine. The reader checks the callee digest and discovery marker for each candidate, then continues with the earlier discovery rules. A generation ten key carrying the generation eleven digest is invalid.
+
+### Return origins and function boundaries in generation twelve
+
+The binary counter in bits 115 to 126 now holds twelve. Bit 127 remains the marker. The digest adds `checked-result-origins/v1`. The shape and meaning of each recorded answer fit the existing tags and versions. Resuming an earlier plan uses its own caller index and discovery rules. A query against one generation cannot populate the other generation's cache.
+
+#### Proving a returned value
+
+A caller reading RDX establishes demand for a second result. The function still has to supply that result on every returning path. For example, `cmove rdx, r14` after a call leaves the call's RDX in place when the condition is false. A prior unconditional definition such as `mov edx, esi` can establish that path. The final SSA check follows both data arms of a selection and the sources of conversions, insertions and merges. It has a shared budget of 64 values and a depth limit of eight. A missing definition, an unproved extra call result or an exhausted budget keeps the pair diagnostic and the partial status. The journal retains the observed read.
+
+The scalar floating-point check distinguishes a possible read of a register from a scalar use of its incoming lane. Without a declaration, every return carrying the original lane must have a proven scalar read of that width. An integer transfer on another path, an unknown operation while the lane is live, a missing entry or failure to converge within 64 passes blocks this inference. ARM32 still requires the applicable VFP calling convention.
+
+#### Following callers
+
+- Positive evidence requires a straight decoded prefix. An earlier call can terminate the path. For a universal discard proof, including its continuation adds a conservative obligation.
+- Zeroing DL, DH or DX leaves other bits of RDX live. A self-operation on those partial registers gives no definite read or full overwrite. The corresponding 32-bit and 64-bit writes replace the whole value.
+- The candidate scan includes the short loop family and the counter-zero branches, including the address-size override. These edges can invalidate ownership or show that a block is shared. A candidate alone cannot establish a reader.
+- All live register sets stop at an implicit state save or restore and at a return other than an ordinary near return. The same restriction applies inside a following callee.
+- The eight bytes of an indirect word must lie in a readable mapping with consistent permissions. For writable x86-64 ELF mappings the entire word must be protected by RELRO. The end rounds down to a 4 KiB page boundary. An unprotected final fragment or an unknown page geometry cannot establish immutability.
+
+#### Recognizing compiler-generated code
+
+A Go map initializer needs the metadata checks above and a decoded call from the matching package initialization task. The reader requires a unique caller, checks the first direct call on each ordinary prefix and verifies the map constructor. It also checks for address escapes, foreign entries and possible consumers. An unresolved origin leaves the helper without this void contract. A remaining scalar stays visible with an uncertain-result diagnostic.
+
+ELF x86-64 discovery v207 records ambiguous NativeAOT starts before compacting the unwind rows. Neither discovery nor attachment can choose a duplicate main function or fragment by input order. The fragment remains an independent candidate. Masked jump tables also require a plain load address. FS, GS and the address-size override disqualify that load. The intervening-write scan still decodes prefixed instructions.
 
 ### Valid C (profiles with `PassSet::VALID_C`, `src/decompile/calls.rs`, `src/decompile/emit_text_valid_c.rs`, `src/decompile/x87.rs`)
 
