@@ -87,6 +87,64 @@ fn chain73_rejects_aliases_other_slots_and_unreachable_consumers() {
 }
 
 #[test]
+fn chain73_mixed_call_keeps_independent_input_pointer() {
+    use crate::decompile::{
+        callee_reads::StoredReads, pipeline, profile, unwind_parts::tests::GUARDED,
+    };
+    // One arm forwards RDI to strlen. The other mixes banks.
+    let graph = crate::decompile::system_float_values_tests::graph(
+        "elf",
+        "x86_64",
+        GUARDED,
+        &[
+            (&[&[0x48, 0x85, 0xf6], &[0x74, 0x05]], &[1, 2]),
+            (&[&[0xe9, 22, 0, 0, 0]], &[]),
+            (
+                &[
+                    &[0x89, 0xf7],
+                    &[0xf2, 0x0f, 0x10, 0x02],
+                    &[0xe8, 51, 0, 0, 0],
+                    &[0xc3],
+                ],
+                &[],
+            ),
+        ],
+    );
+    let mut b = chain73_image(&[], 4, 0x4023b8);
+    b[0x1048..0x104e].copy_from_slice(&[0xf2, 0x0f, 0x11, 0x07, 0xff, 0xe1]);
+    let image = Image::open_snapshot_bytes(Path::new("mixed.elf"), b.into()).unwrap();
+    let mut names = CalleeNames::build(&image, None);
+    names.reads = Some(StoredReads::with_image(image));
+    names.functions.insert(
+        0x401020,
+        Entry {
+            name: "strlen".into(),
+            raw: "strlen".into(),
+            library: None,
+            source: NameSource::ImportStub,
+            go_proof: None,
+            go_compiled: false,
+            go_area_words: None,
+            go_input_groups: None,
+            go_header: None,
+        },
+    );
+    let p = profile::current();
+    let output = pipeline::run_with(&graph, &pipeline::Context::for_profile(p), &names);
+    let body = &output.decompilation;
+    assert!(body.text().contains("physical inputs"), "{}", body.text());
+    let sig = pipeline::read_signature(graph, p, &names);
+    assert!(
+        sig.as_ref().is_some_and(|s| s.params[0]
+            .as_ref()
+            .is_some_and(|ty| ty.spelling() == "const char *")),
+        "{sig:?} {:?} {}",
+        body.unknowns,
+        body.text()
+    );
+}
+
+#[test]
 fn chain73_scalar_transfer_keeps_source_order_unresolved() {
     use crate::decompile::DecompilationStatus::Partial;
     for (op, read, shown) in [

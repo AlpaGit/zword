@@ -2681,6 +2681,7 @@ fn signature_needs_text(
         || function.omitted_issues > 0
         || function.issues.iter().any(|issue| {
             issue.kind != IssueKind::InferredCallAbi
+                && !(profile.has_operand_chains() && issue.kind == IssueKind::PhysicalCallInputs)
                 && !(profile.strict_returns() && issue.kind == IssueKind::UncertainResult)
                 && !(floats_answer
                     && float_reasons.contains(&super::listing::issue_reason(issue.kind)))

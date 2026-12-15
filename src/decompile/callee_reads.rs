@@ -1381,7 +1381,11 @@ pub(crate) fn signature_of_text(
         && unknowns.iter().all(|unknown| {
             (row_83
                 && (float_reason(unknown, IssueKind::FloatReturnNotRendered)
-                    || float_reason(unknown, IssueKind::FloatCallArgumentNotRendered)))
+                    || float_reason(unknown, IssueKind::FloatCallArgumentNotRendered)
+                    // Outgoing bank order is independent of the integer
+                    // parameters observed on entry to this body.
+                    || (profile.has_operand_chains()
+                        && float_reason(unknown, IssueKind::PhysicalCallInputs))))
                 || second_reason(unknown)
         });
     if decompilation.status != crate::decompile::DecompilationStatus::Complete && !float_only {
