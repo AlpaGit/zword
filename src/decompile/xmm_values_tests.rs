@@ -1782,9 +1782,17 @@ fn generation_seven_float_return_rendering_and_non_float_proofs() {
         (&[RET], &[]),
     ]);
     pass_graph.format = "elf".to_owned();
-    let (status, text) = run_with_callees(&pass_graph, profile::current(), &NoCallees);
-    assert_eq!(status, DecompilationStatus::Complete, "{text}");
-    assert!(text.contains("return /*xmm0*/ xmm0;"), "{text}");
+    let pass = super::pipeline::run_with(
+        &pass_graph,
+        &super::pipeline::Context::for_profile(profile::current()),
+        &NoCallees,
+    );
+    assert_eq!(pass.decompilation.status, DecompilationStatus::Complete);
+    let hir = pass.hir.as_ref().or_else(|| pass.ssa.hir()).unwrap();
+    assert_eq!(
+        hir.float_passthrough_lane,
+        Some(super::calls::FloatLane::Double)
+    );
     let (st7, txt7) = run_with_callees(&pass_graph, current, &NoCallees);
     assert_eq!(st7, DecompilationStatus::Complete, "{txt7}");
     assert!(txt7.contains("/*double*/"), "{txt7}");

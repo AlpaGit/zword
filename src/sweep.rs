@@ -13987,6 +13987,69 @@ user-definitions
     }
 
     #[test]
+    fn audit71_reopen_saved_documents_with_and_without_snapshot() -> Result<()> {
+        use crate::decomp_store::{
+            SemanticDocument, read_decompilation_page, read_semantic_document_page,
+        };
+        let fixture = Fixture::build(62);
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let snapshot = open_snapshot(root, binary)?;
+        let (name, _, _) = snapshot_sweep_profile(&snapshot);
+        let read = |sweep: &str| -> Result<_> {
+            assert!(SweepRunner::open(root, binary, sweep)?.writable);
+            let pin = read_sweep_page(root, binary, sweep, 0, 8)?
+                .entries
+                .into_iter()
+                .find(|row| row.candidate.address == 0x1000)
+                .and_then(|row| row.result?.decompilation_artifact_id)
+                .context("missing pinned decompilation")?;
+            let text = read_decompilation_page(root, binary, 0x1000, &pin, 0, 64)?;
+            let ir = read_semantic_document_page(
+                root,
+                binary,
+                0x1000,
+                &pin,
+                SemanticDocument::Ir,
+                0,
+                4096,
+            )?;
+            assert!(!text.lines.is_empty() && !ir.data_base64.is_empty());
+            Ok((pin, serde_json::to_vec(&text.lines)?, ir.data_base64))
+        };
+        let mut saved = Vec::new();
+        for (generation, key) in (8_u128..=12)
+            .rev()
+            .zip(detached_semantic_keys(profile(name)))
+        {
+            assert_eq!(
+                key.semantic_profile & semantic_profiles::GENERATION_FIELD,
+                (1 << 127) | (generation << 115)
+            );
+            let plan = prepare_sweep_profile(
+                root,
+                binary,
+                DiscoveryLimits::default(),
+                key,
+                Some(&snapshot),
+                || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+            )?;
+            let id = plan.sweep_id;
+            assert_eq!(run_sweep_slice(root, binary, &id, 8)?.pending, 0);
+            let pages = read(&id)?;
+            assert!(saved.iter().all(|(other, _)| *other != id));
+            saved.push((id, pages));
+        }
+        assert_eq!(saved.len(), 5);
+        let parked = root.join("parked-snapshot");
+        fs::rename(&snapshot, &parked)?;
+        for (id, pages) in saved.into_iter().rev() {
+            assert_eq!(read(&id)?, pages);
+        }
+        fs::rename(parked, snapshot)?;
+        Ok(())
+    }
+
+    #[test]
     fn audit71_cold_keys_match_only_their_own_digest_and_discovery() {
         for (cpu, name) in [
             (SnapshotCpu::X64, ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
