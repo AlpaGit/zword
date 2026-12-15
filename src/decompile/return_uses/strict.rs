@@ -59,9 +59,14 @@ impl CallerIndex {
     /// A failed exhaustive proof leaves the scalar on display. A narrower
     /// observation of a discard, or a possible RDX consumer beyond a fork,
     /// should then raise a warning. Neither can prove a result or erase one.
-    pub(crate) fn uncertain_result(&self, entry: u64, callees: &dyn CalleeSource) -> bool {
+    pub(crate) fn uncertain_result(
+        &self,
+        entry: u64,
+        callees: &dyn CalleeSource,
+    ) -> Option<crate::decompile::calls::ResultRisk> {
+        use crate::decompile::calls::ResultRisk;
         if self.arm32.is_some() || self.calls.targeting(entry).is_empty() {
-            return false;
+            return None;
         }
         // The narrow walks need a path stack, and Go reuses a map of split
         // summaries across sites. The empty buffers allocate only on demand.
@@ -76,20 +81,20 @@ impl CallerIndex {
                     &|pc| callees.go_return(pc) == Some(GoReturn::Void),
                     &|pc| callees.go_return(pc) == Some(GoReturn::NonVoid),
                 )
-                .is_some();
-        }
-        if self
-            .unread_handed_on_with_mask(entry, RAX, &mut Vec::new())
-            .is_some()
-        {
-            return true;
+                .map(|_| ResultRisk::Discard);
         }
         let mut factory = InstructionInfoFactory::new();
-        self.calls
+        if self
+            .calls
             .targeting(entry)
             .iter()
             .take(MAX_CALL_SITES)
             .any(|(_, next)| self.possible_second_use(next, entry, &mut factory))
+        {
+            return Some(ResultRisk::SecondRegister);
+        }
+        self.unread_handed_on_with_mask(entry, RAX, &mut Vec::new())
+            .map(|_| ResultRisk::Discard)
     }
 
     /// The caller graph may be open, for example after an indirect branch.

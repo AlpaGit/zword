@@ -400,6 +400,15 @@ pub(super) fn objc_arc_calls(
     targets
 }
 
+/// Inconclusive evidence, useful only for flagging the displayed contract.
+/// Copy the wire discriminant into the log while returning the same answer.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[repr(u32)]
+pub enum ResultRisk {
+    Discard = 1,
+    SecondRegister = 2,
+}
+
 /// The seam through which facts from outside the function reach call
 /// recovery: symbol names and declared prototypes. The default knows
 /// nothing, so a function decompiled without any index gets the same
@@ -566,10 +575,10 @@ pub trait CalleeSource {
         false
     }
 
-    /// The caller observations leave a displayed scalar in doubt. This
+    /// The caller observations leave the result register set in doubt. This
     /// answer can only add an issue. It cannot change a return location.
-    fn uncertain_result(&self, _address: u64) -> bool {
-        false
+    fn uncertain_result(&self, _address: u64) -> Option<ResultRisk> {
+        None
     }
 
     /// Generation 7: inductive proof that `address` has at least one returning

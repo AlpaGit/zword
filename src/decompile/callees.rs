@@ -2711,10 +2711,10 @@ impl CalleeSource for CalleeNames {
             .is_some_and(|r| r.lookup_non_float(address))
     }
 
-    fn uncertain_result(&self, address: u64) -> bool {
+    fn uncertain_result(&self, address: u64) -> Option<super::calls::ResultRisk> {
         self.reads
             .as_ref()
-            .is_some_and(|r| r.uncertain_result(address, self))
+            .and_then(|r| r.uncertain_result(address, self))
     }
 
     fn unread_float_result(&self, address: u64, strict: bool) -> bool {

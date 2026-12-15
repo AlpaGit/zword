@@ -118,7 +118,10 @@ fn strict67_unresolved_predecessor_cannot_clear_a_possible_second_use() {
         unread: None,
         documented: false,
     };
-    assert!(idx.uncertain_result(0x1100, &source));
+    assert_eq!(
+        idx.uncertain_result(0x1100, &source),
+        Some(crate::decompile::calls::ResultRisk::SecondRegister)
+    );
     assert_eq!(idx.second_result_precise(0x1100, true), None);
 }
 
@@ -135,7 +138,10 @@ fn strict67_conditional_caller_preserves_uncertainty() {
         unread: None,
         documented: false,
     };
-    assert!(idx.uncertain_result(0x1100, &source));
+    assert_eq!(
+        idx.uncertain_result(0x1100, &source),
+        Some(crate::decompile::calls::ResultRisk::SecondRegister)
+    );
     assert_eq!(idx.second_result_precise(0x1100, true), None);
 }
 

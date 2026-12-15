@@ -1783,6 +1783,25 @@ fn strict67_vtable_reads_only_the_loaded_field() {
 }
 
 #[test]
+fn strict67_possible_secondary_use_also_warns_on_a_bare_return() {
+    use crate::decompile::calls::ResultRisk;
+    struct Unresolved;
+    impl CalleeSource for Unresolved {
+        fn uncertain_result(&self, _: u64) -> Option<ResultRisk> {
+            Some(ResultRisk::SecondRegister)
+        }
+    }
+    let run = decompile(&sysv(&[X86_RET]), &Unresolved);
+    assert!(
+        run.function()
+            .issues
+            .iter()
+            .any(|issue| issue.kind == IssueKind::UncertainResult)
+    );
+    assert_eq!(run.status(), DecompilationStatus::Partial);
+}
+
+#[test]
 fn strict67_direct_read_requires_a_representable_high_half() {
     for first in [&[0xb8, 1, 0, 0, 0][..], &[0x90][..]] {
         let f = sysv(&[&[0xe8, 0, 1, 0, 0], &[0x48, 0x89, 0xca], first, X86_RET]);

@@ -2897,15 +2897,26 @@ fn typed_text(
     if profile.strict_returns()
         && unread.is_none()
         && !has_return_contract
-        && function.blocks.iter().any(|b| {
-            matches!(&b.term,hir::Terminator::Return{values,..}
-            if matches!(super::emit::returned_at(function,values),Some((hir::RetLoc::Integer(_),_)))
-                && super::emit::shown_pair(function,values).is_none())
-        })
         && callees
             .prototype(&calls::Callee::Address(function.entry))
             .is_none()
-        && callees.uncertain_result(function.entry)
+        && {
+            // A possible RDX read also contradicts a bare return. A weak
+            // discard alone only casts doubt on a displayed scalar.
+            let risk = std::cell::LazyCell::new(|| callees.uncertain_result(function.entry));
+            function.blocks.iter().any(|b| {
+                let hir::Terminator::Return { values, .. } = &b.term else {
+                    return false;
+                };
+                match super::emit::returned_at(function, values) {
+                    Some((hir::RetLoc::Integer(_), _)) => {
+                        super::emit::shown_pair(function, values).is_none() && risk.is_some()
+                    }
+                    None => *risk == Some(calls::ResultRisk::SecondRegister),
+                    _ => false,
+                }
+            })
+        }
     {
         let issue = hir::Issue {
             kind: hir::IssueKind::UncertainResult,

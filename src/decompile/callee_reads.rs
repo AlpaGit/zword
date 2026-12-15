@@ -4608,9 +4608,13 @@ impl StoredReads {
         found
     }
 
-    pub fn uncertain_result(&self, entry: u64, callees: &dyn CalleeSource) -> bool {
+    pub fn uncertain_result(
+        &self,
+        entry: u64,
+        callees: &dyn CalleeSource,
+    ) -> Option<super::calls::ResultRisk> {
         self.caller_index_for(true)
-            .is_some_and(|index| index.uncertain_result(entry, callees))
+            .and_then(|index| index.uncertain_result(entry, callees))
     }
 
     /// Generation 7: inductive proof that `entry` has at least one returning

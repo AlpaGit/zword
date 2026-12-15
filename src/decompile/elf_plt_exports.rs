@@ -313,8 +313,8 @@ impl CalleeSource for ElfPltExports<'_> {
             .is_some_and(|proofs| proofs.go_return_non_float(address))
     }
 
-    fn uncertain_result(&self, address: u64) -> bool {
-        self.proofs.is_some_and(|p| p.uncertain_result(address))
+    fn uncertain_result(&self, address: u64) -> Option<super::calls::ResultRisk> {
+        self.proofs.and_then(|p| p.uncertain_result(address))
     }
 
     fn unread_float_result(&self, address: u64, strict: bool) -> bool {

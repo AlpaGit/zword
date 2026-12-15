@@ -6291,8 +6291,8 @@ mod callee_log {
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
                         match conv_tag {
-                            UNCERTAIN_RESULT
-                            | GO_RETURN_NON_FLOAT
+                            UNCERTAIN_RESULT => flags & 3 == 0 && (1..=2).contains(&reads),
+                            GO_RETURN_NON_FLOAT
                             | UNREAD_FLOAT_RESULT
                             | SYSV_NON_FLOAT_RETURN
                             | WIN64_NON_FLOAT_RETURN
@@ -7972,10 +7972,18 @@ mod callee_log {
                 .is_some_and(|fact| fact.reads == 1)
         }
 
-        fn uncertain_result(&self, address: u64) -> bool {
-            self.extension
+        fn uncertain_result(&self, address: u64) -> Option<crate::decompile::calls::ResultRisk> {
+            use crate::decompile::calls::ResultRisk;
+            match self
+                .extension
                 .callee_arities
-                .contains_key(&(address, UNCERTAIN_RESULT))
+                .get(&(address, UNCERTAIN_RESULT))?
+                .reads
+            {
+                1 => Some(ResultRisk::Discard),
+                2 => Some(ResultRisk::SecondRegister),
+                _ => None,
+            }
         }
 
         fn unread_float_result(&self, address: u64, _strict: bool) -> bool {
@@ -9080,19 +9088,17 @@ mod callee_log {
             true
         }
 
-        fn uncertain_result(&self, address: u64) -> bool {
-            if !self.inner.uncertain_result(address) {
-                return false;
-            }
+        fn uncertain_result(&self, address: u64) -> Option<crate::decompile::calls::ResultRisk> {
+            let risk = self.inner.uncertain_result(address)?;
             self.log.borrow_mut().extension.callee_arities.insert(
                 (address, UNCERTAIN_RESULT),
                 CalleeArity {
-                    reads: 1,
+                    reads: risk as u32,
                     exact: false,
                     exact_extended: false,
                 },
             );
-            true
+            Some(risk)
         }
 
         fn unread_float_result(&self, address: u64, strict: bool) -> bool {
@@ -12606,11 +12612,18 @@ mod tests {
 
     #[test]
     fn strict67_uncertain_scalar_answer_requires_generation_eight() -> Result<()> {
-        use crate::decompile::{calls::CalleeSource, profile};
+        use crate::decompile::{
+            calls::{CalleeSource, ResultRisk},
+            profile,
+        };
         struct Uncertain;
         impl CalleeSource for Uncertain {
-            fn uncertain_result(&self, address: u64) -> bool {
-                address == ENTRY
+            fn uncertain_result(&self, address: u64) -> Option<ResultRisk> {
+                match address.checked_sub(ENTRY)? {
+                    0 => Some(ResultRisk::Discard),
+                    1 => Some(ResultRisk::SecondRegister),
+                    _ => None,
+                }
             }
             fn darwin_stack_check_slot(&self, _: u64) -> bool {
                 true
@@ -12622,12 +12635,20 @@ mod tests {
             if darwin {
                 assert!(source.darwin_stack_check_slot(ENTRY));
             }
-            assert!(source.uncertain_result(ENTRY));
+            assert_eq!(source.uncertain_result(ENTRY), Some(ResultRisk::Discard));
+            assert_eq!(
+                source.uncertain_result(ENTRY + 1),
+                Some(ResultRisk::SecondRegister)
+            );
             let mut bytes = source.into_log().encode_v2(ENTRY)?;
             assert_eq!(bytes[0], if darwin { 55 } else { 54 });
             let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
-            assert!(replay.uncertain_result(ENTRY));
-            assert!(!replay.uncertain_result(ENTRY + 1));
+            assert_eq!(replay.uncertain_result(ENTRY), Some(ResultRisk::Discard));
+            assert_eq!(
+                replay.uncertain_result(ENTRY + 1),
+                Some(ResultRisk::SecondRegister)
+            );
+            assert_eq!(replay.uncertain_result(ENTRY + 2), None);
             for bits in [
                 profile::GENERATION_ZERO_BITS,
                 profile::GENERATION_ONE_BITS,
