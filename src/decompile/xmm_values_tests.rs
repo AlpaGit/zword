@@ -1619,6 +1619,29 @@ fn strict67_consumed_integer_can_still_be_a_mixed_return() {
 }
 
 #[test]
+fn strict67_single_path_integer_write_blocks_scalar_at_a_join() {
+    let mut f = graph(&[
+        (&[&[0x85, 0xff], &[0x75, 11]], &[1, 2]),
+        (
+            &[
+                &[0xf3, 0x0f, 0x59, 0xc1],
+                &[0xf3, 0x48, 0x0f, 0x2c, 0xc0],
+                &[0x89, 0x06],
+            ],
+            &[2],
+        ),
+        (&[RET], &[]),
+    ]);
+    f.format = "elf".to_owned();
+    let out = super::pipeline::run_with(
+        &f,
+        &super::pipeline::Context::for_profile(profile::current()),
+        &NoCallees,
+    );
+    assert_eq!(out.decompilation.status, DecompilationStatus::Partial);
+}
+
+#[test]
 fn strict67_scalar_width_must_agree_at_each_return() {
     for (prefix, status) in [
         (0xf2, DecompilationStatus::Complete),

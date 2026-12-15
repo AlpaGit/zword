@@ -3387,7 +3387,11 @@ fn refine_float_returns(
             for &(loc, v) in values {
                 let var = match loc {
                     RetLoc::Integer(var) => {
-                        integer |= super::summary::returned_value(function, var, v);
+                        // A phi that combines the untouched input with
+                        // a computed RAX can still carry an integer on
+                        // that path. Only an unchanged input is neutral.
+                        integer |=
+                            !matches!(function.value(v).op, hir::Op::LiveIn(same) if same == var);
                         continue;
                     }
                     RetLoc::Memory(_) | RetLoc::Preserved(_) => continue,
