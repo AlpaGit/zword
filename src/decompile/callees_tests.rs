@@ -1,6 +1,106 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use super::*;
 
+#[test]
+fn flow72_joined_continuations_are_independent_of_request_order() {
+    use crate::decompile::DecompilationStatus::{Complete, Partial};
+    let mut bytes = crate::decompile::unwind_parts::tests::elf_with_parts();
+    bytes[0x1000..0x1060].fill(0xcc);
+    // CALL subject, CALL a leaf with a loop before the overwrite.
+    bytes[0x1000..0x100b].copy_from_slice(&[0xe8, 27, 0, 0, 0, 0xe8, 62, 0, 0, 0, 0xc3]);
+    bytes[0x1020..0x102b]
+        .copy_from_slice(&[0x85, 0xff, 0x74, 6, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 7, 0xc3]);
+    let leaf = [0xff, 0xc9, 0x75, 0xfc, 0x0f, 0x57, 0xc0, 0xc3];
+    bytes[0x1048..0x1048 + leaf.len()].copy_from_slice(&leaf);
+    let first = audit71_results(bytes.clone(), &[0, 12, 11, 0]);
+    let second = audit71_results(bytes, &[11, 0, 0, 12]);
+    for (a, b) in [(0, 1), (1, 3), (2, 0), (3, 2)] {
+        let (x, l) = &first[a];
+        let (y, r) = &second[b];
+        assert_eq!((x.text(), x.status, l), (y.text(), y.status, r));
+    }
+    assert_eq!(first[1].0.status, Partial);
+    assert_eq!(first[0].0.status, Complete, "{:?}", first[0].0.unknowns);
+    assert_eq!(first[0].0.text(), first[1].0.text());
+    assert_ne!(first[0].1, first[1].1);
+}
+
+#[test]
+fn flow72_follow_a_local_jump_to_a_direct_call() {
+    use crate::decompile::DecompilationStatus::{Complete, Partial};
+    // Both paths reach the same call. The preceding jump is not a call witness.
+    let body = [0x85, 0xff, 0x74, 6, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 7, 0xc3];
+    let caller = [0x74, 2, 0xeb, 0, 0xe8, 23, 0, 0, 0, 0x0f, 0x57, 0xc0, 0xc3];
+    assert_eq!(proof70_run(&caller, &body, &[], false).0.status, Complete);
+    let mut read = caller;
+    read[10] = 0x11;
+    read[11] = 7;
+    assert_eq!(proof70_run(&read, &body, &[], false).0.status, Partial);
+}
+
+#[test]
+fn flow72_open_paths_do_not_prove_a_discard() {
+    use crate::decompile::DecompilationStatus::Partial;
+    let caller = [0xe8, 27, 0, 0, 0, 0xe8, 62, 0, 0, 0, 0xc3];
+    let body = [0x85, 0xff, 0x74, 6, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 7, 0xc3];
+    for leaf in [
+        &[0xe8, 0xfb, 0xff, 0xff, 0xff][..], // recursive without a proven exit
+        &[0xff, 0xd1],
+        &[0x0f, 0xae, 4, 0x24],
+        &[0xcb],
+        &[0xe2, 0xfe, 0x74, 3],
+        &[0xff, 0xc9, 0x75, 0xfc, 0x0f, 0x11, 7, 0xc3],
+    ] {
+        let next = [leaf, &[0x0f, 0x57, 0xc0, 0xc3]].concat();
+        assert_eq!(proof70_run(&caller, &body, &next, false).0.status, Partial);
+    }
+    for opcode in 0xe0..=0xe3 {
+        let next = [0xff, 0xc9, 0x75, 0xfc, 0x0f, 0x57, 0xc0, 0xc3, opcode, 0xce];
+        assert_eq!(proof70_run(&caller, &body, &next, false).0.status, Partial);
+    }
+    // A separate function loads the subject address.
+    let escaped = [
+        0xff, 0xc9, 0x75, 0xfc, 0x0f, 0x57, 0xc0, 0xc3, 0x48, 0x8d, 5, 0xc9, 0xff, 0xff, 0xff, 0xc3,
+    ];
+    assert_eq!(
+        proof70_run(&caller, &body, &escaped, false).0.status,
+        Partial
+    );
+}
+
+#[test]
+fn flow72_go_abi0_results_are_stores_not_rax() {
+    use crate::decompile::{pipeline, profile};
+    use crate::go_pclntab::assembly::Contract;
+    struct Assembly(Contract);
+    impl CalleeSource for Assembly {
+        fn go_assembly(&self, address: u64) -> Option<Contract> {
+            (address == 0x1000).then_some(self.0)
+        }
+    }
+    let bytes = [
+        0x48, 0x8b, 0x7c, 0x24, 16, 0x48, 0x8b, 0x74, 0x24, 24, 0x48, 0x8b, 0x54, 0x24, 32, 0x48,
+        0x8b, 0x44, 0x24, 8, 0x0f, 5, 0x48, 0x89, 0x44, 0x24, 40, 0x48, 0x89, 0x54, 0x24, 48, 0xc3,
+    ];
+    let graph = crate::analysis::test_x64_graph(&bytes, 0x1000, 0x1000);
+    let render = |kind| {
+        pipeline::run_with(
+            &graph,
+            &pipeline::Context::for_profile(profile::current()),
+            &Assembly(kind),
+        )
+        .decompilation
+        .text()
+    };
+    let text = render(Contract::RawSyscall);
+    assert!(
+        text.contains("Go ABI0 results at entry_rsp + 0x28 and + 0x30"),
+        "{text}"
+    );
+    assert!(text.contains("void sub_1000("), "{text}");
+    assert!(!render(Contract::Nanotime).contains("Go ABI0 results"));
+}
+
 // Use the real image index and journal in both request orders.
 fn proof70_run(
     caller: &[u8],

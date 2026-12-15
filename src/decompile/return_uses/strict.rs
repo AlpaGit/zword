@@ -2,6 +2,7 @@
 //! Generation 8. Raw byte hits select candidates only. Unknown control
 //! flow invalidates a negative proof and cannot supply a positive one.
 use super::*;
+mod exits;
 
 pub(super) enum Follow<'a> {
     Plain,
@@ -687,6 +688,9 @@ impl CallerIndex {
         let bit = match proof {
             ResultProof::UnreadRdx => RDX,
             ResultProof::UnreadXmm0 => XMM0,
+            ResultProof::UnreadXmm0ByExits => {
+                return self.checked && self.unread_by_exits(entry, XMM0, callees);
+            }
             ResultProof::ReadRdxViaSlot => {
                 return self.slot_rdx_reads.binary_search(&entry).is_ok();
             }

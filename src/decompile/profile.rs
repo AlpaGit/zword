@@ -1212,6 +1212,10 @@ impl SemanticProfile {
         self.has_integer_limits() && self.generation() >= 12
     }
 
+    pub(crate) const fn has_exit_summaries(&self) -> bool {
+        self.has_integer_limits() && self.generation() >= 13
+    }
+
     pub(crate) const fn has_go_headers(&self) -> bool {
         self.id & GO_HEADERS_PROFILE_OFFSET != 0
     }
@@ -1987,7 +1991,7 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
 const GENERATION_MARKER: ProfileId = 1 << 127;
 pub(crate) const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
-const CURRENT_GENERATION: u16 = 12;
+const CURRENT_GENERATION: u16 = 13;
 const fn generation_bits(number: u16) -> ProfileId {
     assert!(number < 4096);
     GENERATION_MARKER | ((number as ProfileId) << 115)
@@ -2004,11 +2008,12 @@ pub(crate) const GENERATION_SEVEN_BITS: ProfileId = generation_bits(7);
 pub(crate) const GENERATION_EIGHT_BITS: ProfileId = generation_bits(8);
 #[cfg(test)]
 pub(crate) const GENERATION_NINE_BITS: ProfileId = generation_bits(9);
+pub(crate) const UNIQUE_DISCOVERY_SINCE: ProfileId = generation_bits(12);
 pub(crate) const CURRENT_GENERATION_BITS: ProfileId = generation_bits(CURRENT_GENERATION);
 
-/// All binary generations using the v206 discovery rules, newest first.
+/// Previous generations using v206 or v207 discovery, newest first.
 pub(crate) fn owner_generations() -> impl Iterator<Item = ProfileId> {
-    (9..=11).rev().map(generation_bits)
+    (9..CURRENT_GENERATION).rev().map(generation_bits)
 }
 pub(crate) const EXTENDED_OFFSETS: ProfileId = ProfileId::MAX << 77;
 pub(crate) const CURRENT_OFFSETS: ProfileId =
@@ -8005,10 +8010,27 @@ mod tests {
 
     #[test]
     fn audit71_current_generation_has_an_isolated_digest() {
-        let id = current().id;
+        let id = profile((current().id & !GENERATION_FIELD) | generation_bits(12))
+            .unwrap()
+            .id;
         let low = id & !GENERATION_FIELD;
         assert_eq!(id, low | (1 << 127) | (12 << 115));
         for n in 0..=11 {
+            let old = low | generation_bits(n);
+            assert_eq!(profile(old).unwrap().id, old);
+            assert_ne!(
+                crate::decompile::callees::source_digest_for_profile(old),
+                crate::decompile::callees::source_digest_for_profile(id)
+            );
+        }
+    }
+
+    #[test]
+    fn flow72_digest_includes_only_its_binary_generation() {
+        let id = current().id;
+        let low = id & !GENERATION_FIELD;
+        assert_eq!(id, low | (1 << 127) | (13 << 115));
+        for n in 0..=12 {
             let old = low | generation_bits(n);
             assert_eq!(profile(old).unwrap().id, old);
             assert_ne!(

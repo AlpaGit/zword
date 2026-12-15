@@ -20,7 +20,22 @@ pub enum Contract {
     Spill = 9,
 }
 
+// A compact layout copied into the call table for the emitter.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StackOutput {
+    Word32,
+    Pair64,
+}
+
 impl Contract {
+    pub(crate) fn stack_output(self) -> Option<StackOutput> {
+        match self {
+            Self::RawSyscall => Some(StackOutput::Pair64),
+            Self::Futex => Some(StackOutput::Word32),
+            _ => None,
+        }
+    }
+
     pub(crate) fn decode(value: u32) -> Option<Self> {
         match value {
             1 => Some(Self::MapInitNoop),

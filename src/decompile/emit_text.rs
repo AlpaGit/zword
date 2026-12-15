@@ -8939,6 +8939,17 @@ impl Printer<'_> {
         }
         line.text.push_str(") {");
         self.push(line);
+        if let Some(contract) = self.calls.go_stack_output {
+            use crate::go_pclntab::assembly::StackOutput;
+            let mut result = Line::new(1);
+            result.text.push_str(match contract {
+                StackOutput::Pair64 => {
+                    "// Go ABI0 results at entry_rsp + 0x28 and + 0x30 (64 bits each)"
+                }
+                StackOutput::Word32 => "// Go ABI0 result at entry_rsp + 0x30 (32 bits)",
+            });
+            self.push(result);
+        }
         if let (Some((access, bytes)), Some(name)) = (self.calls.go_stack_pair, stack_type) {
             let mut result = Line::new(1);
             if matches!(access, super::calls::StackAccess::Memory) {

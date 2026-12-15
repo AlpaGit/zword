@@ -2844,9 +2844,25 @@ fn typed_text(
         || table
             .managed_return
             .is_some_and(calls::ManagedReturn::is_void);
-    let go_void = table.go_return == Some(crate::go_pclntab::GoReturn::Void);
-    let has_return_contract =
-        table.managed.is_some() || table.managed_return.is_some() || table.go_return.is_some();
+    if profile.has_exit_summaries()
+        && convention == Some(crate::ir::CallConvention::SysvAmd64)
+        && table.go_return.is_none()
+        && table.managed.is_none()
+        && table.managed_return.is_none()
+    {
+        // These two assembly contracts match the entire body including
+        // the stores and RET. A prefix match cannot specify the outputs.
+        use crate::go_pclntab::assembly::Contract;
+        table.go_stack_output = callees
+            .go_assembly(function.entry)
+            .and_then(Contract::stack_output);
+    }
+    let go_no_register_result = table.go_return == Some(crate::go_pclntab::GoReturn::Void)
+        || table.go_stack_output.is_some();
+    let has_return_contract = table.managed.is_some()
+        || table.managed_return.is_some()
+        || table.go_return.is_some()
+        || table.go_stack_output.is_some();
     // Filter only the observations at a return. Keep the lifted writes,
     // preserved registers and memory effects. Never synthesize a value.
     let mut dropped_load_returns: Vec<hir::ValueId> = Vec::new();
@@ -2913,7 +2929,7 @@ fn typed_text(
                 function.recount();
             }
         }
-    } else if go_void {
+    } else if go_no_register_result {
         use hir::{RetLoc, Terminator};
         let mut changed = false;
         for block in &mut function.blocks {
@@ -3130,7 +3146,7 @@ fn typed_text(
     {
         table.go_input_groups = Some(groups);
     } else if let Some(GoFrame::Stack(bytes)) = frame
-        && !go_void
+        && !go_no_register_result
         && unread.is_none()
         && forgotten.is_empty()
         && let Some(access) =
@@ -3160,7 +3176,7 @@ fn typed_text(
         // registers. Only the independent trace record groups them.
         table.go_input_groups = Some(groups);
     }
-    if managed_void || go_void || unread.is_some() {
+    if managed_void || go_no_register_result || unread.is_some() {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
     }

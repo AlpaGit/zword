@@ -969,6 +969,11 @@ pub(crate) fn excuse(
                 && entry.register == 0
                 && *unread_xmm0.get_or_insert_with(|| {
                     proofs.result_proof(function.entry, super::calls::ResultProof::UnreadXmm0)
+                        || (profile.has_exit_summaries()
+                            && proofs.result_proof(
+                                function.entry,
+                                super::calls::ResultProof::UnreadXmm0ByExits,
+                            ))
                 })
             {
                 return true;

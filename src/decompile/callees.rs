@@ -289,6 +289,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_checked_origins() {
         hasher.update(b"\0checked-result-origins/v1");
     }
+    if semantic.has_exit_summaries() {
+        hasher.update(b"\0exit-summaries-and-go-stack-results/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 

@@ -426,6 +426,7 @@ pub enum ResultProof {
     UnreadRdx,
     GoMapInitializer,
     ReadRdxViaSlot,
+    UnreadXmm0ByExits,
 }
 
 /// The seam through which facts from outside the function reach call
@@ -2678,6 +2679,8 @@ pub struct CallTable {
     pub(crate) managed_return: Option<ManagedReturn>,
     /// Verified Go return-presence contract for this function (generation 5).
     pub(crate) go_return: Option<crate::go_pclntab::GoReturn>,
+    /// Only helpers with a verified stack output through the final RET.
+    pub(crate) go_stack_output: Option<crate::go_pclntab::assembly::StackOutput>,
     /// Physical arguments remain individually addressable in the IR.
     pub(crate) go_input_groups: Option<crate::go_pclntab::GoGroups>,
     pub(crate) go_stack_pair: Option<(StackAccess, u8)>,
