@@ -17,8 +17,8 @@ use super::x86_intrinsic::{
     X86FloatArith, X86ImmediateShuffle, X86IntrinsicOp, X86LaneOp, X86ScalarConvertKind, X86Shift,
 };
 use super::{
-    BinaryOp, Effect, EffectiveAddress, FlagRule, Location, RegisterSlice, Value, X86FloatOp,
-    binary, effective_address_with_absolute, read, register_slice, zero_extends,
+    BinaryOp, Effect, FlagRule, Location, RegisterSlice, Value, X86FloatOp, binary,
+    effective_address_with_absolute, read, register_slice, zero_extends,
 };
 
 const XMM_ROOTS: [&str; 32] = [
@@ -50,6 +50,13 @@ const ZMM3_ROOTS: [&str; 32] = [
 ];
 
 const K_ROOTS: [&str; 8] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"];
+
+#[path = "x86_integer_extensions.rs"]
+mod extensions;
+
+pub(super) fn lift_integer_extensions(instruction: &Instruction) -> Option<Vec<Effect>> {
+    extensions::lift(instruction)
+}
 
 /// Fast pre-filter over the hex bytes of an instruction record: every
 /// instruction lifted here is VEX (`C4`/`C5`), EVEX (`62`), or has a `0F`
@@ -677,23 +684,15 @@ fn vec_reg(instruction: &Instruction, op_index: u32) -> Option<(usize, bool)> {
     (index < 16).then_some((index, wide))
 }
 
-fn offset_address(address: &EffectiveAddress, offset: i64) -> Option<EffectiveAddress> {
-    let mut parts = address.clone().into_parts();
-    if let Some(abs) = parts.absolute {
-        parts.absolute = Some(abs.checked_add_signed(offset)?);
-    } else {
-        parts.displacement = parts.displacement.checked_add(offset)?;
-    }
-    Some(EffectiveAddress::from(parts))
-}
-
 fn mem_loc(instruction: &Instruction, bits: u16, offset: i64) -> Option<Location> {
-    let base = effective_address_with_absolute(instruction, true)?;
-    let address = if offset == 0 {
-        base
-    } else {
-        offset_address(&base, offset)?
-    };
+    let mut address = effective_address_with_absolute(instruction, true)?;
+    if offset != 0 {
+        if let Some(abs) = address.absolute {
+            address.absolute = Some(abs.checked_add_signed(offset)?);
+        } else {
+            address.displacement = address.displacement.checked_add(offset)?;
+        }
+    }
     Some(Location::Memory { address, bits })
 }
 

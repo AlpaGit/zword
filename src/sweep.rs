@@ -2149,19 +2149,28 @@ fn generation_eight_key(key: ProfileKey) -> ProfileKey {
 }
 
 fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+    owner_key(key, semantic_profiles::CURRENT_GENERATION_BITS)
+}
+
+fn generation_nine_key(key: ProfileKey) -> ProfileKey {
+    owner_key(key, semantic_profiles::GENERATION_NINE_BITS)
+}
+
+fn owner_key(key: ProfileKey, generation: u128) -> ProfileKey {
     let mut key = unary_integer_limit_key(key);
     if key.name == ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE {
         // The key owns its marker after the source profile is dropped.
         ELF_X64_OWNER_DISCOVERY.clone_into(key.discovery.get_or_insert_with(String::new));
     }
-    key.semantic_profile = (key.semantic_profile & !semantic_profiles::GENERATION_FIELD)
-        | semantic_profiles::CURRENT_GENERATION_BITS;
+    key.semantic_profile =
+        (key.semantic_profile & !semantic_profiles::GENERATION_FIELD) | generation;
     crate::decompile::callees::source_digest_for_profile(key.semantic_profile)
         .clone_into(key.callee_sources.get_or_insert_with(String::new));
     key
 }
 
-// Check every field, including discovery marker and callee digest. Match generations 8 to 4
+// Check every field, including discovery marker and callee digest. Match generation 9
+// under the same v206 discovery as generation 10, generations 8 to 4
 // under v205 discovery, then generations 3 to 0 and the original unary key under v125.
 fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if *key == latest {
@@ -2169,6 +2178,13 @@ fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     }
     if latest.semantic_profile & semantic_profiles::GENERATION_FIELD == 0 {
         return false;
+    }
+    latest.semantic_profile = (latest.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+        | semantic_profiles::GENERATION_NINE_BITS;
+    crate::decompile::callees::source_digest_for_profile(latest.semantic_profile)
+        .clone_into(latest.callee_sources.get_or_insert_with(String::new));
+    if *key == latest {
+        return true;
     }
     if latest.discovery.as_deref() == Some(ELF_X64_OWNER_DISCOVERY) {
         ELF_X64_REFINED_DISCOVERY.clone_into(latest.discovery.get_or_insert_with(String::new));
@@ -3972,6 +3988,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         // Each candidate plan needs its own digest.
         headers.clone().map(integer_limit_key),
         arm_integer_limits(&key.name).then(|| integer_limit_key(newest.clone())),
+        headers.clone().map(generation_nine_key),
+        arm_integer_limits(&key.name).then(|| generation_nine_key(newest.clone())),
         headers.clone().map(generation_eight_key),
         arm_integer_limits(&key.name).then(|| generation_eight_key(newest.clone())),
         headers.clone().map(generation_seven_key),
@@ -14058,6 +14076,7 @@ user-definitions
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
         assert!(keys.starts_with(&[
             now.clone(),
+            generation_nine_key(old.clone()),
             generation_eight_key(old.clone()),
             generation_seven_key(old.clone()),
             generation_six_key(old.clone()),

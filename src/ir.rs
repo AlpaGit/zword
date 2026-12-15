@@ -30,6 +30,8 @@ pub use aarch64_intrinsic::{
     Aarch64IntrinsicOp, Aarch64Permute, Aarch64Reduction, Aarch64VectorCompare,
 };
 pub(crate) use aarch64_system_ir::TINDEX;
+#[path = "aes_round.rs"]
+pub(crate) mod aes_round;
 #[path = "arm32_ir.rs"]
 mod arm32_ir;
 mod mips_delay;
@@ -55,7 +57,7 @@ mod x86_simd_vector;
 #[path = "x86_x87.rs"]
 mod x86_x87;
 pub use x86_intrinsic::{
-    X86FloatArith, X86ImmediateShuffle, X86IntrinsicOp, X86LaneOp, X86Shift, X87ArithOp,
+    X86Crypto, X86FloatArith, X86ImmediateShuffle, X86IntrinsicOp, X86LaneOp, X86Shift, X87ArithOp,
 };
 
 pub(crate) const LEGACY_IR_SCHEMA_VERSION: u32 = 7;
@@ -1404,6 +1406,11 @@ pub enum FlagRule {
     /// CF and OF indicate unsigned and signed overflow, respectively.
     /// AF uses the carry from bit 3. SF, ZF, and PF use the truncated result.
     X86AddCarry,
+    /// ADX uses unsigned carry for just CF (ADCX) or OF (ADOX).
+    X86Adcx,
+    X86Adox,
+    /// KORTEST sets ZF for an empty union and CF for a full union.
+    X86Kortest,
     /// SBB subtracts the second operand and the incoming CF from the first.
     /// CF and AF indicate borrows at the operand width and low nibble.
     /// OF indicates signed overflow. SF, ZF, and PF use the truncated result.
@@ -1492,6 +1499,8 @@ impl FlagRule {
                 | Self::X86Decrement
                 | Self::X86Shift
                 | Self::X86AddCarry
+                | Self::X86Adcx
+                | Self::X86Adox
                 | Self::X86SubtractBorrow
                 | Self::X86Rotate
                 | Self::X86StoreAh
@@ -1509,6 +1518,9 @@ impl FlagRule {
         matches!(
             self,
             Self::X86Rotate
+                | Self::X86Adcx
+                | Self::X86Adox
+                | Self::X86Kortest
                 | Self::X86Andn
                 | Self::X86Blsi
                 | Self::X86Blsr
@@ -4294,7 +4306,15 @@ pub(crate) fn lift_function_for_schema_x1(
     schema_version: u32,
     arm64e_x1: bool,
 ) -> FunctionIr {
-    lift_function_with_layers(graph, schema_version, false, arm64e_x1, false, false, false)
+    lift_function_with_layers(
+        graph,
+        schema_version,
+        X86Layers::default(),
+        arm64e_x1,
+        false,
+        false,
+        false,
+    )
 }
 
 pub(crate) fn lift_function_for_profile(
@@ -4304,7 +4324,10 @@ pub(crate) fn lift_function_for_profile(
     let mut ir = lift_function_with_layers(
         graph,
         profile.ir_schema,
-        profile.has_leavew(),
+        X86Layers {
+            leavew: profile.has_leavew(),
+            integer_extensions: profile.has_x86_integer_extensions(),
+        },
         profile.has_arm64e_x1(),
         profile.has_tindex_changes(),
         profile.has_a64_gaps(),
@@ -4476,13 +4499,31 @@ fn lift_function_with_leavew(
     schema_version: u32,
     leavew: bool,
 ) -> FunctionIr {
-    lift_function_with_layers(graph, schema_version, leavew, false, false, false, false)
+    lift_function_with_layers(
+        graph,
+        schema_version,
+        X86Layers {
+            leavew,
+            ..X86Layers::default()
+        },
+        false,
+        false,
+        false,
+        false,
+    )
+}
+
+// Passed by value to every record, independent of the stored graph schema.
+#[derive(Clone, Copy, Default)]
+struct X86Layers {
+    leavew: bool,
+    integer_extensions: bool,
 }
 
 fn lift_function_with_layers(
     graph: &FunctionGraph,
     schema_version: u32,
-    leavew: bool,
+    x86: X86Layers,
     arm64e_x1: bool,
     tindex_changes: bool,
     conditional_compares: bool,
@@ -4624,7 +4665,7 @@ fn lift_function_with_layers(
                             simd_conversions,
                         )
                     } else if graph.architecture == "x86_64" {
-                        let mut lifted = lift_record_with_leavew(record, schema_version, leavew);
+                        let mut lifted = lift_x86_record(record, schema_version, x86);
                         // INT 29h is a Windows service, so only a PE image
                         // gives it a meaning beyond a software interrupt.
                         if schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
@@ -4655,7 +4696,7 @@ fn lift_function_with_layers(
                         && schema_version >= I386_IR_SCHEMA_VERSION
                     {
                         let mut lifted =
-                            x86_32_ir::lift_record_with_leavew(record, schema_version, leavew);
+                            x86_32_ir::lift_record_with_leavew(record, schema_version, x86.leavew);
                         // INT 29h is the Windows fast-fail service on i386
                         // too (IR schema 49).
                         // INT3 is a breakpoint, as on x86-64.
@@ -5248,13 +5289,13 @@ pub(crate) fn graph_has_x86_xmm_argument_write(graph: &FunctionGraph) -> bool {
 }
 
 fn lift_record_for_schema(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
-    lift_record_with_leavew(record, schema_version, false)
+    lift_x86_record(record, schema_version, X86Layers::default())
 }
 
-fn lift_record_with_leavew(
+fn lift_x86_record(
     record: &InstructionRecord,
     schema_version: u32,
-    leavew: bool,
+    layers: X86Layers,
 ) -> InstructionIr {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
@@ -5276,7 +5317,13 @@ fn lift_record_with_leavew(
         );
     }
     let expanded_x86 = schema_version > LEGACY_IR_SCHEMA_VERSION;
-    let (status, effects) = if leavew
+    let (status, effects) = if layers.integer_extensions
+        && record.flow == "next"
+        && !instruction.has_lock_prefix()
+        && let Some(effects) = x86_simd_vector::lift_integer_extensions(&instruction)
+    {
+        (LiftStatus::Exact, effects)
+    } else if layers.leavew
         && schema_version >= X86_CORE_IR_SCHEMA_VERSION
         && is_x86_leavew(record, &instruction)
     {

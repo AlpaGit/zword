@@ -252,7 +252,10 @@ pub(super) fn carry_arithmetic(
     let bits = location_bits(&destination);
     let left = read(destination.clone());
     let carry = Value::Select {
-        condition: SelectCondition::X86 { code: "b".into() },
+        // ADX takes its carry from the chain it updates.
+        condition: SelectCondition::X86 {
+            code: if rule == FlagRule::X86Adox { "o" } else { "b" }.into(),
+        },
         when_true: Box::new(Value::Constant { value: 1, bits }),
         when_false: Box::new(Value::Constant { value: 0, bits }),
         bits,
@@ -381,7 +384,11 @@ pub(super) fn leave_with_operand(
     ]
 }
 
-fn lift_carry(instruction: &Instruction, op: BinaryOp, rule: FlagRule) -> Option<Vec<Effect>> {
+pub(super) fn lift_carry(
+    instruction: &Instruction,
+    op: BinaryOp,
+    rule: FlagRule,
+) -> Option<Vec<Effect>> {
     if instruction.op_count() != 2 {
         return None;
     }
@@ -1284,7 +1291,7 @@ mod tests {
 
     #[test]
     fn leavew_changes_only_bp_and_advances_at_the_stack_width() {
-        use super::super::{I386_IR_SCHEMA_VERSION, lift_record_with_leavew, x86_32_ir};
+        use super::super::{I386_IR_SCHEMA_VERSION, X86Layers, lift_x86_record, x86_32_ir};
 
         let record = |bytes: &[u8]| InstructionRecord {
             address: 0x1000,
@@ -1304,7 +1311,14 @@ mod tests {
         for (lift, bp, sp, near_wrap) in [
             (
                 (|record, enabled| {
-                    lift_record_with_leavew(record, X86_CORE_IR_SCHEMA_VERSION, enabled)
+                    lift_x86_record(
+                        record,
+                        X86_CORE_IR_SCHEMA_VERSION,
+                        X86Layers {
+                            leavew: enabled,
+                            ..X86Layers::default()
+                        },
+                    )
                 }) as fn(&InstructionRecord, bool) -> InstructionIr,
                 "rbp",
                 "rsp",

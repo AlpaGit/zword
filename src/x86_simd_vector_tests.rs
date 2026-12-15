@@ -3,6 +3,8 @@
 use iced_x86::{Decoder, DecoderOptions};
 
 use super::*;
+#[path = "x86_isa_tests.rs"]
+mod isa69;
 use crate::analysis::{
     AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, InstructionRecord, Limits,
 };

@@ -280,6 +280,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_bounded_evidence() {
         hasher.update(b"\0bounded-return-evidence/v1");
     }
+    if semantic.has_x86_integer_extensions() {
+        hasher.update(b"\0x86-adx-crypto-evex/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 

@@ -1752,6 +1752,23 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         };
         Ok(match rule {
             FlagRule::X86Add => add_flags(previous, left, right, false, bits),
+            FlagRule::X86Adcx => X86Flags {
+                cf: add_flags(previous, left, right, carry()?, bits).cf,
+                ..previous
+            },
+            FlagRule::X86Adox => X86Flags {
+                of: add_flags(previous, left, right, defined(previous.of, "OF")?, bits).cf,
+                ..previous
+            },
+            FlagRule::X86Kortest => X86Flags {
+                cf: Some((left | right) == mask(bits)),
+                zf: Some((left | right) == 0),
+                sf: Some(false),
+                of: Some(false),
+                af: Some(false),
+                pf: Some(false),
+                df: previous.df,
+            },
             FlagRule::X86Subtract => subtract_flags(previous, left, right, false, bits),
             FlagRule::X86AddCarry => add_flags(previous, left, right, carry()?, bits),
             FlagRule::X86SubtractBorrow => subtract_flags(previous, left, right, carry()?, bits),

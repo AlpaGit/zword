@@ -1200,6 +1200,10 @@ impl SemanticProfile {
         self.has_integer_limits() && self.generation() >= 9
     }
 
+    pub(crate) const fn has_x86_integer_extensions(&self) -> bool {
+        self.has_integer_limits() && self.generation() >= 10
+    }
+
     pub(crate) const fn has_go_headers(&self) -> bool {
         self.id & GO_HEADERS_PROFILE_OFFSET != 0
     }
@@ -1975,7 +1979,7 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
 const GENERATION_MARKER: ProfileId = 1 << 127;
 pub(crate) const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
-const CURRENT_GENERATION: u16 = 9;
+const CURRENT_GENERATION: u16 = 10;
 const fn generation_bits(number: u16) -> ProfileId {
     assert!(number < 4096);
     GENERATION_MARKER | ((number as ProfileId) << 115)
@@ -1990,6 +1994,7 @@ pub(crate) const GENERATION_FIVE_BITS: ProfileId = generation_bits(5);
 pub(crate) const GENERATION_SIX_BITS: ProfileId = generation_bits(6);
 pub(crate) const GENERATION_SEVEN_BITS: ProfileId = generation_bits(7);
 pub(crate) const GENERATION_EIGHT_BITS: ProfileId = generation_bits(8);
+pub(crate) const GENERATION_NINE_BITS: ProfileId = generation_bits(9);
 pub(crate) const CURRENT_GENERATION_BITS: ProfileId = generation_bits(CURRENT_GENERATION);
 pub(crate) const EXTENDED_OFFSETS: ProfileId = ProfileId::MAX << 77;
 pub(crate) const CURRENT_OFFSETS: ProfileId =
@@ -7985,9 +7990,24 @@ mod tests {
     }
 
     #[test]
+    fn isa69_generation_ten_has_its_own_digest() {
+        let id = current().id;
+        let low = id & !GENERATION_FIELD;
+        assert_eq!(id, low | (1 << 127) | (10 << 115));
+        for n in 0..10 {
+            let old = low | generation_bits(n);
+            assert_eq!(profile(old).unwrap().id, old);
+            assert_ne!(
+                crate::decompile::callees::source_digest_for_profile(old),
+                crate::decompile::callees::source_digest_for_profile(id)
+            );
+        }
+    }
+
+    #[test]
     fn audit68_generation_nine_separates_the_source_digest() {
-        let current = current().id;
-        let low = current & !GENERATION_FIELD;
+        let low = current().id & !GENERATION_FIELD;
+        let current = profile(low | GENERATION_NINE_BITS).unwrap().id;
         assert_eq!(current, low | (1 << 127) | (9 << 115));
         let digest = crate::decompile::callees::source_digest_for_profile(current);
         for n in 0..=8 {

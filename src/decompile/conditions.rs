@@ -70,6 +70,7 @@ pub fn result_op(rule: FlagRule, op: BinaryOp) -> Option<BinaryOp> {
         | FlagRule::Aarch64Subtract
         | FlagRule::Arm32Subtract => Some(BinaryOp::Subtract),
         FlagRule::X86Logic
+        | FlagRule::X86Kortest
         | FlagRule::Aarch64Logic
         | FlagRule::Arm32LogicKeepCv
         | FlagRule::Arm32LogicClearC
@@ -197,6 +198,13 @@ pub fn x86_recipe(rule: FlagRule, cc: X86Cc) -> Option<Form> {
         },
         // PTEST/VPTEST/VTESTPS/VTESTPD: ZF = (left == 0), CF = (right == 0),
         // and SF, OF, PF, AF are all cleared.
+        FlagRule::X86Kortest => match cc {
+            E | Le => Form::ResultZero(Pred::Eq),
+            Ne | G => Form::ResultZero(Pred::Ne),
+            O | S | P | L => Constant(false),
+            No | Ns | Np | Ge => Constant(true),
+            _ => return None,
+        },
         FlagRule::X86VectorTest => match cc {
             E | Le => Form::LeftZero(Pred::Eq),
             Ne | G => Form::LeftZero(Pred::Ne),
@@ -421,6 +429,12 @@ pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
             Flag::Sign,
         ) => ResultZero(Pred::Slt),
         (FlagRule::X86Increment | FlagRule::X86Decrement, Flag::Carry) => Previous,
+        (FlagRule::X86Adcx, flag) if flag != Flag::Carry => Previous,
+        (FlagRule::X86Adox, flag) if flag != Flag::Overflow => Previous,
+        (FlagRule::X86Kortest, Flag::Zero) => ResultZero(Pred::Eq),
+        (FlagRule::X86Kortest, Flag::Sign | Flag::Overflow | Flag::Parity | Flag::Adjust) => {
+            Constant(false)
+        }
         (FlagRule::X86Logic, Flag::Carry | Flag::Overflow) => Constant(false),
         (FlagRule::X86Logic, Flag::Adjust) => Undefined,
         (FlagRule::X86SignedMultiply, Flag::Zero | Flag::Sign | Flag::Parity | Flag::Adjust) => {

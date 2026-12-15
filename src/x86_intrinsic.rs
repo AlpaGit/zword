@@ -22,6 +22,10 @@
 
 use serde::{Deserialize, Serialize};
 
+#[path = "x86_crypto.rs"]
+mod crypto;
+pub use crypto::X86Crypto;
+
 /// A lane-wise integer operation of two 128-bit operands.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -181,57 +185,125 @@ pub enum X87ArithOp {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum X86IntrinsicOp {
+    Crypto {
+        operation: X86Crypto,
+    },
+    /// Old destination, first source, second source and truth table.
+    Ternary {
+        lane: u8,
+    },
+    /// One quarter of indices, then the complete table(s) in low-to-high order.
+    Lookup {
+        lane: u8,
+        quarters: u8,
+        two: bool,
+    },
+    Population {
+        lane: u8,
+    },
+    AffineBytes,
+    TestBytes,
+    CompareBytes {
+        signed: bool,
+    },
     /// `[a, b]`.
-    Lanes { lanes: X86LaneOp, lane: u8 },
+    Lanes {
+        lanes: X86LaneOp,
+        lane: u8,
+    },
     /// PSHUFB: `[a, indices]`; an index with bit 7 set gives zero.
     ShuffleBytes,
     /// PUNPCKL*, PUNPCKH*, UNPCKL*, UNPCKH*: `[a, b]`, lanes interleaved
     /// from the low (or high) halves, `a`'s first.
-    Unpack { high: bool, lane: u8, float: bool },
+    Unpack {
+        high: bool,
+        lane: u8,
+        float: bool,
+    },
     /// PACKSSWB, PACKSSDW (`unsigned` false), PACKUSWB, PACKUSDW: `[a, b]`
     /// of `lane`-bit lanes saturated to half that width, `a`'s first.
-    Pack { unsigned: bool, lane: u8 },
+    Pack {
+        unsigned: bool,
+        lane: u8,
+    },
     /// PANDN, ANDNPS, ANDNPD: `!a & b`.
-    AndNot { float: bool, lane: u8 },
+    AndNot {
+        float: bool,
+        lane: u8,
+    },
     /// PSLLW and the like with a register count: `[a, count]`; the count
     /// is the low 64 bits of the second operand.
-    ShiftByCount { shift: X86Shift, lane: u8 },
+    ShiftByCount {
+        shift: X86Shift,
+        lane: u8,
+    },
     /// The same with an immediate count: `[a, imm8]`.
-    ShiftImmediate { shift: X86Shift, lane: u8 },
+    ShiftImmediate {
+        shift: X86Shift,
+        lane: u8,
+    },
     /// VPSLLVD and the like: `[a, counts]`, one count per lane.
-    ShiftVariable { shift: X86Shift, lane: u8 },
+    ShiftVariable {
+        shift: X86Shift,
+        lane: u8,
+    },
     /// PMOVMSKB, MOVMSKPS, MOVMSKPD: `[a]`, the sign bit of each lane; a
     /// 32-bit result.
-    MoveMask { lane: u8 },
+    MoveMask {
+        lane: u8,
+    },
     /// PABSB, PABSW, PABSD: `[a]`.
-    Absolute { lane: u8 },
+    Absolute {
+        lane: u8,
+    },
     /// PMOVZX*, PMOVSX*: `[x]`, the `128 / to` low lanes of `from` bits of
     /// the source (so `x` has `from * 128 / to` bits), extended.
-    Extend { signed: bool, from: u8, to: u8 },
+    Extend {
+        signed: bool,
+        from: u8,
+        to: u8,
+    },
     /// VPBROADCAST*, VBROADCASTSS and the like, MOVDDUP: `[x]` of `lane`
     /// bits in every lane.
-    Broadcast { lane: u8, float: bool },
+    Broadcast {
+        lane: u8,
+        float: bool,
+    },
     /// `[a, imm8]`.
-    ShuffleImmediate { shuffle: X86ImmediateShuffle },
+    ShuffleImmediate {
+        shuffle: X86ImmediateShuffle,
+    },
     /// SHUFPS (`lane` 32), SHUFPD: `[a, b, imm8]`; the low result lanes
     /// come from `a`, the high ones from `b`.
-    ShuffleFloat { lane: u8 },
+    ShuffleFloat {
+        lane: u8,
+    },
     /// PALIGNR: `[a, b, imm8]`: bytes `imm8` onwards of `a:b`.
     AlignRight,
     /// PBLENDW, BLENDPS, BLENDPD, VPBLENDD: `[a, b, imm8]`; bit `i` of
     /// the immediate takes lane `i` from `b`.
-    Blend { lane: u8, float: bool },
+    Blend {
+        lane: u8,
+        float: bool,
+    },
     /// PBLENDVB, BLENDVPS, BLENDVPD: `[a, b, mask]`; a lane whose mask
     /// sign bit is set comes from `b`.
-    BlendVariable { lane: u8, float: bool },
+    BlendVariable {
+        lane: u8,
+        float: bool,
+    },
     /// PINSRB, PINSRW, PINSRD, PINSRQ: `[a, x, imm8]`, `x` of `lane` bits
     /// into lane `imm8` modulo the lane count.
-    Insert { lane: u8 },
+    Insert {
+        lane: u8,
+    },
     /// INSERTPS: `[a, b, imm8]`: lane `imm8[7:6]` of `b` into lane
     /// `imm8[5:4]`, then the lanes of `imm8[3:0]` cleared.
     InsertFloat,
     /// MOVSHDUP (`odd`), MOVSLDUP: `[a]`, each odd (even) single repeated.
-    Duplicate { odd: bool },
+    Duplicate {
+        odd: bool,
+    },
     /// PCLMULQDQ: `[a, b, imm8]`, the carry-less product of quadword
     /// `imm8[0]` of `a` and quadword `imm8[4]` of `b`.
     CarrylessMultiply,
@@ -268,19 +340,31 @@ pub enum X86IntrinsicOp {
     },
     /// One half of VPERMQ or VPERMPD: `[low, high, imm8]`, the two halves
     /// of the source; quadwords 2 and 3 of the result with `high`.
-    Permute4x64 { high: bool, float: bool },
+    Permute4x64 {
+        high: bool,
+        float: bool,
+    },
     /// One half of VPERMD or VPERMPS: `[indices, low, high]`, the half of
     /// the index vector and both halves of the source.
-    PermuteVar8x32 { high: bool, float: bool },
+    PermuteVar8x32 {
+        high: bool,
+        float: bool,
+    },
     /// SSE4.2 CRC32 (Castagnoli polynomial 0x82f63b78): `[acc32, data]` where
     /// `data` has `data_bits` (8, 16, 32, or 64) bits, returning a 32-bit CRC.
-    Crc32 { data_bits: u8 },
+    Crc32 {
+        data_bits: u8,
+    },
     /// VPMASKMOVD / VPMASKMOVQ load (128-bit half): `[mask, mem]`; each lane
     /// whose mask sign bit is set takes `mem`, otherwise 0.
-    MaskLoad { lane: u8 },
+    MaskLoad {
+        lane: u8,
+    },
     /// VPMASKMOVD / VPMASKMOVQ store (128-bit half): `[old_mem, mask, src]`;
     /// each lane whose mask sign bit is set takes `src`, otherwise `old_mem`.
-    MaskStore { lane: u8 },
+    MaskStore {
+        lane: u8,
+    },
     /// One 128-bit output quarter of VPCOMPRESSD / VPCOMPRESSQ across
     /// `quarters` (1, 2, or 4) 128-bit input quarters:
     /// `[mask64, src_0..]` when `zeroing`, or `[mask64, old_dst_q, src_0..]`
@@ -294,7 +378,10 @@ pub enum X86IntrinsicOp {
     /// AVX-512 opmask lane blend / masked move:
     /// - `zeroing: true`: `[mask_bits (64), src (128)]` -> lane `i` is `src[i]` if bit `i` of mask is 1 else `0`.
     /// - `zeroing: false`: `[mask_bits (64), fallback (128), src (128)]` -> lane `i` is `src[i]` if bit `i` of mask is 1 else `fallback[i]`.
-    OpmaskBlend { lane: u8, zeroing: bool },
+    OpmaskBlend {
+        lane: u8,
+        zeroing: bool,
+    },
     /// x87 80-bit extended memory load (`[raw80 (80)]`) -> 64-bit IEEE double.
     X87Load80,
     /// x87 80-bit extended memory store (`[val (64)]`) -> 80-bit extended float.
@@ -308,9 +395,14 @@ pub enum X86IntrinsicOp {
     /// x87 64-bit double to signed 16/32/64-bit integer:
     /// - `truncate: true` (`fisttp`): `[val (64)]` -> `bits`-bit integer.
     /// - `truncate: false` (`fist`/`fistp`): `[val (64), x87_cw (16)]` -> `bits`-bit integer.
-    X87ToInt { truncate: bool, bits: u8 },
+    X87ToInt {
+        truncate: bool,
+        bits: u8,
+    },
     /// x87 scalar floating-point arithmetic (`[a (64), b (64)]` or `[a (64)]` for sqrt) -> 64 bits.
-    X87Arith { arith: X87ArithOp },
+    X87Arith {
+        arith: X87ArithOp,
+    },
     /// 3-operand VEX scalar conversion (`VCVTSI2SS`, `VCVTSI2SD`, `VCVTSS2SD`,
     /// `VCVTSD2SS`) when `op0 != op1`: `[mxcsr (64), upper (128), src (src_bits)]`
     /// -> 128-bit XMM with lane 0 converted and upper bits copied from `upper`.
@@ -353,7 +445,11 @@ impl X86IntrinsicOp {
     /// The width of the result.
     pub(crate) fn result_bits(self) -> u16 {
         match self {
-            Self::MoveMask { .. } | Self::Crc32 { .. } | Self::X87ToF32 => 32,
+            Self::TestBytes
+            | Self::CompareBytes { .. }
+            | Self::MoveMask { .. }
+            | Self::Crc32 { .. }
+            | Self::X87ToF32 => 32,
             Self::X87Store80 => 80,
             Self::X87ToInt { bits, .. } => u16::from(bits),
             Self::X87Load80 | Self::X87FromF32 | Self::X87FromInt | Self::X87Arith { .. } => 64,
@@ -368,6 +464,17 @@ impl X86IntrinsicOp {
     /// The widths of the operands, in order.
     pub(crate) fn operand_bits(self) -> &'static [u16] {
         match self {
+            Self::Crypto { operation } => operation.widths(),
+            Self::Ternary { .. } => &[128, 128, 128, 8],
+            Self::TestBytes => &[128, 128],
+            Self::CompareBytes { .. } | Self::AffineBytes => &[128, 128, 8],
+            Self::Population { .. } => &[128],
+            Self::Lookup { quarters, two, .. } => match (quarters, two) {
+                (1, false) => &[128; 2],
+                (1, true) | (2, false) => &[128; 3],
+                (2, true) | (4, false) => &[128; 5],
+                _ => &[128; 9],
+            },
             Self::Lanes { .. }
             | Self::ShuffleBytes
             | Self::Unpack { .. }
@@ -616,13 +723,24 @@ impl X86IntrinsicOp {
             } => predicate < 32 && one_of(lane, &[32, 64]),
             Self::FusedMultiply { lane, .. } => one_of(lane, &[32, 64]),
             Self::Crc32 { data_bits } => one_of(data_bits, &[8, 16, 32, 64]),
+            Self::TestBytes
+            | Self::CompareBytes { .. }
+            | Self::Crypto { .. }
+            | Self::AffineBytes => true,
+            Self::Ternary { lane } => one_of(lane, &[32, 64]),
+            Self::Population { lane } => one_of(lane, &[8, 16, 32, 64]),
+            Self::Lookup { lane, quarters, .. } => {
+                one_of(lane, &[8, 16, 32, 64]) && one_of(quarters, &[1, 2, 4])
+            }
             Self::MaskLoad { lane } | Self::MaskStore { lane } => one_of(lane, &[32, 64]),
             Self::Compress {
                 lane,
                 quarters,
                 quarter,
                 ..
-            } => one_of(lane, &[32, 64]) && one_of(quarters, &[1, 2, 4]) && quarter < quarters,
+            } => {
+                one_of(lane, &[8, 16, 32, 64]) && one_of(quarters, &[1, 2, 4]) && quarter < quarters
+            }
             Self::OpmaskBlend { lane, .. } => one_of(lane, &[8, 16, 32, 64]),
             Self::X87ToInt { bits, .. } => one_of(bits, &[16, 32, 64]),
             Self::X87Load80
@@ -663,6 +781,50 @@ impl X86IntrinsicOp {
             _ => names[3],
         };
         match self {
+            Self::Crypto { operation } => operation.name(),
+            Self::TestBytes => "_mm_test_epi8_mask",
+            Self::CompareBytes { signed: true } => "_mm_cmp_epi8_mask",
+            Self::CompareBytes { signed: false } => "_mm_cmp_epu8_mask",
+            Self::Ternary { lane } => {
+                if lane == 32 {
+                    "_mm_ternarylogic_epi32"
+                } else {
+                    "_mm_ternarylogic_epi64"
+                }
+            }
+            Self::AffineBytes => "_mm_gf2p8affine_epi64_epi8",
+            Self::Population { lane } => by_lane(
+                [
+                    "_mm_popcnt_epi8",
+                    "_mm_popcnt_epi16",
+                    "_mm_popcnt_epi32",
+                    "_mm_popcnt_epi64",
+                ],
+                lane,
+            ),
+            Self::Lookup { lane, two, .. } => {
+                if two {
+                    by_lane(
+                        [
+                            "__lookup2_epi8",
+                            "__lookup2_epi16",
+                            "__lookup2_epi32",
+                            "__lookup2_epi64",
+                        ],
+                        lane,
+                    )
+                } else {
+                    by_lane(
+                        [
+                            "__lookup_epi8",
+                            "__lookup_epi16",
+                            "__lookup_epi32",
+                            "__lookup_epi64",
+                        ],
+                        lane,
+                    )
+                }
+            }
             Self::Lanes { lanes, lane } => match lanes {
                 Add => by_lane(
                     [
@@ -933,6 +1095,10 @@ impl X86IntrinsicOp {
                 }
             }
             Self::Compress { lane, zeroing, .. } => match (lane, zeroing) {
+                (8, true) => "__compress_zero_epi8_quarter",
+                (8, false) => "__compress_merge_epi8_quarter",
+                (16, true) => "__compress_zero_epi16_quarter",
+                (16, false) => "__compress_merge_epi16_quarter",
                 (32, true) => "_mm_maskz_compress_epi32",
                 (32, false) => "_mm_mask_compress_epi32",
                 (_, true) => "_mm_maskz_compress_epi64",
@@ -1137,6 +1303,11 @@ impl X86IntrinsicOp {
     /// compare that has no name of its own, as C spells it.
     pub(crate) fn trailing_argument(self) -> Option<&'static str> {
         match self {
+            Self::Compress {
+                lane: 8 | 16,
+                quarter,
+                ..
+            } => ["0", "1", "2", "3"].get(usize::from(quarter)).copied(),
             Self::FloatCompare {
                 predicate,
                 status: false,
@@ -1279,6 +1450,74 @@ pub(crate) fn evaluate(op: X86IntrinsicOp, operands: &[u128]) -> Option<u128> {
     }
     let lane = |l: u8| u32::from(l);
     Some(match op {
+        X86IntrinsicOp::Crypto { operation } => operation.evaluate(operands)?,
+        X86IntrinsicOp::TestBytes | X86IntrinsicOp::CompareBytes { .. } => {
+            let bias = if matches!(op, X86IntrinsicOp::CompareBytes { signed: true }) {
+                128
+            } else {
+                0
+            };
+            (0..16).fold(0, |mask, i| {
+                let a = get(operands[0], i, 8) ^ bias;
+                let b = get(operands[1], i, 8) ^ bias;
+                let set = if op == X86IntrinsicOp::TestBytes {
+                    a & b != 0
+                } else {
+                    let predicate = operands[2];
+                    let test = match predicate & 3 {
+                        0 => a == b,
+                        1 => a < b,
+                        2 => a <= b,
+                        _ => false,
+                    };
+                    test ^ (predicate & 4 != 0)
+                };
+                mask | (u128::from(set) << i)
+            })
+        }
+        X86IntrinsicOp::Ternary { .. } => {
+            let [a, b, c, table] = *operands else {
+                return None;
+            };
+            // The old destination supplies the most significant index bit.
+            let pair = |shift: u32| match (table >> shift) & 3 {
+                0 => 0,
+                1 => !c,
+                2 => c,
+                _ => u128::MAX,
+            };
+            let half = |s: u32| (pair(s) & !b) | (pair(s + 2) & b);
+            (half(0) & !a) | (half(4) & a)
+        }
+        X86IntrinsicOp::Population { lane: l } => {
+            map_lanes(operands[0], lane(l), |v| u128::from(v.count_ones()))
+        }
+        X86IntrinsicOp::AffineBytes => {
+            let [src, matrix, imm] = *operands else {
+                return None;
+            };
+            (0..16).fold(0, |v, i| {
+                let byte = get(src, i, 8);
+                let result = (0..8).fold(imm, |r, j| {
+                    let row = get(matrix, (i & 8) + 7 - j, 8);
+                    r ^ (u128::from((byte & row).count_ones() & 1) << j)
+                });
+                v | put(result, i, 8)
+            })
+        }
+        X86IntrinsicOp::Lookup { lane: l, .. } => {
+            let width = lane(l);
+            let per = 128 / width;
+            let (indices, table) = operands.split_first()?;
+            let mask = u32::try_from(table.len()).ok()? * per - 1;
+            let mut out = 0;
+            for i in 0..per {
+                let index = u32::try_from(get(*indices, i, width) & u128::from(mask)).ok()?;
+                let source = table.get(usize::try_from(index / per).ok()?)?;
+                out |= put(get(*source, index % per, width), i, width);
+            }
+            out
+        }
         X86IntrinsicOp::Lanes { lanes, lane: l } => {
             integer_lanes(lanes, lane(l), operands[0], operands[1])
         }
@@ -1524,30 +1763,29 @@ pub(crate) fn evaluate(op: X86IntrinsicOp, operands: &[u128]) -> Option<u128> {
             } else {
                 (operands[1], 2usize)
             };
-            let mut packed = [0u128; 16];
+            // Earlier quarters contribute to the rank even if their values
+            // need not be buffered. Keep only the requested output quarter.
+            let out_base = usize::from(quarter) * (per_q as usize);
+            let mut result = old_dst;
             let mut count = 0usize;
             for q in 0..usize::from(quarters) {
                 let src = operands[src_start + q];
                 for i in 0..per_q {
                     let bit = q * (per_q as usize) + (i as usize);
                     if (mask_bits >> bit) & 1 != 0 {
-                        packed[count] = get(src, i, l);
+                        if let Some(slot) = count.checked_sub(out_base) {
+                            let slot = u32::try_from(slot).ok()?;
+                            if slot == per_q {
+                                return Some(result);
+                            }
+                            result =
+                                (result & !put(mask(l), slot, l)) | put(get(src, i, l), slot, l);
+                        }
                         count += 1;
                     }
                 }
             }
-            let out_base = usize::from(quarter) * (per_q as usize);
-            (0..per_q).fold(0, |result, i| {
-                let idx = out_base + (i as usize);
-                let val = if idx < count {
-                    packed[idx]
-                } else if zeroing {
-                    0
-                } else {
-                    get(old_dst, i, l)
-                };
-                result | put(val, i, l)
-            })
+            result
         }
         X86IntrinsicOp::OpmaskBlend { lane: l, zeroing } => {
             let l = lane(l);

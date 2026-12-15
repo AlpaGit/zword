@@ -572,6 +572,29 @@ impl Machine {
         };
         match rule {
             FlagRule::X86Add => self.add(left, right, false, bits),
+            FlagRule::X86Adcx => Flags {
+                cf: self
+                    .flags
+                    .cf
+                    .and_then(|c| self.add(left, right, c, bits).cf),
+                ..self.flags
+            },
+            FlagRule::X86Adox => Flags {
+                of: self
+                    .flags
+                    .of
+                    .and_then(|c| self.add(left, right, c, bits).cf),
+                ..self.flags
+            },
+            FlagRule::X86Kortest => Flags {
+                cf: Some((left | right) == mask(bits)),
+                zf: Some((left | right) == 0),
+                sf: Some(false),
+                of: Some(false),
+                af: Some(false),
+                pf: Some(false),
+                df: self.flags.df,
+            },
             FlagRule::X86Subtract => self.subtract(left, right, false, bits),
             FlagRule::X86AddCarry => self.add(left, right, carry(), bits),
             FlagRule::X86SubtractBorrow => self.subtract(left, right, carry(), bits),

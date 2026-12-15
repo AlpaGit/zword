@@ -284,7 +284,24 @@ pub fn flags(
     }
     let previous = previous.copied().unwrap_or_default();
     let (Some(left), Some(right)) = (left, right) else {
-        return Ok(FlagsValue::default());
+        return Ok(match rule {
+            FlagRule::X86Adcx => FlagsValue {
+                cf: None,
+                ..previous
+            },
+            FlagRule::X86Adox => FlagsValue {
+                of: None,
+                ..previous
+            },
+            FlagRule::X86Kortest => FlagsValue {
+                pf: Some(false),
+                af: Some(false),
+                sf: Some(false),
+                of: Some(false),
+                ..FlagsValue::default()
+            },
+            _ => FlagsValue::default(),
+        });
     };
     let all = mask(bits);
     let left = left & all;
@@ -299,6 +316,22 @@ pub fn flags(
     };
     Ok(match rule {
         FlagRule::X86Add => x86_add(left, right & all, false, bits),
+        FlagRule::X86Adcx => FlagsValue {
+            cf: previous
+                .cf
+                .map(|carry| left + (right & all) + u128::from(carry) > all),
+            ..previous
+        },
+        FlagRule::X86Adox => FlagsValue {
+            of: previous
+                .of
+                .map(|carry| left + (right & all) + u128::from(carry) > all),
+            ..previous
+        },
+        FlagRule::X86Kortest => {
+            let union = (left | right) & all;
+            FlagsValue::x86(union == all, false, false, union == 0, false, false)
+        }
         FlagRule::X86Subtract => x86_subtract(left, right & all, false, bits),
         FlagRule::X86AddCarry => match previous.cf {
             Some(carry) => x86_add(left, right & all, carry, bits),
@@ -2665,84 +2698,7 @@ fn aarch64_aes(
     })
 }
 
-const fn aes_field_product(mut left: u8, mut right: u8) -> u8 {
-    let mut product = 0;
-    while right != 0 {
-        if right & 1 != 0 {
-            product ^= left;
-        }
-        let high = left & 0x80 != 0;
-        left <<= 1;
-        if high {
-            left ^= 0x1b;
-        }
-        right >>= 1;
-    }
-    product
-}
-
-const fn aes_substitution_tables() -> ([u8; 256], [u8; 256]) {
-    let mut forward = [0; 256];
-    let mut inverse = [0; 256];
-    let mut index = 0;
-    while index < 256 {
-        // In GF(2^8), x^254 gives the inverse for nonzero x and
-        // maps zero to zero here. The affine step is FIPS 197 SubBytes.
-        let mut base = index as u8;
-        let mut exponent = 254;
-        let mut value = 1;
-        while exponent != 0 {
-            if exponent & 1 != 0 {
-                value = aes_field_product(value, base);
-            }
-            base = aes_field_product(base, base);
-            exponent >>= 1;
-        }
-        let mapped = value
-            ^ value.rotate_left(1)
-            ^ value.rotate_left(2)
-            ^ value.rotate_left(3)
-            ^ value.rotate_left(4)
-            ^ 0x63;
-        forward[index] = mapped;
-        inverse[mapped as usize] = index as u8;
-        index += 1;
-    }
-    (forward, inverse)
-}
-
-fn aes_shift_sub(state: [u8; 16], inverse: bool) -> [u8; 16] {
-    const S_BOXES: ([u8; 256], [u8; 256]) = aes_substitution_tables();
-    let table = if inverse { &S_BOXES.1 } else { &S_BOXES.0 };
-    std::array::from_fn(|index| {
-        let row = index % 4;
-        let column = index / 4;
-        let source_column = if inverse {
-            column + 4 - row
-        } else {
-            column + row
-        };
-        table[usize::from(state[4 * (source_column % 4) + row])]
-    })
-}
-
-fn aes_mix_columns(state: [u8; 16], inverse: bool) -> [u8; 16] {
-    let coefficients = if inverse {
-        [14, 11, 13, 9]
-    } else {
-        [2, 3, 1, 1]
-    };
-    std::array::from_fn(|index| {
-        let row = index % 4;
-        let column = index / 4;
-        coefficients
-            .into_iter()
-            .enumerate()
-            .fold(0, |value, (term, coefficient)| {
-                value ^ aes_field_product(state[4 * column + (row + term) % 4], coefficient)
-            })
-    })
-}
+use crate::ir::aes_round::{aes_mix_columns, aes_shift_sub};
 
 /// UDIV and SDIV on operands zero-extended to `bits`: the quotient rounded
 /// toward zero, zero for a zero divisor, and the most negative value for
