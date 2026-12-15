@@ -3115,6 +3115,8 @@ pub fn prepare_with(
         // must leave the registers its convention preserves as the
         // function received them (`tail_entry`).
         if fresh
+            && !(convention == CallConvention::GoInternalAmd64
+                && side.is_some_and(|side| side.go_abi_bridge))
             && let Some(built) = built
             && super::tail_entry::EntryState::new(function, image_convention, built).frameless()
             && !super::tail_entry::EntryState::new(function, image_convention, built)
@@ -3566,6 +3568,7 @@ fn tail_position_with(
                 // register as the function received it.
                 || (at_jump.is_some_and(|&(_, value)| {
                     super::structure_tail::joined_entry_offset(function, value, sp) == Some(0)
+                        || sp_entry_offset(function, value, sp) == Some(0)
                 }) && state.preserved_kept(values, convention))
         }
     };

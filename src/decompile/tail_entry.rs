@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! What a function must hand on at a tail jump (semantic profile bits 100
 //! and 101): the return address and the registers its convention
 //! preserves, each as the function received it.
@@ -56,6 +57,7 @@ use super::structure_tail::{entry_offset, link_register, register};
 fn offset(function: &Function, value: ValueId, sp: VarId) -> Option<i128> {
     entry_offset(function, value, sp, 0)
         .or_else(|| sp_entry_offset(function, value, sp).map(i128::from))
+        .or_else(|| super::structure_tail::joined_entry_offset(function, value, sp))
 }
 
 /// Most values, memory states and joins one judgement follows.
@@ -202,9 +204,15 @@ impl<'a> EntryState<'a> {
                     .all(|&(_, input)| self.entry(input, var, form, link, joins, steps))
             }
             Op::Load { .. } => match form {
-                Form::Whole => self
-                    .save(value, steps)
-                    .is_some_and(|saved| self.is_entry(saved, var)),
+                Form::Whole => self.save(value, steps).is_some_and(|saved| {
+                    // A prologue can itself follow a join. Prove the value
+                    // pushed on every incoming path, including a loop back
+                    // through the matching pop. Bound nested reload proofs.
+                    self.is_entry(saved, var)
+                        || (joins.len() < 32
+                            && matches!(self.function.value(saved).op, Op::Phi { var: same, .. } if same == var)
+                            && self.entry(saved, var, form, link, joins, steps))
+                }),
                 Form::Low64 => false,
             },
             // `ldp d8, d9`: the low half reloaded, the rest cleared.
@@ -340,6 +348,9 @@ impl<'a> EntryState<'a> {
                     }
                     memory = site.mem;
                 }
+                Op::Result { of, index } => {
+                    memory = self.copy_memory(*of, *index).ok_or(())?;
+                }
                 Op::Phi { inputs, .. } => {
                     if joins.contains(&memory) {
                         return Ok(None);
@@ -360,6 +371,59 @@ impl<'a> EntryState<'a> {
                 _ => return Err(()),
             }
         }
+    }
+
+    /// Follow REP MOVS through a loaded buffer pointer, possibly advanced
+    /// and aligned down. As for an ordinary store, this relies on the
+    /// no-alias assumption for an unescaped save. Never accept a destination
+    /// computed from the frame itself or an unknown memory effect.
+    fn copy_memory(&self, of: ValueId, index: u8) -> Option<ValueId> {
+        let f = self.function;
+        let Op::Intrinsic { name, args } = &f.value(of).op else {
+            return None;
+        };
+        let IntrinsicDef::Effect {
+            effect,
+            reads,
+            writes,
+            ..
+        } = f.intrinsics.get(*name as usize)?
+        else {
+            return None;
+        };
+        let var = |id: VarId| &f.vars[usize::from(id)].variable;
+        if !matches!(
+            effect.as_ref(),
+            Effect::X86String {
+                op: crate::ir::X86StringOp::Move,
+                repeat: crate::ir::X86Repeat::Count,
+                ..
+            }
+        ) || !matches!(var(*writes.get(usize::from(index))?), Variable::Memory)
+        {
+            return None;
+        }
+        let rdi = register(f, "rdi")?;
+        let mut dest = *args.get(reads.iter().position(|&id| id == rdi)?)?;
+        if let Op::Bin(BinaryOp::And, base, mask) = f.value(dest).op
+            && matches!(f.value(mask).op, Op::Const(c) if c.get() == u128::from(!7u64))
+        {
+            dest = base;
+        }
+        if let Op::Bin(BinaryOp::Add, base, by) = f.value(dest).op
+            && matches!(f.value(by).op, Op::Const(c) if c.get() <= 8)
+        {
+            dest = base;
+        }
+        if !matches!(f.value(dest).op, Op::Load { .. }) {
+            return None;
+        }
+        args.get(
+            reads
+                .iter()
+                .position(|&id| matches!(var(id), Variable::Memory))?,
+        )
+        .copied()
     }
 
     /// The pointer authentication of X30 that `result` is the new X30 of:
@@ -475,9 +539,12 @@ fn escaped(function: &Function, sp: VarId) -> BTreeSet<i128> {
             found.insert(offset);
         }
     };
-    for value in &function.values {
+    for (id, value) in function.values.iter().enumerate() {
         match &value.op {
             Op::Load { .. } | Op::Flags { .. } | Op::Cmp { .. } => {}
+            // A join of the same stack pointer on every path is not a use
+            // of the saved slot as data. Its consumers are checked below.
+            Op::Phi { var, .. } if *var == sp && offset(function, id as ValueId, sp).is_some() => {}
             Op::Store { v, .. } => escape(*v),
             Op::Call(site) => {
                 for arg in &site.args {

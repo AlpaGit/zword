@@ -71,6 +71,9 @@ pub struct GraphSideInfo {
     /// Derived afresh from the IR and the recorded answers for both entries.
     #[serde(skip)]
     pub(crate) go_forwarder: bool,
+    /// ELF Go ABI0 stub reestablishing the runtime registers before a jump.
+    #[serde(skip)]
+    pub(crate) go_abi_bridge: bool,
     /// Direct callees and the registers outside the convention's preserved
     /// set each hands back unchanged, read from the callee's code by the
     /// analysis (see `crate::callee_effects`).
@@ -224,6 +227,7 @@ impl GraphSideInfo {
             tail_targets: Vec::new(),
             go_tail_targets: Vec::new(),
             go_forwarder: false,
+            go_abi_bridge: false,
             darwin_stack_checks: Default::default(),
             terminal_noreturn_zero_args: Vec::new(),
             kept_across_calls: graph
@@ -1680,7 +1684,9 @@ fn call_shapes(
     // Bit 101: a register jump to a constant address a table declares a
     // function start is judged as the direct jump it is.
     let constant = if repeated_tail_jumps && mixed_tail_jumps && side.is_some() {
-        super::structure_tail::constant_jumps(function, callees)
+        // A stripped image can declare an entry in its function table
+        // without naming it. Use the same evidence as for a join of starts.
+        super::structure_tail::constant_jumps(function, known.unwrap_or(callees))
     } else {
         Vec::new()
     };
@@ -1834,6 +1840,8 @@ fn native_with_scratch(
             }
             side.tail_targets = starts;
             side.go_tail_targets = go_tail_targets(&ir, side, callees);
+            side.go_abi_bridge =
+                profile.has_go_contracts() && super::tailcall::go_abi_bridge(&ir, side);
             side.go_forwarder = profile.has_go_tail_inputs()
                 && super::tailcall::go_forwarder(&ir, side, callees, profile);
         }
@@ -2100,6 +2108,8 @@ fn native_with_scratch(
                 trimmed_side.tail_targets =
                     super::tailcall::trim_except(&mut again, callees, &kept, arm_starts);
                 trimmed_side.go_tail_targets = go_tail_targets(&again, &trimmed_side, callees);
+                trimmed_side.go_abi_bridge = profile.has_go_contracts()
+                    && super::tailcall::go_abi_bridge(&again, &trimmed_side);
                 trimmed_side.go_forwarder = profile.has_go_tail_inputs()
                     && super::tailcall::go_forwarder(&again, &trimmed_side, callees, profile);
                 calls::assume_go_register_abi(&mut again, Some(&trimmed_side));

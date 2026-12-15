@@ -48,6 +48,32 @@ use crate::ir::{ControlTarget, Effect, FunctionIr, IrBlock, LiftStatus, decode_h
 
 use super::calls::{CalleeSource, Start};
 
+/// ABI0 does not supply the ABIInternal values of g and the zero vector.
+/// Accept just the Linux amd64 TLS load and vector clear (in either order)
+/// immediately before a transfer to a recorded Go start.
+pub(super) fn go_abi_bridge(ir: &FunctionIr, side: &super::pipeline::GraphSideInfo) -> bool {
+    let ([target], [block]) = (side.go_tail_targets.as_slice(), ir.blocks.as_slice()) else {
+        return false;
+    };
+    let [first, second, jump] = block.instructions.as_slice() else {
+        return false;
+    };
+    const G: &str = "644c8b3425f8ffffff";
+    const ZERO: &str = "450f57ff";
+    side.format == "elf"
+        && side.architecture == "x86_64"
+        && *target != ir.entry
+        && block.start == ir.entry
+        && first.address == ir.entry
+        && first.address.checked_add(u64::from(first.size)) == Some(second.address)
+        && second.address.checked_add(u64::from(second.size)) == Some(jump.address)
+        && matches!(
+            (first.bytes.as_str(), second.bytes.as_str()),
+            (G, ZERO) | (ZERO, G)
+        )
+        && jump.status == LiftStatus::Exact
+        && jump_destination(&jump.effects) == Some(*target)
+}
 /// Most blocks one function is trimmed over.
 const MAX_BLOCKS: usize = 1 << 16;
 

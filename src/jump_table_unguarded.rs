@@ -339,6 +339,7 @@ fn masked_selector_rows(
     // A masked selector must use a contiguous low-bit mask at its last write.
     // Keep scanning for evidence of a discarded mask only in the setup window.
     let mut overwritten = false;
+    let mut discarded = false;
     for (distance, record) in before.iter().rev().enumerate() {
         let instruction = decode_any(record)?;
         let writes = !overwritten && writes_any(info, &instruction, &[selector]);
@@ -352,7 +353,31 @@ fn masked_selector_rows(
                 | Code::And_RAX_imm32
         ) && instruction.op0_kind() == OpKind::Register
             && instruction.op0_register().full_register() == selector;
-        if writes && masked {
+        // A byte write alone leaves the high bits live. An immediately following
+        // zero extension of that exact byte defines the entire index.
+        let byte_mask = if strict
+            && writes
+            && matches!(
+                instruction.code(),
+                Code::Movzx_r32_rm8 | Code::Movzx_r64_rm8
+            )
+            && instruction.op1_kind() == OpKind::Register
+        {
+            before
+                .len()
+                .checked_sub(distance + 2)
+                .and_then(|i| decode_any(&before[i]))
+                .filter(|mask| {
+                    mask.next_ip() == instruction.ip()
+                        && matches!(mask.code(), Code::And_AL_imm8 | Code::And_rm8_imm8)
+                        && mask.op0_kind() == OpKind::Register
+                        && mask.op0_register() == instruction.op1_register()
+                })
+        } else {
+            None
+        };
+        if (writes && masked) || byte_mask.is_some() {
+            let instruction = byte_mask.as_ref().unwrap_or(&instruction);
             let rows = usize::try_from(instruction.immediate(1))
                 .ok()
                 .filter(|&mask| mask < MAX_ROWS)
@@ -375,14 +400,17 @@ fn masked_selector_rows(
                     | OpKind::Immediate32to64
             )
         {
-            return None;
+            // An unrelated arithmetic mask cannot invalidate an earlier
+            // proof. With no proof, reject a discarded index mask or a
+            // mask immediately before the dispatch setup.
+            discarded |= instruction.op0_register().full_register() == selector || distance <= 1;
         }
         overwritten |= writes;
         if overwritten && (!strict || distance + 1 >= MAX_SETUP) {
             break;
         }
     }
-    Some(None)
+    (!discarded).then_some(None)
 }
 
 /// Whether `address`, outside the function's declared extent, lies in a
@@ -1746,6 +1774,26 @@ pub(super) mod mask_tests {
             "mask-frozen",
         )?;
         assert!(frozen.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_interleaved_mask_or_an_extended_byte_bounds_the_index() -> anyhow::Result<()> {
+        for (setup, name) in [
+            ([0x83, 0xe0, 3, 0x83, 0xe6, 7], "independent"), // and eax,3; and esi,7
+            ([0x80, 0xe2, 3, 0x0f, 0xb6, 0xc2], "extended"), // and dl,3; movzx eax,dl
+        ] {
+            let mut code = masked_code([0; 3]);
+            code[8] -= 1;
+            code.splice(..5, setup);
+            let cases = CASES.map(|pc| pc + 1);
+            let image = build_elf(&code, code.len() as u64, &rows_to(&cases));
+            let (_, table) = analyzed(&image, 0x40_1014, AnalysisProfile::Current, name)?;
+            let table = table.expect("four proven cases");
+            assert_eq!(targets(&table), cases);
+            assert_eq!(table.guard_address, 0x40_1000);
+            assert!(table.assumptions.is_empty());
+        }
         Ok(())
     }
 

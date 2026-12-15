@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! The slot-types layer (`PassSet::SLOT_TYPES`, bit 111) and the
 //! byte-access layer over it (`PassSet::BYTE_ACCESS`, bit 112).
 //!
@@ -175,16 +176,16 @@ impl Shape {
 /// of each.
 struct Former {
     parent: Vec<u32>,
-    roots: BTreeMap<u32, Root>,
+    roots: BTreeMap<u32, (Root, Option<ValueId>)>,
 }
 
 impl Former {
     fn new(parent: &[u32], seeds: &BTreeMap<ValueId, Vec<Fact>>) -> Self {
         let mut parent = parent.to_vec();
-        let mut roots: BTreeMap<u32, Root> = BTreeMap::new();
+        let mut roots: BTreeMap<u32, (Root, Option<ValueId>)> = BTreeMap::new();
         for (&id, list) in seeds {
             if (id as usize) < parent.len() {
-                let root = roots.entry(find(&mut parent, id)).or_default();
+                let (root, _) = roots.entry(find(&mut parent, id)).or_default();
                 for fact in list {
                     root.learn(fact, pointer_fact(fact));
                 }
@@ -199,7 +200,7 @@ impl Former {
             && self
                 .roots
                 .get(&find(&mut self.parent, id))
-                .is_some_and(|root| root.pointer.is_some() && !root.mixed && !root.integer)
+                .is_some_and(|(root, _)| root.pointer.is_some() && !root.mixed && !root.integer)
     }
 }
 
@@ -846,6 +847,32 @@ impl Pass<'_> {
             &steps,
             chosen,
         )?;
+        // Slot inference drops numeric joins to keep integers out of typed
+        // pointee groups. Keep a documented scalar or opaque return attached
+        // to its evidence even when its phi is not printed as a local. Only
+        // connect the result and its seeds, never the other arms of the phi.
+        if !former.roots.is_empty() {
+            for block in &self.function.blocks {
+                if let Terminator::Return { values, .. } = &block.term
+                    && let Some(id) = super::super::emit::returned(self.function, values)
+                    && matches!(self.value(id).op, Op::Phi { .. })
+                    && let Some((root, result)) =
+                        former.roots.get_mut(&find(&mut former.parent, id))
+                    && root.pointer.is_none()
+                    && !root.mixed
+                {
+                    union(&mut parent, *result.get_or_insert(id), id);
+                }
+            }
+            for (&id, facts) in seeds {
+                if (id as usize) < former.parent.len()
+                    && let Some((_, Some(result))) = former.roots.get(&find(&mut former.parent, id))
+                    && facts.iter().any(|fact| !fact.source.is_weak())
+                {
+                    union(&mut parent, *result, id);
+                }
+            }
+        }
         Some((parent, extension))
     }
 

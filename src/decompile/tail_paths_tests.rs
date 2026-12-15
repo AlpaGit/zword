@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Tests of tail jumps a function reaches on several paths, from the
 //! instruction bytes of compiled functions (python3.12 of the benchmark
 //! corpus). Each jump is a `jmp rel32` to a start the image declares, which
@@ -448,6 +449,88 @@ fn a_jump_reached_with_the_entry_stack_on_every_path_is_a_tail_call() {
 }
 
 /// The jump of [`rejoined`] stays unrecovered and the function partial.
+#[test]
+fn a_second_save_preserves_the_value_from_every_path_into_the_prologue() {
+    for (push, restored) in [("53", true), ("57", false)] {
+        let mut graph = graph_of(
+            "elf",
+            "x86_64",
+            &[
+                (
+                    0x1000,
+                    &[
+                        ("85f6", "next", &[]),
+                        ("7402", "conditional_branch", &[0x1006, 0x1004]),
+                    ],
+                ),
+                (0x1004, &[(push, "next", &[]), ("5b", "next", &[])]),
+                (
+                    0x1006,
+                    &[
+                        ("53", "next", &[]), // push rbx
+                        ("4889fb", "next", &[]),
+                        ("5b", "next", &[]), // pop rbx
+                        ("e9f00f0000", "branch", &[0x2000]),
+                    ],
+                ),
+            ],
+        );
+        name_tail_jumps(&mut graph, &[(0x100b, 0x2000)]);
+        let output = run(&graph, profile::current());
+        assert_eq!(
+            tail_calls(&output) == [0x2000],
+            restored,
+            "{}",
+            output.decompilation.text()
+        );
+    }
+}
+
+#[test]
+fn a_bulk_copy_through_a_loaded_pointer_preserves_a_private_save() {
+    // Change the destination from a loaded pointer to the saved RBX slot.
+    for (destination, restored) in [("488b3f", true), ("4889e7", false)] {
+        let mut graph = graph_of(
+            "elf",
+            "x86_64",
+            &[
+                (
+                    0x1000,
+                    &[
+                        ("53", "next", &[]),
+                        ("4889f3", "next", &[]),
+                        ("85d2", "next", &[]),
+                        ("7410", "conditional_branch", &[0x1018, 0x1008]),
+                    ],
+                ),
+                (
+                    0x1008,
+                    &[
+                        ("56", "next", &[]),
+                        (destination, "next", &[]),
+                        ("4883c708", "next", &[]),
+                        ("4883e7f8", "next", &[]),
+                        ("f348a5", "next", &[]),
+                        ("5e", "next", &[]),
+                    ],
+                ),
+                (
+                    0x1018,
+                    &[("5b", "next", &[]), ("e9e20f0000", "branch", &[0x2000])],
+                ),
+            ],
+        );
+        name_tail_jumps(&mut graph, &[(0x1019, 0x2000)]);
+        let output = run(&graph, profile::current());
+        assert_eq!(
+            tail_calls(&output) == [0x2000],
+            restored,
+            "{}",
+            output.decompilation.text()
+        );
+    }
+}
+
 fn stays_unrecovered(name: &str, graph: &FunctionGraph) {
     for profile in [
         profile::before_repeated_tail_jumps(),

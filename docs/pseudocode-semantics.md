@@ -364,7 +364,11 @@ The binary generation counter under bit 127 advances to 14. ELF x86-64 discovery
 
 A stored identifier uses bits 0 through 6 for its base row. Bits 7 through 11 select the rendering family. A zero there preserves the earlier fork layout. Family 1 requests the current renderer. Families 2 through 8 select the passes appropriate for the graph's architecture and format. Family 16 identifies an independent subset of the 0.2.3 passes. Only that family interprets the high bits as upstream rendering flags. In the fork layout, bit 127 marks the generation counter in bits 115 through 126.
 
-A mask proves a jump table's length only when its low bits are contiguous and every row reaches a verified target. No edge may enter the dispatch between the mask and the jump. A row load with an FS or GS override or a 32-bit effective address cannot supply this proof. The independent byte and shift proofs below retain their own requirements.
+A mask proves a jump table's length only when its low bits are contiguous and every row reaches a verified target. A byte mask requires an immediate zero extension of that same byte into the index. No edge may enter the dispatch between the mask and the jump. A row load with an FS or GS override or a 32-bit effective address cannot supply this proof. The independent byte and shift proofs below retain their own requirements.
+
+On x86-64, a saved register can reach a second prologue through a join if all incoming paths preserve its value. A bulk copy through a loaded pointer relies on the same assumption about private saves as a store. A frame address used as the destination supplies no such proof. An ELF Go wrapper can restore the runtime registers with the TLS load into R14 and the clearing of XMM15, in either order, immediately before jumping to a Go start.
+
+Local type inference keeps a documented scalar or opaque result connected to its return value when a join also carries integer arithmetic. That result alone supplies no pointee type to other values in the join.
 
 Callee journal versions 66 and 67 identify the additional call and unwind answers. Readers verify the version against the recorded evidence. A store can hold plans from several releases. Each release reopens its own plans and names the producer of a plan it cannot read.
 

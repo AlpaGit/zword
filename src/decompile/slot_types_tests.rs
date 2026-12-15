@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! Types of frame slots and parameters (bits 111 and 112), lifted from
 //! instruction bytes. Each x86-64 case is the body of a function with a
 //! frame pointer and 0x30 bytes of locals, printed before the layers and
@@ -486,6 +487,43 @@ fn a_register_that_holds_a_pointer_or_a_byte_joins_nothing() {
     has(&found.before, "char *v1 = strchr(rdi, 0x2c);");
     has(&found.after, "char *v1 = strchr(rdi, 0x2c);");
     has(&found.after, "var_8 = v1;");
+}
+
+#[test]
+fn a_numeric_return_keeps_its_documented_type_when_another_slot_gains_one() {
+    // Store strchr's result, then return either its length or a byte.
+    let mut graph = graph_of(
+        "elf",
+        "x86_64",
+        &[
+            (
+                0x1000,
+                &[
+                    ("55", "next", &[]),
+                    ("4889e5", "next", &[]),
+                    ("4883ec30", "next", &[]),
+                    ("48897dd8", "next", &[]),
+                    ("488b45d8", "next", &[]),
+                    ("be2c000000", "next", &[]),
+                    ("4889c7", "next", &[]),
+                    ("e8f37f0000", "call", &[]),
+                    ("488945f8", "next", &[]),
+                    ("488b7df8", "next", &[]),
+                    ("e8d67f0000", "call", &[]),
+                    ("4885c0", "next", &[]),
+                    ("7504", "conditional_branch", &[0x1033, 0x102f]),
+                ],
+            ),
+            (0x102f, &[("0fb645d8", "next", &[])]),
+            (0x1033, &[("c9", "next", &[]), ("c3", "return", &[])]),
+        ],
+    );
+    graph.call_targets = vec![0x9000, 0x9010];
+    let found = case_of(&graph);
+    for text in [&found.before, &found.after] {
+        assert!(text.contains("size_t sub_1000("), "{text}");
+    }
+    has(&found.after, "char *var_8;");
 }
 
 #[test]

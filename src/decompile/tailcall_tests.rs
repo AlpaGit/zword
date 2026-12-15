@@ -458,6 +458,47 @@ fn go_tail_wrapper_tracks_receiver_adjustments_and_scratch_loads() {
 }
 
 #[test]
+fn go_abi_bridge_restores_the_runtime_registers_before_a_known_jump() {
+    use crate::decompile::tail_paths_tests::{graph_of, name_tail_jumps};
+    let source = Starts(HashMap::from([(0x2000, ("destination", Start::Go))]));
+    let g = "644c8b3425f8ffffff";
+    let zero = "450f57ff";
+    for (a, b, bridge) in [
+        (g, zero, true),
+        (zero, g, true),
+        ("644c8b3425f0ffffff", zero, false),
+    ] {
+        let mut graph = graph_of(
+            "elf",
+            "x86_64",
+            &[(
+                0x1000,
+                &[
+                    (a, "next", &[]),
+                    (b, "next", &[]),
+                    ("e9ee0f0000", "branch", &[0x2000]),
+                ],
+            )],
+        );
+        name_tail_jumps(&mut graph, &[(0x100d, 0x2000)]);
+        let output = pipeline::run_with(
+            &graph,
+            &pipeline::Context::for_profile(profile::current()),
+            &source,
+        );
+        let function = output.ssa.hir().expect("native HIR");
+        assert_eq!(
+            matches!(&function.blocks[0].term, Terminator::TailCall { site, .. }
+            if site.convention == Some(crate::ir::CallConvention::GoInternalAmd64)
+              && matches!(site.target, Target::Direct { address: 0x2000 })),
+            bridge,
+            "{}",
+            text(&output)
+        );
+    }
+}
+
+#[test]
 fn a_jump_to_a_go_function_passes_gos_argument_registers() {
     // Regression: `f` at 0 has no calls of its own, sets R11 to 8 and jumps
     // to the Go function at 0x100 (as `runtime.gcWriteBarrier1` jumps to
