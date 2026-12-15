@@ -16,7 +16,7 @@ use crate::analysis::{
     AnalysisStatus, BoundaryConfidence, FunctionGraph, TAIL_JUMP_WARNING_PREFIX,
 };
 use crate::arm32::ArmMode;
-use crate::ir::{CallConvention, Effect, FunctionIr, LiftStatus, lift_function_for_profile};
+use crate::ir::{CallConvention, Effect, FunctionIr, LiftStatus};
 use crate::jump_table::JumpTableEvidence;
 use crate::ssa::{FunctionSsa, SsaStatus, build_ssa};
 
@@ -119,6 +119,10 @@ pub struct GraphSideInfo {
     /// under generation 6 (runtime-only, not stored).
     #[serde(skip)]
     pub(crate) pad_defined_regs: Option<&'static [&'static str]>,
+    /// The local IR uses instructions that the register summary cannot
+    /// follow. This is derived again on replay from the selected profile.
+    #[serde(skip)]
+    pub(crate) beyond_summary: bool,
 }
 
 /// Warnings of a partial graph whose cause is visible in the HIR itself.
@@ -256,7 +260,21 @@ impl GraphSideInfo {
             float_sites: Default::default(),
             arm32_vfp_arguments: false,
             pad_defined_regs: None,
+            beyond_summary: false,
         }
+    }
+
+    fn lift(
+        graph: &FunctionGraph,
+        profile: &SemanticProfile,
+        callees: &dyn CalleeSource,
+    ) -> (FunctionIr, Option<Self>) {
+        let (ir, beyond_summary) = crate::ir::lift_for_analysis(graph, profile);
+        let mut side = Self::for_semantics(graph, profile, callees);
+        if let Some(side) = &mut side {
+            side.beyond_summary = beyond_summary;
+        }
+        (ir, side)
     }
 
     pub(super) fn for_semantics(
@@ -614,8 +632,7 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
             Some(exports) => exports,
             None => callees,
         };
-        let ir = lift_function_for_profile(graph, profile);
-        let side = GraphSideInfo::for_semantics(graph, profile, callees);
+        let (ir, side) = GraphSideInfo::lift(graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(graph);
         let recovery = recovery_document(graph, profile, expected);
@@ -763,8 +780,7 @@ fn with_unwind_parts(
                                 "the landing pads together repeat more than {budget} instructions"
                             ))
                         } else {
-                            let ir = lift_function_for_profile(&graph, profile);
-                            let mut side = GraphSideInfo::for_semantics(&graph, profile, callees);
+                            let (ir, mut side) = GraphSideInfo::lift(&graph, profile, callees);
                             if wide_call_arity && let Some(side) = &mut side {
                                 side.pad_defined_regs = Some(elf_pad_live_ins(profile, abi));
                             }
@@ -953,8 +969,7 @@ pub(crate) fn run_owned_with_signature_scratch(
             Some(exports) => exports,
             None => callees,
         };
-        let ir = lift_function_for_profile(&graph, profile);
-        let side = GraphSideInfo::for_semantics(&graph, profile, callees);
+        let (ir, side) = GraphSideInfo::lift(&graph, profile, callees);
         let expected =
             profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(&graph);
         let recovery = recovery_document(&graph, profile, expected);
@@ -1083,8 +1098,7 @@ pub(crate) fn read_signature(
             only: true,
             answer: None,
         };
-        let ir = lift_function_for_profile(&graph, profile);
-        let side = GraphSideInfo::for_semantics(&graph, profile, callees);
+        let (ir, side) = GraphSideInfo::lift(&graph, profile, callees);
         drop(graph);
         drop(run_lifted_with_scratch(
             ir,
@@ -1216,8 +1230,7 @@ fn with_exception_continuations_scratch(
             pe_catch::Kind::LandingPad => profile::with_precise_noreturn_for_graph(profile, &graph),
             pe_catch::Kind::Continuation => profile,
         };
-        let ir = lift_function_for_profile(&graph, profile);
-        let side = GraphSideInfo::for_semantics(&graph, profile, callees);
+        let (ir, side) = GraphSideInfo::lift(&graph, profile, callees);
         drop(graph);
         let routine = run_lifted_with_scratch(ir, side, profile, callees, scratch, None);
         if routine.fallback.is_some()
@@ -1409,6 +1422,8 @@ fn run_lifted_with_scratch(
     debug_assert!(profile.passes.contains(PassSet::PRUNED_SSA));
     let options = BuildOptions {
         call_results: profile.passes.contains(PassSet::CALLS),
+        observe_all_exits: side.as_ref().is_some_and(|s| s.beyond_summary)
+            && register_only_leaf(&ir),
         aarch64_ccmp_flags: profile.has_readable_structure(),
         aarch64_fp_slices: profile.has_float_slices()
             || side.as_ref().is_none_or(|graph| graph.format != "macho"),
@@ -1418,6 +1433,29 @@ fn run_lifted_with_scratch(
     let mut output = native_with_scratch(ir, side, profile, &options, callees, scratch, fork);
     super::resource_calls::annotate(&mut output, callees);
     output
+}
+
+// A leaf may communicate only through private register conventions.
+// In particular no ABI observes the high ZMM quarters of such a helper.
+// Restrict the extra exit observations to straight-line register writes.
+fn register_only_leaf(ir: &FunctionIr) -> bool {
+    let [block] = ir.blocks.as_slice() else {
+        return false;
+    };
+    let mut returns = false;
+    for effect in block.instructions.iter().flat_map(|i| &i.effects) {
+        match effect {
+            Effect::Write {
+                destination: crate::ir::Location::Register { .. },
+                ..
+            }
+            | Effect::Flags { .. }
+            | Effect::Nop => {}
+            Effect::Return { .. } => returns = true,
+            _ => return false,
+        }
+    }
+    returns
 }
 
 fn ssa_status(status: Status) -> SsaStatus {
@@ -2924,6 +2962,23 @@ fn typed_text(
     if let Some(plan) = pair_plan {
         super::pair_results::unsettle(function, plan);
     }
+    let beyond_summary = side.is_some_and(|s| s.beyond_summary);
+    if beyond_summary
+        && function.blocks.iter().any(|b| {
+            matches!(&b.term, hir::Terminator::Return { values, .. }
+            if super::emit::register_outputs(function, values).next().is_some())
+        })
+    {
+        if function.issues.len() < hir::MAX_ISSUES {
+            function.issues.push(hir::Issue {
+                kind: hir::IssueKind::RegisterOutputs,
+                address: Some(function.entry),
+            });
+        } else {
+            function.omitted_issues += 1;
+        }
+        function.status = hir::Status::Partial;
+    }
     if profile.strict_returns()
         && unread.is_none()
         && !has_return_contract
@@ -2934,6 +2989,9 @@ fn typed_text(
             // A possible RDX read also contradicts a bare return. A weak
             // discard alone only casts doubt on a displayed scalar.
             let risk = std::cell::LazyCell::new(|| callees.uncertain_result(function.entry));
+            // A live register on return can just be a temporary. If
+            // interprocedural analysis could not see these operations,
+            // its silence cannot establish the result's location or width.
             function.blocks.iter().any(|b| match &b.term {
                 // The summary displays a forwarded result even when the
                 // function has no local return instruction.
@@ -2941,8 +2999,10 @@ fn typed_text(
                 hir::Terminator::Return { values, .. } => {
                     match super::emit::returned_at(function, values) {
                         Some((hir::RetLoc::Integer(_), _)) => {
-                            super::emit::shown_pair(function, values).is_none() && risk.is_some()
+                            super::emit::shown_pair(function, values).is_none()
+                                && (beyond_summary || risk.is_some())
                         }
+                        Some((hir::RetLoc::Vector(_), _)) => beyond_summary,
                         None => *risk == Some(calls::ResultRisk::SecondRegister),
                         _ => false,
                     }

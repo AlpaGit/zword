@@ -487,6 +487,9 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         }
         IssueKind::FloatReturnNotRendered => "floating-point return value is not rendered",
         IssueKind::UncertainResult => "caller evidence leaves the result register set uncertain",
+        IssueKind::RegisterOutputs => {
+            "vector or mask state at return has no verified output convention"
+        }
         IssueKind::FloatCallArgumentNotRendered => "floating-point call argument is not rendered",
         IssueKind::SecondResultInX1 => {
             "a value is left in x1 at the return; it may be the second half of the result"

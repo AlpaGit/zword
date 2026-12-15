@@ -181,6 +181,9 @@ pub enum IssueKind {
     SecondResultInRdx,
     /// The observed callers leave the displayed return contract ambiguous.
     UncertainResult,
+    /// A register-only helper has live vector or mask outputs outside
+    /// the available calling convention.
+    RegisterOutputs,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

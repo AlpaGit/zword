@@ -488,6 +488,28 @@ pub fn printed_operands(
     }
 }
 
+/// Changed vector and mask roots at a private register convention exit.
+/// The emitter and the liveness walk must see the same operands in order.
+pub(super) fn register_outputs<'a>(
+    function: &'a Function,
+    values: &'a [(RetLoc, ValueId)],
+) -> impl Iterator<Item = (&'a str, ValueId)> {
+    values.iter().filter_map(|&(loc, value)| {
+        let RetLoc::Live(var) = loc else { return None };
+        let Variable::Register { root } = &function.vars.get(usize::from(var))?.variable else {
+            return None;
+        };
+        if matches!(function.value(value).op, Op::LiveIn(input) if input == var) {
+            return None;
+        }
+        (root.starts_with("xmm")
+            || root.starts_with("ymmh")
+            || root.starts_with("zmm")
+            || root.starts_with('k'))
+        .then_some((root.as_str(), value))
+    })
+}
+
 /// The operands of a block's terminator that the output shows.
 pub fn terminator_operands(
     function: &Function,
@@ -505,6 +527,9 @@ pub fn terminator_operands(
         }
         Terminator::Switch { sel, .. } => out.push(*sel),
         Terminator::Return { target, values, .. } => {
+            if function.has_issue(IssueKind::RegisterOutputs) {
+                out.extend(register_outputs(function, values).map(|(_, v)| v));
+            }
             out.extend(pac_lr_return_target(function, *target));
             match pair_returned(function, values) {
                 Some((low, high)) => out.extend([low, high]),

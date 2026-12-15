@@ -35,6 +35,54 @@ fn sha_implicit_input_is_in_ssa_only_with_the_new_lift() {
 }
 
 #[test]
+fn extended_body_cannot_prove_the_width_of_a_returned_temporary() {
+    // KORTESTQ followed by SETZ AL preserves the unrelated high 56 bits.
+    // Even a closed local computation cannot declare those bits an ABI result.
+    let graph = graph_from_insns(
+        "elf",
+        &[
+            (&[0xb8, 0x80, 0x80, 0x80, 0x80], "next"),
+            (&[0xc4, 0xe1, 0xf8, 0x98, 0xc0], "next"),
+            (&[0x0f, 0x94, 0xc0], "next"),
+            (&[0xc3], "return"),
+        ],
+    );
+    let out = pipeline::run(&graph, &pipeline::Context::current());
+    assert_eq!(out.ir.exact_count, 4);
+    assert_eq!(
+        out.decompilation.status,
+        crate::decompile::DecompilationStatus::Partial
+    );
+    assert!(out.decompilation.unknowns.iter().any(|u| {
+        u.address == Some(graph.entry) && u.reason.contains("result register set uncertain")
+    }));
+}
+
+#[test]
+fn register_only_helper_preserves_the_computed_exit_quarters() {
+    let graph = graph_from_insns(
+        "elf",
+        &[
+            (&[0x62, 0xf2, 0x65, 0x48, 0x8d, 0xd0], "next"),
+            (&[0xc3], "return"),
+        ],
+    );
+    let out = pipeline::run(&graph, &pipeline::Context::current());
+    let text = out.decompilation.text();
+    assert_eq!(
+        out.decompilation.status,
+        crate::decompile::DecompilationStatus::Partial
+    );
+    for root in ["xmm2", "ymmh2", "zmm2_2", "zmm3_2"] {
+        assert!(
+            text.contains(&format!("__register_at_exit(\"{root}\",")),
+            "{text}"
+        );
+    }
+    assert!(text.contains("__lookup_epi8("), "{text}");
+}
+
+#[test]
 fn independent_carry_chains() {
     for (prefix, overflow) in [(0x66, false), (0xf3, true)] {
         let m = execute(&[prefix, 0x48, 0x0f, 0x38, 0xf6, 0xf1]);

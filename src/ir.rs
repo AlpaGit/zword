@@ -4309,7 +4309,7 @@ pub(crate) fn lift_function_for_schema_x1(
     lift_function_with_layers(
         graph,
         schema_version,
-        X86Layers::default(),
+        &mut X86Layers::default(),
         arm64e_x1,
         false,
         false,
@@ -4317,17 +4317,29 @@ pub(crate) fn lift_function_for_schema_x1(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn lift_function_for_profile(
     graph: &FunctionGraph,
     profile: &crate::decompile::profile::SemanticProfile,
 ) -> FunctionIr {
+    lift_for_analysis(graph, profile).0
+}
+
+/// The register summary still uses the schema-only lift. Report when
+/// the body depends on a rule outside that summary's instruction set.
+pub(crate) fn lift_for_analysis(
+    graph: &FunctionGraph,
+    profile: &crate::decompile::profile::SemanticProfile,
+) -> (FunctionIr, bool) {
+    let mut x86 = X86Layers {
+        leavew: profile.has_leavew(),
+        integer_extensions: profile.has_x86_integer_extensions(),
+        beyond_summary: false,
+    };
     let mut ir = lift_function_with_layers(
         graph,
         profile.ir_schema,
-        X86Layers {
-            leavew: profile.has_leavew(),
-            integer_extensions: profile.has_x86_integer_extensions(),
-        },
+        &mut x86,
         profile.has_arm64e_x1(),
         profile.has_tindex_changes(),
         profile.has_a64_gaps(),
@@ -4339,7 +4351,7 @@ pub(crate) fn lift_function_for_profile(
     if profile.has_linux_exit() {
         mark_linux_exits(graph, &mut ir);
     }
-    ir
+    (ir, x86.beyond_summary)
 }
 
 /// The Linux system calls a graph ends its paths at, with the name of each:
@@ -4502,7 +4514,7 @@ fn lift_function_with_leavew(
     lift_function_with_layers(
         graph,
         schema_version,
-        X86Layers {
+        &mut X86Layers {
             leavew,
             ..X86Layers::default()
         },
@@ -4513,17 +4525,18 @@ fn lift_function_with_leavew(
     )
 }
 
-// Passed by value to every record, independent of the stored graph schema.
-#[derive(Clone, Copy, Default)]
+// One accumulator per lift, independent of the stored graph schema.
+#[derive(Default)]
 struct X86Layers {
     leavew: bool,
     integer_extensions: bool,
+    beyond_summary: bool,
 }
 
 fn lift_function_with_layers(
     graph: &FunctionGraph,
     schema_version: u32,
-    x86: X86Layers,
+    x86: &mut X86Layers,
     arm64e_x1: bool,
     tindex_changes: bool,
     conditional_compares: bool,
@@ -5289,13 +5302,13 @@ pub(crate) fn graph_has_x86_xmm_argument_write(graph: &FunctionGraph) -> bool {
 }
 
 fn lift_record_for_schema(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
-    lift_x86_record(record, schema_version, X86Layers::default())
+    lift_x86_record(record, schema_version, &mut X86Layers::default())
 }
 
 fn lift_x86_record(
     record: &InstructionRecord,
     schema_version: u32,
-    layers: X86Layers,
+    layers: &mut X86Layers,
 ) -> InstructionIr {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
@@ -5322,6 +5335,7 @@ fn lift_x86_record(
         && !instruction.has_lock_prefix()
         && let Some(effects) = x86_simd_vector::lift_integer_extensions(&instruction)
     {
+        layers.beyond_summary = true;
         (LiftStatus::Exact, effects)
     } else if layers.leavew
         && schema_version >= X86_CORE_IR_SCHEMA_VERSION

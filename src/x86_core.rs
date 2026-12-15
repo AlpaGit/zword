@@ -1314,7 +1314,7 @@ mod tests {
                     lift_x86_record(
                         record,
                         X86_CORE_IR_SCHEMA_VERSION,
-                        X86Layers {
+                        &mut X86Layers {
                             leavew: enabled,
                             ..X86Layers::default()
                         },

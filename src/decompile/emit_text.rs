@@ -5579,7 +5579,10 @@ impl Printer<'_> {
         else {
             return None;
         };
-        if emit::pac_lr_return_target(self.function, *target).is_some()
+        if self
+            .function
+            .has_issue(super::hir::IssueKind::RegisterOutputs)
+            || emit::pac_lr_return_target(self.function, *target).is_some()
             || emit::returned(self.function, values).is_some()
         {
             return None;
@@ -5751,6 +5754,20 @@ impl Printer<'_> {
         };
         match &function.blocks[block as usize].term {
             Terminator::Return { target, values, .. } => {
+                if function.has_issue(super::hir::IssueKind::RegisterOutputs) {
+                    for (root, value) in emit::register_outputs(function, values) {
+                        self.token(
+                            line,
+                            "__register_at_exit",
+                            TokenKind::Keyword,
+                            origin,
+                            Basis::Derived,
+                        );
+                        let _ = write!(line.text, "(\"{root}\", ");
+                        self.operand(line, value, TERNARY + 1);
+                        line.text.push_str("); ");
+                    }
+                }
                 let target = emit::pac_lr_return_target(function, *target);
                 if let Some(target) = target {
                     // The symbolic transfer keeps the authenticated address
