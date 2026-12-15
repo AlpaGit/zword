@@ -324,6 +324,9 @@ pub struct BodySignature {
 pub enum BodyReturn {
     /// A value of no library type, or nothing the text says.
     Unknown,
+    /// Generation eight. The body explicitly warns of an unresolved
+    /// return register. A wrapper cannot turn it into a certain scalar.
+    Uncertain,
     /// Its text is declared `void`: no exit leaves a value.
     Void,
     /// Every exit leaves a value of this type.
@@ -1045,7 +1048,8 @@ pub(crate) fn infer_all_with_return_recovery(
 /// function may return a result: its returns then decide nothing alone.
 ///
 /// With `callee_types` (the callee-types layer), a callee no prototype
-/// types whose own text is declared `void` counts too.
+/// types whose own text is declared `void` counts too. The second answer
+/// reports a return that forwards a callee's unresolved result register.
 pub fn void_call_results(
     function: &Function,
     table: &CallTable,
@@ -1054,9 +1058,9 @@ pub fn void_call_results(
     architecture: &str,
     callee_types: Option<&'static SemanticProfile>,
     return_recovery: bool,
-) -> Vec<(ValueId, VoidCallee)> {
+) -> (Vec<(ValueId, VoidCallee)>, bool) {
     let Some(abi) = AbiId::default_for(format, architecture) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut pass = Pass {
         function,
@@ -1083,6 +1087,8 @@ pub fn void_call_results(
         return_recovery,
     };
     pass.bodies = pass.collect_bodies_for_void(callee_types);
+    let forwarded = callee_types.is_some_and(SemanticProfile::strict_returns)
+        && pass.forwards_uncertain_result();
     let tails_void = function.blocks.iter().enumerate().all(|(index, block)| {
         !matches!(block.term, Terminator::TailCall { .. })
             || table
@@ -1090,9 +1096,9 @@ pub fn void_call_results(
                 .is_some_and(|call| pass.void_callee(call).is_some())
     });
     if !tails_void {
-        return Vec::new();
+        return (Vec::new(), forwarded);
     }
-    table
+    let void = table
         .calls
         .iter()
         .filter(|call| !call.tail)
@@ -1100,10 +1106,59 @@ pub fn void_call_results(
             let result = call.result?;
             Some((result, pass.void_callee(call)?))
         })
-        .collect()
+        .collect();
+    (void, forwarded)
 }
 
 impl<'a> Pass<'a> {
+    /// Follow the actual returned values. An unrelated uncertain call in
+    /// the same function has no bearing on the wrapper's return contract.
+    fn forwards_uncertain_result(&self) -> bool {
+        if !self
+            .bodies
+            .values()
+            .any(|b| b.returns == BodyReturn::Uncertain)
+        {
+            return false;
+        }
+        let uncertain = |call: &RecoveredCall| {
+            self.body_of(call)
+                .is_some_and(|b| b.returns == BodyReturn::Uncertain)
+        };
+        (0u32..)
+            .zip(&self.function.blocks)
+            .any(|(i, b)| match &b.term {
+                Terminator::TailCall { .. } => self.table.of_block(i).is_some_and(uncertain),
+                Terminator::Return { values, .. } => {
+                    super::emit::returned_at(self.function, values)
+                        .is_some_and(|(_, v)| self.uncertain_origin(v, &mut 64))
+                        || super::emit::shown_pair(self.function, values)
+                            .is_some_and(|(_, high)| self.uncertain_origin(high, &mut 64))
+                }
+                _ => false,
+            })
+    }
+
+    fn uncertain_origin(&self, id: ValueId, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            // A cycle or unfinished join cannot exclude a live result.
+            return true;
+        }
+        *budget -= 1;
+        match &self.value(id).op {
+            Op::CallResult { call, .. } => self
+                .table
+                .of_value(*call)
+                .and_then(|call| self.body_of(call))
+                .is_some_and(|b| b.returns == BodyReturn::Uncertain),
+            Op::Ext { v, .. } | Op::Extract { v, .. } => self.uncertain_origin(*v, budget),
+            Op::Phi { inputs, .. } => inputs
+                .iter()
+                .any(|&(_, v)| self.uncertain_origin(v, budget)),
+            _ => false,
+        }
+    }
+
     fn value(&self, id: ValueId) -> &'a super::hir::Value {
         self.function.value(id)
     }
@@ -4628,6 +4683,7 @@ pub(crate) mod binary_codec {
         }
         match returns {
             BodyReturn::Unknown => out.push(0),
+            BodyReturn::Uncertain => out.push(3),
             BodyReturn::Void => out.push(1),
             BodyReturn::Typed(ty) => {
                 out.push(2);
@@ -4927,6 +4983,7 @@ pub(crate) mod binary_codec {
             0 => BodyReturn::Unknown,
             1 => BodyReturn::Void,
             2 => BodyReturn::Typed(cursor.shared_type(0)?),
+            3 => BodyReturn::Uncertain,
             _ => bail!("invalid binary body signature return tag"),
         };
         ensure!(

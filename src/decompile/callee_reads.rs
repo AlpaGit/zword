@@ -1369,9 +1369,10 @@ pub(crate) fn signature_of_text(
         super::profile::base_profile_id(profile.id) >= super::profile::SYSTEM_FLOAT_VALUES_PROFILE;
     let pairs = profile.has_pair_results();
     let second_reason = |unknown: &crate::decompile::Unknown| {
-        pairs
-            && (float_reason(unknown, IssueKind::SecondResultInX1)
-                || float_reason(unknown, IssueKind::SecondResultInRdx))
+        (profile.strict_returns() && float_reason(unknown, IssueKind::UncertainResult))
+            || pairs
+                && (float_reason(unknown, IssueKind::SecondResultInX1)
+                    || float_reason(unknown, IssueKind::SecondResultInRdx))
     };
     let unknowns = &decompilation.unknowns;
     let float_only = decompilation.status == crate::decompile::DecompilationStatus::Partial
@@ -1408,6 +1409,7 @@ pub(crate) fn signature_of_text(
                 .and_then(|types| types.returns.as_ref())
                 .is_some_and(|returns| returns.ty == "void"));
     let returns = match typed {
+        _ if float_result && profile.strict_returns() => BodyReturn::Uncertain,
         _ if float_result => BodyReturn::Unknown,
         Some(ty) if !void => BodyReturn::Typed(ty),
         None if void => BodyReturn::Void,

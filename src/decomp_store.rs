@@ -5781,6 +5781,12 @@ mod callee_log {
                 .max()
         }
 
+        fn has_uncertain_body(&self) -> bool {
+            self.body_signatures
+                .values()
+                .any(|b| b.returns == crate::decompile::library_types::BodyReturn::Uncertain)
+        }
+
         fn has_vtable_second_result(&self) -> bool {
             self.second_results
                 .values()
@@ -5812,6 +5818,7 @@ mod callee_log {
                     .callee_arities
                     .keys()
                     .any(|&(_, tag)| tag > MAX_SHOWN_ARITY_TAG)
+                || self.has_uncertain_body()
         }
 
         /// Whether the arity table holds a shown-arity answer.
@@ -7070,6 +7077,7 @@ mod callee_log {
                     _ => tag < GO_AMD64_INPUTS,
                 })
                 && (profile.has_return_precision() || !self.extension.has_vtable_second_result())
+                && (profile.strict_returns() || !self.extension.has_uncertain_body())
         }
 
         pub(crate) fn unwind_entries_match(
@@ -7255,11 +7263,10 @@ mod callee_log {
             let shown = late && self.extension.has_shown_arity();
             let input_tag = self.extension.highest_input_tag();
             let has_vtable_second = self.extension.has_vtable_second_result();
+            let strict = input_tag == Some(UNCERTAIN_RESULT) || self.extension.has_uncertain_body();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
-                (true, true) if input_tag == Some(UNCERTAIN_RESULT) => STRICT_RETURN_VERSION,
-                (true, false) if input_tag == Some(UNCERTAIN_RESULT) => {
-                    DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
-                }
+                (true, true) if strict => STRICT_RETURN_VERSION,
+                (true, false) if strict => DARWIN_STACK_CHECK_STRICT_RETURN_VERSION,
                 (true, true)
                     if has_vtable_second
                         || input_tag.is_some_and(|tag| tag >= GO_RETURN_NON_FLOAT) =>
@@ -7700,10 +7707,13 @@ mod callee_log {
             // The last nonempty section determines the canonical version.
             let input_tag = extension.highest_input_tag();
             let has_vtable_second = extension.has_vtable_second_result();
-            let needs_return_precision =
-                has_vtable_second || input_tag.is_some_and(|tag| tag >= GO_RETURN_NON_FLOAT);
+            let needs_strict =
+                input_tag == Some(UNCERTAIN_RESULT) || extension.has_uncertain_body();
+            let needs_return_precision = needs_strict
+                || has_vtable_second
+                || input_tag.is_some_and(|tag| tag >= GO_RETURN_NON_FLOAT);
             ensure!(
-                strict_returns == (input_tag == Some(UNCERTAIN_RESULT))
+                strict_returns == needs_strict
                     && return_precision == needs_return_precision
                     && go_inputs == (needs_return_precision || input_tag.is_some())
                     && wide_call_arity
@@ -12607,6 +12617,42 @@ mod tests {
                 "generation 6 wide demanded mask must not decode under pre-generation-6 profile"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn strict67_unresolved_body_requires_generation_eight_without_other_tags() -> Result<()> {
+        use crate::decompile::calls::CalleeSource;
+        use crate::decompile::library_types::{BodyReturn, BodySignature};
+        use std::sync::Arc;
+        struct Source;
+        impl CalleeSource for Source {
+            fn body_signature(
+                &self,
+                _: u64,
+                _: &'static profile::SemanticProfile,
+            ) -> Option<Arc<BodySignature>> {
+                Some(Arc::new(BodySignature {
+                    name: "wrapper".into(),
+                    params: Vec::new(),
+                    returns: BodyReturn::Uncertain,
+                }))
+            }
+        }
+        let current = profile::current();
+        let source = Recording::for_profile(&Source, current);
+        let answer = source.body_signature(ENTRY, current);
+        let mut bytes = source.into_log().encode_v2(ENTRY)?;
+        assert_eq!(bytes[0], 54);
+        let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
+        assert_eq!(replay.body_signature(ENTRY, current), answer);
+        let old = profile::profile(
+            (current.id & !profile::GENERATION_FIELD) | profile::GENERATION_SEVEN_BITS,
+        )
+        .unwrap();
+        assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
+        bytes[0] = 52;
+        assert!(CalleeLog::decode_for(&bytes, ENTRY, current).is_err());
         Ok(())
     }
 

@@ -918,6 +918,17 @@ fn a_function_partial_only_for_its_second_register_still_types_its_parameters() 
     );
     assert_eq!(
         signature.returns,
+        crate::decompile::library_types::BodyReturn::Uncertain
+    );
+    let old = profile::profile(
+        (profile::current().id & !profile::GENERATION_FIELD) | profile::GENERATION_SEVEN_BITS,
+    )
+    .unwrap();
+    let prior = run_with(&graph, old, &Strlen);
+    assert_eq!(
+        crate::decompile::callee_reads::signature_of_output(&prior.output, ENTRY, "elf", "x86_64")
+            .unwrap()
+            .returns,
         crate::decompile::library_types::BodyReturn::Unknown
     );
 }
@@ -1780,6 +1791,43 @@ fn strict67_vtable_reads_only_the_loaded_field() {
         assert_eq!(index.second_result_precise(pc, false), None);
     }
     assert_eq!(index.second_result_precise(fn_a, true), None);
+}
+
+#[test]
+fn strict67_unresolved_callee_only_affects_the_value_it_supplies() {
+    use crate::decompile::library_types::{BodyReturn, BodySignature};
+    struct Uncertain;
+    impl CalleeSource for Uncertain {
+        fn body_signature(
+            &self,
+            _: u64,
+            _: &'static SemanticProfile,
+        ) -> Option<Arc<BodySignature>> {
+            Some(Arc::new(BodySignature {
+                name: "callee".into(),
+                params: Vec::new(),
+                returns: BodyReturn::Uncertain,
+            }))
+        }
+    }
+    let call = &[0xe8, 0x00, 0x20, 0x00, 0x00];
+    let forwarded = decompile(&sysv(&[call, X86_RET]), &Uncertain);
+    assert!(
+        forwarded
+            .function()
+            .issues
+            .iter()
+            .any(|issue| issue.kind == IssueKind::UncertainResult)
+    );
+    assert_eq!(forwarded.status(), DecompilationStatus::Partial);
+    let computed = decompile(&sysv(&[call, &[0xb8, 3, 0, 0, 0], X86_RET]), &Uncertain);
+    assert_eq!(
+        computed.status(),
+        DecompilationStatus::Complete,
+        "{:?}",
+        computed.function().issues
+    );
+    assert!(computed.text().contains("return 3;"), "{}", computed.text());
 }
 
 #[test]

@@ -2857,9 +2857,9 @@ fn typed_text(
         }
     }
     // A void callee's leftover register is no result.
-    let forgotten = match side {
+    let (forgotten, forwarded_uncertain) = match side {
         Some(side) if profile.has_readable_declarations() && !has_return_contract => {
-            let results = super::library_types::void_call_results(
+            let (results, uncertain) = super::library_types::void_call_results(
                 function,
                 &table,
                 callees,
@@ -2868,27 +2868,32 @@ fn typed_text(
                 callee_types,
                 profile.has_return_recovery(),
             );
-            super::readable_declarations::forget_void_results(function, &results)
+            (
+                super::readable_declarations::forget_void_results(function, &results),
+                uncertain,
+            )
         }
-        _ => Vec::new(),
+        _ => (Vec::new(), false),
     };
     // The return-types layer: a result every caller in the
     // image ignores is no result.
-    let unread =
-        (!has_return_contract && profile.has_return_types() && profile.has_library_types())
-            .then(|| {
-                super::return_uses::forget_unread_result(
-                    ir,
-                    function,
-                    callees,
-                    profile.has_source_structure(),
-                    profile.has_call_boundaries(),
-                    profile.has_return_recovery(),
-                    profile.strict_returns(),
-                    pair_plan,
-                )
-            })
-            .flatten();
+    let unread = (!has_return_contract
+        && !forwarded_uncertain
+        && profile.has_return_types()
+        && profile.has_library_types())
+    .then(|| {
+        super::return_uses::forget_unread_result(
+            ir,
+            function,
+            callees,
+            profile.has_source_structure(),
+            profile.has_call_boundaries(),
+            profile.has_return_recovery(),
+            profile.strict_returns(),
+            pair_plan,
+        )
+    })
+    .flatten();
     // A return those layers left no value names no second
     // register either.
     if let Some(plan) = pair_plan {
@@ -2900,7 +2905,7 @@ fn typed_text(
         && callees
             .prototype(&calls::Callee::Address(function.entry))
             .is_none()
-        && {
+        && (forwarded_uncertain || {
             // A possible RDX read also contradicts a bare return. A weak
             // discard alone only casts doubt on a displayed scalar.
             let risk = std::cell::LazyCell::new(|| callees.uncertain_result(function.entry));
@@ -2919,7 +2924,7 @@ fn typed_text(
                 }
                 _ => false,
             })
-        }
+        })
     {
         let issue = hir::Issue {
             kind: hir::IssueKind::UncertainResult,
