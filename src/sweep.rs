@@ -2152,6 +2152,7 @@ fn integer_limit_key(key: ProfileKey) -> ProfileKey {
     owner_key(key, semantic_profiles::CURRENT_GENERATION_BITS)
 }
 
+#[cfg(test)]
 fn generation_nine_key(key: ProfileKey) -> ProfileKey {
     owner_key(key, semantic_profiles::GENERATION_NINE_BITS)
 }
@@ -2169,8 +2170,8 @@ fn owner_key(key: ProfileKey, generation: u128) -> ProfileKey {
     key
 }
 
-// Check every field, including discovery marker and callee digest. Match generation 9
-// under the same v206 discovery as generation 10, generations 8 to 4
+// Check every field, including discovery marker and callee digest. Match
+// generations from 9 under v206 discovery, generations 8 to 4
 // under v205 discovery, then generations 3 to 0 and the original unary key under v125.
 fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if *key == latest {
@@ -2179,12 +2180,14 @@ fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if latest.semantic_profile & semantic_profiles::GENERATION_FIELD == 0 {
         return false;
     }
-    latest.semantic_profile = (latest.semantic_profile & !semantic_profiles::GENERATION_FIELD)
-        | semantic_profiles::GENERATION_NINE_BITS;
-    crate::decompile::callees::source_digest_for_profile(latest.semantic_profile)
-        .clone_into(latest.callee_sources.get_or_insert_with(String::new));
-    if *key == latest {
-        return true;
+    for bits in semantic_profiles::owner_generations().skip(1) {
+        latest.semantic_profile =
+            (latest.semantic_profile & !semantic_profiles::GENERATION_FIELD) | bits;
+        crate::decompile::callees::source_digest_for_profile(latest.semantic_profile)
+            .clone_into(latest.callee_sources.get_or_insert_with(String::new));
+        if *key == latest {
+            return true;
+        }
     }
     if latest.discovery.as_deref() == Some(ELF_X64_OWNER_DISCOVERY) {
         ELF_X64_REFINED_DISCOVERY.clone_into(latest.discovery.get_or_insert_with(String::new));
@@ -3983,13 +3986,16 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         .map(previous_go_key)
         .map(go_operand_key)
         .map(go_header_key);
-    [
-        // All generations must remain independently addressable after a cold open.
-        // Each candidate plan needs its own digest.
-        headers.clone().map(integer_limit_key),
-        arm_integer_limits(&key.name).then(|| integer_limit_key(newest.clone())),
-        headers.clone().map(generation_nine_key),
-        arm_integer_limits(&key.name).then(|| generation_nine_key(newest.clone())),
+    // Both cold readers enumerate the same generations. Keep one base
+    // beyond this call and give each yielded key its own digest.
+    let owner = headers
+        .as_ref()
+        .or_else(|| arm_integer_limits(&key.name).then_some(&newest))
+        .cloned();
+    let current = owner.into_iter().flat_map(|base| {
+        semantic_profiles::owner_generations().map(move |bits| owner_key(base.clone(), bits))
+    });
+    let older = [
         headers.clone().map(generation_eight_key),
         arm_integer_limits(&key.name).then(|| generation_eight_key(newest.clone())),
         headers.clone().map(generation_seven_key),
@@ -4028,8 +4034,10 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         has_previous_layer.then_some(previous_semantic),
     ]
     .into_iter()
-    .flatten()
-    .chain(source_conditions_and_older_keys(key))
+    .flatten();
+    current
+        .chain(older)
+        .chain(source_conditions_and_older_keys(key))
 }
 
 /// The keys of plans made before the same-answers layer, the newest
@@ -13962,6 +13970,28 @@ user-definitions
     }
 
     #[test]
+    fn proof70_cold_reader_checks_the_generation_ten_digest() {
+        for (cpu, name) in [
+            (SnapshotCpu::X64, ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
+            (SnapshotCpu::Other, ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE),
+        ] {
+            let current = cpu.newest_key(name);
+            let mut prior = current.clone();
+            prior.semantic_profile = (current.semantic_profile
+                & !semantic_profiles::GENERATION_FIELD)
+                | (1 << 127)
+                | (10 << 115);
+            assert!(!matches_snapshot_key(&prior, current.clone()));
+            prior.callee_sources = Some(
+                crate::decompile::callees::source_digest_for_profile(prior.semantic_profile)
+                    .to_owned(),
+            );
+            assert!(matches_snapshot_key(&prior, current));
+            assert!(detached_semantic_keys(profile(name)).any(|key| key == prior));
+        }
+    }
+
+    #[test]
     fn binary_generation_keeps_unary_plans_addressable() {
         for (cpu, name) in [
             (SnapshotCpu::X64, ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
@@ -14076,6 +14106,7 @@ user-definitions
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
         assert!(keys.starts_with(&[
             now.clone(),
+            owner_key(old.clone(), (1 << 127) | (10 << 115)),
             generation_nine_key(old.clone()),
             generation_eight_key(old.clone()),
             generation_seven_key(old.clone()),

@@ -1998,8 +1998,14 @@ pub(crate) const GENERATION_FIVE_BITS: ProfileId = generation_bits(5);
 pub(crate) const GENERATION_SIX_BITS: ProfileId = generation_bits(6);
 pub(crate) const GENERATION_SEVEN_BITS: ProfileId = generation_bits(7);
 pub(crate) const GENERATION_EIGHT_BITS: ProfileId = generation_bits(8);
+#[cfg(test)]
 pub(crate) const GENERATION_NINE_BITS: ProfileId = generation_bits(9);
 pub(crate) const CURRENT_GENERATION_BITS: ProfileId = generation_bits(CURRENT_GENERATION);
+
+/// All binary generations using the v206 discovery rules, newest first.
+pub(crate) fn owner_generations() -> impl Iterator<Item = ProfileId> {
+    (9..=CURRENT_GENERATION).rev().map(generation_bits)
+}
 pub(crate) const EXTENDED_OFFSETS: ProfileId = ProfileId::MAX << 77;
 pub(crate) const CURRENT_OFFSETS: ProfileId =
     (EXTENDED_OFFSETS & !GENERATION_FIELD) | CURRENT_GENERATION_BITS;
