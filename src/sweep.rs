@@ -4283,14 +4283,12 @@ fn intel_keys(key: &ProfileKey) -> (Option<ProfileKey>, Option<ProfileKey>) {
 }
 
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
-    // A current plan can be reopened without constructing older digests.
-    rendering_keys(&key).chain(
-        std::iter::once_with(move || {
-            let older = expression_keys(&key);
-            prior_expression_keys(key).chain(older)
-        })
-        .flatten(),
-    )
+    // Keep the chain flat. Nested flatteners reserve space for two copies of
+    // every historical iterator and exhaust the default Windows worker stack.
+    let older = expression_keys(&key);
+    rendering_keys(&key)
+        .chain(prior_expression_keys(key))
+        .chain(older)
 }
 
 fn rendering_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<> {
