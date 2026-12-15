@@ -2890,6 +2890,32 @@ fn typed_text(
     if let Some(plan) = pair_plan {
         super::pair_results::unsettle(function, plan);
     }
+    if profile.strict_returns()
+        && unread.is_none()
+        && !has_return_contract
+        && function.blocks.iter().any(|b| {
+            matches!(&b.term,hir::Terminator::Return{values,..}
+            if matches!(super::emit::returned_at(function,values),Some((hir::RetLoc::Integer(_),_)))
+                && super::emit::shown_pair(function,values).is_none())
+        })
+        && callees
+            .prototype(&calls::Callee::Address(function.entry))
+            .is_none()
+        && callees.uncertain_result(function.entry)
+    {
+        let issue = hir::Issue {
+            kind: hir::IssueKind::UncertainResult,
+            address: Some(function.entry),
+        };
+        if !function.issues.contains(&issue) {
+            if function.issues.len() < hir::MAX_ISSUES {
+                function.issues.push(issue);
+            } else {
+                function.omitted_issues += 1;
+            }
+        }
+        function.status = hir::Status::Partial;
+    }
     use crate::go_pclntab::GoFrame;
     use crate::ir::CallConvention::{GoInternalAmd64, SysvAmd64};
     let flat_groups = || {

@@ -56,6 +56,92 @@ fn advance(
 }
 
 impl CallerIndex {
+    /// A failed exhaustive proof leaves the scalar on display. A narrower
+    /// observation of a discard, or a possible RDX consumer beyond a fork,
+    /// should then raise a warning. Neither can prove a result or erase one.
+    pub(crate) fn uncertain_result(&self, entry: u64, callees: &dyn CalleeSource) -> bool {
+        if self.arm32.is_some() || self.calls.targeting(entry).is_empty() {
+            return false;
+        }
+        // The narrow walks need a path stack, and Go reuses a map of split
+        // summaries across sites. The empty buffers allocate only on demand.
+        if self.functions_from_go {
+            use crate::go_pclntab::GoReturn;
+            return self
+                .unread_go_handed_on(
+                    entry,
+                    GO_LIVE_ALL,
+                    &mut Vec::new(),
+                    &mut FastHashMap::default(),
+                    &|pc| callees.go_return(pc) == Some(GoReturn::Void),
+                    &|pc| callees.go_return(pc) == Some(GoReturn::NonVoid),
+                )
+                .is_some();
+        }
+        if self
+            .unread_handed_on_with_mask(entry, RAX, &mut Vec::new())
+            .is_some()
+        {
+            return true;
+        }
+        let mut factory = InstructionInfoFactory::new();
+        self.calls
+            .targeting(entry)
+            .iter()
+            .take(MAX_CALL_SITES)
+            .any(|(_, next)| {
+                let Some((owner, end)) = self.range_bounds(next - 5) else {
+                    return false;
+                };
+                self.linear_use(next, owner, &mut factory, false) == RdxAccess::Read
+                    && self.possible_call(owner, end, next, entry)
+            })
+    }
+
+    /// Explore both successors for warnings only. Feasibility would need
+    /// a separate proof before this could certify a pair.
+    fn possible_call(&self, owner: u64, end: u64, next: u64, target: u64) -> bool {
+        let mut work = [owner; 32];
+        let mut count = 1;
+        let mut budget = MAX_STEPS;
+        while count != 0 {
+            count -= 1;
+            let mut at = work[count];
+            while budget > 0 && (owner..end).contains(&at) {
+                budget -= 1;
+                let Some(ins) = self.decode_at(at) else { break };
+                if ins.next_ip() > end {
+                    break;
+                }
+                if at == next - 5 {
+                    return ins.flow_control() == FlowControl::Call
+                        && near_target(&ins) == Some(target)
+                        && ins.next_ip() == next;
+                }
+                at = ins.next_ip();
+                match ins.flow_control() {
+                    FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {}
+                    FlowControl::UnconditionalBranch => {
+                        let Some(dest) = near_target(&ins) else { break };
+                        at = dest;
+                    }
+                    FlowControl::ConditionalBranch => {
+                        if count == work.len() {
+                            return true;
+                        }
+                        let Some(dest) = near_target(&ins) else { break };
+                        work[count] = dest;
+                        count += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        // An exhausted search cannot exclude the suspected consumer.
+        // This only retains an issue. It never certifies a call or jump.
+        budget == 0
+    }
+
     pub(super) fn exact_vtables(
         &mut self,
         rows: &[(u64, u64)],

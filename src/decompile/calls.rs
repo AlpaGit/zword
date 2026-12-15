@@ -566,6 +566,12 @@ pub trait CalleeSource {
         false
     }
 
+    /// The caller observations leave a displayed scalar in doubt. This
+    /// answer can only add an issue. It cannot change a return location.
+    fn uncertain_result(&self, _address: u64) -> bool {
+        false
+    }
+
     /// Generation 7: inductive proof that `address` has at least one returning
     /// exit (not `noreturn`) and cannot return a floating-point value under
     /// `convention`.

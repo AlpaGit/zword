@@ -179,6 +179,8 @@ pub enum IssueKind {
     SecondResultInX1,
     /// The same for RDX under System V AMD64 (`pair_results`).
     SecondResultInRdx,
+    /// The observed callers leave the displayed scalar contract ambiguous.
+    UncertainResult,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

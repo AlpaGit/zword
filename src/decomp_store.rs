@@ -4852,6 +4852,9 @@ mod callee_log {
     const AAPCS64_NON_FLOAT_RETURN: u8 = 71;
     const GO_AMD64_NON_FLOAT_RETURN: u8 = 72;
     const GO_ARM64_NON_FLOAT_RETURN: u8 = 73;
+    const UNCERTAIN_RESULT: u8 = 74;
+    const STRICT_RETURN_VERSION: u8 = 54;
+    const DARWIN_STACK_CHECK_STRICT_RETURN_VERSION: u8 = 55;
 
     fn non_float_return_tag(convention: CallConvention) -> Option<u8> {
         match convention {
@@ -5023,6 +5026,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_WIDE_CALL_ARITY_VERSION
                     | RETURN_PRECISION_VERSION
                     | DARWIN_STACK_CHECK_RETURN_PRECISION_VERSION
+                    | STRICT_RETURN_VERSION
+                    | DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
             )
         })
     }
@@ -6112,6 +6117,7 @@ mod callee_log {
             allow_call_evidence: bool,
             allow_wide_call_arity: bool,
             allow_return_precision: bool,
+            strict_returns: bool,
         ) -> Result<Self> {
             let defined_names = read_keyed(input, entry, Reader::string)?;
             let name_evidence = read_keyed(input, entry, Reader::string)?;
@@ -6259,7 +6265,9 @@ mod callee_log {
                     } else {
                         raw_tag
                     };
-                    let max_tag = if allow_return_precision {
+                    let max_tag = if strict_returns {
+                        UNCERTAIN_RESULT
+                    } else if allow_return_precision {
                         GO_ARM64_NON_FLOAT_RETURN
                     } else if allow_wide_call_arity {
                         AAPCS64_DEMANDED_WIDE_MASK
@@ -6283,7 +6291,8 @@ mod callee_log {
                         u32::try_from(input.varint()?).context("callee arity mask is too large")?;
                     ensure!(
                         match conv_tag {
-                            GO_RETURN_NON_FLOAT
+                            UNCERTAIN_RESULT
+                            | GO_RETURN_NON_FLOAT
                             | UNREAD_FLOAT_RESULT
                             | SYSV_NON_FLOAT_RETURN
                             | WIN64_NON_FLOAT_RETURN
@@ -7057,6 +7066,7 @@ mod callee_log {
                     | AAPCS64_NON_FLOAT_RETURN
                     | GO_AMD64_NON_FLOAT_RETURN
                     | GO_ARM64_NON_FLOAT_RETURN => profile.has_return_precision(),
+                    UNCERTAIN_RESULT => profile.strict_returns(),
                     _ => tag < GO_AMD64_INPUTS,
                 })
                 && (profile.has_return_precision() || !self.extension.has_vtable_second_result())
@@ -7246,6 +7256,10 @@ mod callee_log {
             let input_tag = self.extension.highest_input_tag();
             let has_vtable_second = self.extension.has_vtable_second_result();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if input_tag == Some(UNCERTAIN_RESULT) => STRICT_RETURN_VERSION,
+                (true, false) if input_tag == Some(UNCERTAIN_RESULT) => {
+                    DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
+                }
                 (true, true)
                     if has_vtable_second
                         || input_tag.is_some_and(|tag| tag >= GO_RETURN_NON_FLOAT) =>
@@ -7427,10 +7441,15 @@ mod callee_log {
                 version,
                 GO_HEADER_VERSION | DARWIN_STACK_CHECK_GO_HEADER_VERSION
             );
-            let return_precision = matches!(
+            let strict_returns = matches!(
                 version,
-                RETURN_PRECISION_VERSION | DARWIN_STACK_CHECK_RETURN_PRECISION_VERSION
+                STRICT_RETURN_VERSION | DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
             );
+            let return_precision = strict_returns
+                || matches!(
+                    version,
+                    RETURN_PRECISION_VERSION | DARWIN_STACK_CHECK_RETURN_PRECISION_VERSION
+                );
             let wide_call_arity = matches!(
                 version,
                 WIDE_CALL_ARITY_VERSION | DARWIN_STACK_CHECK_WIDE_CALL_ARITY_VERSION
@@ -7527,6 +7546,7 @@ mod callee_log {
                 | RETURN_RECOVERY_VERSION
                 | WIDE_CALL_ARITY_VERSION
                 | RETURN_PRECISION_VERSION
+                | STRICT_RETURN_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7552,6 +7572,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_RETURN_RECOVERY_VERSION
                 | DARWIN_STACK_CHECK_WIDE_CALL_ARITY_VERSION
                 | DARWIN_STACK_CHECK_RETURN_PRECISION_VERSION
+                | DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7616,6 +7637,7 @@ mod callee_log {
                         allow_call_evidence,
                         wide_call_arity || return_precision,
                         return_precision,
+                        strict_returns,
                     )?;
                     ensure!(
                         ext_reader.0.is_empty(),
@@ -7657,6 +7679,7 @@ mod callee_log {
                         false,
                         false,
                         false,
+                        false,
                     )?
                 };
                 (inferred_names, extension, RenderAnswers::default())
@@ -7680,7 +7703,8 @@ mod callee_log {
             let needs_return_precision =
                 has_vtable_second || input_tag.is_some_and(|tag| tag >= GO_RETURN_NON_FLOAT);
             ensure!(
-                return_precision == needs_return_precision
+                strict_returns == (input_tag == Some(UNCERTAIN_RESULT))
+                    && return_precision == needs_return_precision
                     && go_inputs == (needs_return_precision || input_tag.is_some())
                     && wide_call_arity
                         == (!needs_return_precision
@@ -7946,6 +7970,12 @@ mod callee_log {
                 .callee_arities
                 .get(&(address, GO_RETURN_NON_FLOAT))
                 .is_some_and(|fact| fact.reads == 1)
+        }
+
+        fn uncertain_result(&self, address: u64) -> bool {
+            self.extension
+                .callee_arities
+                .contains_key(&(address, UNCERTAIN_RESULT))
         }
 
         fn unread_float_result(&self, address: u64, _strict: bool) -> bool {
@@ -9041,6 +9071,21 @@ mod callee_log {
             }
             self.log.borrow_mut().extension.callee_arities.insert(
                 (address, GO_RETURN_NON_FLOAT),
+                CalleeArity {
+                    reads: 1,
+                    exact: false,
+                    exact_extended: false,
+                },
+            );
+            true
+        }
+
+        fn uncertain_result(&self, address: u64) -> bool {
+            if !self.inner.uncertain_result(address) {
+                return false;
+            }
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, UNCERTAIN_RESULT),
                 CalleeArity {
                     reads: 1,
                     exact: false,
@@ -12555,6 +12600,50 @@ mod tests {
                 CalleeLog::decode_for(&bytes, ENTRY, old).is_err(),
                 "generation 6 wide demanded mask must not decode under pre-generation-6 profile"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strict67_uncertain_scalar_answer_requires_generation_eight() -> Result<()> {
+        use crate::decompile::{calls::CalleeSource, profile};
+        struct Uncertain;
+        impl CalleeSource for Uncertain {
+            fn uncertain_result(&self, address: u64) -> bool {
+                address == ENTRY
+            }
+            fn darwin_stack_check_slot(&self, _: u64) -> bool {
+                true
+            }
+        }
+        let current = profile::current();
+        for darwin in [false, true] {
+            let source = Recording::for_profile(&Uncertain, current);
+            if darwin {
+                assert!(source.darwin_stack_check_slot(ENTRY));
+            }
+            assert!(source.uncertain_result(ENTRY));
+            let mut bytes = source.into_log().encode_v2(ENTRY)?;
+            assert_eq!(bytes[0], if darwin { 55 } else { 54 });
+            let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
+            assert!(replay.uncertain_result(ENTRY));
+            assert!(!replay.uncertain_result(ENTRY + 1));
+            for bits in [
+                profile::GENERATION_ZERO_BITS,
+                profile::GENERATION_ONE_BITS,
+                profile::GENERATION_TWO_BITS,
+                profile::GENERATION_THREE_BITS,
+                profile::GENERATION_FOUR_BITS,
+                profile::GENERATION_FIVE_BITS,
+                profile::GENERATION_SIX_BITS,
+                profile::GENERATION_SEVEN_BITS,
+            ] {
+                let old =
+                    profile::profile((current.id & !profile::GENERATION_FIELD) | bits).unwrap();
+                assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
+            }
+            bytes[0] -= 2;
+            assert!(CalleeLog::decode_for(&bytes, ENTRY, current).is_err());
         }
         Ok(())
     }

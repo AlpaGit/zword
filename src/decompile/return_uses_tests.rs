@@ -73,6 +73,23 @@ fn strict67_indirect_call_can_consume_live_results() {
 }
 
 #[test]
+fn strict67_conditional_caller_preserves_uncertainty() {
+    let after = [
+        &[0x85, 0xff, 0x74, 8][..],
+        call(9, 0x100).as_slice(),
+        &[0x48, 0x89, 0x17, 0xc3],
+    ]
+    .concat();
+    let idx = strict67_index(&after, &[]);
+    let source = Callers {
+        unread: None,
+        documented: false,
+    };
+    assert!(idx.uncertain_result(0x1100, &source));
+    assert_eq!(idx.second_result_precise(0x1100, true), None);
+}
+
+#[test]
 fn strict67_caller_saves_both_integer_and_double() {
     let caller = strict67_index(&[0x48, 0x89, 0x07, 0xf2, 0x0f, 0x11, 0x47, 8, 0xc3], &[]);
     assert!(caller.unread_float_result(0x1100).is_none());

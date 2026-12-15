@@ -303,6 +303,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.go_return_non_float(address)
     }
 
+    fn uncertain_result(&self, address: u64) -> bool {
+        self.inner.uncertain_result(address)
+    }
+
     fn unread_float_result(&self, address: u64, strict: bool) -> bool {
         self.inner.unread_float_result(address, strict)
     }

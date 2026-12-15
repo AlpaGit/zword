@@ -486,6 +486,7 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
             "simplification stopped at a resource limit: the listing is partially simplified"
         }
         IssueKind::FloatReturnNotRendered => "floating-point return value is not rendered",
+        IssueKind::UncertainResult => "caller evidence does not establish a single integer result",
         IssueKind::FloatCallArgumentNotRendered => "floating-point call argument is not rendered",
         IssueKind::SecondResultInX1 => {
             "a value is left in x1 at the return; it may be the second half of the result"
