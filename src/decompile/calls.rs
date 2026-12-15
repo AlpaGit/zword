@@ -246,6 +246,8 @@ pub(crate) enum ShownArity {
     /// `.dotnet_eh_table` decoding plus exact arity propagation across
     /// verified ReadyToRun managed signatures.
     NativeAotEh,
+    /// Generations 4 and 5 stop after a missing demanded mask.
+    DirectDemandedMask,
     /// Generation 6 wide call arity: 2048-instruction demanded masks across
     /// direct calls and verified RELRO slots (including independent float banks
     /// on SysV AMD64 and AAPCS64), removal of `is_spare_computed_temp`
@@ -262,6 +264,8 @@ impl ShownArity {
         if profile.has_argument_evidence() && profile.has_strict_shown_arity() {
             if profile.has_wide_call_arity() {
                 Self::WideCallArity
+            } else if profile.has_direct_demanded_mask() {
+                Self::DirectDemandedMask
             } else if profile.has_native_aot_eh() {
                 Self::NativeAotEh
             } else if profile.has_demanded_header_arity() {
@@ -297,7 +301,10 @@ impl ShownArity {
     const fn is_header_arity_v2(self) -> bool {
         matches!(
             self,
-            Self::HeaderArityV2 | Self::NativeAotEh | Self::WideCallArity
+            Self::HeaderArityV2
+                | Self::NativeAotEh
+                | Self::DirectDemandedMask
+                | Self::WideCallArity
         )
     }
 
@@ -307,6 +314,7 @@ impl ShownArity {
             Self::RefinedIntegerLimits
                 | Self::HeaderArityV2
                 | Self::NativeAotEh
+                | Self::DirectDemandedMask
                 | Self::WideCallArity
         )
     }
@@ -327,6 +335,7 @@ impl ShownArity {
                 | Self::RefinedIntegerLimits
                 | Self::HeaderArityV2
                 | Self::NativeAotEh
+                | Self::DirectDemandedMask
                 | Self::WideCallArity
         )
     }
@@ -4930,6 +4939,7 @@ fn arguments(
             | ShownArity::RefinedIntegerLimits
             | ShownArity::HeaderArityV2
             | ShownArity::NativeAotEh
+            | ShownArity::DirectDemandedMask
             | ShownArity::WideCallArity
     ) && extended_abi_arity
         && convention == CallConvention::GoInternalAmd64
@@ -4951,6 +4961,7 @@ fn arguments(
             | ShownArity::RefinedIntegerLimits
             | ShownArity::HeaderArityV2
             | ShownArity::NativeAotEh
+            | ShownArity::DirectDemandedMask
             | ShownArity::WideCallArity
     ) && let Some(n) = go_words
         && let Some(args) = go_register_inputs(function, site, callees, &registers[..n], None)
@@ -5193,7 +5204,7 @@ fn arguments(
         && reads_are_asked(convention)
         && let Some(arity) = if matches!(
             shown_arity,
-            ShownArity::NativeAotEh | ShownArity::WideCallArity
+            ShownArity::NativeAotEh | ShownArity::DirectDemandedMask | ShownArity::WideCallArity
         ) && super::callee_reads::has_shown_arity(convention)
         {
             callees.managed_input_arity(address, convention)
@@ -5302,10 +5313,12 @@ fn arguments(
                     demanded_trimmed = true;
                 }
             }
-        } else if !demanded_v2
-            && (shown_arity == ShownArity::IntegerLimits || refined_limits)
+        } else if !matches!(
+            shown_arity,
+            ShownArity::DirectDemandedMask | ShownArity::WideCallArity
+        ) && (shown_arity == ShownArity::IntegerLimits || refined_limits)
             && !is_exact
-            && !tail
+            && (!tail || demanded_v2)
             && matches!(site.target, Target::Direct { .. })
             && mask_count > 0
             && mask_count < count
@@ -6924,6 +6937,7 @@ fn describe(
                             | ShownArity::RefinedIntegerLimits
                             | ShownArity::HeaderArityV2
                             | ShownArity::NativeAotEh
+                            | ShownArity::DirectDemandedMask
                             | ShownArity::WideCallArity
                     ) {
                         super::library_types::declared::elf_pointer(name)
@@ -7188,6 +7202,7 @@ fn describe(
                     | ShownArity::RefinedIntegerLimits
                     | ShownArity::HeaderArityV2
                     | ShownArity::NativeAotEh
+                    | ShownArity::DirectDemandedMask
                     | ShownArity::WideCallArity
             ) && prototype.is_none(),
         )

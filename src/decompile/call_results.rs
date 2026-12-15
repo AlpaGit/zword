@@ -104,7 +104,33 @@ pub fn extra_result_registers(convention: CallConvention) -> &'static [&'static 
 /// Name every read of a further result register after a call as that
 /// call's result. Returns how many unknowns became results.
 pub fn name_extra_results(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
-    name_extra_results_with_objc_arc(function, side, &NoCallees, &BTreeMap::new(), false)
+    name_extra_results_with_objc_arc(
+        function,
+        side,
+        &NoCallees,
+        &BTreeMap::new(),
+        CopySearch::Off,
+    )
+}
+
+// Passed by value to all call sites in the function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CopySearch {
+    Off,
+    Inline,
+    Full,
+}
+
+impl CopySearch {
+    pub(super) fn of(profile: &super::profile::SemanticProfile) -> Self {
+        if profile.has_bounded_evidence() {
+            Self::Full
+        } else if profile.has_wide_call_arity() {
+            Self::Inline
+        } else {
+            Self::Off
+        }
+    }
 }
 
 pub(super) fn name_extra_results_with_objc_arc(
@@ -112,7 +138,7 @@ pub(super) fn name_extra_results_with_objc_arc(
     side: Option<&GraphSideInfo>,
     callees: &dyn CalleeSource,
     objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
-    wide_call_arity: bool,
+    search: CopySearch,
 ) -> u32 {
     if !function
         .values
@@ -169,7 +195,20 @@ pub(super) fn name_extra_results_with_objc_arc(
     if calls.is_empty() {
         return 0;
     }
-    let read = really_read(function, callees, wide_call_arity);
+    let Some(read) = really_read(function, callees, search) else {
+        // An interrupted search cannot justify removing speculative arguments.
+        use super::hir::{Issue, IssueKind, MAX_ISSUES, Status};
+        function.status = Status::Partial;
+        if function.issues.len() < MAX_ISSUES {
+            function.issues.push(Issue {
+                kind: IssueKind::UncertainResult,
+                address: Some(function.entry),
+            });
+        } else {
+            function.omitted_issues += 1;
+        }
+        return 0;
+    };
     let mut named = Vec::new();
     for (id, value) in function.values.iter().enumerate() {
         let Op::Unknown { var, cause } = value.op else {
@@ -209,7 +248,7 @@ pub(super) fn name_extra_results_with_objc_arc(
         .iter()
         .map(|value| matches!(value.op, Op::Unknown { .. }))
         .collect();
-    if wide_call_arity
+    if search != CopySearch::Off
         && function
             .values
             .iter()
@@ -289,13 +328,68 @@ pub(super) fn name_extra_results_with_objc_arc(
     count
 }
 
+/// Only allocated on overflow, reused across arguments. Mark on enqueue
+/// to bound both buffers by the number of SSA values, even with cyclic phis.
+#[derive(Default)]
+struct PhiScratch {
+    queue: Vec<ValueId>,
+    queued: Vec<bool>,
+}
+
+impl PhiScratch {
+    fn enqueue(&mut self, id: ValueId) -> Option<()> {
+        let flagged = self.queued.get_mut(id as usize)?;
+        if !*flagged {
+            *flagged = true;
+            self.queue.push(id);
+        }
+        Some(())
+    }
+
+    fn resume(
+        &mut self,
+        function: &Function,
+        reg: VarId,
+        root: ValueId,
+        read: &mut [bool],
+    ) -> Option<()> {
+        // Restart from the root to include every edge of the overflowing
+        // phi. Repeating the small prefix only sets the same read bits.
+        self.queued.resize(function.values.len(), false);
+        self.enqueue(root)?;
+        let mut i = 0;
+        while i < self.queue.len() {
+            if i.is_multiple_of(256) && super::cancel::requested() {
+                return None;
+            }
+            let id = self.queue[i] as usize;
+            match &function.values[id].op {
+                Op::Unknown { var, .. } if *var != reg => read[id] = true,
+                Op::Phi { inputs, .. } => {
+                    for &(_, input) in inputs {
+                        self.enqueue(input)?;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        for id in self.queue.drain(..) {
+            self.queued[id as usize] = false;
+        }
+        Some(())
+    }
+}
+
 /// Which values something other than a call's unconfirmed candidate argument
 /// list reads, directly or through phis.
 fn really_read(
     function: &Function,
     callees: &dyn CalleeSource,
-    wide_call_arity: bool,
-) -> Vec<bool> {
+    search: CopySearch,
+) -> Option<Vec<bool>> {
+    let wide_call_arity = search != CopySearch::Off;
+    let mut scratch = PhiScratch::default();
     let count = function.values.len();
     let mut read = vec![false; count];
     // Phi inputs, propagated below.
@@ -305,7 +399,7 @@ fn really_read(
             *slot = true;
         }
     };
-    let mark_site = |site: &super::hir::CallSite, read: &mut Vec<bool>| {
+    let mut mark_site = |site: &super::hir::CallSite, read: &mut Vec<bool>| -> Option<()> {
         if let Target::Indirect { value } = site.target {
             mark(value, read);
         }
@@ -324,20 +418,23 @@ fn really_read(
                     // argument register (`var != arg_var`), even across a join
                     // (`Op::Phi`) where predecessor blocks wrote `arg_var`,
                     // proves an explicit instruction copied `var` into
-                    // `arg_var`. Walk on a fixed stack buffer (no heap alloc).
+                    // `arg_var`. Only generations 6 to 8 stop at the inline limits.
                     let ArgLoc::Register(arg_var) = arg.loc;
                     let mut work = [0u32; 16];
                     let mut seen = [0u32; 32];
                     let mut work_len = 1usize;
                     let mut seen_len = 0usize;
                     work[0] = arg.value;
-                    while work_len > 0 {
+                    'inline: while work_len > 0 {
                         work_len -= 1;
                         let cur = work[work_len];
                         if seen[..seen_len].contains(&cur) {
                             continue;
                         }
                         if seen_len >= seen.len() {
+                            if search == CopySearch::Full {
+                                scratch.resume(function, arg_var, arg.value, read)?;
+                            }
                             break;
                         }
                         seen[seen_len] = cur;
@@ -351,6 +448,9 @@ fn really_read(
                                     if work_len < work.len() {
                                         work[work_len] = input;
                                         work_len += 1;
+                                    } else if search == CopySearch::Full {
+                                        scratch.resume(function, arg_var, arg.value, read)?;
+                                        break 'inline;
                                     }
                                 }
                             }
@@ -411,20 +511,21 @@ fn really_read(
                 }
             }
         }
+        Some(())
     };
     for (id, value) in function.values.iter().enumerate() {
         match &value.op {
             Op::Phi { inputs, .. } => {
                 phi_inputs.extend(inputs.iter().map(|&(_, input)| (id as ValueId, input)));
             }
-            Op::Call(site) => mark_site(site, &mut read),
+            Op::Call(site) => mark_site(site, &mut read)?,
             op => op.for_each_operand(|operand| mark(operand, &mut read)),
         }
     }
     for block in &function.blocks {
         match &block.term {
             Terminator::TailCall { site, values } => {
-                mark_site(site, &mut read);
+                mark_site(site, &mut read)?;
                 for &(_, value) in values {
                     mark(value, &mut read);
                 }
@@ -462,7 +563,7 @@ fn really_read(
             }
         }
     }
-    read
+    Some(read)
 }
 
 /// Turn the unknown `id` of register `var` into a result of `call` in

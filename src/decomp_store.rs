@@ -4855,6 +4855,9 @@ mod callee_log {
     const UNCERTAIN_RESULT: u8 = 74;
     const STRICT_RETURN_VERSION: u8 = 54;
     const DARWIN_STACK_CHECK_STRICT_RETURN_VERSION: u8 = 55;
+    const SEARCH_INCOMPLETE_VERSION: u8 = 56;
+    const DARWIN_STACK_CHECK_SEARCH_INCOMPLETE_VERSION: u8 = 57;
+    const SEARCH_INCOMPLETE_JSON: &str = "\"search_incomplete\"";
 
     fn non_float_return_tag(convention: CallConvention) -> Option<u8> {
         match convention {
@@ -5028,6 +5031,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_RETURN_PRECISION_VERSION
                     | STRICT_RETURN_VERSION
                     | DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
+                    | SEARCH_INCOMPLETE_VERSION
+                    | DARWIN_STACK_CHECK_SEARCH_INCOMPLETE_VERSION
             )
         })
     }
@@ -5793,6 +5798,13 @@ mod callee_log {
                 .any(|json| json.contains("\"read_via_vtable\""))
         }
 
+        fn incomplete_search(&self) -> bool {
+            // The decoder enforces the canonical JSON for this unit variant.
+            self.second_results
+                .values()
+                .any(|json| json == SEARCH_INCOMPLETE_JSON)
+        }
+
         fn has_call_evidence(&self) -> bool {
             !(self.second_results.is_empty()
                 && self.closed_argument_reads.is_empty()
@@ -6477,6 +6489,11 @@ mod callee_log {
                     let parsed = serde_json::from_str::<SecondResult>(&json)
                         .context("callee answer has an invalid second result")?;
                     ensure!(
+                        !matches!(parsed, SecondResult::SearchIncomplete)
+                            || (strict_returns && json == SEARCH_INCOMPLETE_JSON),
+                        "invalid incomplete caller search answer"
+                    );
+                    ensure!(
                         allow_return_precision
                             || !matches!(parsed, SecondResult::ReadViaVtable { .. }),
                         "vtable second-result answer in an earlier callee log"
@@ -7078,6 +7095,7 @@ mod callee_log {
                 })
                 && (profile.has_return_precision() || !self.extension.has_vtable_second_result())
                 && (profile.strict_returns() || !self.extension.has_uncertain_body())
+                && (profile.has_bounded_evidence() || !self.extension.incomplete_search())
         }
 
         pub(crate) fn unwind_entries_match(
@@ -7264,7 +7282,10 @@ mod callee_log {
             let input_tag = self.extension.highest_input_tag();
             let has_vtable_second = self.extension.has_vtable_second_result();
             let strict = input_tag == Some(UNCERTAIN_RESULT) || self.extension.has_uncertain_body();
+            let incomplete = self.extension.incomplete_search();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if incomplete => SEARCH_INCOMPLETE_VERSION,
+                (true, false) if incomplete => DARWIN_STACK_CHECK_SEARCH_INCOMPLETE_VERSION,
                 (true, true) if strict => STRICT_RETURN_VERSION,
                 (true, false) if strict => DARWIN_STACK_CHECK_STRICT_RETURN_VERSION,
                 (true, true)
@@ -7448,10 +7469,15 @@ mod callee_log {
                 version,
                 GO_HEADER_VERSION | DARWIN_STACK_CHECK_GO_HEADER_VERSION
             );
-            let strict_returns = matches!(
+            let incomplete = matches!(
                 version,
-                STRICT_RETURN_VERSION | DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
+                SEARCH_INCOMPLETE_VERSION | DARWIN_STACK_CHECK_SEARCH_INCOMPLETE_VERSION
             );
+            let strict_returns = incomplete
+                || matches!(
+                    version,
+                    STRICT_RETURN_VERSION | DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
+                );
             let return_precision = strict_returns
                 || matches!(
                     version,
@@ -7554,6 +7580,7 @@ mod callee_log {
                 | WIDE_CALL_ARITY_VERSION
                 | RETURN_PRECISION_VERSION
                 | STRICT_RETURN_VERSION
+                | SEARCH_INCOMPLETE_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7580,6 +7607,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_WIDE_CALL_ARITY_VERSION
                 | DARWIN_STACK_CHECK_RETURN_PRECISION_VERSION
                 | DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
+                | DARWIN_STACK_CHECK_SEARCH_INCOMPLETE_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7707,13 +7735,16 @@ mod callee_log {
             // The last nonempty section determines the canonical version.
             let input_tag = extension.highest_input_tag();
             let has_vtable_second = extension.has_vtable_second_result();
-            let needs_strict =
-                input_tag == Some(UNCERTAIN_RESULT) || extension.has_uncertain_body();
+            let needs_incomplete = extension.incomplete_search();
+            let needs_strict = needs_incomplete
+                || input_tag == Some(UNCERTAIN_RESULT)
+                || extension.has_uncertain_body();
             let needs_return_precision = needs_strict
                 || has_vtable_second
                 || input_tag.is_some_and(|tag| tag >= GO_RETURN_NON_FLOAT);
             ensure!(
-                strict_returns == needs_strict
+                incomplete == needs_incomplete
+                    && strict_returns == needs_strict
                     && return_precision == needs_return_precision
                     && go_inputs == (needs_return_precision || input_tag.is_some())
                     && wide_call_arity
@@ -12653,6 +12684,50 @@ mod tests {
         assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
         bytes[0] = 52;
         assert!(CalleeLog::decode_for(&bytes, ENTRY, current).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn audit68_only_nine_can_replay_an_incomplete_search() -> Result<()> {
+        use crate::decompile::{
+            calls::CalleeSource,
+            pair_results::{SecondResult, SecondResultView},
+            profile,
+        };
+        use std::sync::Arc;
+        struct Exhausted;
+        impl CalleeSource for Exhausted {
+            fn second_result(&self, _: u64, _: SecondResultView) -> Option<Arc<SecondResult>> {
+                Some(Arc::new(SecondResult::SearchIncomplete))
+            }
+            fn darwin_stack_check_slot(&self, _: u64) -> bool {
+                true
+            }
+        }
+        let current = profile::current();
+        let old = profile::profile(
+            (current.id & !profile::GENERATION_FIELD) | profile::GENERATION_EIGHT_BITS,
+        )
+        .unwrap();
+        for darwin in [false, true] {
+            let source = Recording::for_profile(&Exhausted, current);
+            if darwin {
+                assert!(source.darwin_stack_check_slot(ENTRY));
+            }
+            let view = SecondResultView {
+                strict: true,
+                extended_search: true,
+                ..Default::default()
+            };
+            let expected = source.second_result(ENTRY, view);
+            let mut bytes = source.into_log().encode_v2(ENTRY)?;
+            assert_eq!(bytes[0], if darwin { 57 } else { 56 });
+            assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
+            let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
+            assert_eq!(replay.second_result(ENTRY, view), expected);
+            bytes[0] -= 2;
+            assert!(CalleeLog::decode_for(&bytes, ENTRY, current).is_err());
+        }
         Ok(())
     }
 

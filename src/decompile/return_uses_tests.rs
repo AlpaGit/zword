@@ -49,6 +49,50 @@ fn strict67_index(after: &[u8], extra: &[(u64, &[u8])]) -> CallerIndex {
 }
 
 #[test]
+fn audit68_only_the_last_of_65_callers_reads_rdx() {
+    let mut bytes = vec![0xcc; 0x500];
+    let mut functions = Vec::new();
+    for i in 0..65 {
+        let offset = i * 16;
+        let pc = 0x1000 + offset as u64;
+        bytes[offset..offset + 5].copy_from_slice(&call(pc, 0x1480));
+        bytes[offset + 5..offset + 9].copy_from_slice(if i == 64 {
+            &[0x48, 0x89, 0x17, 0xc3]
+        } else {
+            &[0x31, 0xd2, 0xc3, 0xcc]
+        });
+        functions.push((pc, pc + 16));
+    }
+    bytes[0x480] = 0xc3;
+    functions.push((0x1480, 0x1481));
+    let mut idx = CallerIndex::scan(vec![(0x1000, bytes)], &[], None, 0);
+    idx.use_strict_rules();
+    idx.set_functions(functions);
+    assert_eq!(idx.second_result_precise(0x1480, true, false), None);
+    assert_eq!(
+        idx.second_result_precise(0x1480, true, true),
+        Some(SecondResult::Read { call: 0x1400 })
+    );
+}
+
+#[test]
+fn audit68_rdx_exhaustion_preserves_uncertainty() {
+    let target = 0x10000;
+    let mut bytes = vec![0xcc; 16 * (MAX_POSITIVE_SITES + 1)];
+    for (i, body) in bytes.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        body[..5].copy_from_slice(&call(0x1000 + (i * 16) as u64, target));
+        body[5..8].copy_from_slice(&[0x31, 0xd2, 0xc3]);
+    }
+    let mut idx = CallerIndex::scan(vec![(0x1000, bytes), (target, vec![0xc3])], &[], None, 0);
+    idx.use_strict_rules();
+    assert_eq!(
+        idx.second_result_precise(target, true, true),
+        Some(SecondResult::SearchIncomplete)
+    );
+    assert_eq!(idx.second_result_precise(target, true, false), None);
+}
+
+#[test]
 fn strict67_each_indirection_needs_a_unique_immutable_slot() {
     let rows = [(0x2008, 0x2100), (0x2120, 0x1100)];
     let run = |before: &[u8], slots: &[(u64, u64)], writable: Option<u64>| {
@@ -66,7 +110,7 @@ fn strict67_each_indirection_needs_a_unique_immutable_slot() {
             std::slice::from_ref(&(0x2000..0x2200)),
             |s| writable != Some(s),
         );
-        idx.second_result_precise(0x1100, true)
+        idx.second_result_precise(0x1100, true, true)
     };
     assert_eq!(
         run(&[], &rows, None),
@@ -122,7 +166,7 @@ fn strict67_unresolved_predecessor_cannot_clear_a_possible_second_use() {
         idx.uncertain_result(0x1100, &source),
         Some(crate::decompile::calls::ResultRisk::SecondRegister)
     );
-    assert_eq!(idx.second_result_precise(0x1100, true), None);
+    assert_eq!(idx.second_result_precise(0x1100, true, true), None);
 }
 
 #[test]
@@ -142,7 +186,7 @@ fn strict67_conditional_caller_preserves_uncertainty() {
         idx.uncertain_result(0x1100, &source),
         Some(crate::decompile::calls::ResultRisk::SecondRegister)
     );
-    assert_eq!(idx.second_result_precise(0x1100, true), None);
+    assert_eq!(idx.second_result_precise(0x1100, true, true), None);
 }
 
 #[test]
@@ -170,7 +214,7 @@ fn strict67_real_jump_transmits_a_direct_read() {
     let caller = [call(0xc0, 0x80).as_slice(), &[0x48, 0x89, 0x17, 0xc3]].concat();
     let idx = strict67_index(&[0x31, 0xd2, 0xc3], &[(0x80, &jump), (0xc0, &caller)]);
     assert_eq!(
-        idx.second_result_precise(0x1100, true),
+        idx.second_result_precise(0x1100, true, true),
         Some(SecondResult::Read { call: 0x10c0 })
     );
 }
@@ -204,7 +248,7 @@ fn strict67_embedded_call_or_jump_is_not_a_reader() {
         let caller = [call(0xc0, 0x80).as_slice(), &[0x48, 0x89, 0x17, 0xc3]].concat();
         let idx = strict67_index(&[0x31, 0xd2, 0xc3], &[(0x80, &wrapper), (0xc0, &caller)]);
         assert!(!matches!(
-            idx.second_result_precise(0x1100, true),
+            idx.second_result_precise(0x1100, true, true),
             Some(SecondResult::Read { .. })
         ));
     }
@@ -221,7 +265,7 @@ fn strict67_shared_conditional_reader_is_not_a_pair_proof() {
             (0x80, &[0xe9, 0x87, 0xff, 0xff, 0xff]),
         ],
     );
-    assert_eq!(idx.second_result_precise(0x1100, true), None);
+    assert_eq!(idx.second_result_precise(0x1100, true, true), None);
 }
 
 #[test]
@@ -235,7 +279,7 @@ fn strict67_callee_decode_or_budget_failure_is_not_preservation() {
         let mut idx = CallerIndex::scan(bytes, &[], None, 0);
         idx.use_strict_rules();
         idx.set_functions(vec![(0x1000, 0x1080), (0x1100, 0x1120), (0x1180, 0x1500)]);
-        assert_eq!(idx.second_result_precise(0x1100, true), None);
+        assert_eq!(idx.second_result_precise(0x1100, true, true), None);
     }
 }
 

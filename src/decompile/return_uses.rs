@@ -72,9 +72,11 @@ const MAX_DATA_BYTES: u64 = 512 << 20;
 const MAX_RELOCATIONS: usize = 1 << 24;
 /// Rows of a PE Control Flow Guard function table one index reads.
 const MAX_GUARD_ROWS: usize = 1 << 22;
-/// Call sites one answer checks: a function called from more places gets
-/// none.
+/// Limit for exhaustive native caller proofs, including RDX non-use.
 pub const MAX_CALL_SITES: usize = 64;
+/// A positive SysV read needs one witness. Bound the direct search per
+/// root, including the sites reached through tail wrappers.
+const MAX_POSITIVE_SITES: usize = 1024;
 /// Call sites checked for compiled Go ABIInternal functions in generation 5:
 /// covers heavily-called runtime helpers (unlockSlow, unlock2, printunlock).
 const MAX_GO_CALL_SITES: usize = 512;
@@ -2407,15 +2409,16 @@ impl CallerIndex {
         Some(SecondResult::Unread { calls, jumps })
     }
 
-    /// Generation 7 x86-64 pair-return evidence: scans up to `MAX_CALL_SITES`
-    /// direct callers even when more exist (a single confirmed read suffices),
-    /// recognizes dominated fallthrough reads after conditional branches, emits
-    /// `ReadPastBranch` (for `every_return_written`) and `CallReaches`, follows
-    /// direct `tail_jumps` wrappers up to depth 2, and checks static vtable-array
-    /// indirect call reads (`ReadViaVtable`).
-    pub fn second_result_precise(&self, entry: u64, past_branches: bool) -> Option<SecondResult> {
+    /// Current SysV proof. Older profiles retain their original search limit.
+    pub fn second_result_precise(
+        &self,
+        entry: u64,
+        past_branches: bool,
+        extended: bool,
+    ) -> Option<SecondResult> {
         if self.strict {
-            return self.strict_second(entry, 0);
+            let mut budget = extended.then_some(MAX_POSITIVE_SITES);
+            return self.strict_second(entry, 0, &mut budget);
         }
         self.second_result_precise_depth(entry, past_branches, 0)
     }
@@ -3833,6 +3836,7 @@ pub(crate) fn called_outside_with(
 
 const RDX_FORWARDING: SecondResultView = SecondResultView {
     strict: false,
+    extended_search: false,
     call_boundaries: true,
     past_branches: false,
     extensions: false,

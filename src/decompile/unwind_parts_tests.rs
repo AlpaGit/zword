@@ -2380,6 +2380,105 @@ fn dotnet_eh_funclet_with_nonstandard_cfa_still_decodes_as_dotnet_eh() {
 }
 
 #[test]
+fn audit68_nine_wrappers_keep_the_same_answer_and_log_in_both_orders() {
+    use crate::decomp_store::Recording;
+    use crate::decompile::callee_reads::StoredReads;
+    use crate::decompile::calls::{CalleeSource, ManagedReturn};
+    use crate::ir::CallConvention;
+    struct Chain(StoredReads);
+    impl CalleeSource for Chain {
+        fn native_aot_return(&self, pc: u64) -> Option<ManagedReturn> {
+            (pc == 0x4010b0).then_some(ManagedReturn::Integer)
+        }
+        fn non_float_return(&self, pc: u64, abi: CallConvention, strict: bool) -> bool {
+            self.0.non_float_return(pc, abi, self, strict)
+        }
+    }
+    let run = |first| {
+        let (mut bytes, _) = dotnet_aot_elf();
+        let offsets = [
+            0x1000, 0x1020, 0x1040, 0x1050, 0x1060, 0x1070, 0x1080, 0x1090, 0x10a0, 0x10b0,
+        ];
+        for pair in offsets.windows(2) {
+            let at = pair[0];
+            bytes[at] = 0xe9;
+            bytes[at + 1..at + 5]
+                .copy_from_slice(&i32::try_from(pair[1] - at - 5).unwrap().to_le_bytes());
+        }
+        let image =
+            Image::open_snapshot_bytes(std::path::Path::new("chain.elf"), bytes.into()).unwrap();
+        let source = Chain(StoredReads::with_image(image));
+        let id =
+            (profile::current().id & !profile::GENERATION_FIELD) | profile::GENERATION_SEVEN_BITS;
+        let ask = |pc| {
+            let recorder = Recording::for_profile(&source, profile::profile(id).unwrap());
+            let answer = recorder.non_float_return(pc, CallConvention::SysvAmd64, false);
+            (answer, recorder.into_log().encode_v2(pc).unwrap())
+        };
+        let f0 = 0x401000;
+        let f1 = 0x401020;
+        if first {
+            let result = ask(f0);
+            assert!(ask(f1).0);
+            result
+        } else {
+            assert!(ask(f1).0);
+            ask(f0)
+        }
+    };
+    let cold = run(true);
+    assert!(!cold.0);
+    assert_eq!(cold, run(false));
+}
+
+fn audit68_keep_suspect_funclet(edit: impl FnOnce(&mut [u8])) {
+    let (mut bytes, addrs) = dotnet_aot_elf();
+    edit(&mut bytes);
+    let image =
+        Image::open_snapshot_bytes(std::path::Path::new("suspect.elf"), bytes.into()).unwrap();
+    let discovery = crate::discovery::discover(&image, Default::default());
+    assert!(
+        discovery
+            .candidates
+            .iter()
+            .any(|c| c.address == addrs.catch_funclet)
+    );
+    let entry = UnwindIndex::build(&image)
+        .unwrap()
+        .entry_for(&image, addrs.catch_funclet, true, true)
+        .unwrap();
+    assert!(
+        entry
+            .exceptions
+            .as_ref()
+            .is_some_and(|e| e.unread.is_some())
+    );
+}
+
+#[test]
+fn audit68_truncated_funclet_is_a_candidate() {
+    audit68_keep_suspect_funclet(|bytes| {
+        bytes[0x34e0..0x34e8].copy_from_slice(&14u64.to_le_bytes())
+    });
+}
+
+#[test]
+fn audit68_self_referential_funclet_is_a_candidate() {
+    audit68_keep_suspect_funclet(|bytes| {
+        bytes[0x210e..0x2112].copy_from_slice(&(-1i32).to_le_bytes());
+        bytes[0x2112..0x2116].fill(0);
+    });
+}
+
+#[test]
+fn audit68_wrong_owner_lsda_is_a_candidate() {
+    // Both addresses are valid but belong to different main FDEs.
+    audit68_keep_suspect_funclet(|bytes| {
+        bytes[0x2112..0x2116].copy_from_slice(&0x40u32.to_le_bytes())
+    });
+}
+
+#[test]
 fn dotnet_aot_discovery_excludes_eh_funclets_but_keeps_main_methods() {
     let (bytes, addrs) = dotnet_aot_elf();
     let scratch = crate::strings::fixtures::Scratch::new("dotnet-discover-funclets");

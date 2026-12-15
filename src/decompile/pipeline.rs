@@ -1552,7 +1552,7 @@ fn call_shapes(
     arc_contracts: bool,
     use_types: bool,
     (tail_targets, static_targets, pointers): (bool, bool, bool),
-    wide_call_arity: bool,
+    search: super::call_results::CopySearch,
     schema: u32,
 ) {
     calls::prepare(function, side, schema);
@@ -1575,7 +1575,7 @@ fn call_shapes(
         side,
         callees,
         objc_arc_calls,
-        wide_call_arity,
+        search,
     );
     if arc_contracts {
         calls::forget_void_results(function, callees);
@@ -1840,6 +1840,7 @@ fn native_with_scratch(
             profile.has_call_reads(),
             profile.has_return_precision(),
             profile.strict_returns(),
+            profile.has_bounded_evidence(),
         )
     };
     let mut pair_plan = pair_plan_of(&ir, side.as_ref());
@@ -1885,7 +1886,7 @@ fn native_with_scratch(
                 profile.has_static_jump_targets(),
                 profile.has_tail_pointers(),
             ),
-            profile.has_wide_call_arity(),
+            super::call_results::CopySearch::of(profile),
             ir.schema_version,
         );
         // A start left out whose jump is not in tail position is no tail
@@ -2004,7 +2005,7 @@ fn native_with_scratch(
                         profile.has_static_jump_targets(),
                         profile.has_tail_pointers(),
                     ),
-                    profile.has_wide_call_arity(),
+                    super::call_results::CopySearch::of(profile),
                     again.schema_version,
                 );
                 discarded_work = earlier;
@@ -2353,7 +2354,7 @@ fn native_with_scratch(
                                 profile.has_static_jump_targets(),
                                 profile.has_tail_pointers(),
                             ),
-                            profile.has_wide_call_arity(),
+                            super::call_results::CopySearch::of(profile),
                             ir.schema_version,
                         );
                         if only_assumed_calls_are_inexact(&ir, side.as_ref()) {

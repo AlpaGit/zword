@@ -336,11 +336,23 @@ impl CallerIndex {
         false
     }
 
-    pub(super) fn strict_second(&self, entry: u64, depth: usize) -> Option<SecondResult> {
+    pub(super) fn strict_second(
+        &self,
+        entry: u64,
+        depth: usize,
+        budget: &mut Option<usize>,
+    ) -> Option<SecondResult> {
         let sites = self.calls.targeting(entry);
         let mut overwritten = !sites.is_empty() && sites.len() <= MAX_CALL_SITES;
         let mut factory = InstructionInfoFactory::new();
-        for (_, next) in sites.iter().take(MAX_CALL_SITES) {
+        // Generation 8 checked up to 64 per function, including wrappers.
+        // Generation 9 charges every candidate to the original question.
+        let limit = budget.unwrap_or(MAX_CALL_SITES);
+        let mut incomplete = budget.is_some() && sites.len() > limit;
+        if let Some(left) = budget {
+            *left -= sites.len().min(limit);
+        }
+        for (_, next) in sites.iter().take(limit) {
             let Some(owner) = self.call_owner(next, entry) else {
                 overwritten = false;
                 continue;
@@ -366,13 +378,20 @@ impl CallerIndex {
                     && ins.flow_control() == FlowControl::UnconditionalBranch
                     && near_target(&ins) == Some(entry)
                     && ins.len() == 5
-                    && let Some(
-                        result @ (SecondResult::Read { .. } | SecondResult::ReadViaVtable { .. }),
-                    ) = self.strict_second(owner, depth + 1)
                 {
-                    return Some(result);
+                    match self.strict_second(owner, depth + 1, budget) {
+                        Some(
+                            result @ (SecondResult::Read { .. }
+                            | SecondResult::ReadViaVtable { .. }),
+                        ) => return Some(result),
+                        Some(SecondResult::SearchIncomplete) => incomplete = true,
+                        _ => {}
+                    }
                 }
             }
+        }
+        if incomplete {
+            return Some(SecondResult::SearchIncomplete);
         }
         if depth != 0
             || !overwritten

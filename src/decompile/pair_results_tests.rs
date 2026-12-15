@@ -295,7 +295,7 @@ impl CalleeSource for Forwarders {
     fn second_result(&self, entry: u64, view: SecondResultView) -> Option<Arc<SecondResult>> {
         let result = if view.strict {
             self.strict_index
-                .second_result_precise(entry, view.past_branches)
+                .second_result_precise(entry, view.past_branches, view.extended_search)
         } else {
             self.index.second_result(entry)
         };
@@ -1248,6 +1248,7 @@ fn a_read_past_a_branch_is_hidden_from_profiles_before_bit_67() {
         call_reads: false,
         x64_precision: false,
         strict: false,
+        extended_search: false,
     };
     assert_eq!(visible_second_result(past.clone(), view(false, true)), None);
     assert_eq!(visible_second_result(past.clone(), view(true, false)), past);
@@ -1772,25 +1773,25 @@ fn strict67_vtable_reads_only_the_loaded_field() {
     );
 
     assert_eq!(
-        index.second_result_precise(fn_b, false),
+        index.second_result_precise(fn_b, false, false),
         Some(SecondResult::Read { call: caller_call })
     );
     assert!(matches!(
-        index.second_result_precise(fn_unread, false),
+        index.second_result_precise(fn_unread, false, false),
         Some(SecondResult::Unread { .. })
     ));
     assert_eq!(
-        index.second_result_precise(vt_fn0_s20, false),
+        index.second_result_precise(vt_fn0_s20, false, false),
         Some(SecondResult::ReadViaVtable { call: call_s20 })
     );
     assert_eq!(
-        index.second_result_precise(vt_fn0_s28, false),
+        index.second_result_precise(vt_fn0_s28, false, false),
         Some(SecondResult::ReadViaVtable { call: call_s28 })
     );
     for pc in [vt_fn1_s20, vt_fn1_s28] {
-        assert_eq!(index.second_result_precise(pc, false), None);
+        assert_eq!(index.second_result_precise(pc, false, false), None);
     }
-    assert_eq!(index.second_result_precise(fn_a, true), None);
+    assert_eq!(index.second_result_precise(fn_a, true, false), None);
 }
 
 #[test]

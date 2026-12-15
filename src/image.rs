@@ -56,6 +56,70 @@ pub(crate) struct DotnetEhLayout {
     pub managed_code: (u64, u64),
     pub eh_table: (u64, u64),
 }
+
+impl DotnetEhLayout {
+    /// Main headers may be shorter. Never borrow bytes from the next section.
+    pub(crate) fn header_len(self, lsda: u64) -> usize {
+        if !(self.eh_table.0..self.eh_table.1).contains(&lsda) {
+            0
+        } else if lsda
+            .checked_add(9)
+            .is_some_and(|end| end <= self.eh_table.1)
+        {
+            9
+        } else {
+            // Fewer than nine bytes remain, including at the address space limit.
+            (self.eh_table.1 - lsda) as usize
+        }
+    }
+
+    /// Validate both links before treating a row as a part. An in-range
+    /// address alone does not establish that the main FDE owns this LSDA.
+    pub(crate) fn funclet_owner(
+        self,
+        start: u64,
+        lsda: u64,
+        head: &[u8],
+        rows: &[(u64, u64)],
+        mut describe: impl FnMut(u64, u64) -> Option<crate::unwind_fragments::FdeDescription>,
+        mut flags_at: impl FnMut(u64) -> Option<u8>,
+    ) -> std::result::Result<(u64, u64), &'static str> {
+        let invalid = "unverified NativeAOT funclet owner";
+        if self.header_len(lsda) < 9 {
+            return Err("truncated NativeAOT funclet header in .dotnet_eh_table");
+        }
+        let [1 | 2, a, b, c, d, e, f, g, h, ..] = *head else {
+            return Err("invalid NativeAOT funclet header");
+        };
+        let main_lsda = (lsda + 1)
+            .checked_add_signed(i64::from(i32::from_le_bytes([a, b, c, d])))
+            .ok_or(invalid)?;
+        let main = start
+            .checked_sub_signed(i64::from(i32::from_le_bytes([e, f, g, h])))
+            .ok_or(invalid)?;
+        if main == start
+            || main_lsda == lsda
+            || !(self.eh_table.0..self.eh_table.1).contains(&main_lsda)
+            || !(self.managed_code.0..self.managed_code.1).contains(&main)
+        {
+            return Err(invalid);
+        }
+        let index = rows.partition_point(|row| row.0 < main);
+        let &(pc, fde) = rows.get(index).ok_or(invalid)?;
+        if pc != main || rows.get(index + 1).is_some_and(|row| row.0 == pc) {
+            return Err(invalid);
+        }
+        let owner = describe(pc, fde).ok_or(invalid)?;
+        if owner.has_personality || owner.begin != pc || owner.end > self.managed_code.1
+            || owner.lsda != Some(Ok(main_lsda))
+            // Only main headers may carry EH, reverse P/Invoke and associated data.
+            || flags_at(main_lsda).is_none_or(|flags| flags & !0x1c != 0)
+        {
+            return Err(invalid);
+        }
+        Ok((main, owner.end))
+    }
+}
 pub use ps3_ppu::{PpuDescriptor, PpuElfPage};
 
 pub const MAX_MAPPED_BYTE_READ: usize = 4096;
@@ -4975,48 +5039,50 @@ impl Image {
         let mut fde_windows: [(u64, Vec<u8>); 2] = [(0, Vec::new()), (0, Vec::new())];
         let mut fde_mru = 0usize;
         let mut eh_window: (u64, Vec<u8>) = (0, Vec::new());
+        let mut describe = |start, fde| {
+            crate::unwind_fragments::describe_with(&mut cies, start, fde, |at, limit| {
+                let hit = fde_windows.iter().position(|(ws, buf)| {
+                    !buf.is_empty()
+                        && at >= *ws
+                        && at - *ws < buf.len() as u64
+                        && ((at - *ws) as usize + limit <= buf.len()
+                            || buf.len() < MAX_MAPPED_BYTE_READ)
+                });
+                let slot = match hit {
+                    Some(idx) => {
+                        fde_mru = idx;
+                        idx
+                    }
+                    None => {
+                        let mapped = self.read_mapped_prefix(at, MAX_MAPPED_BYTE_READ).ok()?;
+                        let victim = 1 - fde_mru;
+                        fde_windows[victim] = (at, mapped.bytes);
+                        fde_mru = victim;
+                        victim
+                    }
+                };
+                let (ws, buf) = &fde_windows[slot];
+                let off = (at - *ws) as usize;
+                let slice = buf.get(off..)?;
+                (!slice.is_empty()).then(|| slice[..slice.len().min(limit)].to_vec())
+            })
+        };
         let mut last = None;
-        for (start, fde) in rows {
+        for &(start, fde) in &rows {
             if last == Some(start) {
                 continue;
             }
             last = Some(start);
             let is_funclet = start >= layout.managed_code.0
                 && start < layout.managed_code.1
-                && crate::unwind_fragments::describe_with(&mut cies, start, fde, |at, limit| {
-                    let hit = fde_windows.iter().position(|(ws, buf)| {
-                        !buf.is_empty()
-                            && at >= *ws
-                            && at - *ws < buf.len() as u64
-                            && ((at - *ws) as usize + limit <= buf.len()
-                                || buf.len() < MAX_MAPPED_BYTE_READ)
-                    });
-                    let slot = match hit {
-                        Some(idx) => {
-                            fde_mru = idx;
-                            idx
-                        }
-                        None => {
-                            let mapped = self.read_mapped_prefix(at, MAX_MAPPED_BYTE_READ).ok()?;
-                            let victim = 1 - fde_mru;
-                            fde_windows[victim] = (at, mapped.bytes);
-                            fde_mru = victim;
-                            victim
-                        }
-                    };
-                    let (ws, buf) = &fde_windows[slot];
-                    let off = (at - *ws) as usize;
-                    let slice = buf.get(off..)?;
-                    (!slice.is_empty()).then(|| slice[..slice.len().min(limit)].to_vec())
-                })
-                .is_some_and(|description| {
+                && describe(start, fde).is_some_and(|description| {
                     if description.has_personality || description.end > layout.managed_code.1 {
                         return false;
                     }
                     let Some(Ok(lsda)) = description.lsda else {
                         return false;
                     };
-                    if lsda < layout.eh_table.0 || lsda >= layout.eh_table.1 {
+                    if layout.header_len(lsda) < 9 {
                         return false;
                     }
                     let need = 9_usize;
@@ -5026,7 +5092,8 @@ impl Image {
                         || ((lsda - eh_window.0) as usize + need > eh_window.1.len()
                             && eh_window.1.len() == MAX_MAPPED_BYTE_READ)
                     {
-                        let Ok(mapped) = self.read_mapped_prefix(lsda, MAX_MAPPED_BYTE_READ) else {
+                        let available = (layout.eh_table.1 - lsda).min(MAX_MAPPED_BYTE_READ as u64);
+                        let Ok(mapped) = self.read_mapped_prefix(lsda, available as usize) else {
                             return false;
                         };
                         eh_window = (lsda, mapped.bytes);
@@ -5035,24 +5102,17 @@ impl Image {
                     let Some(head) = eh_window.1.get(off..off + need) else {
                         return false;
                     };
-                    let flags = head[0];
-                    if flags != 1 && flags != 2 {
-                        return false;
-                    }
-                    let main_lsda_rel = i32::from_le_bytes([head[1], head[2], head[3], head[4]]);
-                    let main_code_rel = i32::from_le_bytes([head[5], head[6], head[7], head[8]]);
-                    let Some(main_lsda) = lsda
-                        .checked_add(1)
-                        .and_then(|at| at.checked_add_signed(i64::from(main_lsda_rel)))
-                    else {
-                        return false;
-                    };
-                    let Some(main_start) = start.checked_sub_signed(i64::from(main_code_rel))
-                    else {
-                        return false;
-                    };
-                    (layout.eh_table.0..layout.eh_table.1).contains(&main_lsda)
-                        && (layout.managed_code.0..layout.managed_code.1).contains(&main_start)
+                    layout
+                        .funclet_owner(start, lsda, head, &rows, &mut describe, |at| {
+                            at.checked_sub(eh_window.0)
+                                .and_then(|offset| {
+                                    eh_window.1.get(usize::try_from(offset).ok()?).copied()
+                                })
+                                .or_else(|| {
+                                    self.read_mapped_prefix(at, 1).ok()?.bytes.first().copied()
+                                })
+                        })
+                        .is_ok()
                 });
             if is_funclet {
                 funclets.push(start);

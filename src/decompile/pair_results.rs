@@ -141,8 +141,7 @@ pub(crate) struct Plan {
     pub returns: BTreeSet<u64>,
     pub evidence: Evidence,
     /// Generation 7: `Evidence::Returned` came from SysV `x64_precision`
-    /// (`second_result_precise`: dominated post-branch read, `ReadPastBranch`,
-    /// `ReadViaVtable`, `>64` callers, or `tail_jumps`). If `settle` cannot
+    /// (including post-branch and table reads). If `settle` cannot
     /// prove every return path forms a valid pair, fall back to
     /// `Evidence::Unknown` (`named`) instead of marking all written returns
     /// partial.
@@ -165,6 +164,7 @@ pub(crate) fn plan(
     call_reads: bool,
     x64_precision: bool,
     strict: bool,
+    extended_search: bool,
 ) -> Option<Plan> {
     let convention = PairConvention::of(convention)?;
     let strict = strict && convention == PairConvention::SysVAmd64;
@@ -185,6 +185,7 @@ pub(crate) fn plan(
         || sysv_precise;
     let view = SecondResultView {
         strict,
+        extended_search: strict && extended_search,
         // A forwarded value alone is no evidence of a pair. Only the
         // export check asks the index for the forwarding chain.
         call_boundaries: false,
@@ -865,6 +866,11 @@ fn evidence(
         .strict
         .then(|| callees.second_result(entry, view))
         .flatten();
+    if matches!(positive.as_deref(), Some(SecondResult::SearchIncomplete)) {
+        // Preserve the absence of a proof in the journal. An unfinished
+        // search alone establishes neither a consumer nor a discard.
+        return Some((Evidence::Unknown, false));
+    }
     if view.strict
         && matches!(
             positive.as_deref(),
@@ -1007,6 +1013,8 @@ pub(crate) fn reads_second_argument(callees: &dyn CalleeSource, callee: u64) -> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SecondResultView {
     pub strict: bool,
+    /// Generation 9 allows a positive SysV read past the exhaustive limit.
+    pub extended_search: bool,
     /// The RDX forwarding check for [`SecondResult::Forwarded`] (bit 52).
     pub call_boundaries: bool,
     /// [`SecondResult::ReadPastBranch`] (semantic profile bit 67, where
@@ -1017,9 +1025,8 @@ pub struct SecondResultView {
     /// [`SecondResult::CallReaches`] and [`SecondResult::Overwritten`]
     /// (semantic profile bit 72).
     pub call_reads: bool,
-    /// Generation 7 x86-64 pair-return precision: dominated post-branch reads,
-    /// `ReadPastBranch` / `CallReaches`, `>64` caller reads, direct `tail_jumps`
-    /// wrappers, and static vtable-array indirect call reads (`ReadViaVtable`).
+    /// SysV precision uses whole writes at all returns and at least one
+    /// unused return. CallReaches is exclusive to AAPCS64.
     pub x64_precision: bool,
 }
 
@@ -1042,6 +1049,7 @@ pub(crate) fn visible_second_result(
         SecondResult::ReadThroughExtension { .. } => view.extensions,
         SecondResult::CallReaches { .. } | SecondResult::Overwritten { .. } => view.call_reads,
         SecondResult::ReadViaVtable { .. } => view.x64_precision,
+        SecondResult::SearchIncomplete => view.strict && view.extended_search,
         _ => true,
     })
 }
@@ -1287,6 +1295,8 @@ fn unknown_on_a_path(function: &Function, value: ValueId) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecondResult {
+    /// Generation 9 exhausted the root's positive SysV site budget.
+    SearchIncomplete,
     /// The code after the call at `call` reads the register before writing
     /// it, on some path: the register holds a value the caller uses, which
     /// under the convention only the callee's result can be.

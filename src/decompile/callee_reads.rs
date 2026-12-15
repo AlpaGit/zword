@@ -3763,8 +3763,8 @@ pub struct StoredReads {
     a64_taken: Mutex<Option<Option<Arc<A64Taken>>>>,
     /// Second-result answers (the pair-results layer), by entry.
     second: Mutex<HashMap<u64, Option<Arc<SecondResult>>>>,
-    /// Generation 7 x86-64 pair-result answers, by `(entry, past_branches)`.
-    second_precise: ShardedCache<(u64, bool, bool), Option<Arc<SecondResult>>>,
+    /// SysV answers by entry, branch visibility, strictness and search budget.
+    second_precise: ShardedCache<(u64, bool, bool, bool), Option<Arc<SecondResult>>>,
     /// Generation 7 caller-side unread-float-result proofs, by entry.
     unread_float: ShardedCache<(u64, bool), bool>,
     /// Generation 7 inductive non-float return proofs, by `(entry, conv_key)`.
@@ -4544,24 +4544,21 @@ impl StoredReads {
         found
     }
 
-    /// Generation 7 x86-64 pair-result evidence (dominated post-branch reads,
-    /// `ReadPastBranch`, `CallReaches`, `>64` callers, direct `tail_jumps`,
-    /// and static vtable-array indirect calls).
+    /// Keep the SysV caller limit separate in the cache across generations.
     pub fn second_result_precise(
         &self,
         entry: u64,
-        past_branches: bool,
-        strict: bool,
+        view: super::pair_results::SecondResultView,
     ) -> Option<Arc<SecondResult>> {
-        let key = (entry, past_branches, strict);
+        let key = (entry, view.past_branches, view.strict, view.extended_search);
         if let Some(known) = self.second_precise.get(entry, &key) {
             return known;
         }
         let image = self.image()?;
         let found = match image.info.architecture.as_str() {
             "x86_64" => self
-                .caller_index_for(strict)?
-                .second_result_precise(entry, past_branches)
+                .caller_index_for(view.strict)?
+                .second_result_precise(entry, view.past_branches, view.extended_search)
                 .map(Arc::new),
             _ => self.second_result(entry),
         };
@@ -4665,14 +4662,8 @@ impl StoredReads {
         strict: bool,
     ) -> bool {
         let target = callees.local_plt_target(entry).unwrap_or(entry);
-        let conv_key = convention_key(convention);
-        if !strict
-            && let Some(known) = self
-                .non_float_returns
-                .get(target, &(target, conv_key, false))
-        {
-            return known;
-        }
+        // A cached root has its own stack and full budget. Reusing its
+        // answer here would make the proof depend on the order of roots.
         let declared = callees
             .prototype(&super::calls::Callee::Address(target))
             .is_some_and(super::xmm_results::is_non_float_prototype)

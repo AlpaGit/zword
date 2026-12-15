@@ -5250,6 +5250,70 @@ fn generation_two_trims_tail_calls_indirect_dispatch_and_sized_delete() {
 }
 
 #[test]
+fn audit68_direct_refined_fallback() {
+    audit68_refined_fallback(false);
+}
+
+#[test]
+fn audit68_tail_refined_fallback() {
+    audit68_refined_fallback(true);
+}
+
+fn audit68_refined_fallback(tail: bool) {
+    use crate::decompile::{callee_reads::CalleeArity, pipeline, profile};
+    use std::cell::Cell;
+    struct Masks(Cell<usize>);
+    impl CalleeSource for Masks {
+        fn start(&self, address: u64) -> Option<Start> {
+            (address == 0x9000).then_some(Start::Function)
+        }
+        fn input_arity(&self, address: u64, _: CallConvention) -> Option<CalleeArity> {
+            (address == 0x9000).then_some(CalleeArity {
+                reads: 1,
+                ..Default::default()
+            })
+        }
+        fn refined_integer_mask(&self, _: u64, _: CallConvention) -> Option<u32> {
+            self.0.set(self.0.get() + 1);
+            Some(1)
+        }
+    }
+    for (generation, expected) in [(4_u128, 2), (5, 2), (6, 2), (3, 1), (2, 1)] {
+        let mut info = side("elf", "x86_64");
+        let mut effects = vec![
+            write("rsi", add(read("rdi"), constant(5))),
+            write("rdi", load(based("rdi", 0))),
+        ];
+        if tail {
+            info.tail_jumps.push(2);
+            effects.push(Effect::Branch {
+                condition: None,
+                target: ControlTarget::Direct { address: 0x9000 },
+            });
+        } else {
+            effects.extend([call(CallConvention::SysvAmd64, None), ret()]);
+        }
+        let id =
+            (profile::current().id & !profile::GENERATION_FIELD) | (1 << 127) | (generation << 115);
+        let masks = Masks(Cell::new(0));
+        let out = pipeline::native(
+            program(effects),
+            Some(info),
+            profile::profile(id).unwrap(),
+            &Default::default(),
+            &masks,
+        );
+        let call = &out.emitted.as_ref().unwrap().calls.calls[0];
+        assert_eq!(call.tail, tail);
+        assert_eq!(
+            (call.args.len(), masks.0.get()),
+            (expected, 2 - expected),
+            "generation {generation}"
+        );
+    }
+}
+
+#[test]
 fn demanded_v2_none_does_not_fall_back_to_refined_integer_mask() {
     use crate::decompile::{callee_reads::CalleeArity, pipeline};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5425,6 +5489,99 @@ fn generation_six_landing_pad_stops_before_undefined_entry_gap() {
 }
 
 #[test]
+fn audit68_indirect_phi_uses_all_17_predecessors() {
+    for copied in [0, 16] {
+        assert_eq!(
+            audit68_indirect_phi(17, copied, false),
+            1,
+            "copy on predecessor {copied}"
+        );
+    }
+}
+
+#[test]
+fn audit68_indirect_phi_chain_beyond_32_values() {
+    assert_eq!(audit68_indirect_phi(36, 0, true), 1);
+}
+
+fn audit68_indirect_phi(n: u64, copied: u64, chain: bool) -> u32 {
+    use crate::decompile::ssa_build::tests::{block, branch, compare, function};
+    use crate::decompile::{call_results, ssa_build};
+    let mut blocks = Vec::new();
+    let final_pc = 0x2000;
+    for i in 0..n {
+        let next = if chain {
+            i * 0x30 + 0x30
+        } else {
+            i * 0x10 + 0x10
+        };
+        let arm = if chain {
+            next - 0x20
+        } else {
+            0x1000 + i * 0x10
+        };
+        let assign = if i == copied {
+            vec![
+                call(CallConvention::SysvAmd64, None),
+                write("rsi", read("rdx")),
+            ]
+        } else {
+            vec![set("rsi", i)]
+        };
+        if chain {
+            let join = if i + 1 == n { final_pc } else { next };
+            if i == 0 {
+                blocks.push(block(0, &[join], assign));
+            } else {
+                blocks.push(block(
+                    next - 0x30,
+                    &[arm, join],
+                    vec![compare(read("rdi"), constant(i)), branch(join, Some("e"))],
+                ));
+                blocks.push(block(arm, &[join], assign));
+            }
+        } else {
+            if i + 1 == n {
+                blocks.push(block(i * 0x10, &[final_pc], assign));
+            } else {
+                blocks.push(block(
+                    i * 0x10,
+                    &[next, arm],
+                    vec![compare(read("rdi"), constant(i)), branch(arm, Some("e"))],
+                ));
+                blocks.push(block(arm, &[final_pc], assign));
+            }
+        }
+    }
+    blocks.sort_unstable_by_key(|block| block.start);
+    blocks.push(block(
+        final_pc,
+        &[],
+        vec![
+            Effect::AbiCall {
+                target: ControlTarget::Indirect { value: read("rbx") },
+                convention: CallConvention::SysvAmd64,
+                link_address: None,
+                go_evidence: None,
+            },
+            ret(),
+        ],
+    ));
+    let options = ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    let mut built = ssa_build::build(&function(blocks), &options).unwrap();
+    call_results::name_extra_results_with_objc_arc(
+        &mut built.function,
+        None,
+        &NoCallees,
+        &BTreeMap::new(),
+        call_results::CopySearch::Full,
+    )
+}
+
+#[test]
 fn generation_six_promotes_extra_result_moved_into_arg_through_phi() {
     use crate::decompile::ssa_build::tests::{block, branch, compare, function};
     use crate::decompile::{call_results, ssa_build};
@@ -5471,7 +5628,7 @@ fn generation_six_promotes_extra_result_moved_into_arg_through_phi() {
         None,
         &NoCallees,
         &BTreeMap::new(),
-        false,
+        call_results::CopySearch::Off,
     );
     assert_eq!(
         legacy_promoted, 0,
@@ -5483,7 +5640,7 @@ fn generation_six_promotes_extra_result_moved_into_arg_through_phi() {
         None,
         &NoCallees,
         &BTreeMap::new(),
-        true,
+        call_results::CopySearch::Inline,
     );
     assert_eq!(
         gen6_promoted, 1,
@@ -5667,7 +5824,7 @@ fn generation_six_promotes_phi_of_two_extra_call_results() {
         None,
         &NoCallees,
         &BTreeMap::new(),
-        false,
+        call_results::CopySearch::Off,
     );
     assert_eq!(
         legacy_promoted, 0,
@@ -5685,7 +5842,7 @@ fn generation_six_promotes_phi_of_two_extra_call_results() {
         None,
         &NoCallees,
         &BTreeMap::new(),
-        true,
+        call_results::CopySearch::Inline,
     );
     assert_eq!(
         gen6_promoted, 2,

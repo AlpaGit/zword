@@ -367,43 +367,83 @@ impl Types<'_> {
         cursor.take(0xff)?;
         Some(size)
     }
-    /// Verified check that a Go `abi.Type` recursively contains no floating-point
-    /// or complex scalar fields (`Float32`, `Float64`, `Complex64`, `Complex128`),
-    /// so returning it under Go ABIInternal never uses `xmm0`/`v0`.
-    fn type_has_no_float(&self, ty: &[u8], depth: u8) -> bool {
-        if depth >= 8 {
+}
+
+const MAX_TYPES: usize = 131_072;
+const MAX_METHODS: usize = 2 * MAX_TYPES;
+
+/// One walk per image. The stack tracks active ancestors, independently
+/// of the remaining depth used to cache completed aggregate proofs.
+struct OutputTypes {
+    // Shared nested types recur in many signatures. Two bitsets per address
+    // avoid separate map entries for each remaining depth. Leaves need no cache.
+    memo: crate::fast_hash::FastHashMap<u64, (u8, u8)>,
+    path: [u64; 8],
+    fields_left: usize,
+}
+
+impl OutputTypes {
+    fn new() -> Self {
+        Self {
+            memo: Default::default(),
+            path: [0; 8],
+            fields_left: MAX_METHODS,
+        }
+    }
+
+    fn no_float(&mut self, types: &Types<'_>, addr: u64, depth: usize) -> bool {
+        if depth >= self.path.len() || self.path[..depth].contains(&addr) {
             return false;
         }
-        let Some(&raw_kind) = ty.get(23) else {
+        let Some(ty) = types.at(addr) else {
             return false;
         };
-        match raw_kind & 31 {
-            // Bool, Int..Uintptr, Chan, Func, Interface, Map, Pointer, Slice, String, UnsafePointer.
-            1..=12 | 18..=24 | 26 => true,
-            // Float32, Float64, Complex64, Complex128.
-            13..=16 => false,
-            // ArrayType: element type at offset 48.
-            17 => word(ty, 48)
-                .and_then(|va| self.at(va))
-                .is_some_and(|elem| self.type_has_no_float(elem, depth + 1)),
-            // StructType: slice of 24-byte StructFields at offset 56, field Type* at +8.
-            25 => self.slice(ty, 56, 24).is_some_and(|fields| {
-                let count = fields.len() / 24;
-                count <= 64
-                    && fields.as_chunks::<24>().0.iter().all(|field| {
-                        word(field, 8)
-                            .and_then(|va| self.at(va))
-                            .is_some_and(|ft| self.type_has_no_float(ft, depth + 1))
-                    })
-            }),
-            _ => false,
+        let Some(kind) = ty.get(23).map(|k| k & 31) else {
+            return false;
+        };
+        match kind {
+            1..=12 | 18..=24 | 26 => return true,
+            17 | 25 => {}
+            _ => return false,
         }
+        let bit = 1u8 << (self.path.len() - depth - 1);
+        if let Some(&(done, proven)) = self.memo.get(&addr)
+            && done & bit != 0
+        {
+            return proven & bit != 0;
+        }
+        if self.fields_left == 0 {
+            return false;
+        }
+        self.path[depth] = addr;
+        let proven = if kind == 17 {
+            self.fields_left -= 1;
+            word(ty, 48).is_some_and(|elem| self.no_float(types, elem, depth + 1))
+        } else {
+            let Some(fields) = types.slice(ty, 56, 24) else {
+                return false;
+            };
+            let fields = fields.as_chunks::<24>().0;
+            if fields.len() > 64 || fields.len() > self.fields_left {
+                return false;
+            }
+            self.fields_left -= fields.len();
+            fields
+                .iter()
+                .all(|field| word(field, 8).is_some_and(|va| self.no_float(types, va, depth + 1)))
+        };
+        let masks = self.memo.entry(addr).or_default();
+        masks.0 |= bit;
+        if proven {
+            masks.1 |= bit;
+        }
+        proven
     }
 
     /// Classify an `abi.FuncType`'s return contract: `VOID`, `NON_VOID_NO_FLOAT`
     /// when every output type is recursively proven free of float/complex fields,
     /// or `NON_VOID` otherwise.
-    fn func_return_kind(&self, mtyp: &[u8]) -> Option<u8> {
+    fn func_return_kind(&mut self, types: &Types<'_>, mtyp: &[u8]) -> Option<u8> {
         let in_cnt = count(mtyp, 48)?;
         let out_cnt = count(mtyp, 50)? & 0x7fff;
         if out_cnt == 0 {
@@ -417,8 +457,7 @@ impl Types<'_> {
                     .and_then(|idx| idx.checked_mul(8))
                     .and_then(|delta| first.checked_add(delta))
                     .and_then(|off| word(mtyp, off))
-                    .and_then(|va| self.at(va))
-                    .is_some_and(|out_ty| self.type_has_no_float(out_ty, 0))
+                    .is_some_and(|addr| self.no_float(types, addr, 0))
             });
         Some(if all_non_float {
             super::GoReturns::NON_VOID_NO_FLOAT
@@ -535,14 +574,15 @@ fn read_vm<'a>(regions: &[(u64, &'a [u8])], va: u64, len: usize) -> Option<&'a [
 
 /// Recover verified void/non-void return contracts for compiled Go120 amd64
 /// functions from four independent runtime sources:
-/// 1. `typelinks` + BFS over type references (`ptrToThis`, `Elem`, struct fields,
-///    map key/value, `itab._type`) -> `uncommonType.methods` (`ifn`/`tfn`) -> `abi.FuncType.outCount`.
-/// 2. `itablinks` -> `InterfaceType.Methods[j].Typ` (`outCount`) + `itab.fun[j]`.
+/// 1. A stack of type references from `typelinks` and `itablinks` reaches
+///    `uncommonType.methods` (`ifn`/`tfn`) and their `abi.FuncType.outCount`.
+/// 2. `itablinks` associates `InterfaceType.Methods[j].Typ` with `itab.fun[j]`.
 /// 3. `moduledata.inittasks` (`[]*initTask`, validated all-or-nothing).
 /// 4. Compiler-synthesized `.deferwrap<N>` and `.gowrap<N>` wrappers (`FuncIDWrapper`,
 ///    `flag == 0`, `args_size == 0`), whose runtime contracts are `func()`.
 ///
-/// Any PC with conflicting answers is discarded.
+/// A cap on declarations can hide a conflict at any PC, so discard that
+/// index. Exhausting just the field proof preserves the output count.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn returns(
     entries: &[GoFunction],
@@ -555,8 +595,6 @@ pub(crate) fn returns(
     module_region: Option<(u64, &[u8])>,
     wrapper: Option<u8>,
 ) -> super::GoReturns {
-    const MAX_TYPES: usize = 131_072;
-    const MAX_METHODS: usize = 262_144;
     let types = Types { base, data, text };
     let mut rows: Vec<(u64, u8)> = Vec::new();
     let is_compiled = |pc: u64| {
@@ -571,20 +609,28 @@ pub(crate) fn returns(
         }
     };
 
-    // 1 & 2. Type graph BFS from typelinks and itablinks, plus itab method slots.
+    // 1 & 2. Visit itab slots first, then drain the type stack.
     if !data.is_empty() && (typelinks.is_some() || itablinks.is_some()) {
+        let mut outputs = OutputTypes::new();
+        let mut graph_fields_left = MAX_METHODS;
         // Bitset over 4-byte aligned offsets in `.rodata` (temporary, dropped on return).
         let bit_words = (data.len() / 4 + 1).div_ceil(64);
         let mut visited = vec![0u64; bit_words];
         let mut work: Vec<usize> = Vec::new();
-        let push_off = |off: usize, visited: &mut [u64], work: &mut Vec<usize>| {
-            if !off.is_multiple_of(4) || off + 48 > data.len() || work.len() >= MAX_TYPES {
+        let mut scheduled = 0;
+        let mut push_off = |off: usize, visited: &mut [u64], work: &mut Vec<usize>| {
+            if !off.is_multiple_of(4) || off.checked_add(48).is_none_or(|end| end > data.len()) {
                 return;
             }
             let idx = off / 4;
             let mask = 1u64 << (idx % 64);
             let slot = &mut visited[idx / 64];
             if *slot & mask == 0 {
+                if scheduled >= MAX_TYPES {
+                    scheduled = MAX_TYPES + 1;
+                    return;
+                }
+                scheduled += 1;
                 *slot |= mask;
                 work.push(off);
             }
@@ -623,12 +669,15 @@ pub(crate) fn returns(
                 if inter.get(23).is_none_or(|&k| k & 31 != 20) {
                     continue;
                 }
+                if word(inter, 64).is_some_and(|count| count > 256) {
+                    return super::GoReturns::default();
+                }
                 let Some(methods) = types.slice(inter, 56, 8) else {
                     continue;
                 };
                 let mlen = methods.len() / 8;
-                if mlen > 256 || itab_budget < mlen {
-                    continue;
+                if itab_budget < mlen {
+                    return super::GoReturns::default();
                 }
                 itab_budget -= mlen;
                 for (j, m) in methods.as_chunks::<8>().0.iter().enumerate() {
@@ -641,7 +690,7 @@ pub(crate) fn returns(
                     if mtyp.get(23).is_none_or(|&k| k & 31 != 19) {
                         continue;
                     }
-                    let Some(ret_kind) = types.func_return_kind(mtyp) else {
+                    let Some(ret_kind) = outputs.func_return_kind(&types, mtyp) else {
                         continue;
                     };
                     if let Some(fpc) = word(tab, 24 + j * 8) {
@@ -651,13 +700,8 @@ pub(crate) fn returns(
             }
         }
 
-        let mut types_seen = 0usize;
         let mut methods_seen = 0usize;
         while let Some(toff) = work.pop() {
-            types_seen += 1;
-            if types_seen > MAX_TYPES {
-                break;
-            }
             let Some(ty) = data.get(toff..) else {
                 continue;
             };
@@ -671,7 +715,7 @@ pub(crate) fn returns(
             {
                 push_off(ptr_to_this, &mut visited, &mut work);
             }
-            let push_va = |va: u64, visited: &mut [u64], work: &mut Vec<usize>| {
+            let mut push_va = |va: u64, visited: &mut [u64], work: &mut Vec<usize>| {
                 if let Some(off) = va.checked_sub(base).and_then(|d| usize::try_from(d).ok()) {
                     push_off(off, visited, work);
                 }
@@ -691,7 +735,14 @@ pub(crate) fn returns(
                     }
                 }
                 25 => {
+                    if word(ty, 64).is_some_and(|count| count > 1024) {
+                        return super::GoReturns::default();
+                    }
                     if let Some(fields) = types.slice(ty, 56, 24) {
+                        let Some(left) = graph_fields_left.checked_sub(fields.len() / 24) else {
+                            return super::GoReturns::default();
+                        };
+                        graph_fields_left = left;
                         for field in fields.as_chunks::<24>().0 {
                             if let Some(ft_va) = word(field, 8) {
                                 push_va(ft_va, &mut visited, &mut work);
@@ -711,7 +762,10 @@ pub(crate) fn returns(
             let (Some(mcount), Some(moff)) = (count(uncommon, 4), offset(uncommon, 8)) else {
                 continue;
             };
-            if mcount == 0 || mcount > 4096 || methods_seen + mcount > MAX_METHODS {
+            if mcount > 4096 || methods_seen + mcount > MAX_METHODS {
+                return super::GoReturns::default();
+            }
+            if mcount == 0 {
                 continue;
             }
             let Some(methods) = uncommon.get(moff..).and_then(|s| s.get(..mcount * 16)) else {
@@ -738,7 +792,7 @@ pub(crate) fn returns(
                 if mtyp.get(23).is_none_or(|&k| k & 31 != 19) {
                     continue;
                 }
-                let Some(ret_kind) = types.func_return_kind(mtyp) else {
+                let Some(ret_kind) = outputs.func_return_kind(&types, mtyp) else {
                     continue;
                 };
                 for slot in [8, 12] {
@@ -750,6 +804,9 @@ pub(crate) fn returns(
                     }
                 }
             }
+        }
+        if scheduled > MAX_TYPES {
+            return super::GoReturns::default();
         }
     }
 
@@ -1126,6 +1183,105 @@ mod tests {
     }
 
     #[test]
+    fn audit68_go_shared_dag_cycle_and_remaining_depth() {
+        let mut data = vec![0u8; 8 * 2048];
+        for i in 0..7 {
+            let at = i * 2048;
+            data[at + 23] = 25;
+            data[at + 56..at + 64].copy_from_slice(&((at + 80) as u64).to_le_bytes());
+            data[at + 64] = 64;
+            data[at + 72] = 64;
+            for j in 0..64 {
+                let field = at + 88 + j * 24;
+                data[field..field + 8].copy_from_slice(&((at + 2048) as u64).to_le_bytes());
+            }
+        }
+        data[7 * 2048 + 23] = 2;
+        // The entire proof has 448 edges, even though it has 64^7 paths.
+        let types = Types {
+            base: 0,
+            text: 0,
+            data: &data,
+        };
+        let mut walk = OutputTypes::new();
+        walk.fields_left = 7 * 64;
+        assert!(walk.no_float(&types, 0, 0));
+        assert_eq!(walk.fields_left, 0);
+        assert!(walk.no_float(&types, 0, 0));
+        walk.fields_left = 7 * 64;
+        assert!(!walk.no_float(&types, 0, 1));
+        data[88..96].fill(0);
+        let cyclic = Types {
+            base: 0,
+            text: 0,
+            data: &data,
+        };
+        let mut walk = OutputTypes::new();
+        assert!(!walk.no_float(&cyclic, 0, 0));
+        assert_eq!(walk.fields_left, MAX_METHODS - 64);
+    }
+
+    #[test]
+    fn audit68_go_budget_is_shared_across_output_types() {
+        // Distinct structs share the same 64 field records, all int.
+        // Two outputs per method consume more than 262144 field edges.
+        const BASE: u64 = 0x2000;
+        const FIELDS: usize = 0x11000;
+        const START: usize = 0x12000;
+        let mut data = vec![0u8; START + 4096 * 240];
+        data[20] = 1;
+        data[23] = 25;
+        data[84..86].copy_from_slice(&4096u16.to_le_bytes());
+        data[88] = 16;
+        data[0x10f01] = 1;
+        data[0x10f80 + 23] = 2;
+        for i in 0..64 {
+            let at = FIELDS + i * 24 + 8;
+            data[at..at + 8].copy_from_slice(&(BASE + 0x10f80).to_le_bytes());
+        }
+        for i in 0..4096 {
+            let method = 96 + i * 16;
+            let sig = START + i * 240;
+            data[method..method + 4].copy_from_slice(&0x10f00u32.to_le_bytes());
+            data[method + 4..method + 8]
+                .copy_from_slice(&u32::try_from(sig).unwrap().to_le_bytes());
+            data[method + 8] = if i == 0 { 0x40 } else { 0x80 };
+            data[sig + 23] = 19;
+            data[sig + 50] = 2;
+            for k in 0..2 {
+                let at = sig + 56 + k * 8;
+                let ty = sig + 80 + k * 80;
+                data[at..at + 8].copy_from_slice(&(BASE + ty as u64).to_le_bytes());
+                data[ty + 23] = 25;
+                data[ty + 56..ty + 64].copy_from_slice(&(BASE + FIELDS as u64).to_le_bytes());
+                data[ty + 64] = 64;
+                data[ty + 72] = 64;
+            }
+        }
+        let entries = [return_entry(0x1040, "X"), return_entry(0x1080, "Y")];
+        let scan = |data: &[u8]| {
+            returns(
+                &entries,
+                BASE,
+                data,
+                0x1000,
+                Some(&0u32.to_le_bytes()),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let found = scan(&data);
+        assert!(found.lookup_non_float(0x1040));
+        assert_eq!(found.lookup(0x1080), Some(super::super::GoReturn::NonVoid));
+        assert!(!found.lookup_non_float(0x1080));
+        // An oversized declaration set may hide a void/non-void conflict.
+        data[84..86].copy_from_slice(&4097u16.to_le_bytes());
+        assert_eq!(scan(&data).lookup(0x1040), None);
+    }
+
+    #[test]
     fn go_returns_non_float_distinguishes_integer_and_float_outputs() {
         let mut data = vec![0u8; 2048];
         fn put16(data: &mut [u8], at: usize, n: u16) {
@@ -1176,7 +1332,27 @@ mod tests {
         // StructField 1 at 824: typ at +8 -> float64 (650)
         put64(&mut data, 824 + 8, 0x2000 + 650);
 
-        let mk = |addr: u64, name: &str| GoFunction {
+        let entries = [return_entry(0x1040, "p.T.I"), return_entry(0x1080, "p.T.F")];
+        let typelinks = 0u32.to_le_bytes();
+        let found = returns(
+            &entries,
+            0x2000,
+            &data,
+            0x1000,
+            Some(&typelinks),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(found.lookup(0x1040), Some(super::super::GoReturn::NonVoid));
+        assert_eq!(found.lookup(0x1080), Some(super::super::GoReturn::NonVoid));
+        assert!(found.lookup_non_float(0x1040));
+        assert!(!found.lookup_non_float(0x1080));
+    }
+
+    fn return_entry(addr: u64, name: &str) -> GoFunction {
+        GoFunction {
             address: addr,
             end: addr + 0x20,
             table_offset: 0,
@@ -1194,23 +1370,6 @@ mod tests {
             stack_pair: None,
             legacy_groups: None,
             legacy_stack_pair: None,
-        };
-        let entries = [mk(0x1040, "p.T.I"), mk(0x1080, "p.T.F")];
-        let typelinks = 0u32.to_le_bytes();
-        let found = returns(
-            &entries,
-            0x2000,
-            &data,
-            0x1000,
-            Some(&typelinks),
-            None,
-            None,
-            None,
-            None,
-        );
-        assert_eq!(found.lookup(0x1040), Some(super::super::GoReturn::NonVoid));
-        assert_eq!(found.lookup(0x1080), Some(super::super::GoReturn::NonVoid));
-        assert!(found.lookup_non_float(0x1040));
-        assert!(!found.lookup_non_float(0x1080));
+        }
     }
 }

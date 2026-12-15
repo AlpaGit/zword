@@ -921,10 +921,7 @@ fn dotnet_eh_entry(
         })
     };
 
-    let avail = usize::try_from(layout.eh_table.1.saturating_sub(lsda))
-        .unwrap_or(9)
-        .min(9);
-    let head = read_up_to(image, lsda, avail.max(1));
+    let head = read_up_to(image, lsda, layout.header_len(lsda));
     let Some(&flags) = head.first() else {
         return unread_entry("the NativeAOT .dotnet_eh_table entry is not in mapped bytes");
     };
@@ -937,30 +934,17 @@ fn dotnet_eh_entry(
     }
 
     if funclet_kind != 0 {
-        if head.len() < 9 {
-            return unread_entry("truncated NativeAOT funclet header in .dotnet_eh_table");
-        }
-        let main_lsda_rel = i32::from_le_bytes(head[1..5].try_into().ok()?);
-        let main_code_rel = i32::from_le_bytes(head[5..9].try_into().ok()?);
-        let Some(main_lsda) = lsda
-            .checked_add(1)
-            .and_then(|at| at.checked_add_signed(i64::from(main_lsda_rel)))
-        else {
-            return unread_entry("NativeAOT funclet main LSDA pointer overflows");
+        let (main_start, main_end) = match layout.funclet_owner(
+            start,
+            lsda,
+            &head,
+            &elf.rows,
+            |pc, fde| unwind_fragments::describe(pc, fde, |at, limit| read(image, at, limit)),
+            |at| read(image, at, 1)?.first().copied(),
+        ) {
+            Ok(owner) => owner,
+            Err(reason) => return unread_entry(reason),
         };
-        let Some(main_start) = start.checked_sub_signed(i64::from(main_code_rel)) else {
-            return unread_entry("NativeAOT funclet main method offset overflows");
-        };
-        if !(layout.eh_table.0..layout.eh_table.1).contains(&main_lsda)
-            || !(layout.managed_code.0..layout.managed_code.1).contains(&main_start)
-        {
-            return unread_entry("NativeAOT funclet owner lies outside managed sections");
-        }
-        let main_end = elf.row_at(main_start).and_then(|(idx, row_start, _)| {
-            let (len, row_flags) = elf.facts[idx];
-            (row_start == main_start && row_flags & ROW_READ != 0)
-                .then(|| main_start.saturating_add(u64::from(len)))
-        });
         return Some(UnwindEntry {
             start,
             end: description.end,
@@ -971,7 +955,7 @@ fn dotnet_eh_entry(
                 lsda,
                 lsda_file_offset: file_offset(image, lsda),
                 main_start,
-                main_end,
+                main_end: Some(main_end),
             }),
             exceptions: None,
         });

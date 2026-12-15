@@ -277,6 +277,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.strict_returns() {
         hasher.update(b"\0strict-return-provenance/v1");
     }
+    if semantic.has_bounded_evidence() {
+        hasher.update(b"\0bounded-return-evidence/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2910,9 +2913,7 @@ impl CalleeSource for CalleeNames {
         view: super::pair_results::SecondResultView,
     ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
         let answer = if view.x64_precision || view.strict {
-            self.reads
-                .as_ref()?
-                .second_result_precise(address, view.past_branches, view.strict)
+            self.reads.as_ref()?.second_result_precise(address, view)
         } else {
             self.reads.as_ref()?.second_result(address)
         };
