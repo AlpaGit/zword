@@ -283,6 +283,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_x86_integer_extensions() {
         hasher.update(b"\0x86-adx-crypto-evex/v2");
     }
+    if semantic.has_register_discard_proofs() {
+        hasher.update(b"\0result-registers-and-map-init/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2721,6 +2724,20 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()
             .and_then(|r| r.uncertain_result(address, self))
+    }
+
+    fn result_proof(&self, address: u64, proof: calls::ResultProof) -> bool {
+        use calls::ResultProof;
+        if proof == ResultProof::GoMapInitializer {
+            return self
+                .go_returns
+                .as_ref()
+                .is_some_and(|r| r.map_initializer(address));
+        }
+        self.reads
+            .as_ref()
+            .and_then(|r| r.caller_index())
+            .is_some_and(|index| index.register_proof(address, proof, self))
     }
 
     fn unread_float_result(&self, address: u64, strict: bool) -> bool {

@@ -307,6 +307,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.uncertain_result(address)
     }
 
+    fn result_proof(&self, address: u64, proof: super::calls::ResultProof) -> bool {
+        self.inner.result_proof(address, proof)
+    }
+
     fn unread_float_result(&self, address: u64, strict: bool) -> bool {
         self.inner.unread_float_result(address, strict)
     }

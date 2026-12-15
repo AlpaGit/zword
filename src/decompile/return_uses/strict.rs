@@ -13,6 +13,14 @@ pub(super) enum Follow<'a> {
 const EXTRA_XMM: u32 = ((1 << 14) - 1) << 11;
 const GO_ALL: u32 = GO_INT_ALL as u32 | GO_XMM0 as u32 | EXTRA_XMM;
 
+// Copy the convention down the bounded stack of direct calls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bank {
+    Native,
+    Go,
+    Single,
+}
+
 fn go_bit(reg: Register, write: bool) -> u32 {
     let full = reg.full_register();
     if (Register::ZMM1..=Register::ZMM14).contains(&full) {
@@ -165,10 +173,22 @@ impl CallerIndex {
         false
     }
 
+    #[cfg(test)]
     pub(super) fn exact_vtables(
         &mut self,
         rows: &[(u64, u64)],
         leas: &[(u64, u64)],
+        data: &[Range<u64>],
+        immutable: impl Fn(u64) -> bool,
+    ) {
+        self.exact_indirect_calls(rows, leas, Vec::new(), data, immutable);
+    }
+
+    pub(super) fn exact_indirect_calls(
+        &mut self,
+        rows: &[(u64, u64)],
+        leas: &[(u64, u64)],
+        mut slots: Vec<u64>,
         data: &[Range<u64>],
         immutable: impl Fn(u64) -> bool,
     ) {
@@ -191,13 +211,38 @@ impl CallerIndex {
             }
             Some(target)
         };
+        // A raw FF 15 is only a candidate. Require one owned call,
+        // a unique immutable relocation and a straight use before any
+        // branch, other call or definition. Keep no neighbouring slots.
+        let mut factory = InstructionInfoFactory::new();
+        slots.retain_mut(|pc| {
+            let Some((owner, call)) = self.owned(*pc) else {
+                return false;
+            };
+            if call.flow_control() != FlowControl::IndirectCall
+                || call.memory_base() != Register::RIP
+                || call.segment_prefix() != Register::None
+                || call.len() != 6
+            {
+                return false;
+            }
+            let Some(target) = load(call.ip_rel_memory_address()) else {
+                return false;
+            };
+            *pc = target;
+            self.function_of(target) == Some(target)
+                && self.linear_use(call.next_ip(), owner, &mut factory, true) == RdxAccess::Read
+        });
+        slots.sort_unstable();
+        slots.dedup();
+        slots.shrink_to_fit();
+        self.slot_rdx_reads = slots;
         // A copy is one machine word and the level of indirection.
         #[derive(Clone, Copy)]
         enum Pointer {
             Field(u64),
             Table(u64),
         }
-        let mut factory = InstructionInfoFactory::new();
         for &(base, pc) in leas {
             if !rows
                 .get(rows.partition_point(|&(s, _)| s < base))
@@ -582,7 +627,8 @@ impl CallerIndex {
         for (_, next) in sites.iter() {
             let owner = self.call_owner(next, entry)?;
             let mut steps = MAX_STEPS;
-            let kept = self.walk_live(next, owner, mask, go, 0, &mut steps, factory)?;
+            let bank = if go { Bank::Go } else { Bank::Native };
+            let kept = self.walk_live(next, owner, mask, bank, 0, &mut steps, factory)?;
             if depth == 0 {
                 out.calls.push(next - 5);
             }
@@ -614,6 +660,105 @@ impl CallerIndex {
         Some(())
     }
 
+    /// Keep a relocated reader separate from the negative proofs. A
+    /// caller may use the low half while killing RDX, or use integers
+    /// while killing XMM0. No answer erases the entire result.
+    pub(crate) fn register_proof(
+        &self,
+        entry: u64,
+        proof: crate::decompile::calls::ResultProof,
+        callees: &dyn CalleeSource,
+    ) -> bool {
+        use crate::decompile::calls::ResultProof;
+        if !self.strict || self.functions_from_go || self.arm32.is_some() {
+            return false;
+        }
+        let bit = match proof {
+            ResultProof::UnreadRdx => RDX,
+            ResultProof::UnreadXmm0 => XMM0,
+            ResultProof::ReadRdxViaSlot => {
+                return self.slot_rdx_reads.binary_search(&entry).is_ok();
+            }
+            ResultProof::GoMapInitializer => return false,
+        };
+        // Reuse iced's operand scratch for every site of this root.
+        let mut budget = MAX_EXPORT_CHECKS;
+        self.all_kill(
+            entry,
+            u32::from(bit),
+            callees,
+            0,
+            &mut budget,
+            &mut InstructionInfoFactory::new(),
+        )
+    }
+
+    fn all_kill(
+        &self,
+        entry: u64,
+        bit: u32,
+        callees: &dyn CalleeSource,
+        depth: usize,
+        budget: &mut usize,
+        factory: &mut InstructionInfoFactory,
+    ) -> bool {
+        let sites = self.calls.targeting(entry);
+        if depth > MAX_HANDED_ON_DEPTH
+            || sites.is_empty()
+            || sites.len() > MAX_CALL_SITES.min(*budget)
+            || self.taken.binary_search(&entry).is_ok()
+            || !self.local_jumps(entry)
+            || callees.exported_entry(entry)
+        {
+            return false;
+        }
+        *budget -= sites.len();
+        sites.iter().all(|(_, next)| {
+            let Some(owner) = self.discard_owner(next, entry) else {
+                return false;
+            };
+            let mut steps = MAX_STEPS;
+            match self.walk_live(next, owner, bit, Bank::Single, 0, &mut steps, factory) {
+                Some(0) => true,
+                Some(_) if owner != entry => {
+                    self.all_kill(owner, bit, callees, depth + 1, budget, factory)
+                }
+                _ => false,
+            }
+        })
+    }
+
+    // Over-approximate by including even an infeasible fallthrough.
+    // Every raw hit must still decode from the owning entry and pass
+    // the all-path check. This cannot witness a positive read.
+    fn discard_owner(&self, next: u64, target: u64) -> Option<u64> {
+        let site = next.checked_sub(5)?;
+        let (owner, end) = self.range_bounds(site)?;
+        if next > end {
+            return None;
+        }
+        let mut pc = owner;
+        for _ in 0..MAX_STEPS {
+            if pc > site {
+                break;
+            }
+            let ins = self.decode_at(pc)?;
+            if pc == site {
+                return (ins.flow_control() == FlowControl::Call
+                    && ins.next_ip() == next
+                    && near_target(&ins) == Some(target))
+                .then_some(owner);
+            }
+            match ins.flow_control() {
+                FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {}
+                FlowControl::ConditionalBranch if (owner..end).contains(&near_target(&ins)?) => {}
+                _ => break,
+            }
+            pc = ins.next_ip();
+        }
+        None
+    }
+
     /// Return the union of live bits actually reaching RET. The next
     /// call may read any of them or leave them intact. Spend one budget
     /// across all branches and nested calls, including cycles.
@@ -623,11 +768,12 @@ impl CallerIndex {
         start: u64,
         owner: u64,
         initial: u32,
-        go: bool,
+        bank: Bank,
         depth: usize,
         steps: &mut usize,
         factory: &mut InstructionInfoFactory,
     ) -> Option<u32> {
+        let go = bank == Bank::Go;
         let (lo, hi) = self.range_bounds(owner)?;
         if lo != owner {
             return None;
@@ -645,6 +791,15 @@ impl CallerIndex {
                 }
                 let ins = self.decode_at(at)?;
                 if ins.next_ip() > hi {
+                    return None;
+                }
+                // XSAVE and its relatives access implicit register banks.
+                // Only an ordinary near return can hand our bit back.
+                if bank == Bank::Single
+                    && (ins.is_save_restore_instruction()
+                        || (ins.flow_control() == FlowControl::Return
+                            && ins.mnemonic() != Mnemonic::Ret))
+                {
                     return None;
                 }
                 live = advance(factory, &ins, live, go)?;
@@ -669,13 +824,13 @@ impl CallerIndex {
                             target
                         };
                         live =
-                            self.walk_live(normal, target, live, go, depth + 1, steps, factory)?;
+                            self.walk_live(normal, target, live, bank, depth + 1, steps, factory)?;
                     }
                     FlowControl::Return => {
                         kept |= live;
                         break;
                     }
-                    FlowControl::Exception => break,
+                    FlowControl::Exception if bank != Bank::Single => break,
                     _ => return None,
                 }
             }

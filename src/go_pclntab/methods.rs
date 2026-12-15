@@ -549,6 +549,26 @@ const fn uncommon_offset(kind_low: u8) -> usize {
     }
 }
 
+// cmd/compile/internal/staticinit creates map.init.N with an empty
+// signature. PathToPrefix escapes dots in the last path component.
+// Neither a method nor an ordinary function can have this suffix.
+fn outlined_map(entry: &GoFunction) -> bool {
+    if entry.flag != 0 || entry.func_id != 0 || entry.args_size != Some(0) {
+        return false;
+    }
+    let Some((package, digits)) = entry
+        .name
+        .as_deref()
+        .and_then(|n| n.rsplit_once(".map.init."))
+    else {
+        return false;
+    };
+    let last = package.rsplit('/').next().unwrap_or(package);
+    !last.is_empty()
+        && !last.contains(['.', '(', ')', '[', ']'])
+        && super::release_number(digits).is_some()
+}
+
 fn is_compiler_void_wrapper_name(name: &str) -> bool {
     let Some(suffix) = name
         .rsplit_once(".deferwrap")
@@ -887,6 +907,9 @@ pub(crate) fn returns(
                     .is_some_and(is_compiler_void_wrapper_name)
             {
                 rows.push((entry.address, super::GoReturns::VOID));
+            } else if matches!(wrapper_id, 22 | 23) && outlined_map(entry) {
+                // Reuse the sparse index and its conflict check. No second table.
+                rows.push((entry.address, super::GoReturns::MAP_INITIALIZER));
             }
         }
     }

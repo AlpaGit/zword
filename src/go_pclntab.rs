@@ -261,6 +261,14 @@ impl GoReturns {
     pub(crate) const VOID: u8 = 1;
     pub(crate) const NON_VOID: u8 = 2;
     pub(crate) const NON_VOID_NO_FLOAT: u8 = 3;
+    // Kept out of both legacy lookup methods. Only generation 11 asks.
+    const MAP_INITIALIZER: u8 = 4;
+
+    pub(crate) fn map_initializer(&self, pc: u64) -> bool {
+        self.pcs
+            .binary_search(&pc)
+            .is_ok_and(|i| self.kinds[i] == Self::MAP_INITIALIZER)
+    }
 
     pub(crate) fn from_rows(mut rows: Vec<(u64, u8)>) -> Self {
         if rows.is_empty() {
@@ -277,6 +285,17 @@ impl GoReturns {
             let mut conflict = false;
             while i < rows.len() && rows[i].0 == pc {
                 let other = rows[i].1;
+                // Keep all old declarations and conflicts independent of
+                // compiler helpers, even if a malformed table aliases a PC.
+                if kind == Self::MAP_INITIALIZER {
+                    kind = other;
+                    i += 1;
+                    continue;
+                }
+                if other == Self::MAP_INITIALIZER {
+                    i += 1;
+                    continue;
+                }
                 if (kind == Self::VOID) != (other == Self::VOID) {
                     conflict = true;
                 } else if kind == Self::NON_VOID_NO_FLOAT && other == Self::NON_VOID

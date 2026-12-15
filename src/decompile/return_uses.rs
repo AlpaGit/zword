@@ -171,6 +171,9 @@ pub struct CallerIndex {
     /// Generation 7: same as `vtable_rdx_reads`, where the read occurs past a
     /// non-dominated branch (valid only with `every_return_written`).
     vtable_rdx_past_branch_reads: Vec<(u64, u64)>,
+    /// Generation 11 only. Sorted entries with a verified consumer
+    /// after a call through an immutable RIP-relative word.
+    slot_rdx_reads: Vec<u64>,
 }
 
 /// The executable bytes of a [`CallerIndex`]: held whole, or, for an image
@@ -918,7 +921,15 @@ pub struct PeLayout {
     pub exception_directory: Option<Range<u64>>,
 }
 
-type BuiltIndex = (CallerIndex, Vec<u64>, Vec<(u64, u64)>);
+// The scan precedes relocation validation. Retain the offsets only until
+// the index is built, recycling the call buffer for the verified entries.
+#[derive(Default)]
+struct DataSites {
+    leas: Vec<(u64, u64)>,
+    calls: Vec<u64>,
+}
+
+type BuiltIndex = (CallerIndex, Vec<u64>, DataSites);
 
 impl CallerIndex {
     /// The index of an x86-64 PE or ELF image; `None` for any other image,
@@ -1165,7 +1176,7 @@ impl CallerIndex {
         pe: Option<&PeLayout>,
         mut index: Self,
         mut taken: Vec<u64>,
-        data_leas: Vec<(u64, u64)>,
+        sites: DataSites,
         strict: bool,
     ) -> Option<Self> {
         index.strict = strict;
@@ -1226,16 +1237,23 @@ impl CallerIndex {
                 }
             }
             index.set_functions(functions);
-            if !index.functions_from_go && !elf_relocs.is_empty() && !data_leas.is_empty() {
+            if !index.functions_from_go
+                && !elf_relocs.is_empty()
+                && (!sites.leas.is_empty() || (strict && !sites.calls.is_empty()))
+            {
                 let data_ranges = Self::whole_data(image);
                 if strict {
                     if image.unique_relative_slots(&mut elf_relocs).ok()? {
-                        index.exact_vtables(&elf_relocs, &data_leas, &data_ranges, |pc| {
-                            image.is_elf_relro_or_readonly(pc)
-                        });
+                        index.exact_indirect_calls(
+                            &elf_relocs,
+                            &sites.leas,
+                            sites.calls,
+                            &data_ranges,
+                            |pc| image.is_elf_relro_or_readonly(pc),
+                        );
                     }
                 } else {
-                    index.build_vtable_rdx_reads(elf_relocs, data_leas, &data_ranges);
+                    index.build_vtable_rdx_reads(elf_relocs, sites.leas, &data_ranges);
                 }
             }
         }
@@ -1816,7 +1834,7 @@ impl CallerIndex {
         code: Vec<(u64, Vec<u8>)>,
         data_ranges: Vec<Range<u64>>,
         lowest: u64,
-    ) -> (Self, Vec<(u64, u64)>) {
+    ) -> (Self, DataSites) {
         let mut scan = CodeScan::new(code_ranges(&code), data_ranges, lowest);
         for (start, bytes) in &code {
             scan.piece(bytes, *start, bytes.len());
@@ -3108,7 +3126,7 @@ struct CodeScan {
     jumps: Sites,
     tail_jumps: Sites,
     taken: Vec<u64>,
-    data_leas: Vec<(u64, u64)>,
+    sites: DataSites,
 }
 
 impl CodeScan {
@@ -3123,7 +3141,7 @@ impl CodeScan {
             jumps: Sites::for_code(base, highest),
             tail_jumps: Sites::for_code(base, highest),
             taken: Vec::new(),
-            data_leas: Vec::new(),
+            sites: DataSites::default(),
             ranges,
             data_ranges,
         }
@@ -3141,7 +3159,7 @@ impl CodeScan {
             jumps,
             tail_jumps,
             taken,
-            data_leas,
+            sites,
         } = self;
         let absolute32 = *absolute32;
         let executable = |address: u64| ranges.iter().any(|range| range.contains(&address));
@@ -3188,6 +3206,14 @@ impl CodeScan {
                         }
                     }
                 }
+                0xff if bytes.get(offset + 1) == Some(&0x15) => {
+                    if sites.calls.len() < MAX_POSITIVE_SITES * MAX_CALL_SITES
+                        && let Some(d) = rel32(offset + 2)
+                        && in_data(at(offset + 6).wrapping_add_signed(d))
+                    {
+                        sites.calls.push(at(offset));
+                    }
+                }
                 // `lea r, [rip + disp32]`: the only way x86-64 code
                 // computes a code address relative to itself.
                 0x8d => {
@@ -3206,7 +3232,7 @@ impl CodeScan {
                             } else {
                                 at(offset)
                             };
-                            data_leas.push((target, lea_pc));
+                            sites.leas.push((target, lea_pc));
                         }
                     }
                 }
@@ -3251,13 +3277,13 @@ impl CodeScan {
     }
 
     /// The index of what was scanned, reading its bytes from `code`.
-    fn into_index(self, code: Code) -> (CallerIndex, Vec<(u64, u64)>) {
+    fn into_index(self, code: Code) -> (CallerIndex, DataSites) {
         let Self {
             mut calls,
             mut jumps,
             mut tail_jumps,
             taken,
-            data_leas,
+            sites,
             ..
         } = self;
         calls.finish();
@@ -3277,8 +3303,9 @@ impl CodeScan {
                 functions_from_go: false,
                 vtable_rdx_reads: Vec::new(),
                 vtable_rdx_past_branch_reads: Vec::new(),
+                slot_rdx_reads: Vec::new(),
             },
-            data_leas,
+            sites,
         )
     }
 }

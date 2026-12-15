@@ -912,6 +912,7 @@ pub(crate) fn excuse(
     };
     let mut unread = None;
     let mut unread_float = None;
+    let mut unread_xmm0 = None;
     let mut go_unread_float: Option<bool> = None;
     let mut reaching: Option<ReachingReturnCalls> = None;
     let mut non_float_tail_cached: Option<bool> = None;
@@ -956,6 +957,18 @@ pub(crate) fn excuse(
             }
             if *unread_float
                 .get_or_insert_with(|| callees.unread_float_result(function.entry, true))
+            {
+                return true;
+            }
+            if profile.has_register_discard_proofs()
+                && matches!(
+                    convention,
+                    FloatConvention::SysVAmd64 | FloatConvention::MicrosoftX64
+                )
+                && entry.register == 0
+                && *unread_xmm0.get_or_insert_with(|| {
+                    callees.result_proof(function.entry, super::calls::ResultProof::UnreadXmm0)
+                })
             {
                 return true;
             }

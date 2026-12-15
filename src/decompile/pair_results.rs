@@ -163,11 +163,10 @@ pub(crate) fn plan(
     a64_gaps: bool,
     call_reads: bool,
     x64_precision: bool,
-    strict: bool,
-    extended_search: bool,
+    profile: &super::profile::SemanticProfile,
 ) -> Option<Plan> {
     let convention = PairConvention::of(convention)?;
-    let strict = strict && convention == PairConvention::SysVAmd64;
+    let strict = profile.strict_returns() && convention == PairConvention::SysVAmd64;
     let (written, returns) = written_returns(ir, convention);
     if written.is_empty() {
         return None;
@@ -185,7 +184,7 @@ pub(crate) fn plan(
         || sysv_precise;
     let view = SecondResultView {
         strict,
-        extended_search: strict && extended_search,
+        extended_search: strict && profile.has_bounded_evidence(),
         // A forwarded value alone is no evidence of a pair. Only the
         // export check asks the index for the forwarding chain.
         call_boundaries: false,
@@ -194,7 +193,14 @@ pub(crate) fn plan(
         call_reads: call_reads && convention == PairConvention::Aapcs64,
         x64_precision: sysv_precise,
     };
-    let (evidence, from_past_branch) = evidence(ir, convention, callees, call_boundaries, view)?;
+    let (evidence, from_past_branch) = evidence(
+        ir,
+        convention,
+        callees,
+        call_boundaries,
+        view,
+        profile.has_register_discard_proofs(),
+    )?;
     if evidence != Evidence::Unknown {
         return Some(Plan {
             strict,
@@ -832,6 +838,7 @@ fn evidence(
     callees: &dyn CalleeSource,
     call_boundaries: bool,
     view: SecondResultView,
+    register_proofs: bool,
 ) -> Option<(Evidence, bool)> {
     let entry = ir.entry;
     if let Some(prototype) = callees.prototype(&Callee::Address(entry))
@@ -871,15 +878,23 @@ fn evidence(
         // search alone establishes neither a consumer nor a discard.
         return Some((Evidence::Unknown, false));
     }
-    if view.strict
-        && matches!(
-            positive.as_deref(),
-            Some(
-                SecondResult::Read { .. }
-                    | SecondResult::ReadViaVtable { .. }
-                    | SecondResult::ReadThroughExtension { .. }
-            )
-        )
+    // On strict SysV this bit already requires a whole RDX definition
+    // on every return. A slot identifies just the one relocated entry.
+    let slot_read = register_proofs
+        && view.strict
+        && view.past_branches
+        && positive.is_none()
+        && callees.result_proof(entry, super::calls::ResultProof::ReadRdxViaSlot);
+    if slot_read
+        || (view.strict
+            && matches!(
+                positive.as_deref(),
+                Some(
+                    SecondResult::Read { .. }
+                        | SecondResult::ReadViaVtable { .. }
+                        | SecondResult::ReadThroughExtension { .. }
+                )
+            ))
     {
         let conflict = callees.unread_result(entry, true).is_some()
             || callees.unread_result_handed_on(entry, true).is_some();
@@ -947,6 +962,13 @@ fn evidence(
         }
         Some(SecondResult::Overwritten { jumps, .. })
             if view.call_reads && own_jumps(jumps) && !outside() =>
+        {
+            None
+        }
+        None if register_proofs
+            && view.strict
+            && !outside()
+            && callees.result_proof(entry, super::calls::ResultProof::UnreadRdx) =>
         {
             None
         }

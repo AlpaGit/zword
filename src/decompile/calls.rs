@@ -418,6 +418,16 @@ pub enum ResultRisk {
     SecondRegister = 2,
 }
 
+/// Independent questions. A discard says nothing about any other register.
+/// Copy the key into the replay log without borrowing the live image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultProof {
+    UnreadXmm0,
+    UnreadRdx,
+    GoMapInitializer,
+    ReadRdxViaSlot,
+}
+
 /// The seam through which facts from outside the function reach call
 /// recovery: symbol names and declared prototypes. The default knows
 /// nothing, so a function decompiled without any index gets the same
@@ -588,6 +598,10 @@ pub trait CalleeSource {
     /// answer can only add an issue. It cannot change a return location.
     fn uncertain_result(&self, _address: u64) -> Option<ResultRisk> {
         None
+    }
+
+    fn result_proof(&self, _address: u64, _proof: ResultProof) -> bool {
+        false
     }
 
     /// Generation 7: inductive proof that `address` has at least one returning

@@ -1204,6 +1204,10 @@ impl SemanticProfile {
         self.has_integer_limits() && self.generation() >= 10
     }
 
+    pub(crate) const fn has_register_discard_proofs(&self) -> bool {
+        self.has_integer_limits() && self.generation() >= 11
+    }
+
     pub(crate) const fn has_go_headers(&self) -> bool {
         self.id & GO_HEADERS_PROFILE_OFFSET != 0
     }
@@ -1979,7 +1983,7 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
 const GENERATION_MARKER: ProfileId = 1 << 127;
 pub(crate) const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
-const CURRENT_GENERATION: u16 = 10;
+const CURRENT_GENERATION: u16 = 11;
 const fn generation_bits(number: u16) -> ProfileId {
     assert!(number < 4096);
     GENERATION_MARKER | ((number as ProfileId) << 115)
@@ -7990,8 +7994,24 @@ mod tests {
     }
 
     #[test]
-    fn isa69_generation_ten_has_its_own_digest() {
+    fn proof70_binary_profile_and_digest() {
         let id = current().id;
+        let low = id & !GENERATION_FIELD;
+        assert_eq!(id, low | (1 << 127) | (11 << 115));
+        for n in 0..=10 {
+            let old = low | generation_bits(n);
+            assert_ne!(
+                crate::decompile::callees::source_digest_for_profile(old),
+                crate::decompile::callees::source_digest_for_profile(id)
+            );
+        }
+    }
+
+    #[test]
+    fn isa69_generation_ten_has_its_own_digest() {
+        let id = profile((current().id & !GENERATION_FIELD) | generation_bits(10))
+            .unwrap()
+            .id;
         let low = id & !GENERATION_FIELD;
         assert_eq!(id, low | (1 << 127) | (10 << 115));
         for n in 0..10 {

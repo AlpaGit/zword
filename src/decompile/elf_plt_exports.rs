@@ -317,6 +317,10 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs.and_then(|p| p.uncertain_result(address))
     }
 
+    fn result_proof(&self, address: u64, proof: super::calls::ResultProof) -> bool {
+        self.proofs.is_some_and(|p| p.result_proof(address, proof))
+    }
+
     fn unread_float_result(&self, address: u64, strict: bool) -> bool {
         self.proofs
             .is_some_and(|proofs| proofs.unread_float_result(address, strict))

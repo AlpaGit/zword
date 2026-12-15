@@ -4853,10 +4853,27 @@ mod callee_log {
     const GO_AMD64_NON_FLOAT_RETURN: u8 = 72;
     const GO_ARM64_NON_FLOAT_RETURN: u8 = 73;
     const UNCERTAIN_RESULT: u8 = 74;
+    const UNREAD_XMM0: u8 = 75;
+    const UNREAD_RDX: u8 = 76;
+    const GO_MAP_INITIALIZER: u8 = 77;
+    const READ_RDX_VIA_SLOT: u8 = 78;
+
+    use crate::decompile::calls::ResultProof;
+
+    fn proof_tag(proof: ResultProof) -> u8 {
+        match proof {
+            ResultProof::UnreadXmm0 => UNREAD_XMM0,
+            ResultProof::UnreadRdx => UNREAD_RDX,
+            ResultProof::GoMapInitializer => GO_MAP_INITIALIZER,
+            ResultProof::ReadRdxViaSlot => READ_RDX_VIA_SLOT,
+        }
+    }
     const STRICT_RETURN_VERSION: u8 = 54;
     const DARWIN_STACK_CHECK_STRICT_RETURN_VERSION: u8 = 55;
     const SEARCH_INCOMPLETE_VERSION: u8 = 56;
     const DARWIN_STACK_CHECK_SEARCH_INCOMPLETE_VERSION: u8 = 57;
+    const RESULT_PROOF_VERSION: u8 = 58;
+    const DARWIN_STACK_CHECK_RESULT_PROOF_VERSION: u8 = 59;
     const SEARCH_INCOMPLETE_JSON: &str = "\"search_incomplete\"";
 
     fn non_float_return_tag(convention: CallConvention) -> Option<u8> {
@@ -5033,6 +5050,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
                     | SEARCH_INCOMPLETE_VERSION
                     | DARWIN_STACK_CHECK_SEARCH_INCOMPLETE_VERSION
+                    | RESULT_PROOF_VERSION
+                    | DARWIN_STACK_CHECK_RESULT_PROOF_VERSION
             )
         })
     }
@@ -6285,7 +6304,9 @@ mod callee_log {
                         raw_tag
                     };
                     let max_tag = if strict_returns {
-                        UNCERTAIN_RESULT
+                        // The canonical version check below binds the new
+                        // tags to 58/59, including in a mixed journal.
+                        READ_RDX_VIA_SLOT
                     } else if allow_return_precision {
                         GO_ARM64_NON_FLOAT_RETURN
                     } else if allow_wide_call_arity {
@@ -6312,6 +6333,10 @@ mod callee_log {
                         match conv_tag {
                             UNCERTAIN_RESULT => flags & 3 == 0 && (1..=2).contains(&reads),
                             GO_RETURN_NON_FLOAT
+                            | UNREAD_XMM0
+                            | UNREAD_RDX
+                            | GO_MAP_INITIALIZER
+                            | READ_RDX_VIA_SLOT
                             | UNREAD_FLOAT_RESULT
                             | SYSV_NON_FLOAT_RETURN
                             | WIN64_NON_FLOAT_RETURN
@@ -7091,6 +7116,9 @@ mod callee_log {
                     | GO_AMD64_NON_FLOAT_RETURN
                     | GO_ARM64_NON_FLOAT_RETURN => profile.has_return_precision(),
                     UNCERTAIN_RESULT => profile.strict_returns(),
+                    UNREAD_XMM0 | UNREAD_RDX | GO_MAP_INITIALIZER | READ_RDX_VIA_SLOT => {
+                        profile.has_register_discard_proofs()
+                    }
                     _ => tag < GO_AMD64_INPUTS,
                 })
                 && (profile.has_return_precision() || !self.extension.has_vtable_second_result())
@@ -7283,7 +7311,10 @@ mod callee_log {
             let has_vtable_second = self.extension.has_vtable_second_result();
             let strict = input_tag == Some(UNCERTAIN_RESULT) || self.extension.has_uncertain_body();
             let incomplete = self.extension.incomplete_search();
+            let proof = input_tag.is_some_and(|tag| tag >= UNREAD_XMM0);
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if proof => RESULT_PROOF_VERSION,
+                (true, false) if proof => DARWIN_STACK_CHECK_RESULT_PROOF_VERSION,
                 (true, true) if incomplete => SEARCH_INCOMPLETE_VERSION,
                 (true, false) if incomplete => DARWIN_STACK_CHECK_SEARCH_INCOMPLETE_VERSION,
                 (true, true) if strict => STRICT_RETURN_VERSION,
@@ -7473,7 +7504,12 @@ mod callee_log {
                 version,
                 SEARCH_INCOMPLETE_VERSION | DARWIN_STACK_CHECK_SEARCH_INCOMPLETE_VERSION
             );
-            let strict_returns = incomplete
+            let proof = matches!(
+                version,
+                RESULT_PROOF_VERSION | DARWIN_STACK_CHECK_RESULT_PROOF_VERSION
+            );
+            let strict_returns = proof
+                || incomplete
                 || matches!(
                     version,
                     STRICT_RETURN_VERSION | DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
@@ -7581,6 +7617,7 @@ mod callee_log {
                 | RETURN_PRECISION_VERSION
                 | STRICT_RETURN_VERSION
                 | SEARCH_INCOMPLETE_VERSION
+                | RESULT_PROOF_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7608,6 +7645,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_RETURN_PRECISION_VERSION
                 | DARWIN_STACK_CHECK_STRICT_RETURN_VERSION
                 | DARWIN_STACK_CHECK_SEARCH_INCOMPLETE_VERSION
+                | DARWIN_STACK_CHECK_RESULT_PROOF_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7736,14 +7774,17 @@ mod callee_log {
             let input_tag = extension.highest_input_tag();
             let has_vtable_second = extension.has_vtable_second_result();
             let needs_incomplete = extension.incomplete_search();
-            let needs_strict = needs_incomplete
+            let needs_proof = input_tag.is_some_and(|tag| tag >= UNREAD_XMM0);
+            let needs_strict = needs_proof
+                || needs_incomplete
                 || input_tag == Some(UNCERTAIN_RESULT)
                 || extension.has_uncertain_body();
             let needs_return_precision = needs_strict
                 || has_vtable_second
                 || input_tag.is_some_and(|tag| tag >= GO_RETURN_NON_FLOAT);
             ensure!(
-                incomplete == needs_incomplete
+                proof == needs_proof
+                    && incomplete == (needs_incomplete && !needs_proof)
                     && strict_returns == needs_strict
                     && return_precision == needs_return_precision
                     && go_inputs == (needs_return_precision || input_tag.is_some())
@@ -8025,6 +8066,12 @@ mod callee_log {
                 2 => Some(ResultRisk::SecondRegister),
                 _ => None,
             }
+        }
+
+        fn result_proof(&self, address: u64, proof: ResultProof) -> bool {
+            self.extension
+                .callee_arities
+                .contains_key(&(address, proof_tag(proof)))
         }
 
         fn unread_float_result(&self, address: u64, _strict: bool) -> bool {
@@ -9140,6 +9187,21 @@ mod callee_log {
                 },
             );
             Some(risk)
+        }
+
+        fn result_proof(&self, address: u64, proof: ResultProof) -> bool {
+            if !self.inner.result_proof(address, proof) {
+                return false;
+            }
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (address, proof_tag(proof)),
+                CalleeArity {
+                    reads: 1,
+                    exact: false,
+                    exact_extended: false,
+                },
+            );
+            true
         }
 
         fn unread_float_result(&self, address: u64, strict: bool) -> bool {
@@ -12684,6 +12746,51 @@ mod tests {
         assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
         bytes[0] = 52;
         assert!(CalleeLog::decode_for(&bytes, ENTRY, current).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn proof70_only_eleven_accepts_the_new_register_answers() -> Result<()> {
+        use crate::decompile::{
+            calls::{CalleeSource, ResultProof},
+            profile,
+        };
+        struct Yes;
+        impl CalleeSource for Yes {
+            fn result_proof(&self, _: u64, _: ResultProof) -> bool {
+                true
+            }
+            fn darwin_stack_check_slot(&self, _: u64) -> bool {
+                true
+            }
+        }
+        let current = profile::current();
+        for darwin in [false, true] {
+            for proof in [
+                ResultProof::UnreadXmm0,
+                ResultProof::UnreadRdx,
+                ResultProof::GoMapInitializer,
+                ResultProof::ReadRdxViaSlot,
+            ] {
+                let source = Recording::for_profile(&Yes, current);
+                if darwin {
+                    assert!(source.darwin_stack_check_slot(ENTRY));
+                }
+                assert!(source.result_proof(ENTRY, proof));
+                let mut bytes = source.into_log().encode_v2(ENTRY)?;
+                assert_eq!(bytes[0], if darwin { 59 } else { 58 });
+                assert!(CalleeLog::decode_for(&bytes, ENTRY, current)?.result_proof(ENTRY, proof));
+                for n in 0u128..=10 {
+                    let id = (current.id & !profile::GENERATION_FIELD) | (1 << 127) | (n << 115);
+                    assert!(
+                        CalleeLog::decode_for(&bytes, ENTRY, profile::profile(id).unwrap())
+                            .is_err()
+                    );
+                }
+                bytes[0] -= 2;
+                assert!(CalleeLog::decode_for(&bytes, ENTRY, current).is_err());
+            }
+        }
         Ok(())
     }
 

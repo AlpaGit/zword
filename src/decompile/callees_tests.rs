@@ -1,6 +1,193 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use super::*;
 
+// Use the real image index and journal in both request orders.
+fn proof70_run(
+    caller: &[u8],
+    body: &[u8],
+    next: &[u8],
+    reverse: bool,
+) -> (crate::decompile::Decompilation, Vec<u8>) {
+    let mut bytes = crate::decompile::unwind_parts::tests::elf_with_parts();
+    bytes[0x1000..0x1060].fill(0xcc);
+    bytes[0x1000..0x1000 + caller.len()].copy_from_slice(caller);
+    bytes[0x1020..0x1020 + body.len()].copy_from_slice(body);
+    bytes[0x1048..0x1048 + next.len()].copy_from_slice(next);
+    proof70_image(bytes, reverse)
+}
+
+fn proof70_image(bytes: Vec<u8>, reverse: bool) -> (crate::decompile::Decompilation, Vec<u8>) {
+    use crate::decomp_store::Recording;
+    use crate::decompile::{callee_reads::StoredReads, pipeline, profile, unwind_parts};
+    let image = Image::open_snapshot_bytes(Path::new("banks.elf"), bytes.into()).unwrap();
+    let pc = unwind_parts::tests::CHECK_RANGE;
+    let graph = crate::analysis::analyze_function(&image, pc, unwind_parts::PAD_LIMITS).unwrap();
+    let mut names = CalleeNames::build(&image, None);
+    names.reads = Some(StoredReads::with_image(image));
+    let ask = |p| {
+        let rec = Recording::for_profile(&names, p);
+        let out = pipeline::run_with(&graph, &pipeline::Context::for_profile(p), &rec);
+        (out.decompilation, rec.into_log().encode_v2(pc).unwrap())
+    };
+    let current = profile::current();
+    let old =
+        profile::profile((current.id & !profile::GENERATION_FIELD) | (1 << 127) | (10 << 115))
+            .unwrap();
+    let result = if reverse {
+        let _ = ask(old);
+        ask(current)
+    } else {
+        ask(current)
+    };
+    assert_eq!(
+        ask(old).0.status,
+        crate::decompile::DecompilationStatus::Partial
+    );
+    result
+}
+
+#[test]
+fn proof70_xmm_overwrite_in_the_next_callee() {
+    use crate::decompile::DecompilationStatus::{Complete, Partial};
+    // Both arms join at RET. One passes XMM0 through, the other stores zero.
+    let body = [0x85, 0xff, 0x74, 6, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 7, 0xc3];
+    let caller = [0xe8, 27, 0, 0, 0, 0xe8, 62, 0, 0, 0, 0xc3];
+    for (next, status) in [
+        (&[0x0f, 0x11, 7, 0xc3][..], Partial),
+        (&[0x85, 0xff, 0x74, 3, 0x0f, 0x57, 0xc0, 0xc3], Partial),
+        (&[0x0f, 0x57, 0xc0, 0xc3], Complete),
+    ] {
+        let (out, log) = proof70_run(&caller, &body, next, false);
+        assert_eq!(out.status, status, "{:?}", out.unknowns);
+        assert_eq!(log, proof70_run(&caller, &body, next, true).1);
+    }
+}
+
+#[test]
+fn proof70_rdx_overwritten_on_both_branches() {
+    use crate::decompile::DecompilationStatus::{Complete, Partial};
+    let body = [0xb8, 1, 0, 0, 0, 0xba, 2, 0, 0, 0, 0xc3];
+    for (op, status) in [(0x89, Partial), (0x31, Complete)] {
+        // Consume EAX, then either xor edx,edx or mov edx,edx on the taken path.
+        let caller = [
+            0xe8, 27, 0, 0, 0, 0x85, 0xc0, 0x74, 3, 0x31, 0xd2, 0xc3, op, 0xd2, 0xc3,
+        ];
+        let (out, log) = proof70_run(&caller, &body, &[], false);
+        assert_eq!(out.status, status, "{:?}", out.unknowns);
+        assert_eq!(log, proof70_run(&caller, &body, &[], true).1);
+    }
+}
+
+#[test]
+fn proof70_rdx_read_through_one_immutable_slot() {
+    use crate::decompile::DecompilationStatus::{Complete, Partial};
+    use crate::decompile::unwind_parts::tests::{CHECK_RANGE, elf_with_parts};
+    let run = |flags, second, before: &[u8], after: &[u8], reverse| {
+        let mut b = elf_with_parts();
+        b[56] = 4;
+        b[0x40 + 56 + 4] = flags;
+        let mut words = |at, values: &[u64]| {
+            for (dst, n) in b[at..].as_chunks_mut::<8>().0.iter_mut().zip(values) {
+                dst.copy_from_slice(&n.to_le_bytes());
+            }
+        };
+        // PT_DYNAMIC and two RELATIVE slots in the data segment.
+        words(
+            0x40 + 3 * 56,
+            &[0x400000002, 0x2340, 0x402340, 0x402340, 64, 64, 8],
+        );
+        words(0x2340, &[7, 0x402380, 8, 48, 9, 24, 0, 0]);
+        words(
+            0x2380,
+            &[0x4023c0, 8, CHECK_RANGE, second, 8, CHECK_RANGE + 32],
+        );
+        let call = 0x1000 + before.len();
+        b[0x1000..call].copy_from_slice(before);
+        b[call..call + 2].copy_from_slice(&[0xff, 0x15]);
+        b[call + 2..call + 6]
+            .copy_from_slice(&u32::try_from(0x23c0 - call - 6).unwrap().to_le_bytes());
+        b[call + 6..call + 6 + after.len()].copy_from_slice(after);
+        b[0x1020..0x102b].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xba, 2, 0, 0, 0, 0xc3]);
+        proof70_image(b, reverse)
+    };
+    let read = &[0x48, 0x89, 0xd1, 0xc3][..];
+    for (flags, slot, before, after, status) in [
+        (6, 0x4023c8, &[][..], read, Partial),
+        (4, 0x4023c4, &[], read, Partial),
+        (4, 0x4023c8, &[0x74, 6], read, Partial),
+        (4, 0x4023c8, &[], &[0x31, 0xd2, 0x89, 0xd1, 0xc3], Partial),
+        (4, 0x4023c8, &[], read, Complete),
+    ] {
+        let (out, log) = run(flags, slot, before, after, false);
+        assert_eq!(out.status, status, "{:?}", out.unknowns);
+        assert_eq!(log, run(flags, slot, before, after, true).1);
+        if status == Complete {
+            assert!(out.text().contains("uint128_t "), "{}", out.text());
+        }
+    }
+}
+
+#[test]
+fn proof70_go_outlined_map_initializer() {
+    use crate::decompile::{pipeline, profile, unwind_parts};
+    use crate::go_pclntab::{self, GoPclnLayout};
+    let (bytes, _) = go_pclntab::tests::fixture(GoPclnLayout::Go120, 0, 8);
+    let mut table = go_pclntab::parse(&bytes, 0x9000..0x9030, 2).unwrap();
+    let pc = unwind_parts::tests::CHECK_RANGE;
+    let image = Image::open_snapshot_bytes(
+        Path::new("map.elf"),
+        unwind_parts::tests::elf_with_parts().into(),
+    )
+    .unwrap();
+    let graph = crate::analysis::analyze_function(&image, pc, unwind_parts::PAD_LIMITS).unwrap();
+    let f = &mut table.entries[0];
+    f.address = pc;
+    f.end = pc + 13;
+    f.func_id = 0;
+    f.flag = 0;
+    for (name, size, release, void) in [
+        ("p.map.init.01", 0, Some(23), false),
+        ("p.map.init.1", 8, Some(23), false),
+        ("p.map.init.1", 0, None, false),
+        ("p.map.init.1", 0, Some(23), true),
+        ("p.map.init.0", 0, Some(22), true),
+    ] {
+        f.name = Some(name.into());
+        f.args_size = Some(size);
+        let index = go_pclntab::methods::returns(
+            std::slice::from_ref(f),
+            0,
+            &[],
+            0,
+            None,
+            None,
+            None,
+            None,
+            release,
+        );
+        let names = CalleeNames {
+            go_returns: Some(Arc::new(index)),
+            ..Default::default()
+        };
+        let run = |p| {
+            pipeline::run_with(&graph, &pipeline::Context::for_profile(p), &names)
+                .decompilation
+                .text()
+        };
+        let now = profile::current();
+        let old =
+            profile::profile((now.id & !profile::GENERATION_FIELD) | (1 << 127) | (10 << 115))
+                .unwrap();
+        assert!(run(old).contains("return "), "{}", run(old));
+        assert_eq!(
+            run(now).lines().any(|l| l.starts_with("void ")),
+            void,
+            "{}",
+            run(now)
+        );
+    }
+}
+
 #[test]
 fn go_assembly_without_contract_keeps_the_legacy_stack_pair() {
     use crate::go_pclntab::{self, GoPclnLayout};

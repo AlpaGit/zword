@@ -1834,7 +1834,7 @@ fn native_with_scratch(
             || (matches!(
                 convention,
                 crate::ir::CallConvention::GoInternalAmd64 | crate::ir::CallConvention::SysvAmd64
-            ) && callees.go_return(ir.entry) == Some(crate::go_pclntab::GoReturn::Void))
+            ) && go_result(profile, callees, ir.entry) == Some(crate::go_pclntab::GoReturn::Void))
             // The aggregate Go classification excludes a float bank but
             // cannot prove which integer results a returning path supplies.
             // In particular a bare RET may forward several input registers.
@@ -1877,8 +1877,7 @@ fn native_with_scratch(
             profile.has_a64_gaps(),
             profile.has_call_reads(),
             profile.has_return_precision(),
-            profile.strict_returns(),
-            profile.has_bounded_evidence(),
+            profile,
         )
     };
     let mut pair_plan = pair_plan_of(&ir, side.as_ref());
@@ -2754,6 +2753,18 @@ struct TypedText {
     mixed_parameters: bool,
 }
 
+fn go_result(
+    profile: &SemanticProfile,
+    callees: &dyn CalleeSource,
+    entry: u64,
+) -> Option<crate::go_pclntab::GoReturn> {
+    callees.go_return(entry).or_else(|| {
+        (profile.has_register_discard_proofs()
+            && callees.result_proof(entry, calls::ResultProof::GoMapInitializer))
+        .then_some(crate::go_pclntab::GoReturn::Void)
+    })
+}
+
 /// The stage of [`native`] after call recovery: constants, the library
 /// types and the text. It is the only stage the callee-types layer changes
 /// (`PassSet::CALLEE_TYPES`), so a [`SignatureFork`] runs it a second time
@@ -2823,7 +2834,7 @@ fn typed_text(
             Some(crate::ir::CallConvention::GoInternalAmd64 | crate::ir::CallConvention::SysvAmd64)
         )
     {
-        table.go_return = callees.go_return(function.entry);
+        table.go_return = go_result(profile, callees, function.entry);
     }
     let managed_void = table
         .managed
