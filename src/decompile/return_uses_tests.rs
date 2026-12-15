@@ -240,6 +240,23 @@ fn strict67_callee_decode_or_budget_failure_is_not_preservation() {
 }
 
 #[test]
+fn strict67_go_assembly_discard_is_only_a_warning() {
+    // The caller replaces RAX and still reads RBX. The assembly routine
+    // lacks a verified Go register convention.
+    let mut idx = strict67_index(&[0x31, 0xc0, 0x48, 0x85, 0xdb, 0xc3], &[]);
+    idx.functions_from_go = true;
+    let source = Callers {
+        unread: None,
+        documented: false,
+    };
+    assert_eq!(
+        idx.uncertain_result(0x1100, &source),
+        Some(crate::decompile::calls::ResultRisk::Discard)
+    );
+    assert!(idx.unread_result_handed_on(0x1100).is_none());
+}
+
+#[test]
 fn strict67_go_secondary_vector_and_aliases() {
     for read in [
         &[0xf2, 0x0f, 0x11, 0x0d, 0, 1, 0, 0][..],

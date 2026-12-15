@@ -70,7 +70,9 @@ impl CallerIndex {
         }
         // The narrow walks need a path stack, and Go reuses a map of split
         // summaries across sites. The empty buffers allocate only on demand.
-        if self.functions_from_go {
+        // A Go image also contains assembly routines without an ABIInternal
+        // contract. Match the convention selected by forget_unread_result.
+        if self.functions_from_go && callees.go_compiled_entry(entry) {
             use crate::go_pclntab::GoReturn;
             return self
                 .unread_go_handed_on(

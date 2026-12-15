@@ -1783,6 +1783,31 @@ fn strict67_vtable_reads_only_the_loaded_field() {
 }
 
 #[test]
+fn strict67_discard_also_warns_on_a_forwarded_tail_result() {
+    use crate::decompile::calls::ResultRisk;
+    struct Discard;
+    impl CalleeSource for Discard {
+        fn uncertain_result(&self, _: u64) -> Option<ResultRisk> {
+            Some(ResultRisk::Discard)
+        }
+    }
+    let mut f = sysv(&[&[0xe9, 0x00, 0x20, 0x00, 0x00]]);
+    f.warnings.push(format!(
+        "{}jump at 0x{ENTRY:x} to 0x{:x}",
+        crate::analysis::TAIL_JUMP_WARNING_PREFIX,
+        ENTRY + 0x2005
+    ));
+    let run = decompile(&f, &Discard);
+    assert!(
+        run.function()
+            .issues
+            .iter()
+            .any(|issue| issue.kind == IssueKind::UncertainResult)
+    );
+    assert_eq!(run.status(), DecompilationStatus::Partial);
+}
+
+#[test]
 fn strict67_possible_secondary_use_also_warns_on_a_bare_return() {
     use crate::decompile::calls::ResultRisk;
     struct Unresolved;

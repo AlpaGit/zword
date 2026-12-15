@@ -4455,8 +4455,19 @@ mod tests {
     fn rows_that_hold_many_staged_bytes_publish_as_smaller_groups_of_whole_batches() {
         // 320 candidates on one worker, with no timed flush: a full group
         // is four batches of 32 rows.
+        // Use leaves with an observable store and no result register. The
+        // default leaves return unconsumed constants without caller bounds,
+        // which need a warning in generation eight. This test needs ten
+        // whole batches of complete rows for the staged byte comparison.
+        let mut elf = Store::elf(319);
+        let first = 0x100 + (leaf_address(319, 0) - BASE) as usize;
+        for bytes in elf[first..].chunks_exact_mut(8) {
+            bytes.copy_within(1..5, 2);
+            bytes[..2].copy_from_slice(&[0xc7, 0x07]); // mov dword ptr [rdi], imm32
+            bytes[6] = 0xc3;
+        }
         let containers = |bound: Option<usize>| {
-            let store = Store::new(319);
+            let store = Store::from_elf(&elf, 320);
             let runner = store.runner(None);
             GROUP_STAGED_BYTES.with(|cell| cell.set(bound));
             let report = store.complete(
@@ -4471,7 +4482,7 @@ mod tests {
             assert_eq!(report.stop_reason, SweepStopReason::Finished);
             assert_eq!(report.published, 320);
             assert_eq!((report.progress.pending, report.progress.failed), (0, 0));
-            assert_eq!(store.rows(), store.reference_rows());
+            assert_eq!(store.rows(), store.reference_rows_of(&elf));
             store.assert_claims_released(&runner);
             let directory = crate::batch_pack::directory(&store.root, &store.binary_id).unwrap();
             let packs = fs::read_dir(directory).unwrap().count();

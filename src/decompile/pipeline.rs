@@ -2904,17 +2904,20 @@ fn typed_text(
             // A possible RDX read also contradicts a bare return. A weak
             // discard alone only casts doubt on a displayed scalar.
             let risk = std::cell::LazyCell::new(|| callees.uncertain_result(function.entry));
-            function.blocks.iter().any(|b| {
-                let hir::Terminator::Return { values, .. } = &b.term else {
-                    return false;
-                };
-                match super::emit::returned_at(function, values) {
-                    Some((hir::RetLoc::Integer(_), _)) => {
-                        super::emit::shown_pair(function, values).is_none() && risk.is_some()
+            function.blocks.iter().any(|b| match &b.term {
+                // The summary displays a forwarded result even when the
+                // function has no local return instruction.
+                hir::Terminator::TailCall { .. } => risk.is_some(),
+                hir::Terminator::Return { values, .. } => {
+                    match super::emit::returned_at(function, values) {
+                        Some((hir::RetLoc::Integer(_), _)) => {
+                            super::emit::shown_pair(function, values).is_none() && risk.is_some()
+                        }
+                        None => *risk == Some(calls::ResultRisk::SecondRegister),
+                        _ => false,
                     }
-                    None => *risk == Some(calls::ResultRisk::SecondRegister),
-                    _ => false,
                 }
+                _ => false,
             })
         }
     {
