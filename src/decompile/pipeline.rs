@@ -2635,6 +2635,7 @@ fn signature_needs_text(
         || function.omitted_issues > 0
         || function.issues.iter().any(|issue| {
             issue.kind != IssueKind::InferredCallAbi
+                && !(profile.strict_returns() && issue.kind == IssueKind::UncertainResult)
                 && !(floats_answer
                     && float_reasons.contains(&super::listing::issue_reason(issue.kind)))
                 && !(pairs
@@ -2645,6 +2646,21 @@ fn signature_needs_text(
         });
     if other_unknown {
         return false;
+    }
+    // In generation eight a result warning is itself part of the body
+    // signature, even with no typed parameters and no typed result.
+    if profile.strict_returns()
+        && function.issues.iter().any(|issue| {
+            matches!(
+                issue.kind,
+                IssueKind::UncertainResult
+                    | IssueKind::SecondResultInRdx
+                    | IssueKind::SecondResultInX1
+                    | IssueKind::FloatReturnNotRendered
+            )
+        })
+    {
+        return true;
     }
     let (params, typed) = types.body_types(function, convention);
     if params.iter().any(Option::is_some) {

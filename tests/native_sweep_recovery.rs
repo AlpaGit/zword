@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork. See "About this fork" in README.md.
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -112,7 +113,7 @@ fn assumption_free_counts_follow_each_published_slice() -> Result<()> {
             seen.push(complete);
         }
     }
-    // The third row, 0x100e, is a lone `ret`. Under System V (and AAPCS64)
+    // The third row, 0x1010, is a lone `ret`. Under System V (and AAPCS64)
     // XMM0 (V0) is both the first floating-point argument and the return
     // register, so a lone `ret` may hand a float argument back unchanged.
     // The floating-point row cannot rule that out and marks the row
@@ -449,9 +450,10 @@ impl Drop for Scratch {
 }
 
 fn fixture() -> Vec<u8> {
-    // Two sequential call targets, each followed by RET, in one executable segment.
+    // Give the second row its own result (xor eax, eax). Forwarding the
+    // last leaf's unresolved result would make the second row partial too.
     let code = [
-        0xe8, 2, 0, 0, 0, 0xc3, 0xcc, 0xe8, 2, 0, 0, 0, 0xc3, 0xcc, 0xc3,
+        0xe8, 2, 0, 0, 0, 0xc3, 0xcc, 0xe8, 4, 0, 0, 0, 0x31, 0xc0, 0xc3, 0xcc, 0xc3,
     ];
     let mut elf = vec![0; 0x100 + code.len()];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");

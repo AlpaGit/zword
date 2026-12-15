@@ -1864,7 +1864,17 @@ fn strict67_possible_secondary_use_also_warns_on_a_bare_return() {
             Some(ResultRisk::SecondRegister)
         }
     }
-    let run = decompile(&sysv(&[X86_RET]), &Unresolved);
+    let graph = sysv(&[X86_RET]);
+    let run = decompile(&graph, &Unresolved);
+    let signature = crate::decompile::pipeline::read_signature(
+        graph,
+        profile::without_callee_types(profile::current()),
+        &Unresolved,
+    );
+    assert_eq!(
+        signature.map(|s| s.returns),
+        Some(crate::decompile::library_types::BodyReturn::Uncertain)
+    );
     assert!(
         run.function()
             .issues

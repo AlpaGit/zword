@@ -4461,7 +4461,9 @@ mod tests {
         // whole batches of complete rows for the staged byte comparison.
         let mut elf = Store::elf(319);
         let first = 0x100 + (leaf_address(319, 0) - BASE) as usize;
-        for bytes in elf[first..].chunks_exact_mut(8) {
+        let (leaves, remainder) = elf[first..].as_chunks_mut::<8>();
+        assert!(remainder.is_empty());
+        for bytes in leaves {
             bytes.copy_within(1..5, 2);
             bytes[..2].copy_from_slice(&[0xc7, 0x07]); // mov dword ptr [rdi], imm32
             bytes[6] = 0xc3;

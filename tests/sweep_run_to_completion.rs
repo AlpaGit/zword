@@ -48,16 +48,18 @@ fn create_store_root(root: &Path, recursive: bool) -> Result<()> {
 
 /// An x86-64 ELF whose entry calls `leaves` functions and returns. The
 /// encodings are from the Intel SDM: `E8 rel32` is a near call relative to
-/// the next instruction, `B8 imm32` moves into EAX, `C3` returns, and `CC`
-/// is the INT3 padding between functions.
+/// the next instruction, `B8 imm32` moves into EAX, `89 07` stores EAX at
+/// [RDI], `C3` returns and `CC` is the INT3 padding between functions.
 fn fixture(leaves: usize) -> Vec<u8> {
-    let entry_len = leaves * 5 + 1;
+    let entry_len = leaves * 7 + 1;
     let mut code = Vec::new();
     for leaf in 0..leaves {
-        let next = (leaf * 5 + 5) as i32;
+        let next = (leaf * 7 + 5) as i32;
         let target = (entry_len + leaf * 8) as i32;
         code.push(0xe8);
         code.extend_from_slice(&(target - next).to_le_bytes());
+        // Consume the result so each complete leaf has a real caller use.
+        code.extend_from_slice(&[0x89, 0x07]);
     }
     code.push(0xc3);
     for leaf in 0..leaves {
