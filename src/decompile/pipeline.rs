@@ -856,7 +856,15 @@ pub(crate) fn run_owned_with_scratch(
     callees: &dyn CalleeSource,
     scratch: &mut super::scratch::DecompileScratch,
 ) -> Output {
-    run_owned_with_signature_scratch(graph, context, callees, None, scratch)
+    run_owned_with_signature_scratch(
+        graph,
+        context,
+        callees,
+        None,
+        scratch,
+        false,
+        &super::graph_facts::GraphFacts::default(),
+    )
 }
 
 /// The signature the callee-types layer reads for a function
@@ -929,6 +937,9 @@ impl<'a> SignatureFork<'a> {
         if text.mixed_parameters {
             return None;
         }
+        if let Some(settled) = &text.settled {
+            return settled.clone();
+        }
         super::callee_reads::signature_of_text(
             &text.decompilation,
             self.profile,
@@ -960,6 +971,8 @@ pub(crate) fn run_owned_with_signature(
         callees,
         fork,
         &mut super::scratch::DecompileScratch::default(),
+        false,
+        &super::graph_facts::GraphFacts::default(),
     )
 }
 
@@ -969,9 +982,20 @@ pub(crate) fn run_owned_with_signature_scratch(
     callees: &dyn CalleeSource,
     mut fork: Option<&mut SignatureFork<'_>>,
     scratch: &mut super::scratch::DecompileScratch,
+    selected: bool,
+    facts: &super::graph_facts::GraphFacts,
 ) -> Output {
     super::cancel::scoped(context.token(), || {
-        let profile = profile::for_graph_with_callees(context.profile, &graph, callees);
+        let profile = if selected && !profile::has_macho_callee_candidates(&graph) {
+            debug_assert_eq!(
+                profile::for_graph_with_callees(context.profile, &graph, callees).id,
+                context.profile.id,
+                "a selected profile selects itself",
+            );
+            context.profile
+        } else {
+            facts.select_with_callees(context.profile, &graph, callees)
+        };
         // Row 84 names the PE32 import thunks a direct call reaches.
         let thunks = super::pe32_thunks::Pe32ImportThunks::for_profile(profile, callees);
         let callees: &dyn CalleeSource = match &thunks {
@@ -1003,7 +1027,9 @@ pub(crate) fn run_owned_with_signature_scratch(
             profile.has_callee_types()
                 && !profile.is_legacy()
                 && fork.profile.id == profile::without_callee_types(profile).id
-                && profile::for_graph_with_callees(fork.profile, &graph, fork.callees).id
+                && facts
+                    .select_with_callees(fork.profile, &graph, fork.callees)
+                    .id
                     == fork.profile.id
                 && thunks.is_none()
                 && (exports.is_none() || fork.profile.has_current_signature_reads())
@@ -1343,9 +1369,11 @@ fn with_detached_documents(
     output
 }
 
-/// Select the full cache key for a pinned or freshly staged graph through
-/// the same dispatcher as `run_with`. Only Mach-O ARC and Darwin stack-check
-/// candidates need the image's callee evidence to select a profile.
+/// Select the full cache key for a freshly staged graph through the same
+/// dispatcher as `run_with`. Only Mach-O ARC and Darwin stack-check
+/// candidates need the image's callee evidence to select a profile. A fresh
+/// graph is usually rendered next, with the image's names: they are built
+/// here and kept for it.
 pub(crate) fn current_profile_for_graph(
     root: &std::path::Path,
     binary_id: &str,
@@ -1355,6 +1383,23 @@ pub(crate) fn current_profile_for_graph(
     if profile::has_macho_callee_candidates(graph) {
         let callees = super::callees::for_binary(root, binary_id, None);
         profile::for_graph_with_callees(requested, graph, callees.as_ref())
+    } else {
+        profile::for_graph_with_callees(requested, graph, &NoCallees)
+    }
+}
+
+/// [`current_profile_for_graph`] for a pinned graph, whose decompilation is
+/// usually saved: the selection reads only the callee answers it asks for
+/// (`callees::for_profile`), the same answers the image's names give.
+pub(crate) fn current_profile_for_pinned_graph(
+    root: &std::path::Path,
+    binary_id: &str,
+    graph: &FunctionGraph,
+) -> &'static SemanticProfile {
+    let requested = profile::current();
+    if profile::has_macho_callee_candidates(graph) {
+        let callees = super::callees::for_profile(root, binary_id);
+        profile::for_graph_with_callees(requested, graph, &callees)
     } else {
         profile::for_graph_with_callees(requested, graph, &NoCallees)
     }
@@ -1442,9 +1487,10 @@ fn run_lifted_with_scratch(
             && register_only_leaf(&ir),
         aarch64_ccmp_flags: profile.has_readable_structure(),
         aarch64_fp_slices: profile.has_float_slices()
-            || side.as_ref().is_none_or(|graph| graph.format != "macho"),
+            || (!profile.upstream_rendering()
+                && side.as_ref().is_none_or(|graph| graph.format != "macho")),
         preserve_extra_result_phis: profile.has_wide_call_arity(),
-        ..BuildOptions::default()
+        ..build_options(profile)
     };
     let mut output = native_with_scratch(ir, side, profile, &options, callees, scratch, fork);
     super::resource_calls::annotate(&mut output, callees);
@@ -1594,6 +1640,17 @@ fn go_tail_targets(ir: &FunctionIr, side: &GraphSideInfo, callees: &dyn CalleeSo
     starts
 }
 
+/// The SSA construction options `profile` selects.
+pub(crate) fn build_options(profile: &SemanticProfile) -> BuildOptions {
+    BuildOptions {
+        call_results: profile.passes.contains(PassSet::CALLS),
+        aarch64_ccmp_flags: profile.has_readable_structure(),
+        arm32_svc_registers: profile.has_svc_registers(),
+        aarch64_fp_slices: !profile.upstream_rendering() || profile.has_float_slices(),
+        ..BuildOptions::default()
+    }
+}
+
 /// The call passes run on a built function before simplification, so that
 /// state only an unknown continuation could observe is free to be removed:
 /// tail calls, direct and indirect, and Go runtime routines' contracts.
@@ -1607,18 +1664,51 @@ fn call_shapes(
     use_types: bool,
     (tail_targets, static_targets, pointers): (bool, bool, bool),
     search: super::call_results::CopySearch,
+    profile: &SemanticProfile,
     schema: u32,
 ) {
-    calls::prepare(function, side, schema);
-    // The static-jump-targets layer also counts the starts the image's
-    // function table declares.
+    let repeated_tail_jumps = profile.has_repeated_tail_jumps();
+    let mixed_tail_jumps = profile.has_mixed_tail_jumps();
     let declared = super::structure_tail::DeclaredStarts(callees);
     let known: Option<&dyn CalleeSource> = match (tail_targets, static_targets) {
         (true, true) => Some(&declared),
         (true, false) => Some(callees),
         (false, _) => None,
     };
-    super::structure_tail::indirect_tail_calls(function, side, use_types, known, pointers, schema);
+    // The variables the builder named: `calls::prepare` names more.
+    let built = mixed_tail_jumps.then_some(function.vars.len());
+    // Bit 101: a register jump to a constant address a table declares a
+    // function start is judged as the direct jump it is.
+    let constant = if repeated_tail_jumps && mixed_tail_jumps && side.is_some() {
+        super::structure_tail::constant_jumps(function, callees)
+    } else {
+        Vec::new()
+    };
+    let widened = (!constant.is_empty())
+        .then(|| side.cloned())
+        .flatten()
+        .map(|mut side| {
+            for jump in &constant {
+                side.tail_jumps.push(jump.jump);
+                if jump.go && !side.go_tail_targets.contains(&jump.target) {
+                    side.go_tail_targets.push(jump.target);
+                }
+            }
+            side
+        });
+    let side = widened.as_ref().or(side);
+    calls::prepare_with(
+        function,
+        side,
+        schema,
+        repeated_tail_jumps,
+        mixed_tail_jumps,
+        !profile.has_code_addresses(),
+    );
+    super::structure_tail::restore_constant_jumps(function, constant);
+    super::structure_tail::indirect_tail_calls_after(
+        function, side, use_types, known, pointers, schema, built,
+    );
     super::structure_tail::fragment_exits(function, side);
     super::structure_tail::function_ends(function, side);
     calls::complete_tail_inputs(function);
@@ -1699,6 +1789,10 @@ fn native_with_scratch(
     scratch: &mut super::scratch::DecompileScratch,
     mut fork: Option<&mut SignatureFork<'_>>,
 ) -> Output {
+    // The Thumb coprocessor layer: what a callee's body reads is asked of
+    // its lift under the layer (`callee_reads::thumb_coprocessor_reads`).
+    let _thumb_coprocessor_reads =
+        super::callee_reads::thumb_coprocessor_reads(profile.has_thumb_coprocessors());
     // The valid-C layer: the x87 register-clearing runs change no tracked
     // state (`x87`). Before everything else, so the stored IR is the one
     // the HIR was built from.
@@ -1894,6 +1988,7 @@ fn native_with_scratch(
             profile.has_call_reads(),
             profile.has_return_precision(),
             profile,
+            profile.unread_view(),
         )
     };
     let mut pair_plan = pair_plan_of(&ir, side.as_ref());
@@ -1904,6 +1999,18 @@ fn native_with_scratch(
         .extend(calls::arm32_vfp_returns(&ir, side.as_ref()));
     if let Some(plan) = &pair_plan {
         sites.second_returns = plan.returns.clone();
+    }
+    // 68000 family: the registers and condition codes each return is
+    // reached with holding a value the function wrote (`m68k_results`).
+    let m68k_plan_of = |ir: &FunctionIr, side: Option<&GraphSideInfo>| {
+        let side = side?;
+        let cpu = crate::m68k::Cpu::for_architecture(&side.architecture)?;
+        let abi = crate::m68k::Abi::for_architecture(&side.architecture)?;
+        Some(super::m68k_results::plan(ir, cpu, abi))
+    };
+    let mut m68k_plan = m68k_plan_of(&ir, side.as_ref());
+    if let Some(plan) = &m68k_plan {
+        sites.left_returns = plan.observed();
     }
     if let Some(side) = side.as_mut() {
         side.float_sites = sites.clone();
@@ -1940,6 +2047,7 @@ fn native_with_scratch(
                 profile.has_tail_pointers(),
             ),
             super::call_results::CopySearch::of(profile),
+            profile,
             ir.schema_version,
         );
         // A start left out whose jump is not in tail position is no tail
@@ -2028,6 +2136,10 @@ fn native_with_scratch(
                 if let Some(plan) = &retry_plan {
                     retry_sites.second_returns = plan.returns.clone();
                 }
+                let retry_m68k = m68k_plan_of(&again, Some(&trimmed_side));
+                if let Some(plan) = &retry_m68k {
+                    retry_sites.left_returns = plan.observed();
+                }
                 trimmed_side.float_sites = retry_sites.clone();
                 let Ok(mut retried) = ssa_build::build_with_float_sites_scratch(
                     &again,
@@ -2059,6 +2171,7 @@ fn native_with_scratch(
                         profile.has_tail_pointers(),
                     ),
                     super::call_results::CopySearch::of(profile),
+                    profile,
                     again.schema_version,
                 );
                 discarded_work = earlier;
@@ -2067,6 +2180,7 @@ fn native_with_scratch(
                 float_hidden = retry_hidden;
                 pair_plan = retry_plan;
                 sites = retry_sites;
+                m68k_plan = retry_m68k;
                 built = Ok(retried);
             }
         }
@@ -2095,6 +2209,11 @@ fn native_with_scratch(
             // register.
             if let Some(plan) = &pair_plan {
                 super::pair_results::settle(&mut function, plan);
+            }
+            // A 68000-family value left for the caller outside D0 makes
+            // the function partial, at each return that leaves it.
+            if let Some(plan) = &m68k_plan {
+                super::m68k_results::settle(&mut function, plan);
             }
             // Simplification spends what construction left of the
             // function's budget. At a cap it stops with a valid, partially
@@ -2197,6 +2316,9 @@ fn native_with_scratch(
                     stats.absorb(again);
                 }
             }
+            if simplify.is_some() && profile.has_mixed_tail_jumps() {
+                super::structure_tail::never_executed_exits(&mut function);
+            }
             let mut fallback = None;
             let mut emitted = None;
             let mut provenance = None;
@@ -2240,6 +2362,11 @@ fn native_with_scratch(
                         && let Some(side) = side
                     {
                         discharge_terminal_noreturn_abi(function, side);
+                    }
+                    if profile.has_return_targets()
+                        && let Some(convention) = calls::function_convention(ir, side)
+                    {
+                        super::return_targets::run(function, convention);
                     }
                     calls::keep_checked_results(function);
                     if profile.has_floats_and_saves()
@@ -2408,6 +2535,7 @@ fn native_with_scratch(
                                 profile.has_tail_pointers(),
                             ),
                             super::call_results::CopySearch::of(profile),
+                            profile,
                             ir.schema_version,
                         );
                         if only_assumed_calls_are_inexact(&ir, side.as_ref()) {
@@ -2478,6 +2606,22 @@ fn native_with_scratch(
                     )
                 } else {
                     None
+                };
+                // A register a tail call passes on as the function
+                // received it holds no value of the function's own.
+                let float_kept = match (float_kept, float_convention) {
+                    (Some(kept), Some(convention))
+                        if profile.has_forwarded_floats()
+                            && convention == super::xmm_results::FloatConvention::MicrosoftX64
+                            && observed == super::xmm_results::Observed::Definitions =>
+                    {
+                        Some(super::xmm_results::forwarded(
+                            &mut function,
+                            convention,
+                            &kept,
+                        ))
+                    }
+                    (kept, _) => kept,
                 };
                 let float_kept = float_kept.as_deref();
                 let spent = discarded_work
@@ -2741,6 +2885,19 @@ fn signature_needs_text(
                 .is_some()));
     typed.is_some() != void
 }
+fn declares_void(
+    function: &hir::Function,
+    summary: &FunctionSummary,
+    types: &super::library_types::Typing,
+    profile: &'static SemanticProfile,
+    unread: bool,
+) -> bool {
+    matches!(summary.returns, summary::Returns::Nothing)
+        || unread
+        || (profile.has_readable_declarations()
+            && super::readable_declarations::void_return(function, summary, types.void_exits())
+                .is_some())
+}
 
 /// The decompilation of a text typed only for its signature and not
 /// printed: it reports nothing, and no stored document holds it.
@@ -2768,6 +2925,42 @@ struct TypedText {
     provenance: Option<Box<Provenance>>,
     fallback: Option<Fallback>,
     mixed_parameters: bool,
+    /// The signature, where it is known without the text.
+    settled: Option<Option<super::library_types::BodySignature>>,
+}
+
+/// The bit-123 pointer mask without the parameters `lines` convert to an
+/// integer (`(uint64_t)rdi`, any `(..._t)` before the name). A pointer
+/// cast (`(uint8_t *)rdi`), an access (`*(uint64_t*)(rdi)`) or a cast of
+/// a member (`(int32_t)rdi->field_1c`, `(uint32_t)rdi[1]`) is no such
+/// conversion.
+fn without_cast_pointers<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    registers: &[&str],
+    mask: u16,
+) -> u16 {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut kept = mask;
+    for line in lines {
+        // The text after each parenthesis, up to the next one.
+        let mut parts = line.split(')');
+        let mut cast = parts.next().is_some_and(|part| part.ends_with("_t"));
+        for part in parts {
+            let converted = if cast { registers } else { &[] };
+            for (i, name) in converted.iter().enumerate().take(8) {
+                if kept & (1 << i) != 0
+                    && let Some(rest) = part.strip_prefix(name)
+                    && !rest.as_bytes().first().copied().is_some_and(ident)
+                    && !rest.starts_with("->")
+                    && !rest.starts_with(['[', '.'])
+                {
+                    kept &= !((1 << i) | (1 << (i + 8)));
+                }
+            }
+            cast = part.ends_with("_t");
+        }
+    }
+    kept
 }
 
 fn go_result(
@@ -2990,7 +3183,11 @@ fn typed_text(
         && !forwarded_uncertain
         && profile.has_return_types()
         && profile.has_library_types())
-    .then(|| super::return_uses::forget_unread_result(ir, function, callees, profile, pair_plan))
+    .then(|| {
+        super::return_uses::forget_unread_result(
+            ir, function, callees, profile, pair_plan, float_kept,
+        )
+    })
     .flatten();
     // A return those layers left no value names no second
     // register either.
@@ -3126,12 +3323,23 @@ fn typed_text(
         } else {
             convention
         },
-        profile.renders_float_parameters() || side.is_some_and(|side| side.arm32_vfp_arguments),
-        profile.has_extended_abi_arity(),
-        profile.has_use_types(),
-        leaf_groups.map(|g| g.words()),
+        summary::ParameterEvidence {
+            float_parameters: profile.renders_float_parameters()
+                || side.is_some_and(|side| side.arm32_vfp_arguments),
+            go_float_parameters: profile.has_extended_abi_arity(),
+            printed_stack_reads: profile.has_use_types(),
+            restart_words: leaf_groups.map(|g| g.words()),
+        },
         &used,
     );
+    if profile.has_argument_slots() {
+        summary::argument_slots(
+            &mut summary,
+            function,
+            &table,
+            profile.has_call_boundaries(),
+        );
+    }
     drop(used);
     let frame = if profile.has_go_frames() && convention == Some(GoInternalAmd64) {
         if profile.has_frame_provenance() {
@@ -3260,7 +3468,7 @@ fn typed_text(
         ..provenance::Counts::default()
     };
     let jump_tables = side.map_or(&[][..], |side| &side.jump_tables[..]);
-    let types = side.filter(|_| profile.has_library_types()).map(|side| {
+    let mut types = side.filter(|_| profile.has_library_types()).map(|side| {
         let mut typing = super::library_types::infer_all_with_return_recovery(
             function,
             &table,
@@ -3276,6 +3484,9 @@ fn typed_text(
             profile.has_use_types(),
             profile.has_entry_spill_types(),
             profile.has_return_recovery(),
+            profile.has_slot_types(),
+            profile.has_byte_access(),
+            profile.has_named_objects(),
         );
         typing.forgot_void_results(forgotten.clone());
         typing.unread_by_callers(unread.clone());
@@ -3301,19 +3512,91 @@ fn typed_text(
             provenance: None,
             fallback: None,
             mixed_parameters,
+            settled: None,
         };
     }
-    let decompilation = match emit_text::emit_typed_scratch(
+    if purpose == Purpose::Signature
+        && profile.has_slot_types()
+        && let (Some(types), Some(side)) = (types.as_ref(), side)
+        && matches!(side.architecture.as_str(), "x86_64" | "aarch64")
+        && let Some(convention) = calls::convention_for_image(&side.format, &side.architecture)
+        && let Some(signature) = super::callee_reads::signature_without_text(
+            function,
+            &table,
+            &summary,
+            types,
+            convention,
+            declares_void(function, &summary, types, profile, unread.is_some()),
+        )
+    {
+        return TypedText {
+            decompilation: unprinted(ir, profile),
+            emitted: None,
+            provenance: None,
+            fallback: None,
+            mixed_parameters,
+            settled: Some(signature),
+        };
+    }
+    // Keep this image answer with the typing so a recorded printing reads
+    // the same facts. A signature answered without printing never asks.
+    if profile.has_call_pointers()
+        && profile.has_inferred_types()
+        && let Some(abi @ (CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)) = convention
+        && let Some(typing) = &mut types
+        && summary.params.iter().any(|param| {
+            matches!(param.place, summary::ParamPlace::Register(_))
+                && param.confidence != Confidence::Low
+                && calls::argument_registers(abi).contains(&param.name.as_str())
+        })
+    {
+        typing.call_pointers = callees.call_pointers(function.entry);
+        if profile.has_call_widths() && profile.has_use_types() {
+            typing.call_widths = callees.call_widths(function.entry);
+        }
+    }
+    table.aarch64 = side.is_some_and(|side| crate::aarch64::is_aarch64(&side.architecture));
+    table.arm32 = side.is_some_and(|side| side.architecture == "arm");
+    // The second printing, when there is one, starts from the same budget.
+    let mut printed = emit_text::emit_typed_scratch(
         ir,
         function,
         &table,
         &summary,
         profile,
         jump_tables,
-        budget,
+        budget.clone(),
         types.as_ref(),
         scratch,
-    ) {
+    );
+    // Bit 123 never types a parameter the text then converts back to an
+    // integer: that use costs the cast the local pointer rule also counts,
+    // and changes the C. Print again without it.
+    if let (Ok(first), Some(typing), Some(abi)) = (&printed, &mut types, convention)
+        && first.call_pointers != 0
+    {
+        let lines = &first.decompilation.lines;
+        let kept = without_cast_pointers(
+            lines.iter().map(|line| line.text.as_str()),
+            calls::argument_registers(abi),
+            first.call_pointers,
+        ) | (typing.call_pointers & !first.call_pointers);
+        if kept != typing.call_pointers {
+            typing.call_pointers = kept;
+            printed = emit_text::emit_typed_scratch(
+                ir,
+                function,
+                &table,
+                &summary,
+                profile,
+                jump_tables,
+                budget,
+                types.as_ref(),
+                scratch,
+            );
+        }
+    }
+    let decompilation = match printed {
         Ok(result) => {
             let mut decompilation = result.decompilation;
             if profile.renders_objc_messages() {
@@ -3438,6 +3721,7 @@ fn typed_text(
         provenance,
         fallback,
         mixed_parameters,
+        settled: None,
     }
 }
 

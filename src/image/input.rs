@@ -28,8 +28,7 @@ pub(crate) fn shared_page_budget(len: u64, workers: usize) -> usize {
     let worker_cap = workers.max(1).saturating_mul(4096);
     file_pages
         .min(worker_cap)
-        .min(MAX_SHARED_SNAPSHOT_PAGES)
-        .max(64)
+        .clamp(64, MAX_SHARED_SNAPSHOT_PAGES)
 }
 
 /// Pages of a [`PagedSnapshot`] of `len` bytes kept resident per sweep

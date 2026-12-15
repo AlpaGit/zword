@@ -129,11 +129,15 @@ impl AddressBook {
         if self.landings.binary_search(&address).is_ok() {
             return Some(AddressName::Landing);
         }
-        let index = self
-            .data
+        self.is_data(address).then_some(AddressName::Data)
+    }
+
+    /// Check the section independently of any decoded landing bytes.
+    pub(super) fn is_data(&self, address: u64) -> bool {
+        self.data
             .partition_point(|&(start, _)| start <= address)
-            .checked_sub(1)?;
-        (address < self.data[index].1).then_some(AddressName::Data)
+            .checked_sub(1)
+            .is_some_and(|index| address < self.data[index].1)
     }
 
     fn scan_landings(&mut self, image: &crate::image::Image) -> bool {
@@ -327,6 +331,7 @@ pub(crate) fn resolve(
         Some(&hook),
         profile.has_sliced_strings().then_some(&sliced),
         profile.has_use_types(),
+        profile.has_code_addresses(),
     );
     constants.set_places(places.take());
     constants.set_data(data.take());

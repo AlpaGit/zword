@@ -105,6 +105,7 @@ mod rounded_mask {
 /// How the rows of an unguarded table (`jump_table_unguarded`) are counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UnguardedRows {
+    Disabled,
     /// While each destination stays inside the function's declared extent,
     /// up to another table the function addresses (every profile before
     /// ELF x86-64 sweep v150).
@@ -234,8 +235,9 @@ pub(crate) fn infer_all(
     }
     let unoptimized = forms.unoptimized;
     let prospero = allow_prospero && image.is_sectionless_prospero_elf();
-    let allow_unguarded =
-        pe_profile == PeSwitchProfile::Bounds && (image.info.format == "elf" || forms.unoptimized);
+    let allow_unguarded = unguarded_rows != UnguardedRows::Disabled
+        && pe_profile == PeSwitchProfile::Bounds
+        && (forms.unguarded || image.info.format == "elf" || forms.unoptimized);
     let pe_profile = if prospero {
         PeSwitchProfile::Original
     } else {
@@ -383,6 +385,12 @@ pub(crate) struct DispatchForms {
     /// `AnalysisProfile::Current` itself (one-function commands, sweeps
     /// v152 and v153).
     pub clamped: bool,
+    /// A table with no guard before its jump whose selector a mask bounds,
+    /// wherever the base of the table is set, every row the mask admits
+    /// leading to a case of the function (`unguarded::infer`, a Rust
+    /// `match`): ELF x86-64 under `AnalysisProfile::Current` itself
+    /// (one-function commands, sweep v191).
+    pub unguarded: bool,
 }
 
 #[path = "jump_table_bounds.rs"]
@@ -404,6 +412,8 @@ pub(crate) use unguarded::bounded_dispatch;
 /// Private semantic copy only. The graph retains its original extent scan.
 pub(crate) const BOUNDED_I32: &str = "x86_64_bounded_i32";
 pub use reentry::ReentryGuardEvidence;
+#[cfg(test)]
+pub(crate) use unguarded::mask_tests::elf_fixture as unguarded_elf_fixture;
 
 /// The registers (bit `n` for the `n`th general-purpose register, `rax`
 /// first) whose value across a call the evidence of an x86-64 table takes

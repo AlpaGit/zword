@@ -646,11 +646,13 @@ mod tests {
                     pe_bounded_guard_config: false,
                     arm32_elf_core: false,
                     arm32_literal_pools: false,
+                    arm32_raw_tables: false,
                     macho_metadata_starts: false,
                     macho_unwind_starts: false,
                     macho_unwind_libunwind_rows: false,
                     elf_x64_refined_discovery: false,
                     unique_funclets: false,
+                    elf_unwind_row_interiors: false,
                 },
             );
             assert!(
@@ -675,11 +677,13 @@ mod tests {
                     pe_bounded_guard_config: false,
                     arm32_elf_core: false,
                     arm32_literal_pools: false,
+                    arm32_raw_tables: false,
                     macho_metadata_starts: false,
                     macho_unwind_starts: false,
                     macho_unwind_libunwind_rows: false,
                     elf_x64_refined_discovery: false,
                     unique_funclets: false,
+                    elf_unwind_row_interiors: false,
                 },
             );
             let resolver = result

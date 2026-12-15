@@ -173,6 +173,14 @@ pub struct BodyReads {
     /// (`summary::only_lane_preserved`). Only the floats-and-saves layer
     /// reads them.
     pub floats: u8,
+    /// The reads of the same body lifted under the Thumb coprocessor layer
+    /// (semantic profile bit 85), when they differ: the lift before the
+    /// layer reads a Thumb word of the coprocessor space as a
+    /// shifted-register operation, so the fields above may name a register
+    /// read or write the word does not make. They stay as they are for the
+    /// callers of earlier profiles; a caller under the layer is answered
+    /// from here ([`thumb_coprocessor_reads`]). Set by [`analyze`] only.
+    pub thumb_coprocessors: Option<Arc<BodyReads>>,
 }
 
 /// Summary of the argument registers a callee reads (`PassSet::CALLEE_ARITY`,
@@ -799,7 +807,7 @@ fn scan_reads(
                 if targets.is_empty()
                     && let Some(destination) =
                         super::calls::loaded_slot(function, *target).and_then(resolve_slot)
-                    && super::calls::in_tail_position(function, values, convention)
+                    && super::calls::in_tail_position(function, values, convention, None)
                 {
                     if !super::calls::unnamed_may_change(function, index) {
                         forward(destination, unnamed, &mut forwarded);
@@ -1155,8 +1163,10 @@ fn same_bits(function: &Function, a: ValueId, b: ValueId) -> bool {
 /// The analyzer a callee's graph is read with. Callee answers are recorded
 /// in the artifacts of every sweep profile: a PE ARM64 image keeps the
 /// graphs of the analyzer before sweep v121 (no literal loads), except an
-/// ARM64X image, whose x64 ranges need the code map. Every other image
-/// keeps the analyzer of sweeps v112 to v123, which reads PE x64 unwind
+/// ARM64X image, whose x64 ranges need the code map. PE i386 keeps v120's
+/// callee stack evidence, including for signature reads before the layer
+/// that follows the plan's analyzer. Other images keep the analyzer of
+/// sweeps v112 to v123, which reads PE x64 unwind
 /// records only from read-only data (`PrePeUnwindInCode` is `Current`
 /// without reading them from code). A linked ARM32 ELF is read as one-function
 /// commands read it (`Current`, which takes the Thumb-only core the file
@@ -1168,6 +1178,8 @@ pub(crate) fn pinned_analysis_profile(image: &Image) -> crate::analysis::Analysi
         && image.pe_hybrid().is_none()
     {
         crate::analysis::AnalysisProfile::PreXbeKernelImports
+    } else if image.info.format == "pe" && image.info.architecture == "i386" {
+        crate::analysis::AnalysisProfile::I386Abi
     } else if image.info.format == "elf" && image.info.architecture == "arm" {
         crate::analysis::AnalysisProfile::Current
     } else {
@@ -1203,10 +1215,35 @@ impl Drop for PlanAnalysis {
     }
 }
 
-/// The analysis profile a read under `profile` uses in place of `Current`:
-/// that of the sweep plan this thread runs, for a profile with the
-/// current-signature-reads layer; `None` (one-function commands, and every
-/// profile before the layer) otherwise.
+thread_local! {
+    /// Whether the function this thread is decompiling has the Thumb
+    /// coprocessor layer ([`thumb_coprocessor_reads`]).
+    static THUMB_COPROCESSORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While the returned guard lives, a callee body's reads on this thread
+/// are those of its lift under the Thumb coprocessor layer (semantic
+/// profile bit 85) when `enabled`, the profile of the function being
+/// decompiled having the layer: [`BodyReads::thumb_coprocessors`] in place
+/// of the reads of the earlier lift, and no closed body where the two
+/// differ. The shared cache keeps both, so the callers of earlier profiles
+/// are answered as before. The guard restores the previous value when
+/// dropped.
+pub(crate) fn thumb_coprocessor_reads(enabled: bool) -> ThumbCoprocessorReads {
+    ThumbCoprocessorReads(THUMB_COPROCESSORS.with(|layer| layer.replace(enabled)))
+}
+
+/// The guard of [`thumb_coprocessor_reads`].
+pub(crate) struct ThumbCoprocessorReads(bool);
+
+impl Drop for ThumbCoprocessorReads {
+    fn drop(&mut self) {
+        THUMB_COPROCESSORS.with(|layer| layer.set(self.0));
+    }
+}
+
+/// `reads` as the caller this thread decompiles sees them
+/// ([`thumb_coprocessor_reads`]).
 fn plan_read_analysis(
     profile: &super::profile::SemanticProfile,
 ) -> Option<crate::analysis::AnalysisProfile> {
@@ -1412,15 +1449,35 @@ pub(crate) fn signature_of_text(
                 .as_ref()
                 .and_then(|types| types.returns.as_ref())
                 .is_some_and(|returns| returns.ty == "void"));
+    let typed = typed.filter(|_| !float_result);
+    let void = void && !float_result;
+    signature_of_types(
+        &emitted.summary,
+        params,
+        typed,
+        void,
+        entry,
+        float_result && profile.strict_returns(),
+    )
+}
+
+/// The signature of a body whose whole text prints: its typed parameters,
+/// its typed result and whether it declares `void`.
+fn signature_of_types(
+    summary: &super::summary::FunctionSummary,
+    params: Vec<Option<super::library_types::SharedType>>,
+    typed: Option<super::library_types::SharedType>,
+    void: bool,
+    entry: u64,
+    uncertain: bool,
+) -> Option<BodySignature> {
     let returns = match typed {
-        _ if float_result && profile.strict_returns() => BodyReturn::Uncertain,
-        _ if float_result => BodyReturn::Unknown,
+        _ if uncertain => BodyReturn::Uncertain,
         Some(ty) if !void => BodyReturn::Typed(ty),
         None if void => BodyReturn::Void,
         _ => BodyReturn::Unknown,
     };
-    let name = emitted
-        .summary
+    let name = summary
         .name
         .clone()
         .unwrap_or_else(|| format!("sub_{entry:x}"));
@@ -1430,6 +1487,78 @@ pub(crate) fn signature_of_text(
         returns,
     };
     (!signature.is_empty()).then_some(signature)
+}
+
+/// Values and blocks of the largest function whose text is known to print
+/// within the emitter's limits.
+const WHOLE_VALUES: usize = 4096;
+const WHOLE_BLOCKS: usize = 512;
+
+/// The slot-types layer: the answer of [`signature_of_text`] without the
+/// text, where nothing that makes a text partial is in the function. Every
+/// such cause is one of these (`emit_text::emit_with`): an issue of the
+/// function, a block that ends in a computed jump or leaves the recovered
+/// code, an unknown value something printed reads, and a limit, which a
+/// function this small does not reach. The outer `None`: the text decides.
+pub(super) fn signature_without_text(
+    function: &Function,
+    table: &super::calls::CallTable,
+    summary: &super::summary::FunctionSummary,
+    typing: &super::library_types::Typing,
+    convention: CallConvention,
+    void: bool,
+) -> Option<Option<BodySignature>> {
+    let plain_issues = function
+        .issues
+        .iter()
+        .all(|issue| issue.kind == IssueKind::InferredCallAbi);
+    if !plain_issues
+        || function.omitted_issues > 0
+        || function.values.len() > WHOLE_VALUES
+        || function.blocks.len() > WHOLE_BLOCKS
+    {
+        return None;
+    }
+    let unknown = |id: &ValueId| matches!(function.value(*id).op, Op::Unknown { .. });
+    let mut operands = Vec::new();
+    for (index, block) in function.blocks.iter().enumerate() {
+        if !matches!(
+            block.term,
+            Terminator::Jump(_)
+                | Terminator::Branch { .. }
+                | Terminator::Return { .. }
+                | Terminator::TailCall { .. }
+                | Terminator::NoReturn
+        ) {
+            return None;
+        }
+        for &id in &block.phis {
+            if let Op::Phi { inputs, .. } = &function.value(id).op
+                && inputs.iter().any(|(_, input)| unknown(input))
+            {
+                return None;
+            }
+        }
+        for &id in &block.body {
+            super::emit::printed_operands(function, table, id, &mut operands);
+            if operands.iter().any(unknown) {
+                return None;
+            }
+        }
+        super::emit::terminator_operands(function, table, index as u32, &mut operands);
+        if operands.iter().any(unknown) {
+            return None;
+        }
+    }
+    let (params, typed) = typing.body_types(function, convention);
+    Some(signature_of_types(
+        summary,
+        params,
+        typed,
+        void,
+        function.entry,
+        false,
+    ))
 }
 
 /// The argument reads of the function at `entry` of `image`, under
@@ -1448,21 +1577,50 @@ pub fn analyze(image: &Image, entry: u64, convention: CallConvention) -> Option<
     let complete = graph.status == crate::analysis::AnalysisStatus::Complete;
     let ir =
         crate::ir::lift_function_for_schema_x1(&graph, profile.ir_schema, image.is_arm64e_x1());
+    let layered = thumb_coprocessor_ir(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     drop(graph);
-    let lifted = ir
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instructions)
-        .all(|instruction| instruction.status == crate::ir::LiftStatus::Exact);
     let options = BuildOptions {
         work_budget: WORK_BUDGET,
         call_results: true,
         ..BuildOptions::default()
     };
-    let build = ssa_build::build(&ir, &options).ok()?;
-    let mut reads = body_reads(&build.function, convention, &tail_jumps);
-    reads.exact = complete && lifted && !reads_may_escape(&build.function, convention, &tail_jumps);
+    let mut reads = plain_reads(&ir, complete, convention, &tail_jumps, &options)?;
+    reads.thumb_coprocessors = layered
+        .map(|ir| plain_reads(&ir, complete, convention, &tail_jumps, &options).unwrap_or_default())
+        .filter(|layered| *layered != reads)
+        .map(Arc::new);
+    Some(reads)
+}
+
+/// The lift of a Thumb graph that holds a word of the coprocessor space
+/// under the Thumb coprocessor layer, for [`BodyReads::thumb_coprocessors`];
+/// `None` for every other graph, whose lift the layer does not change.
+fn thumb_coprocessor_ir(
+    graph: &crate::analysis::FunctionGraph,
+    schema: u32,
+) -> Option<crate::ir::FunctionIr> {
+    crate::ir::has_thumb_coprocessor_words(graph)
+        .then(|| crate::ir::lift_function_for_schema_thumb_coprocessors(graph, schema))
+}
+
+/// The reads of one lift of a body and their exactness ([`analyze`]);
+/// `None` when the function cannot be built.
+fn plain_reads(
+    ir: &crate::ir::FunctionIr,
+    complete: bool,
+    convention: CallConvention,
+    tail_jumps: &[u64],
+    options: &BuildOptions,
+) -> Option<BodyReads> {
+    let lifted = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .all(|instruction| instruction.status == crate::ir::LiftStatus::Exact);
+    let build = ssa_build::build(ir, options).ok()?;
+    let mut reads = body_reads(&build.function, convention, tail_jumps);
+    reads.exact = complete && lifted && !reads_may_escape(&build.function, convention, tail_jumps);
     Some(reads)
 }
 
@@ -1512,6 +1670,7 @@ fn analyze_pair(
     let thunk = !complete && is_import_thunk(&graph);
     let ir =
         crate::ir::lift_function_for_schema_x1(&graph, profile.ir_schema, image.is_arm64e_x1());
+    let layered = thumb_coprocessor_ir(&graph, profile.ir_schema);
     let tail_jumps = super::pipeline::GraphSideInfo::from_graph(&graph).tail_jumps;
     let x86 = super::x87::is_x86(&graph.architecture);
     drop(graph);
@@ -1529,15 +1688,13 @@ fn analyze_pair(
     // `StoredReads::closed_body` keeps it for `StoredReads::body`, so an
     // AAPCS32 caller's question (`argument_reads`) gets the same answer
     // whichever question about the callee came first.
-    let lifted = ir
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instructions)
-        .all(|instruction| instruction.status == crate::ir::LiftStatus::Exact);
-    let plain = ssa_build::build(&ir, &options).ok().map(|build| {
-        let mut reads = body_reads(&build.function, convention, &tail_jumps);
-        reads.exact =
-            complete && lifted && !reads_may_escape(&build.function, convention, &tail_jumps);
+    let plain = plain_reads(&ir, complete, convention, &tail_jumps, &options).map(|mut reads| {
+        reads.thumb_coprocessors = layered
+            .map(|ir| {
+                plain_reads(&ir, complete, convention, &tail_jumps, &options).unwrap_or_default()
+            })
+            .filter(|layered| *layered != reads)
+            .map(Arc::new);
         reads
     });
     if thunk {
@@ -2034,10 +2191,10 @@ fn zeroed_in_entry(function: &Function, var: usize, convention: CallConvention) 
                         return false;
                     }
                 }
-                Some(Op::Phi { inputs, .. }) => {
-                    if inputs.iter().any(|&(_, input)| is_live_in_var(input)) {
-                        return false;
-                    }
+                Some(Op::Phi { inputs, .. })
+                    if inputs.iter().any(|&(_, input)| is_live_in_var(input)) =>
+                {
+                    return false;
                 }
                 _ => {}
             }
@@ -2780,7 +2937,7 @@ fn body_arity_full(
                 targets,
                 values,
             } if targets.is_empty()
-                && super::calls::in_tail_position(function, values, convention) =>
+                && super::calls::in_tail_position(function, values, convention, None) =>
             {
                 exact = false;
                 let slot_addr = super::calls::loaded_slot(function, *target);
@@ -3694,6 +3851,7 @@ const fn convention_key(convention: CallConvention) -> u8 {
         CallConvention::GoWriteBarrierArm64 => 30,
         CallConvention::Aapcs32 => 39,
         CallConvention::Aapcs32Vfp => 40,
+        CallConvention::M68kGcc => 84,
         CallConvention::I386(call) => match call.kind {
             crate::ir::I386Kind::Cdecl => 31,
             crate::ir::I386Kind::Stdcall => 32,
@@ -4002,6 +4160,17 @@ impl StoredReads {
     }
 
     fn body(&self, entry: u64, convention: CallConvention) -> Option<Arc<BodyReads>> {
+        let reads = self.cached_body(entry, convention)?;
+        if let Some(layered) = &reads.thumb_coprocessors
+            && THUMB_COPROCESSORS.with(std::cell::Cell::get)
+        {
+            // Callers share the cached Thumb analysis across sweep workers.
+            return Some(Arc::clone(layered));
+        }
+        Some(reads)
+    }
+
+    fn cached_body(&self, entry: u64, convention: CallConvention) -> Option<Arc<BodyReads>> {
         let key = (entry, convention_key(convention));
         if let Some(known) = self.bodies.get(entry, &key) {
             return known;
@@ -4298,9 +4467,28 @@ impl StoredReads {
         x64_evidence: bool,
         dotnet_eh: bool,
     ) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
+        self.lookup_unwind(entry, x64_evidence, dotnet_eh, false)
+    }
+
+    /// See `CalleeSource::unwind_entry_with`.
+    pub(crate) fn unwind_entry_with(
+        &self,
+        entry: u64,
+        x64_evidence: bool,
+        branch_owner: bool,
+    ) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
+        self.lookup_unwind(entry, x64_evidence, false, branch_owner)
+    }
+    fn lookup_unwind(
+        &self,
+        entry: u64,
+        x64_evidence: bool,
+        dotnet_eh: bool,
+        branch_owner: bool,
+    ) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
         let (image, index) = self.unwind_index()?;
         let found = index
-            .entry_for(image, entry, x64_evidence, dotnet_eh)
+            .entry_with(image, entry, x64_evidence, dotnet_eh, branch_owner)
             .map(Arc::new);
         (image.capture_failure().is_none())
             .then_some(found)
@@ -4499,12 +4687,31 @@ impl StoredReads {
             return known;
         }
         let index = self.caller_index_for(strict)?;
-        let found = index.unread_result(entry).map(Arc::new);
+        let found = index.unread_result_without_float_calls(entry).map(Arc::new);
         if !self.capture_failed() {
             self.unread
                 .insert(entry, (entry, strict), found.as_ref().map(Arc::clone));
         }
         found
+    }
+
+    /// As `unread_result` with the calls a floating-point result register
+    /// reaches (`ReachedCalls::float`, `float_read`, `float_callees`), which
+    /// a profile from semantic bit 91 on asks for a function that leaves a
+    /// floating-point value at a return. Not remembered: few functions do,
+    /// and each is asked once.
+    pub fn unread_result_with_float_calls(&self, entry: u64) -> Option<Arc<UnreadResult>> {
+        self.caller_index()?.unread_result(entry).map(Arc::new)
+    }
+
+    /// As `unread_result_handed_on` with those calls.
+    pub fn unread_result_handed_on_with_float_calls(
+        &self,
+        entry: u64,
+    ) -> Option<Arc<UnreadResult>> {
+        self.caller_index()?
+            .unread_result_handed_on(entry)
+            .map(Arc::new)
     }
 
     /// What the callers in the image do with the second integer return
@@ -5067,7 +5274,9 @@ impl StoredReads {
             return known.clone();
         }
         let index = self.caller_index_for(strict)?;
-        let found = index.unread_result_handed_on(entry).map(Arc::new);
+        let found = index
+            .unread_result_handed_on_without_float_calls(entry)
+            .map(Arc::new);
         if self.capture_failed() {
             // The index read its code from the capture, and a read failed:
             // the answer is not remembered (see `Image::capture_failure`).
@@ -5727,6 +5936,16 @@ impl StoredReads {
     }
 
     fn closed_body(&self, entry: u64, convention: CallConvention) -> Option<ClosedBody> {
+        // A body the Thumb coprocessor layer reads differently is not
+        // closed for a caller under the layer: the earlier lift modeled a
+        // word of the coprocessor space as an operation it is not.
+        if THUMB_COPROCESSORS.with(std::cell::Cell::get)
+            && self
+                .cached_body(entry, convention)
+                .is_some_and(|reads| reads.thumb_coprocessors.is_some())
+        {
+            return None;
+        }
         let key = (entry, std::mem::discriminant(&convention));
         if let Some(known) = self
             .closed

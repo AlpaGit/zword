@@ -63,6 +63,7 @@ impl MacExportParent {
         .with_context(|| crate::macos_path_trust::refusal("sweep export directory", &path))?;
         let metadata = directory.metadata()?;
         ensure!(
+            // SAFETY: geteuid takes no arguments and always succeeds.
             metadata.uid() == unsafe { libc::geteuid() }
                 && metadata.permissions().mode() & 0o022 == 0,
             "export parent directory is not owner-controlled"
@@ -111,6 +112,7 @@ impl MacExportParent {
                 && named.is_dir()
                 && !named.file_type().is_symlink()
                 && (held.dev(), held.ino()) == (named.dev(), named.ino())
+                // SAFETY: geteuid takes no arguments and always succeeds.
                 && held.uid() == unsafe { libc::geteuid() }
                 && held.permissions().mode() & 0o022 == 0,
             "export parent directory changed or is not owner-controlled"
@@ -133,6 +135,8 @@ impl MacExportParent {
 
         let name = std::ffi::CString::new(self.name(path)?.as_bytes())?;
         let mut metadata = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `self` holds the directory open, `name` is a C string, and
+        // `metadata` is writable for the one stat that the call fills.
         if unsafe {
             libc::fstatat(
                 self.directory.as_raw_fd(),
@@ -148,6 +152,8 @@ impl MacExportParent {
             }
             return Err(error.into());
         }
+        // SAFETY: fstatat succeeded, and what it may have left alone was
+        // zeroed, which is valid for every field.
         let metadata = unsafe { metadata.assume_init() };
         ensure!(
             metadata.st_mode & libc::S_IFMT == libc::S_IFREG,
@@ -164,6 +170,9 @@ impl MacExportParent {
 
         self.verify()?;
         let name = std::ffi::CString::new(self.name(path)?.as_bytes())?;
+        // SAFETY: `self` holds the directory open, and `name` is a C string
+        // that outlives the call. O_CREAT makes openat read a mode, which is
+        // passed in the size that C gives a variadic `mode_t`.
         let fd = unsafe {
             libc::openat(
                 self.directory.as_raw_fd(),
@@ -175,6 +184,8 @@ impl MacExportParent {
         if fd < 0 {
             return Err(std::io::Error::last_os_error()).context("creating private export file");
         }
+        // SAFETY: openat just created the file and returned this descriptor,
+        // so nothing else owns it.
         let file = unsafe { fs::File::from_raw_fd(fd) };
         let admitted = (|| -> Result<()> {
             crate::macos_path_trust::admit_fd(
@@ -184,6 +195,7 @@ impl MacExportParent {
             .with_context(|| crate::macos_path_trust::refusal("sweep export staging file", path))?;
             let metadata = file.metadata()?;
             ensure!(
+                // SAFETY: geteuid takes no arguments and always succeeds.
                 metadata.uid() == unsafe { libc::geteuid() }
                     && metadata.permissions().mode() & 0o077 == 0
                     && metadata.nlink() == 1,
@@ -215,6 +227,7 @@ impl MacExportParent {
             return Ok(());
         }
         let name = std::ffi::CString::new(self.name(path)?.as_bytes())?;
+        // SAFETY: `self` holds the directory open, and `name` is a C string.
         if unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -244,6 +257,8 @@ impl MacExportParent {
         );
         let temporary_name = std::ffi::CString::new(self.name(temporary)?.as_bytes())?;
         let output_name = std::ffi::CString::new(self.name(output)?.as_bytes())?;
+        // SAFETY: `self` holds the directory open, and both names are C
+        // strings that outlive the call.
         if unsafe {
             libc::linkat(
                 self.directory.as_raw_fd(),

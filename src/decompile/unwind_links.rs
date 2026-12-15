@@ -31,15 +31,20 @@ impl UnwindIndex {
             })
     }
 
-    pub(crate) fn linked_entry(&self, image: &Image, entry: u64) -> Option<UnwindEntry> {
+    pub(crate) fn linked_entry(
+        &self,
+        image: &Image,
+        entry: u64,
+        branch_owner: bool,
+    ) -> Option<UnwindEntry> {
         let Self::Elf(elf) = self else {
-            return self.entry_for(image, entry, true, true);
+            return self.entry_with(image, entry, true, true, branch_owner);
         };
         if elf.ambiguous.binary_search(&entry).is_ok() {
             if elf.dotnet.is_some_and(|layout| {
                 (layout.managed_code.0..layout.managed_code.1).contains(&entry)
             }) {
-                return self.entry_for(image, entry, true, true);
+                return self.entry_with(image, entry, true, true, branch_owner);
             }
             // Neither FDE is authoritative. The reason is kept on the owned
             // diagnostic even when the live image is detached.
@@ -61,7 +66,7 @@ impl UnwindIndex {
                 }),
             });
         }
-        let mut row = self.entry_for(image, entry, true, true)?;
+        let mut row = self.entry_with(image, entry, true, true, branch_owner)?;
         if let Some(PartEvidence::ElfMidFrame {
             pad_owner,
             pad_owner_unread,

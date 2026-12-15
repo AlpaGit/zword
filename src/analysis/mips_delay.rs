@@ -180,7 +180,6 @@ fn analyze_profile(
     walk.run()?;
     Ok(finalize(
         entry,
-        &[],
         walk.records,
         walk.leaders,
         walk.calls,

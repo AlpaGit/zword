@@ -217,7 +217,7 @@ pub(crate) struct Cache {
     /// that reads one.
     capture: Option<u64>,
     /// By callee, nested depth, and summary mode.
-    summaries: crate::fast_hash::FastHashMap<(u64, u32, SummaryMode), (Arc<Fingerprint>, Summary)>,
+    summaries: crate::fast_hash::FastHashMap<(u64, u32, SummaryMode), (Arc<Fingerprint>, Held)>,
     /// Fingerprint bytes held in `summaries`.
     bytes: usize,
 }
@@ -232,13 +232,14 @@ impl Cache {
     /// The summary held for `target` at `depth`: kept for that depth, or for
     /// every depth.
     #[cfg(test)]
-    fn held(&self, target: u64, depth: u32) -> Option<&(Arc<Fingerprint>, Summary)> {
+    fn held(&self, target: u64, depth: u32) -> Option<(Arc<Fingerprint>, Summary)> {
         self.summaries
             .get(&(target, depth, SummaryMode::Legacy))
             .or_else(|| {
                 self.summaries
                     .get(&(target, ANY_DEPTH, SummaryMode::Legacy))
             })
+            .map(|(fingerprint, held)| (Arc::clone(fingerprint), held.summary()))
     }
 
     /// Keep `summary` of `target`, within [`MAX_CACHED_SUMMARIES`] and
@@ -261,8 +262,39 @@ impl Cache {
             self.summaries.clear();
             self.bytes = 0;
         }
-        self.summaries.insert(target, (fingerprint, summary));
+        self.summaries
+            .insert(target, (fingerprint, Held::from(summary)));
         self.bytes += size;
+    }
+}
+
+/// A [`Summary`] as the cache holds it: each list at its length. A cache
+/// keeps thousands, and a list's spare length and capacity would take a
+/// third of the room of each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    kept: Box<[&'static str]>,
+    written: Box<[String]>,
+    preserved_writes: Box<[(&'static str, bool)]>,
+}
+
+impl From<Summary> for Held {
+    fn from(summary: Summary) -> Self {
+        Self {
+            kept: summary.kept.into_boxed_slice(),
+            written: summary.written.into_boxed_slice(),
+            preserved_writes: summary.preserved_writes.into_boxed_slice(),
+        }
+    }
+}
+
+impl Held {
+    fn summary(&self) -> Summary {
+        Summary {
+            kept: self.kept.to_vec(),
+            written: self.written.to_vec(),
+            preserved_writes: self.preserved_writes.to_vec(),
+        }
     }
 }
 
@@ -426,7 +458,7 @@ fn summarize_at(
                 .summaries
                 .get(&cache_key)
                 .or_else(|| cache.summaries.get(&(target, any_depth_key, mode)))
-                .map(|(fp, summary)| (summary.clone(), Arc::clone(fp)))
+                .map(|(fp, held)| (held.summary(), Arc::clone(fp)))
         } else {
             None
         }

@@ -125,7 +125,7 @@ fn graph_with(
             instructions.push(InstructionRecord {
                 address: instruction.ip(),
                 size: instruction.len() as u32,
-                bytes: crate::analysis::RecordBytes::new(&bytes),
+                bytes: crate::analysis::RecordBytes::new(bytes),
                 text: instruction.to_string(),
                 flow: flow.into(),
                 successors: targets.into(),

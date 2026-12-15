@@ -181,6 +181,16 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner.unwind_entry_for(entry, x64_evidence, dotnet_eh)
     }
 
+    fn unwind_entry_with(
+        &self,
+        entry: u64,
+        x64_evidence: bool,
+        branch_owner: bool,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.inner
+            .unwind_entry_with(entry, x64_evidence, branch_owner)
+    }
+
     fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
         self.inner.unwind_owner(address)
     }
@@ -188,8 +198,9 @@ impl CalleeSource for ElfPltExports<'_> {
     fn linked_unwind_entry(
         &self,
         entry: u64,
+        branch_owner: bool,
     ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
-        self.inner.linked_unwind_entry(entry)
+        self.inner.linked_unwind_entry(entry, branch_owner)
     }
 
     fn checked_dispatch(
@@ -437,6 +448,13 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs
             .map_or(0, |source| source.callee_preserved(address, abi, wanted))
     }
+    fn call_pointers(&self, address: u64) -> u16 {
+        self.inner.call_pointers(address)
+    }
+
+    fn call_widths(&self, address: u64) -> u16 {
+        self.inner.call_widths(address)
+    }
 
     fn body_signature(
         &self,
@@ -452,6 +470,14 @@ impl CalleeSource for ElfPltExports<'_> {
         strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         self.inner.unread_result(address, strict)
+    }
+
+    fn unread_result_viewed(
+        &self,
+        address: u64,
+        view: super::return_uses::UnreadView,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        self.inner.unread_result_viewed(address, view)
     }
 
     fn second_result(

@@ -599,6 +599,83 @@ impl PassSet {
     /// Bit 76. Use stack argument widths and the revised ELF unwind
     /// evidence for x86-64 calls and their exception paths.
     pub const X64_CALL_EVIDENCE: Self = Self(1 << 68);
+    /// Keep the value of a named code address independent of its display name.
+    pub const CODE_ADDRESSES: Self = Self(1 << 94);
+    /// A typed reload and its stores use the same frame slot.
+    pub const FRAME_POINTER_LOADS: Self = Self(1 << 95);
+    /// Emit width-correct AArch64 division with ordered operands.
+    pub const EXACT_DIVISION: Self = Self(1 << 96);
+    /// Bit 80. Name x86-64 frame locals by established RBP displacement.
+    pub const FRAME_TYPES: Self = Self(1 << 97);
+    /// Bit 81. Infer x86-64 pointer parameters through frame spills.
+    pub const SPILL_POINTERS: Self = Self(1 << 98);
+    /// Print the operands of an AArch64 floating-point comparison in the
+    /// instruction's order, at its precision, with a zero operand shown.
+    pub const FLOAT_COMPARE_OPERANDS: Self = Self(1 << 99);
+    /// Treat an AArch64 vector lane load as the memory read it is when folding expressions and hiding overwritten stores.
+    pub const LANE_LOADS: Self = Self(1 << 100);
+    /// Print the operands of an ARM effect whose roles the registers read do not show by role, in the instruction's order.
+    pub const OPERAND_ROLES: Self = Self(1 << 101);
+    /// Lift a Thumb coprocessor transfer as the coprocessor effect it is, and no coprocessor or Advanced SIMD word as a shifted-register operation.
+    pub const THUMB_COPROCESSORS: Self = Self(1 << 102);
+    /// Take an ARM32 supervisor call to read R4 to R7 and R12 as well as R0 to R3: the registers a Linux, Darwin or RTOS handler takes its number and arguments from.
+    pub const SVC_REGISTERS: Self = Self(1 << 103);
+    /// Show an AArch64 or ARM32 return whose target provably is not the caller's link as the indirect jump it is, with partial status.
+    pub const RETURN_TARGETS: Self = Self(1 << 104);
+    /// Bit 90. A frame address plus an index may reach any byte of the frame.
+    pub const FRAME_INDEX_ALIASES: Self = Self(1 << 105);
+    /// Bit 91. A result register that reaches a later call may be its argument.
+    pub const FLOAT_RESULT_CALLS: Self = Self(1 << 106);
+    /// Bit 92. RDX that reaches a later call may be its third argument.
+    pub const PAIR_RESULT_CALLS: Self = Self(1 << 107);
+    /// Bit 100. Judge every tail jump of a function against the function as built.
+    pub const REPEATED_TAIL_JUMPS: Self = Self(1 << 108);
+    /// Bit 101. Judge an indirect tail jump against the function as built, after a direct one was converted.
+    pub const MIXED_TAIL_JUMPS: Self = Self(1 << 109);
+    /// Bit 102. A floating-point argument register a tail call passes on as received is no value of the function's.
+    pub const FORWARDED_FLOATS: Self = Self(1 << 110);
+    /// Bit 110. Who owns an x86-64 ELF unwind part: a jump to the first
+    /// instruction of another unwind row is a tail call and names no
+    /// owner, the one function whose direct jumps enter the part does, and
+    /// the lazy-binding header of a procedure linkage table is a part of
+    /// no function.
+    pub const UNWIND_OWNERS: Self = Self(1 << 111);
+    /// Bit 120. Infer the element type of a byte cursor advanced in a frame slot.
+    pub const FRAME_CURSORS: Self = Self(1 << 112);
+    /// Bit 121. Use fixed prototype parameters as evidence of an integer's width.
+    pub const PROTOTYPE_WIDTHS: Self = Self(1 << 113);
+    /// Bit 122. ARM32 pointers read as consecutive unsigned bytes.
+    pub const BYTE_RUNS: Self = Self(1 << 114);
+    /// Bit 114. The incoming stack arguments of PE i386 and ARM32
+    /// functions: each is declared at the width its uses take and read
+    /// and written under its name.
+    pub const ARGUMENT_SLOTS: Self = Self(1 << 115);
+    /// Bit 115. A frame object whose address known prototypes take as one
+    /// structure is declared with that type.
+    pub const NAMED_OBJECTS: Self = Self(1 << 116);
+    /// Bit 123. Pointer argument evidence across x86-64 calls.
+    pub const CALL_POINTERS: Self = Self(1 << 117);
+    /// Bit 124. The width an x86-64 callee reads of a register it is
+    /// handed unchanged bounds the parameter that arrived in it.
+    pub const CALL_WIDTHS: Self = Self(1 << 118);
+    /// Bit 125. x86-64 stack buffers and reused slots named in the frame
+    /// locals' own convention.
+    pub const FRAME_LOCAL_NAMES: Self = Self(1 << 119);
+    /// Bit 126. The memory operand of an x86-64 divide, one-operand
+    /// multiply or SSE scalar operation at a frame offset reads the named
+    /// frame slot there.
+    pub const FRAME_EFFECT_OPERANDS: Self = Self(1 << 120);
+    /// Bit 127. The width of an x86-64 argument register's entry spill
+    /// bounds its type when every other whole read is a stale register
+    /// that a call with an inferred argument list was given.
+    pub const SPILL_WIDTHS: Self = Self(1 << 121);
+    /// Bit 111. Prototype pointer types of the values a frame slot holds,
+    /// for the slot, its loads and the parameter spilled to it alike, and
+    /// through byte steps of a `char *`.
+    pub const SLOT_TYPES: Self = Self(1 << 122);
+    /// Bit 112. `uint8_t *` for a slot or parameter every access through
+    /// which reads or writes one byte.
+    pub const BYTE_ACCESS: Self = Self(1 << 123);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -1125,39 +1202,43 @@ impl SemanticProfile {
     // Refinements after padded spills use a contiguous prefix of the
     // 128-bit semantic ID. They need no additional pass-mask flags.
     pub(crate) const fn has_aligned_restarts(&self) -> bool {
-        self.id & ALIGNED_RESTARTS_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & ALIGNED_RESTARTS_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_flat_traces(&self) -> bool {
-        self.id & FLAT_TRACES_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & FLAT_TRACES_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_frame_provenance(&self) -> bool {
-        self.id & FRAME_PROVENANCE_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & FRAME_PROVENANCE_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_frame_bounds(&self) -> bool {
-        self.id & FRAME_BOUNDS_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & FRAME_BOUNDS_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_native_aot_signatures(&self) -> bool {
-        self.id & NATIVE_AOT_SIGNATURES_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & NATIVE_AOT_SIGNATURES_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_go_bounds(&self) -> bool {
-        self.id & GO_BOUNDS_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & GO_BOUNDS_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_register_returns(&self) -> bool {
-        self.id & REGISTER_RETURNS_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & REGISTER_RETURNS_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_integer_limits(&self) -> bool {
-        self.id & INTEGER_LIMITS_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & INTEGER_LIMITS_PROFILE_OFFSET != 0
+    }
+
+    pub(crate) const fn upstream_rendering(&self) -> bool {
+        self.id & UPSTREAM != 0
     }
 
     pub(crate) const fn generation(&self) -> u16 {
-        if self.id & GENERATION_MARKER != 0 {
+        if self.id & (UPSTREAM | GENERATION_MARKER) == GENERATION_MARKER {
             ((self.id & !GENERATION_MARKER) >> 115) as u16
         } else {
             0
@@ -1225,23 +1306,23 @@ impl SemanticProfile {
     }
 
     pub(crate) const fn has_go_headers(&self) -> bool {
-        self.id & GO_HEADERS_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & GO_HEADERS_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_go_operands(&self) -> bool {
-        self.id & GO_OPERANDS_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & GO_OPERANDS_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_go_contracts(&self) -> bool {
-        self.id & GO_CONTRACTS_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & GO_CONTRACTS_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_managed_abi(&self) -> bool {
-        self.id & MANAGED_ABI_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & MANAGED_ABI_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_bounds_registers(&self) -> bool {
-        self.id & BOUNDS_REGISTERS_PROFILE_OFFSET != 0
+        self.id & UPSTREAM == 0 && self.id & BOUNDS_REGISTERS_PROFILE_OFFSET != 0
     }
 
     pub(crate) const fn has_input_proofs(&self) -> bool {
@@ -1457,6 +1538,135 @@ impl SemanticProfile {
 
     pub(crate) const fn has_stack_store_coverage(&self) -> bool {
         self.passes.contains(PassSet::STACK_STORE_COVERAGE)
+    }
+
+    pub(crate) const fn has_frame_pointer_loads(&self) -> bool {
+        self.passes.contains(PassSet::FRAME_POINTER_LOADS)
+    }
+
+    pub(crate) const fn has_exact_division(&self) -> bool {
+        self.passes.contains(PassSet::EXACT_DIVISION)
+    }
+
+    pub(crate) const fn has_frame_types(&self) -> bool {
+        self.passes.contains(PassSet::FRAME_TYPES)
+    }
+
+    pub(crate) const fn has_spill_pointers(&self) -> bool {
+        self.passes.contains(PassSet::SPILL_POINTERS)
+    }
+
+    pub(crate) const fn has_frame_index_aliases(&self) -> bool {
+        self.passes.contains(PassSet::FRAME_INDEX_ALIASES)
+    }
+
+    pub(crate) const fn has_float_result_calls(&self) -> bool {
+        self.passes.contains(PassSet::FLOAT_RESULT_CALLS)
+    }
+
+    pub(crate) const fn has_pair_result_calls(&self) -> bool {
+        self.passes.contains(PassSet::PAIR_RESULT_CALLS)
+    }
+
+    /// What the profile reads of the callers' unread-result evidence
+    /// (`return_uses::UnreadView`).
+    pub(crate) const fn unread_view(&self) -> super::return_uses::UnreadView {
+        super::return_uses::UnreadView {
+            float_calls: self.has_float_result_calls(),
+            second_calls: self.has_pair_result_calls(),
+        }
+    }
+
+    pub(crate) const fn has_float_compare_operands(&self) -> bool {
+        self.passes.contains(PassSet::FLOAT_COMPARE_OPERANDS)
+    }
+
+    pub(crate) const fn has_lane_loads(&self) -> bool {
+        self.passes.contains(PassSet::LANE_LOADS)
+    }
+
+    pub(crate) const fn has_operand_roles(&self) -> bool {
+        self.passes.contains(PassSet::OPERAND_ROLES)
+    }
+
+    pub(crate) const fn has_thumb_coprocessors(&self) -> bool {
+        self.passes.contains(PassSet::THUMB_COPROCESSORS)
+    }
+
+    pub(crate) const fn has_svc_registers(&self) -> bool {
+        self.passes.contains(PassSet::SVC_REGISTERS)
+    }
+
+    pub(crate) const fn has_return_targets(&self) -> bool {
+        self.passes.contains(PassSet::RETURN_TARGETS)
+    }
+
+    pub(crate) const fn has_repeated_tail_jumps(&self) -> bool {
+        self.passes.contains(PassSet::REPEATED_TAIL_JUMPS)
+    }
+
+    pub(crate) const fn has_mixed_tail_jumps(&self) -> bool {
+        self.passes.contains(PassSet::MIXED_TAIL_JUMPS)
+    }
+
+    pub(crate) const fn has_forwarded_floats(&self) -> bool {
+        self.passes.contains(PassSet::FORWARDED_FLOATS)
+    }
+
+    pub(crate) const fn has_unwind_owners(&self) -> bool {
+        self.passes.contains(PassSet::UNWIND_OWNERS)
+    }
+
+    pub(crate) const fn infers_frame_cursors(&self) -> bool {
+        self.passes.contains(PassSet::FRAME_CURSORS)
+    }
+
+    pub(crate) const fn has_prototype_widths(&self) -> bool {
+        self.passes.contains(PassSet::PROTOTYPE_WIDTHS)
+    }
+
+    pub(crate) const fn has_byte_runs(&self) -> bool {
+        self.passes.contains(PassSet::BYTE_RUNS)
+    }
+
+    pub(crate) const fn has_argument_slots(&self) -> bool {
+        self.passes.contains(PassSet::ARGUMENT_SLOTS)
+    }
+
+    pub(crate) const fn has_named_objects(&self) -> bool {
+        self.passes.contains(PassSet::NAMED_OBJECTS)
+    }
+
+    pub(crate) const fn has_call_pointers(&self) -> bool {
+        self.passes.contains(PassSet::CALL_POINTERS)
+    }
+
+    pub(crate) const fn has_call_widths(&self) -> bool {
+        self.passes.contains(PassSet::CALL_WIDTHS)
+    }
+
+    pub(crate) const fn has_frame_local_names(&self) -> bool {
+        self.passes.contains(PassSet::FRAME_LOCAL_NAMES)
+    }
+
+    pub(crate) const fn has_frame_effect_operands(&self) -> bool {
+        self.passes.contains(PassSet::FRAME_EFFECT_OPERANDS)
+    }
+
+    pub(crate) const fn has_spill_widths(&self) -> bool {
+        self.passes.contains(PassSet::SPILL_WIDTHS)
+    }
+
+    pub(crate) const fn has_slot_types(&self) -> bool {
+        self.passes.contains(PassSet::SLOT_TYPES)
+    }
+
+    pub(crate) const fn has_byte_access(&self) -> bool {
+        self.passes.contains(PassSet::BYTE_ACCESS)
+    }
+
+    pub(crate) const fn has_code_addresses(&self) -> bool {
+        self.passes.contains(PassSet::CODE_ADDRESSES)
     }
 
     pub(crate) const fn has_x64_call_evidence(&self) -> bool {
@@ -1891,6 +2101,105 @@ const GUARDED_CLAMPS_PROFILE_OFFSET: ProfileId = 1 << 73;
 const SIMD_CONVERSIONS_PROFILE_OFFSET: ProfileId = 1 << 74;
 const STACK_STORE_COVERAGE_PROFILE_OFFSET: ProfileId = 1 << 75;
 const X64_CALL_EVIDENCE_PROFILE_OFFSET: ProfileId = 1 << 76;
+const CODE_ADDRESSES_PROFILE_OFFSET: ProfileId = 1 << 77;
+const FRAME_POINTER_LOADS_PROFILE_OFFSET: ProfileId = 1 << 78;
+const EXACT_DIVISION_PROFILE_OFFSET: ProfileId = 1 << 79;
+const FRAME_TYPES_PROFILE_OFFSET: ProfileId = 1 << 80;
+const SPILL_POINTERS_PROFILE_OFFSET: ProfileId = 1 << 81;
+const FLOAT_COMPARE_OPERANDS_PROFILE_OFFSET: ProfileId = 1 << 82;
+const LANE_LOADS_PROFILE_OFFSET: ProfileId = 1 << 83;
+const OPERAND_ROLES_PROFILE_OFFSET: ProfileId = 1 << 84;
+const THUMB_COPROCESSORS_PROFILE_OFFSET: ProfileId = 1 << 85;
+const SVC_REGISTERS_PROFILE_OFFSET: ProfileId = 1 << 86;
+const RETURN_TARGETS_PROFILE_OFFSET: ProfileId = 1 << 87;
+const FRAME_INDEX_ALIASES_PROFILE_OFFSET: ProfileId = 1 << 90;
+const FLOAT_RESULT_CALLS_PROFILE_OFFSET: ProfileId = 1 << 91;
+const PAIR_RESULT_CALLS_PROFILE_OFFSET: ProfileId = 1 << 92;
+const REPEATED_TAIL_JUMPS_PROFILE_OFFSET: ProfileId = 1 << 100;
+const MIXED_TAIL_JUMPS_PROFILE_OFFSET: ProfileId = 1 << 101;
+const FORWARDED_FLOATS_PROFILE_OFFSET: ProfileId = 1 << 102;
+const FRAME_CURSORS_PROFILE_OFFSET: ProfileId = 1 << 120;
+const PROTOTYPE_WIDTHS_PROFILE_OFFSET: ProfileId = 1 << 121;
+const BYTE_RUNS_PROFILE_OFFSET: ProfileId = 1 << 122;
+/// Bit 123: pointer arguments across x86-64 calls.
+const POINTER_USES_PROFILE_OFFSET: ProfileId = 1 << 123;
+/// Bit 124: the width a callee reads of a forwarded x86-64 argument.
+const CALL_WIDTHS_PROFILE_OFFSET: ProfileId = 1 << 124;
+/// What x86-64 calls say of the parameters they are given. Both bits stand
+/// over the local type layers below, and a sweep takes them as one key.
+pub(crate) const CALL_POINTERS_PROFILE_OFFSET: ProfileId =
+    POINTER_USES_PROFILE_OFFSET | CALL_WIDTHS_PROFILE_OFFSET;
+/// Bit 125: the names of x86-64 frame locals.
+const FRAME_LOCAL_NAMES_PROFILE_OFFSET: ProfileId = 1 << 125;
+/// Bit 126: x86-64 frame slots read by an effect's memory operand.
+const FRAME_EFFECT_OPERANDS_PROFILE_OFFSET: ProfileId = 1 << 126;
+const SPILL_WIDTHS_PROFILE_OFFSET: ProfileId = 1 << 127;
+const SLOT_TYPES_PROFILE_OFFSET: ProfileId = 1 << 111;
+const BYTE_ACCESS_PROFILE_OFFSET: ProfileId = 1 << 112;
+/// Bits 111 and 112: the types of frame slots and parameters. They stand
+/// with the x86-64 type layers below and apply to AArch64, ARM32 and i386
+/// graphs as well.
+const POINTER_SLOT_OFFSETS: ProfileId = SLOT_TYPES_PROFILE_OFFSET | BYTE_ACCESS_PROFILE_OFFSET;
+/// Bits 114 and 115 stand over the layers above, whatever their numbers.
+const ARGUMENT_SLOTS_PROFILE_OFFSET: ProfileId = 1 << 114;
+const NAMED_OBJECTS_PROFILE_OFFSET: ProfileId = 1 << 115;
+const SLOT_TYPE_OFFSETS: ProfileId = ARGUMENT_SLOTS_PROFILE_OFFSET | NAMED_OBJECTS_PROFILE_OFFSET;
+/// The x86-64 type layers above the ARM32 byte runs. A sweep takes them as
+/// one key.
+pub(crate) const X64_LOCAL_TYPE_OFFSETS: ProfileId = FRAME_LOCAL_NAMES_PROFILE_OFFSET
+    | FRAME_EFFECT_OPERANDS_PROFILE_OFFSET
+    | SPILL_WIDTHS_PROFILE_OFFSET
+    | POINTER_SLOT_OFFSETS;
+const X64_ARGUMENT_OFFSETS: ProfileId =
+    FRAME_CURSORS_PROFILE_OFFSET | PROTOTYPE_WIDTHS_PROFILE_OFFSET | CALL_POINTERS_PROFILE_OFFSET;
+
+/// The rendering layers before the ARM operand layers, bits 77 to 79.
+const EXPRESSION_OFFSETS: ProfileId = CODE_ADDRESSES_PROFILE_OFFSET
+    | FRAME_POINTER_LOADS_PROFILE_OFFSET
+    | EXACT_DIVISION_PROFILE_OFFSET;
+const X64_TYPE_OFFSETS: ProfileId = FRAME_TYPES_PROFILE_OFFSET | SPILL_POINTERS_PROFILE_OFFSET;
+/// The ARM operand layers in the order they were added, bit 82 and up.
+const ARM_OPERAND_LAYERS: [ProfileId; 6] = [
+    FLOAT_COMPARE_OPERANDS_PROFILE_OFFSET,
+    LANE_LOADS_PROFILE_OFFSET,
+    OPERAND_ROLES_PROFILE_OFFSET,
+    THUMB_COPROCESSORS_PROFILE_OFFSET,
+    SVC_REGISTERS_PROFILE_OFFSET,
+    RETURN_TARGETS_PROFILE_OFFSET,
+];
+const ARM_OPERAND_OFFSETS: ProfileId = {
+    let mut layers = 0;
+    let mut index = 0;
+    while index < ARM_OPERAND_LAYERS.len() {
+        layers |= ARM_OPERAND_LAYERS[index];
+        index += 1;
+    }
+    layers
+};
+/// Bits 90 to 92: what x86-64 code may reach through an indexed frame
+/// address, and what a caller's next call may take of a result. They
+/// apply to x86-64 graphs.
+const X64_REACH_OFFSETS: ProfileId = FRAME_INDEX_ALIASES_PROFILE_OFFSET
+    | FLOAT_RESULT_CALLS_PROFILE_OFFSET
+    | PAIR_RESULT_CALLS_PROFILE_OFFSET;
+// Bits 100 to 102 apply to every graph, as the expression bits do. No
+// published plan carries them.
+const TAIL_JUMP_OFFSETS: ProfileId = REPEATED_TAIL_JUMPS_PROFILE_OFFSET
+    | MIXED_TAIL_JUMPS_PROFILE_OFFSET
+    | FORWARDED_FLOATS_PROFILE_OFFSET;
+/// Bit 110: the owner of an x86-64 ELF unwind part. It changes only the
+/// header of a part and applies to ELF x86-64 graphs.
+const UNWIND_OWNERS_PROFILE_OFFSET: ProfileId = 1 << 110;
+const RENDERING_OFFSETS: ProfileId = EXPRESSION_OFFSETS
+    | X64_TYPE_OFFSETS
+    | ARM_OPERAND_OFFSETS
+    | X64_REACH_OFFSETS
+    | TAIL_JUMP_OFFSETS
+    | UNWIND_OWNERS_PROFILE_OFFSET
+    | X64_ARGUMENT_OFFSETS
+    | BYTE_RUNS_PROFILE_OFFSET
+    | X64_LOCAL_TYPE_OFFSETS
+    | SLOT_TYPE_OFFSETS;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// here and its pass in `lazy_twin`.
 const GO_INPUTS_PROFILE_OFFSET: ProfileId = 1 << 95;
@@ -1999,7 +2308,7 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
 const GENERATION_MARKER: ProfileId = 1 << 127;
 pub(crate) const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
-const CURRENT_GENERATION: u16 = 15;
+const CURRENT_GENERATION: u16 = 16;
 const fn generation_bits(number: u16) -> ProfileId {
     assert!(number < 4096);
     GENERATION_MARKER | ((number as ProfileId) << 115)
@@ -2061,7 +2370,7 @@ fn valid_proofs(id: ProfileId) -> bool {
 const PLAIN_LAYER_OFFSETS: ProfileId = EXTENDED_OFFSETS
     | (LAZY_OFFSETS & ((1 << 58) - 1) & !(OBJC_MESSAGES_PROFILE_OFFSET | LEAVEW_PROFILE_OFFSET));
 /// Every twin offset.
-const TWIN_OFFSETS: ProfileId = TABLE_OFFSETS | LAZY_OFFSETS;
+const TWIN_OFFSETS: ProfileId = TABLE_OFFSETS | LAZY_OFFSETS | RENDER_TAG;
 /// The offsets that index the fixed slots in `twins`.
 const TABLE_OFFSETS: ProfileId = CALL_SITE_PROFILE_OFFSET
     | READABLE_PROFILE_OFFSET
@@ -2406,8 +2715,7 @@ fn twins(combination: usize) -> &'static [SemanticProfile; TWIN_ROWS] {
 fn twin_indices(id: ProfileId) -> Option<(usize, usize)> {
     let base = id & !TWIN_OFFSETS;
     let flags = id & TABLE_OFFSETS;
-    if generation(id)? > CURRENT_GENERATION
-        || !valid_proofs(id)
+    if !valid_layers(id)
         || !is_twin_row(base)
         || id & !(TWIN_OFFSETS | 0xfff) != 0
         || (flags & SYSTEM_PROFILE_OFFSET != 0 && base > AARCH64_AES_DISPATCH_PROFILE)
@@ -2421,7 +2729,7 @@ fn twin_indices(id: ProfileId) -> Option<(usize, usize)> {
 fn twin_slot(id: ProfileId) -> Option<&'static SemanticProfile> {
     let (combination, index) = twin_indices(id)?;
     let row = &twins(combination)[index];
-    match id & LAZY_OFFSETS {
+    match id & (LAZY_OFFSETS | RENDER_TAG) {
         0 => Some(row),
         _ => Some(lazy_twin(row, id)),
     }
@@ -2435,8 +2743,8 @@ fn lazy_twin(row: &'static SemanticProfile, id: ProfileId) -> &'static SemanticP
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static MADE: OnceLock<Mutex<HashMap<ProfileId, &'static SemanticProfile>>> = OnceLock::new();
-    let lazy = id & LAZY_OFFSETS;
-    debug_assert!(lazy != 0 && row.id == id & !LAZY_OFFSETS);
+    let lazy = id & (LAZY_OFFSETS | RENDER_TAG);
+    debug_assert!(lazy != 0 && row.id == id & !(LAZY_OFFSETS | RENDER_TAG));
     // A function asks for some twenty twins as its profile is put together:
     // each thread remembers the ones it was given, and takes the lock only
     // for one it has not seen. The twin is the same reference either way.
@@ -2475,6 +2783,12 @@ fn lazy_twin_shared(
     *made.entry(id).or_insert_with(|| {
         let mut twin = *row;
         twin.id = id;
+        let rendering = rendering_layers(id);
+        let lazy = if id & UPSTREAM == 0 {
+            lazy
+        } else {
+            lazy & !EXTENDED_OFFSETS
+        };
         if lazy & OBJC_MESSAGES_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::OBJC_MESSAGES);
         }
@@ -2709,6 +3023,96 @@ fn lazy_twin_shared(
         if lazy & STACK_STORE_COVERAGE_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::STACK_STORE_COVERAGE);
         }
+        if rendering & FRAME_POINTER_LOADS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FRAME_POINTER_LOADS);
+        }
+        if rendering & EXACT_DIVISION_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::EXACT_DIVISION);
+        }
+        if rendering & FRAME_TYPES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FRAME_TYPES);
+        }
+        if rendering & SPILL_POINTERS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SPILL_POINTERS);
+        }
+        if rendering & FLOAT_COMPARE_OPERANDS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FLOAT_COMPARE_OPERANDS);
+        }
+        if rendering & LANE_LOADS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::LANE_LOADS);
+        }
+        if rendering & OPERAND_ROLES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::OPERAND_ROLES);
+        }
+        if rendering & THUMB_COPROCESSORS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::THUMB_COPROCESSORS);
+        }
+        if rendering & SVC_REGISTERS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SVC_REGISTERS);
+        }
+        if rendering & RETURN_TARGETS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::RETURN_TARGETS);
+        }
+        if rendering & FRAME_INDEX_ALIASES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FRAME_INDEX_ALIASES);
+        }
+        if rendering & FLOAT_RESULT_CALLS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FLOAT_RESULT_CALLS);
+        }
+        if rendering & PAIR_RESULT_CALLS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::PAIR_RESULT_CALLS);
+        }
+        if rendering & REPEATED_TAIL_JUMPS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::REPEATED_TAIL_JUMPS);
+        }
+        if rendering & MIXED_TAIL_JUMPS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::MIXED_TAIL_JUMPS);
+        }
+        if rendering & FORWARDED_FLOATS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FORWARDED_FLOATS);
+        }
+        if rendering & UNWIND_OWNERS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::UNWIND_OWNERS);
+        }
+        if rendering & FRAME_CURSORS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FRAME_CURSORS);
+        }
+        if rendering & PROTOTYPE_WIDTHS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::PROTOTYPE_WIDTHS);
+        }
+        if rendering & BYTE_RUNS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::BYTE_RUNS);
+        }
+        if rendering & POINTER_USES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::CALL_POINTERS);
+        }
+        if rendering & CALL_WIDTHS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::CALL_WIDTHS);
+        }
+        if rendering & FRAME_LOCAL_NAMES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FRAME_LOCAL_NAMES);
+        }
+        if rendering & FRAME_EFFECT_OPERANDS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FRAME_EFFECT_OPERANDS);
+        }
+        if rendering & SPILL_WIDTHS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SPILL_WIDTHS);
+        }
+        if rendering & SLOT_TYPES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SLOT_TYPES);
+        }
+        if rendering & BYTE_ACCESS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::BYTE_ACCESS);
+        }
+        if rendering & ARGUMENT_SLOTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ARGUMENT_SLOTS);
+        }
+        if rendering & NAMED_OBJECTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::NAMED_OBJECTS);
+        }
+        if rendering & CODE_ADDRESSES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::CODE_ADDRESSES);
+        }
         if lazy & X64_CALL_EVIDENCE_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::X64_CALL_EVIDENCE);
         }
@@ -2721,6 +3125,9 @@ fn lazy_twin_shared(
 
 /// The profile with twin offsets added or removed, when that profile exists;
 /// otherwise the profile as it is.
+/// Keep the lookup shared. Building and selecting one profile calls it
+/// for dozens of layers with different masks.
+#[inline(never)]
 fn with_offsets(
     profile_: &'static SemanticProfile,
     add: ProfileId,
@@ -2730,7 +3137,7 @@ fn with_offsets(
         return profile_;
     }
     let mut id = (profile_.id | add) & !remove;
-    if remove & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0 {
+    if profile_.id & UPSTREAM == 0 && remove & ARGUMENT_EVIDENCE_PROFILE_OFFSET != 0 {
         id &= !(GENERATIONS | GENERATION_FIELD);
     }
     twin_slot(id).unwrap_or(profile_)
@@ -3709,6 +4116,12 @@ pub(crate) fn with_pe_catch_continuation(
 /// (`pe_catch::has_continuations`): its routine is decompiled under the
 /// function's profile, so a call there is shown as row 75 shows it.
 pub(crate) fn graph_has_pe_x64_call(graph: &crate::analysis::FunctionGraph) -> bool {
+    super::graph_facts::once(graph, super::graph_facts::Fact::PeX64Call, 0, || {
+        read_graph_has_pe_x64_call(graph)
+    })
+}
+
+fn read_graph_has_pe_x64_call(graph: &crate::analysis::FunctionGraph) -> bool {
     let has_call = |block: &crate::analysis::Block| {
         block
             .instructions
@@ -4271,7 +4684,7 @@ pub(crate) fn with_slot_calls_for_graph(
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
     static CURRENT: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
-    CURRENT.get_or_init(|| with_offsets(upstream_profile(), CURRENT_OFFSETS, 0))
+    CURRENT.get_or_init(|| with_rendering(with_offsets(upstream_profile(), CURRENT_OFFSETS, 0)))
 }
 pub(crate) fn upstream_profile() -> &'static SemanticProfile {
     with_x64_call_evidence(before_x64_call_evidence())
@@ -4291,6 +4704,463 @@ fn layered_profile() -> &'static SemanticProfile {
     with_integer_limits(with_go_headers(with_go_operands(with_go_contracts(
         with_managed_abi(with_bounds_registers(with_register_returns(bounds))),
     ))))
+}
+#[cfg(test)]
+pub(crate) fn upstream_023() -> &'static SemanticProfile {
+    rendering_twin(before_code_addresses(), RENDERING_OFFSETS, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_code_addresses() -> &'static SemanticProfile {
+    with_x64_call_evidence(before_x64_call_evidence())
+}
+
+#[cfg(test)]
+pub(crate) fn before_frame_pointer_loads() -> &'static SemanticProfile {
+    rendering_twin(before_code_addresses(), CODE_ADDRESSES_PROFILE_OFFSET, 0)
+}
+
+/// The ARM operand layers (bits 82 to 87) over `base`, as a request:
+/// `for_graph` keeps them for AArch64 and ARM32 graphs only.
+pub(crate) fn with_arm_operands(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, ARM_OPERAND_OFFSETS, 0)
+}
+
+/// The dispatcher with every rendering layer up to bit 81 and the ARM
+/// operand layers before `layer` only: bit 82 is layer 0.
+#[cfg(test)]
+pub(crate) fn before_arm_expression(layer: usize) -> &'static SemanticProfile {
+    let layers = ARM_OPERAND_LAYERS[..layer]
+        .iter()
+        .fold(EXPRESSION_OFFSETS | X64_TYPE_OFFSETS, |layers, layer| {
+            layers | layer
+        });
+    rendering_twin(before_code_addresses(), layers, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_float_compare_operands() -> &'static SemanticProfile {
+    before_arm_expression(0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_lane_loads() -> &'static SemanticProfile {
+    before_arm_expression(1)
+}
+
+#[cfg(test)]
+pub(crate) fn before_operand_roles() -> &'static SemanticProfile {
+    before_arm_expression(2)
+}
+
+#[cfg(test)]
+pub(crate) fn before_thumb_coprocessors() -> &'static SemanticProfile {
+    before_arm_expression(3)
+}
+
+#[cfg(test)]
+pub(crate) fn before_svc_registers() -> &'static SemanticProfile {
+    before_arm_expression(4)
+}
+
+#[cfg(test)]
+pub(crate) fn before_return_targets() -> &'static SemanticProfile {
+    before_arm_expression(5)
+}
+
+#[cfg(test)]
+pub(crate) fn before_exact_division() -> &'static SemanticProfile {
+    rendering_twin(
+        before_code_addresses(),
+        CODE_ADDRESSES_PROFILE_OFFSET | FRAME_POINTER_LOADS_PROFILE_OFFSET,
+        0,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_frame_index_aliases() -> &'static SemanticProfile {
+    rendering_twin(
+        before_code_addresses(),
+        RENDERING_OFFSETS & (FRAME_INDEX_ALIASES_PROFILE_OFFSET - 1),
+        0,
+    )
+}
+
+/// Each semantic bit from 90 to 92: the bit, the dispatcher before it and
+/// the dispatcher with it, oldest first. The tail jump bits and the
+/// unwind-owners bit stand above them.
+#[cfg(test)]
+pub(crate) fn bits_from_90() -> Vec<(u32, &'static SemanticProfile, &'static SemanticProfile)> {
+    vec![
+        (
+            90,
+            before_frame_index_aliases(),
+            before_float_result_calls(),
+        ),
+        (91, before_float_result_calls(), before_pair_result_calls()),
+        (92, before_pair_result_calls(), before_repeated_tail_jumps()),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn before_float_result_calls() -> &'static SemanticProfile {
+    rendering_twin(
+        before_code_addresses(),
+        RENDERING_OFFSETS & (FLOAT_RESULT_CALLS_PROFILE_OFFSET - 1),
+        0,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_pair_result_calls() -> &'static SemanticProfile {
+    rendering_twin(
+        before_code_addresses(),
+        RENDERING_OFFSETS & (PAIR_RESULT_CALLS_PROFILE_OFFSET - 1),
+        0,
+    )
+}
+
+/// Bits 90 to 92 over `base`, which carries the x86-64 declarations.
+pub(crate) fn with_x64_reach(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, X64_REACH_OFFSETS, 0)
+}
+
+/// The dispatcher with bits 90 to 92, before the tail jump bits.
+#[cfg(test)]
+pub(crate) fn before_repeated_tail_jumps() -> &'static SemanticProfile {
+    rendering_twin(
+        before_code_addresses(),
+        RENDERING_OFFSETS & (REPEATED_TAIL_JUMPS_PROFILE_OFFSET - 1),
+        0,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_mixed_tail_jumps() -> &'static SemanticProfile {
+    rendering_twin(
+        before_code_addresses(),
+        RENDERING_OFFSETS & (MIXED_TAIL_JUMPS_PROFILE_OFFSET - 1),
+        0,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_forwarded_floats() -> &'static SemanticProfile {
+    rendering_twin(
+        before_code_addresses(),
+        RENDERING_OFFSETS & (FORWARDED_FLOATS_PROFILE_OFFSET - 1),
+        0,
+    )
+}
+
+pub(crate) fn with_expressions(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, EXPRESSION_OFFSETS, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_frame_types() -> &'static SemanticProfile {
+    with_expressions(before_code_addresses())
+}
+
+pub(crate) fn with_frame_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, FRAME_TYPES_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_spill_pointers() -> &'static SemanticProfile {
+    with_frame_types(before_frame_types())
+}
+
+pub(crate) fn with_spill_pointers(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, SPILL_POINTERS_PROFILE_OFFSET, 0)
+}
+
+/// Bits 100 to 102, over a profile that has the expression bits.
+pub(crate) fn with_tail_jumps(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, TAIL_JUMP_OFFSETS, 0)
+}
+
+/// The dispatcher with every rendering layer below bit 110: for an x86-64
+/// graph the spill-pointer layer and the tail jump bits.
+#[cfg(test)]
+pub(crate) fn before_unwind_owners() -> &'static SemanticProfile {
+    rendering_twin(
+        before_code_addresses(),
+        RENDERING_OFFSETS & (UNWIND_OWNERS_PROFILE_OFFSET - 1),
+        0,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn before_frame_cursors() -> &'static SemanticProfile {
+    rendering_twin(
+        before_code_addresses(),
+        // Bits 111, 112, 114 and 115 stand over the bits from 120 on.
+        RENDERING_OFFSETS
+            & (FRAME_CURSORS_PROFILE_OFFSET - 1)
+            & !POINTER_SLOT_OFFSETS
+            & !SLOT_TYPE_OFFSETS,
+        0,
+    )
+}
+
+pub(crate) fn with_unwind_owners(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, UNWIND_OWNERS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn with_frame_cursors(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, FRAME_CURSORS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_prototype_widths() -> &'static SemanticProfile {
+    with_frame_cursors(before_frame_cursors())
+}
+
+pub(crate) fn with_prototype_widths(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, PROTOTYPE_WIDTHS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_byte_runs() -> &'static SemanticProfile {
+    with_prototype_widths(before_prototype_widths())
+}
+
+pub(crate) fn with_byte_runs(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, BYTE_RUNS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_frame_local_names() -> &'static SemanticProfile {
+    with_byte_runs(before_byte_runs())
+}
+
+#[cfg(test)]
+pub(crate) fn with_frame_local_names(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, FRAME_LOCAL_NAMES_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_frame_effect_operands() -> &'static SemanticProfile {
+    with_frame_local_names(before_frame_local_names())
+}
+
+#[cfg(test)]
+pub(crate) fn with_frame_effect_operands(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    rendering_twin(base, FRAME_EFFECT_OPERANDS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_spill_widths() -> &'static SemanticProfile {
+    with_frame_effect_operands(before_frame_effect_operands())
+}
+
+/// All the x86-64 type layers above the ARM32 byte runs.
+pub(crate) fn with_local_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, X64_LOCAL_TYPE_OFFSETS, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn with_spill_widths(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, SPILL_WIDTHS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_slot_types() -> &'static SemanticProfile {
+    with_spill_widths(before_spill_widths())
+}
+
+#[cfg(test)]
+pub(crate) fn with_slot_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, SLOT_TYPES_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_byte_access() -> &'static SemanticProfile {
+    with_slot_types(before_slot_types())
+}
+
+#[cfg(test)]
+pub(crate) fn with_byte_access(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, BYTE_ACCESS_PROFILE_OFFSET, 0)
+}
+
+/// Bits 111 and 112 together, as the new plans of other architectures than
+/// x86-64 take them.
+pub(crate) fn with_slot_layers(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, POINTER_SLOT_OFFSETS, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_call_pointers() -> &'static SemanticProfile {
+    with_local_types(before_frame_local_names())
+}
+
+/// The current profile without bit 124.
+#[cfg(test)]
+pub(crate) fn before_call_widths() -> &'static SemanticProfile {
+    rendering_twin(upstream_023(), 0, CALL_WIDTHS_PROFILE_OFFSET)
+}
+
+/// Both layers of argument evidence across x86-64 calls.
+pub(crate) fn with_call_pointers(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, CALL_POINTERS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_argument_slots() -> &'static SemanticProfile {
+    with_call_pointers(before_call_pointers())
+}
+
+pub(crate) fn with_argument_slots(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, ARGUMENT_SLOTS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_named_objects() -> &'static SemanticProfile {
+    with_argument_slots(before_argument_slots())
+}
+
+pub(crate) fn with_named_objects(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    rendering_twin(base, NAMED_OBJECTS_PROFILE_OFFSET, 0)
+}
+
+fn without_rendering(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(
+        base,
+        0,
+        if base.id & UPSTREAM != 0 {
+            UPSTREAM | RENDERING_OFFSETS
+        } else {
+            RENDER_TAG
+        },
+    )
+}
+
+/// AArch64 and ARM32 graphs: the ones the ARM operand layers change.
+fn is_arm_architecture(architecture: &str) -> bool {
+    architecture == "arm" || crate::aarch64::is_aarch64(architecture)
+}
+
+// Resolve the underlying graph once. Replay bits 77 to 79 and tail jump
+// bits 100 to 102 apply to every graph. Only x86-64 retains the requested
+// frame, spill and argument bits and bits 90 to 92. Only AArch64 and
+// ARM32 keep the ARM operand bits 82 to 87, only PE i386 and ARM32 the
+// argument-slots bit, and only x86-64 and PE i386 the named-objects bit.
+// Only ELF x86-64 keeps the unwind-owners bit, whose rules read ELF unwind
+// rows. The profile of a PE or Mach-O graph under `current()` stays the one
+// its sweep plans carry.
+fn select_rendering(
+    base: &'static SemanticProfile,
+    requested: ProfileId,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    let family = if graph.architecture == "x86_64" {
+        if graph.format == "elf" { X64_ELF } else { X64 }
+    } else if is_arm32_graph(graph) && matches!(graph.format.as_str(), "elf" | "raw_firmware") {
+        ARM32
+    } else if is_arm_architecture(&graph.architecture) {
+        ARM
+    } else if graph.architecture == "i386" {
+        if graph.format == "pe" { I386_PE } else { I386 }
+    } else {
+        OTHER
+    };
+    if requested & UPSTREAM != 0 {
+        return rendering_twin(base, requested & rendering_layers(family), 0);
+    }
+    with_offsets(base, family, 0)
+}
+
+// Base rows occupy only bits 0 to 6. The next five bits were invalid on
+// every earlier row. Keep the two meanings of bits 77 to 127 disjoint.
+// A standalone upstream layer stack carries UPSTREAM. A combined profile
+// keeps the fork's proof prefix and generation verbatim and encodes the
+// applicable 0.2.3 layers as one of the graph families below.
+const RENDER_TAG: ProfileId = 31 << 7;
+pub(crate) const UPSTREAM: ProfileId = 16 << 7;
+pub(crate) const REQUEST: ProfileId = 1 << 7;
+const X64_ELF: ProfileId = 2 << 7;
+const X64: ProfileId = 3 << 7;
+const ARM32: ProfileId = 4 << 7;
+const ARM: ProfileId = 5 << 7;
+const I386_PE: ProfileId = 6 << 7;
+const I386: ProfileId = 7 << 7;
+const OTHER: ProfileId = 8 << 7;
+
+fn valid_layers(id: ProfileId) -> bool {
+    match id & RENDER_TAG {
+        UPSTREAM => id & EXTENDED_OFFSETS != 0 && id & EXTENDED_OFFSETS & !RENDERING_OFFSETS == 0,
+        0 | REQUEST | X64_ELF | X64 | ARM32 | ARM | I386_PE | I386 | OTHER => {
+            generation(id).is_some_and(|number| number <= CURRENT_GENERATION) && valid_proofs(id)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn with_rendering(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, REQUEST, 0)
+}
+
+fn rendering_twin(
+    base: &'static SemanticProfile,
+    add: ProfileId,
+    remove: ProfileId,
+) -> &'static SemanticProfile {
+    let layers = (rendering_layers(base.id) | add) & !remove;
+    let base = with_offsets(base, 0, RENDER_TAG | EXTENDED_OFFSETS);
+    if layers == 0 {
+        base
+    } else {
+        with_offsets(base, UPSTREAM | layers, 0)
+    }
+}
+
+fn rendering_layers(id: ProfileId) -> ProfileId {
+    let family = id & RENDER_TAG;
+    if family == UPSTREAM {
+        return id & RENDERING_OFFSETS;
+    }
+    if family == REQUEST {
+        return RENDERING_OFFSETS;
+    }
+    if family == 0 {
+        return 0;
+    }
+    if matches!(family, X64 | X64_ELF) {
+        let x64 = EXPRESSION_OFFSETS
+            | X64_TYPE_OFFSETS
+            | X64_REACH_OFFSETS
+            | TAIL_JUMP_OFFSETS
+            | X64_ARGUMENT_OFFSETS
+            | X64_LOCAL_TYPE_OFFSETS
+            | NAMED_OBJECTS_PROFILE_OFFSET;
+        if family == X64_ELF {
+            x64 | UNWIND_OWNERS_PROFILE_OFFSET
+        } else {
+            x64
+        }
+    } else if family == ARM32 {
+        EXPRESSION_OFFSETS
+            | ARM_OPERAND_OFFSETS
+            | TAIL_JUMP_OFFSETS
+            | BYTE_RUNS_PROFILE_OFFSET
+            | ARGUMENT_SLOTS_PROFILE_OFFSET
+            | POINTER_SLOT_OFFSETS
+    } else if family == ARM {
+        EXPRESSION_OFFSETS | ARM_OPERAND_OFFSETS | TAIL_JUMP_OFFSETS | POINTER_SLOT_OFFSETS
+    } else if matches!(family, I386 | I386_PE) {
+        let pe = if family == I386_PE {
+            SLOT_TYPE_OFFSETS
+        } else {
+            0
+        };
+        EXPRESSION_OFFSETS | TAIL_JUMP_OFFSETS | POINTER_SLOT_OFFSETS | pe
+    } else {
+        EXPRESSION_OFFSETS | TAIL_JUMP_OFFSETS
+    }
 }
 
 pub(crate) fn with_integer_limits(base: &'static SemanticProfile) -> &'static SemanticProfile {
@@ -4573,12 +5443,19 @@ pub(crate) fn with_guarded_clamps_for_graph(
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
     let guarded_table = graph.architecture == "aarch64"
-        && graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.instructions)
-            .filter_map(|instruction| instruction.jump_table.as_ref())
-            .any(|table| table.default_address.is_some());
+        && super::graph_facts::once(
+            graph,
+            super::graph_facts::Fact::Aarch64GuardedTable,
+            0,
+            || {
+                graph
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.instructions)
+                    .filter_map(|instruction| instruction.jump_table.as_ref())
+                    .any(|table| table.default_address.is_some())
+            },
+        );
     if guarded_table {
         with_guarded_clamps(base)
     } else {
@@ -5387,6 +6264,10 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.id & RENDER_TAG != 0 {
+        let base = for_graph_with_callees(without_rendering(requested), graph, callees);
+        return select_rendering(base, requested.id, graph);
+    }
     // Every lazy layer but the Objective-C messages one is a twin of what
     // the profile below it selects: peel them all at once and put them back,
     // instead of one recursive step per layer.
@@ -5737,8 +6618,21 @@ pub(crate) fn with_aarch64_signed_add_for_graph(
     base: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    use super::graph_facts::{Fact, once};
+    if once(graph, Fact::Aarch64SignedAdd, 0, || {
+        graph_has_aarch64_signed_add(graph)
+    }) {
+        with_aarch64_signed_add(base)
+    } else {
+        base
+    }
+}
+
+/// Whether the original bytes of `graph` include both a flag-setting ADD
+/// immediate and a signed NZCV consumer.
+fn graph_has_aarch64_signed_add(graph: &crate::analysis::FunctionGraph) -> bool {
     if !crate::aarch64::is_aarch64(&graph.architecture) {
-        return base;
+        return false;
     }
     let mut add = false;
     let mut condition = false;
@@ -5768,16 +6662,20 @@ pub(crate) fn with_aarch64_signed_add_for_graph(
                 && matches!((word >> 12) & 15, 10..=13)
         };
         if add && condition {
-            return with_aarch64_signed_add(base);
+            return true;
         }
     }
-    base
+    false
 }
 
 pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.id & RENDER_TAG != 0 {
+        let base = for_graph(without_rendering(requested), graph);
+        return select_rendering(base, requested.id, graph);
+    }
     // Every lazy layer but the Objective-C messages one is a twin of what
     // the profile below it selects: peel them all at once and put them back,
     // instead of one recursive step per layer.
@@ -7322,7 +8220,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            CURRENT_GENERATION_BITS
+            REQUEST
+                + CURRENT_GENERATION_BITS
                 + GENERATIONS
                 + ARGUMENT_EVIDENCE_PROFILE_OFFSET
                 + STRICT_TABLES_PROFILE_OFFSET
@@ -7951,16 +8850,153 @@ mod tests {
             assert_eq!(profile(now.id), Some(now));
             let latest = for_graph(upstream_profile(), &graph);
             assert_eq!(latest, with_x64_call_evidence_for_graph(now, &graph));
+            let replay = for_graph(before_frame_types(), &graph);
+            assert_eq!(
+                replay,
+                with_expressions(with_x64_call_evidence_for_graph(now, &graph))
+            );
+            assert!(!replay.has_frame_types() && !replay.has_spill_pointers());
+            let latest = for_graph(upstream_023(), &graph);
             assert_eq!(latest.has_x64_call_evidence(), architecture == "x86_64");
+            assert_eq!(latest.has_frame_types(), architecture == "x86_64");
+            assert_eq!(latest.has_spill_pointers(), architecture == "x86_64");
+            assert_eq!(latest.infers_frame_cursors(), architecture == "x86_64");
+            assert_eq!(latest.has_prototype_widths(), architecture == "x86_64");
+            assert_eq!(latest.has_call_pointers(), architecture == "x86_64");
+            assert_eq!(latest.has_call_widths(), architecture == "x86_64");
+            assert_eq!(latest.has_frame_local_names(), architecture == "x86_64");
+            assert_eq!(latest.has_frame_effect_operands(), architecture == "x86_64");
+            assert_eq!(latest.has_spill_widths(), architecture == "x86_64");
+            // The slot layers, bits 111 and 112: the architectures whose
+            // frames and conventions the library types read.
+            let arm = is_arm_architecture(architecture);
+            let slots = matches!(architecture, "x86_64" | "i386") || arm;
+            assert_eq!(latest.has_slot_types(), slots, "{architecture}");
+            assert_eq!(latest.has_byte_access(), slots);
+            // The ARM operand layers, bits 82 to 87: AArch64 and ARM32
+            // graphs keep all six, every other graph none.
+            let byte_runs =
+                is_arm32_graph(&graph) && matches!(graph.format.as_str(), "elf" | "raw_firmware");
+            assert_eq!(latest.id & ARM_OPERAND_OFFSETS != 0, arm);
+            if arm {
+                assert_eq!(latest.id & ARM_OPERAND_OFFSETS, ARM_OPERAND_OFFSETS);
+                let previous = with_tail_jumps(with_arm_operands(replay));
+                let (runs, stacked) = if byte_runs {
+                    let runs = with_byte_runs(previous);
+                    (runs, with_argument_slots(runs))
+                } else {
+                    (previous, previous)
+                };
+                assert_eq!(for_graph(before_slot_types(), &graph), runs);
+                assert_eq!(latest, with_byte_access(with_slot_types(stacked)));
+            }
+            assert_eq!(latest.has_byte_runs(), byte_runs);
+            let argument_slots =
+                byte_runs || (architecture == "i386" && graph.format.as_str() == "pe");
+            assert_eq!(latest.has_argument_slots(), argument_slots);
+            assert_eq!(
+                latest.has_named_objects(),
+                architecture == "x86_64" || (argument_slots && !byte_runs)
+            );
+            // The tail jump layers, bits 100 to 102: every graph keeps
+            // all three.
+            assert_eq!(latest.id & TAIL_JUMP_OFFSETS, TAIL_JUMP_OFFSETS);
+            for layer in ARM_OPERAND_LAYERS {
+                let request = rendering_twin(before_code_addresses(), layer, 0);
+                let kept = if arm { layer } else { 0 };
+                assert_eq!(
+                    for_graph(request, &graph).id,
+                    for_graph(before_code_addresses(), &graph).id | tagged(kept)
+                );
+            }
+            assert_eq!(
+                latest.has_unwind_owners(),
+                architecture == "x86_64" && graph.format == "elf"
+            );
+            // The unwind-owners bit alone is kept by an ELF x86-64 graph
+            // and by no other.
+            let owners = with_unwind_owners(before_unwind_owners());
+            assert_eq!(owners.id, before_unwind_owners().id | (1 << 110));
+            assert_eq!(
+                for_graph(owners, &graph),
+                for_graph(before_frame_cursors(), &graph)
+            );
+            assert_eq!(
+                for_graph(owners, &graph).id ^ for_graph(before_unwind_owners(), &graph).id,
+                if architecture == "x86_64" && graph.format == "elf" {
+                    1 << 110
+                } else {
+                    0
+                }
+            );
+            // Independently requested layers must not enable any other
+            // layer, even when the dispatch consults callees.
+            let callees = super::super::calls::NoCallees;
+            let base = before_code_addresses();
+            let plain = for_graph(base, &graph);
+            let resolved = for_graph_with_callees(base, &graph, &callees);
+            // Bits 111 and 112 go together over a part of the others.
+            let plain_flags = (0..16384u128).map(|bits| (bits, 0));
+            let typed_flags = (0..16384u128)
+                .step_by(5)
+                .map(|bits| (bits, POINTER_SLOT_OFFSETS));
+            for (bits, typed) in plain_flags.chain(typed_flags) {
+                let flags = ((bits & 31) << 77)
+                    | (((bits >> 5) & 15) << 120)
+                    | (((bits >> 9) & 7) << 125)
+                    | ((bits >> 12) << 114)
+                    | typed;
+                let request = rendering_twin(base, flags, 0);
+                let typed = if slots { typed } else { 0 };
+                let selected = if architecture == "x86_64" {
+                    flags & !BYTE_RUNS_PROFILE_OFFSET & !ARGUMENT_SLOTS_PROFILE_OFFSET
+                } else if byte_runs {
+                    flags
+                        & (EXPRESSION_OFFSETS
+                            | BYTE_RUNS_PROFILE_OFFSET
+                            | ARGUMENT_SLOTS_PROFILE_OFFSET
+                            | typed)
+                } else if argument_slots {
+                    flags & (EXPRESSION_OFFSETS | SLOT_TYPE_OFFSETS | typed)
+                } else {
+                    flags & (EXPRESSION_OFFSETS | typed)
+                };
+                assert_eq!(request.id, base.id | tagged(flags));
+                assert_eq!(for_graph(request, &graph).id, plain.id | tagged(selected));
+                assert_eq!(
+                    for_graph_with_callees(request, &graph, &callees).id,
+                    resolved.id | tagged(selected)
+                );
+            }
         }
         // Legacy rows have no twin; an unknown id stays unknown.
         assert_eq!(with_constant_literals(legacy_for_ir(32)), legacy_for_ir(32));
         assert_eq!(profile(CONSTANT_LITERALS_PROFILE_OFFSET | 0x20), None);
     }
 
+    fn tagged(layers: ProfileId) -> ProfileId {
+        if layers == 0 { 0 } else { UPSTREAM | layers }
+    }
+
+    #[test]
+    fn generation_16_preserves_previous_ids_and_separates_renderers() {
+        let bare = without_rendering(current());
+        let previous = profile((bare.id & !GENERATION_FIELD) | generation_bits(15)).unwrap();
+        assert_eq!(bare.generation(), 16);
+        assert_eq!(previous.generation(), 15);
+        assert_eq!(upstream_023().generation(), 0);
+        assert!(current().has_call_pointers() && !previous.has_call_pointers());
+        assert_ne!(
+            super::super::callees::source_digest_for_profile(bare.id),
+            super::super::callees::source_digest_for_profile(previous.id)
+        );
+        assert_eq!(profile(current().id), Some(current()));
+        assert_eq!(profile(upstream_023().id), Some(upstream_023()));
+    }
+
     #[test]
     fn strict67_binary_generation_and_digest() {
-        let low = current().id & !GENERATION_FIELD;
+        let low = without_rendering(current()).id & !GENERATION_FIELD;
         let old = low | generation_bits(7);
         let strict = low | GENERATION_EIGHT_BITS;
         assert_eq!(strict, (old & !GENERATION_FIELD) | generation_bits(8));
@@ -7975,7 +9011,7 @@ mod tests {
 
     #[test]
     fn binary_generation_round_trips_the_full_counter() {
-        let low = current().id & ((1 << 115) - 1);
+        let low = without_rendering(current()).id & ((1 << 115) - 1);
         for number in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100, 4095] {
             let id = low | generation_bits(number);
             let json = id_json(id);
@@ -7987,7 +9023,10 @@ mod tests {
             assert_eq!(profile(read).is_some(), number <= CURRENT_GENERATION);
             assert_eq!(read & ((1 << 115) - 1), low);
         }
-        assert_eq!(generation(current().id), Some(CURRENT_GENERATION));
+        assert_eq!(
+            generation(without_rendering(current()).id),
+            Some(CURRENT_GENERATION)
+        );
         let gen0 = low | generation_bits(0);
         let gen1 = low | generation_bits(1);
         let gen2 = low | generation_bits(2);
@@ -8018,9 +9057,10 @@ mod tests {
 
     #[test]
     fn audit71_current_generation_has_an_isolated_digest() {
-        let id = profile((current().id & !GENERATION_FIELD) | generation_bits(12))
-            .unwrap()
-            .id;
+        let id =
+            profile((without_rendering(current()).id & !GENERATION_FIELD) | generation_bits(12))
+                .unwrap()
+                .id;
         let low = id & !GENERATION_FIELD;
         assert_eq!(id, low | (1 << 127) | (12 << 115));
         for n in 0..=11 {
@@ -8035,7 +9075,7 @@ mod tests {
 
     #[test]
     fn flow72_digest_includes_only_its_binary_generation() {
-        let id = (current().id & !GENERATION_FIELD) | generation_bits(13);
+        let id = (without_rendering(current()).id & !GENERATION_FIELD) | generation_bits(13);
         let low = id & !GENERATION_FIELD;
         assert_eq!(id, low | (1 << 127) | (13 << 115));
         for n in 0..=12 {
@@ -8050,7 +9090,7 @@ mod tests {
 
     #[test]
     fn graph74_generations_have_distinct_sources() {
-        let id = current().id;
+        let id = (without_rendering(current()).id & !GENERATION_FIELD) | generation_bits(15);
         let low = id & !GENERATION_FIELD;
         assert_eq!(id, low | (1 << 127) | (15 << 115));
         for n in 0..=14 {
@@ -8065,7 +9105,7 @@ mod tests {
 
     #[test]
     fn chain73_digest_preserves_every_older_source() {
-        let id = (current().id & !GENERATION_FIELD) | generation_bits(14);
+        let id = (without_rendering(current()).id & !GENERATION_FIELD) | generation_bits(14);
         let low = id & !GENERATION_FIELD;
         assert_eq!(id, low | (1 << 127) | (14 << 115));
         for n in 0..=13 {
@@ -8080,9 +9120,10 @@ mod tests {
 
     #[test]
     fn proof70_binary_profile_and_digest() {
-        let id = profile((current().id & !GENERATION_FIELD) | generation_bits(11))
-            .unwrap()
-            .id;
+        let id =
+            profile((without_rendering(current()).id & !GENERATION_FIELD) | generation_bits(11))
+                .unwrap()
+                .id;
         let low = id & !GENERATION_FIELD;
         assert_eq!(id, low | (1 << 127) | (11 << 115));
         for n in 0..=10 {
@@ -8096,9 +9137,10 @@ mod tests {
 
     #[test]
     fn isa69_generation_ten_has_its_own_digest() {
-        let id = profile((current().id & !GENERATION_FIELD) | generation_bits(10))
-            .unwrap()
-            .id;
+        let id =
+            profile((without_rendering(current()).id & !GENERATION_FIELD) | generation_bits(10))
+                .unwrap()
+                .id;
         let low = id & !GENERATION_FIELD;
         assert_eq!(id, low | (1 << 127) | (10 << 115));
         for n in 0..10 {
@@ -8113,7 +9155,7 @@ mod tests {
 
     #[test]
     fn audit68_generation_nine_separates_the_source_digest() {
-        let low = current().id & !GENERATION_FIELD;
+        let low = without_rendering(current()).id & !GENERATION_FIELD;
         let current = profile(low | GENERATION_NINE_BITS).unwrap().id;
         assert_eq!(current, low | (1 << 127) | (9 << 115));
         let digest = crate::decompile::callees::source_digest_for_profile(current);
@@ -8147,13 +9189,16 @@ mod tests {
         }
         assert_eq!(
             current().id,
-            CURRENT_GENERATION_BITS | base | (((1 << 20) - 1) << 95)
+            REQUEST | CURRENT_GENERATION_BITS | base | (((1 << 20) - 1) << 95)
         );
     }
 
     #[test]
     fn go_input_rows_round_trip_without_aliasing_prior_layers() {
-        assert_eq!(current().id, layered_profile().id | CURRENT_GENERATION_BITS);
+        assert_eq!(
+            current().id,
+            layered_profile().id | CURRENT_GENERATION_BITS | REQUEST
+        );
         for row in NATIVE_HIR_PROFILE..=LAST_TWIN_ROW {
             let old = row | (LAZY_OFFSETS & !(GENERATIONS | GENERATION_FIELD));
             let new = old | (((1 << 1) - 1) << 95);
@@ -8735,6 +9780,126 @@ mod tests {
                     twin.has_x64_call_evidence(),
                     lazy & X64_CALL_EVIDENCE_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_code_addresses(),
+                    rendering_layers(lazy) & CODE_ADDRESSES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_frame_pointer_loads(),
+                    rendering_layers(lazy) & FRAME_POINTER_LOADS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_exact_division(),
+                    rendering_layers(lazy) & EXACT_DIVISION_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_frame_types(),
+                    rendering_layers(lazy) & FRAME_TYPES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_spill_pointers(),
+                    rendering_layers(lazy) & SPILL_POINTERS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_frame_index_aliases(),
+                    rendering_layers(lazy) & FRAME_INDEX_ALIASES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_float_result_calls(),
+                    rendering_layers(lazy) & FLOAT_RESULT_CALLS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_pair_result_calls(),
+                    rendering_layers(lazy) & PAIR_RESULT_CALLS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_float_compare_operands(),
+                    rendering_layers(lazy) & FLOAT_COMPARE_OPERANDS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_lane_loads(),
+                    rendering_layers(lazy) & LANE_LOADS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_operand_roles(),
+                    rendering_layers(lazy) & OPERAND_ROLES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_thumb_coprocessors(),
+                    rendering_layers(lazy) & THUMB_COPROCESSORS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_svc_registers(),
+                    rendering_layers(lazy) & SVC_REGISTERS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_return_targets(),
+                    rendering_layers(lazy) & RETURN_TARGETS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_repeated_tail_jumps(),
+                    rendering_layers(lazy) & REPEATED_TAIL_JUMPS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_mixed_tail_jumps(),
+                    rendering_layers(lazy) & MIXED_TAIL_JUMPS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_forwarded_floats(),
+                    rendering_layers(lazy) & FORWARDED_FLOATS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_unwind_owners(),
+                    rendering_layers(lazy) & UNWIND_OWNERS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.infers_frame_cursors(),
+                    rendering_layers(lazy) & FRAME_CURSORS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_prototype_widths(),
+                    rendering_layers(lazy) & PROTOTYPE_WIDTHS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_byte_runs(),
+                    rendering_layers(lazy) & BYTE_RUNS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_call_pointers(),
+                    rendering_layers(lazy) & POINTER_USES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_call_widths(),
+                    rendering_layers(lazy) & CALL_WIDTHS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_frame_local_names(),
+                    rendering_layers(lazy) & FRAME_LOCAL_NAMES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_frame_effect_operands(),
+                    rendering_layers(lazy) & FRAME_EFFECT_OPERANDS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_spill_widths(),
+                    rendering_layers(lazy) & SPILL_WIDTHS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_slot_types(),
+                    rendering_layers(lazy) & SLOT_TYPES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_byte_access(),
+                    rendering_layers(lazy) & BYTE_ACCESS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_argument_slots(),
+                    rendering_layers(lazy) & ARGUMENT_SLOTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_named_objects(),
+                    rendering_layers(lazy) & NAMED_OBJECTS_PROFILE_OFFSET != 0
+                );
                 assert_eq!(twin.has_linux_exit(), lazy & LINUX_EXIT_PROFILE_OFFSET != 0);
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
@@ -8777,23 +9942,38 @@ mod tests {
         let executable = std::env::current_exe().unwrap();
         let rows: Vec<_> = lazy_twin_rows().collect();
         assert!(!rows.is_empty());
-        for row in rows {
-            let output = std::process::Command::new(&executable)
-                .args(["--exact", TWIN_ROW_TEST, "--nocapture", "--test-threads=1"])
-                .env(TWIN_ROW_ENV, row.id.to_string())
-                .output()
-                .unwrap();
-            // A typo in the filter can yield a successful run of zero
-            // tests. Require an exact receipt for this row and count.
-            let expected = format!("checked row {} against {per_row} lazy profiles", row.id);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.lines().any(|line| line == expected),
-                "expected {expected}, got {}\n{stdout}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        // The children are independent, so a few run at a time. The limit
+        // bounds the memory their interned twins take together.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |threads| threads.get())
+            .min(6);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let check = || {
+            while let Some(row) = rows.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
+                let output = std::process::Command::new(&executable)
+                    .args(["--exact", TWIN_ROW_TEST, "--nocapture", "--test-threads=1"])
+                    .env(TWIN_ROW_ENV, row.id.to_string())
+                    .output()
+                    .unwrap();
+                // A typo in the filter can yield a successful run of zero
+                // tests. Require an exact receipt for this row and count.
+                let expected = format!("checked row {} against {per_row} lazy profiles", row.id);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.lines().any(|line| line == expected),
+                    "expected {expected}, got {}\n{stdout}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        };
+        // A failed check panics its thread, and the scope passes that on.
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(check);
+            }
+        });
         // Fixed order in current(): source expressions over entry spill
         // types over called starts over explicit operands over loads read
         // once over XOR-and-carry addition over unoptimized
@@ -9192,6 +10372,160 @@ mod tests {
         );
         assert_eq!(upstream_profile().id, 0x1fff_efff_ffff_ffff_b055);
         assert_eq!(profile(upstream_profile().id), Some(upstream_profile()));
+        let evidence = before_code_addresses();
+        assert_eq!(evidence.id, coverage.id | X64_CALL_EVIDENCE_PROFILE_OFFSET);
+        assert_eq!(evidence.id, 0x1fff_efff_ffff_ffff_b055);
+        assert_eq!(profile(evidence.id), Some(evidence));
+        let addresses = before_frame_pointer_loads();
+        assert_eq!(
+            addresses.id,
+            evidence.id | UPSTREAM | CODE_ADDRESSES_PROFILE_OFFSET
+        );
+        assert_eq!(addresses.id, UPSTREAM | 0x3fff_efff_ffff_ffff_b055);
+        assert_eq!(profile(addresses.id), Some(addresses));
+        let frame = before_exact_division();
+        assert_eq!(frame.id, addresses.id | FRAME_POINTER_LOADS_PROFILE_OFFSET);
+        assert_eq!(frame.id, UPSTREAM | 0x7fff_efff_ffff_ffff_b055);
+        assert_eq!(profile(frame.id), Some(frame));
+        let replay = before_frame_types();
+        assert_eq!(replay.id, frame.id | EXACT_DIVISION_PROFILE_OFFSET);
+        assert_eq!(replay.id, UPSTREAM | 0xffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(replay.id), Some(replay));
+        let names = before_spill_pointers();
+        assert_eq!(names.id, replay.id | FRAME_TYPES_PROFILE_OFFSET);
+        assert_eq!(names.id, UPSTREAM | 0x1_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(names.id), Some(names));
+        let spills = before_float_compare_operands();
+        assert_eq!(spills.id, names.id | SPILL_POINTERS_PROFILE_OFFSET);
+        assert_eq!(spills.id, UPSTREAM | 0x3_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(spills.id), Some(spills));
+        let compare = before_lane_loads();
+        assert_eq!(
+            compare.id,
+            spills.id | FLOAT_COMPARE_OPERANDS_PROFILE_OFFSET
+        );
+        assert_eq!(compare.id, UPSTREAM | 0x7_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(compare.id), Some(compare));
+        let lanes = before_operand_roles();
+        assert_eq!(lanes.id, compare.id | LANE_LOADS_PROFILE_OFFSET);
+        assert_eq!(lanes.id, UPSTREAM | 0xf_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(lanes.id), Some(lanes));
+        let roles = before_thumb_coprocessors();
+        assert_eq!(roles.id, lanes.id | OPERAND_ROLES_PROFILE_OFFSET);
+        assert_eq!(roles.id, UPSTREAM | 0x1f_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(roles.id), Some(roles));
+        let coprocessors = before_svc_registers();
+        assert_eq!(
+            coprocessors.id,
+            roles.id | THUMB_COPROCESSORS_PROFILE_OFFSET
+        );
+        assert_eq!(coprocessors.id, UPSTREAM | 0x3f_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(coprocessors.id), Some(coprocessors));
+        let svc = before_return_targets();
+        assert_eq!(svc.id, coprocessors.id | SVC_REGISTERS_PROFILE_OFFSET);
+        assert_eq!(svc.id, UPSTREAM | 0x7f_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(svc.id), Some(svc));
+        let targets = before_frame_index_aliases();
+        assert_eq!(targets.id, svc.id | RETURN_TARGETS_PROFILE_OFFSET);
+        assert_eq!(targets.id, UPSTREAM | 0xff_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(targets.id), Some(targets));
+        let aliases = before_float_result_calls();
+        assert_eq!(aliases.id, targets.id | FRAME_INDEX_ALIASES_PROFILE_OFFSET);
+        assert_eq!(aliases.id, UPSTREAM | 0x4ff_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(aliases.id), Some(aliases));
+        let floats = before_pair_result_calls();
+        assert_eq!(floats.id, aliases.id | FLOAT_RESULT_CALLS_PROFILE_OFFSET);
+        assert_eq!(floats.id, UPSTREAM | 0xcff_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(floats.id), Some(floats));
+        let reach = before_repeated_tail_jumps();
+        assert_eq!(reach.id, floats.id | PAIR_RESULT_CALLS_PROFILE_OFFSET);
+        assert_eq!(reach.id, UPSTREAM | 0x1cff_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(reach.id), Some(reach));
+        let repeated = before_mixed_tail_jumps();
+        assert_eq!(repeated.id, reach.id | REPEATED_TAIL_JUMPS_PROFILE_OFFSET);
+        assert_eq!(repeated.id, UPSTREAM | 0x10_1cff_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(repeated.id), Some(repeated));
+        let mixed = before_forwarded_floats();
+        assert_eq!(mixed.id, repeated.id | MIXED_TAIL_JUMPS_PROFILE_OFFSET);
+        assert_eq!(mixed.id, UPSTREAM | 0x30_1cff_ffff_efff_ffff_ffff_b055);
+        assert_eq!(profile(mixed.id), Some(mixed));
+        let pointers_layer = before_unwind_owners();
+        assert_eq!(
+            pointers_layer.id,
+            mixed.id | FORWARDED_FLOATS_PROFILE_OFFSET
+        );
+        assert_eq!(
+            pointers_layer.id,
+            UPSTREAM | 0x70_1cff_ffff_efff_ffff_ffff_b055
+        );
+        assert_eq!(profile(pointers_layer.id), Some(pointers_layer));
+        assert_eq!(
+            before_frame_cursors().id,
+            pointers_layer.id | UNWIND_OWNERS_PROFILE_OFFSET
+        );
+        assert_eq!(
+            before_frame_cursors().id,
+            (1 << 110) | UPSTREAM | 0x70_1cff_ffff_efff_ffff_ffff_b055
+        );
+        let owners = before_frame_cursors();
+        assert_eq!(profile(owners.id), Some(owners));
+        let cursors = before_prototype_widths();
+        assert_eq!(cursors.id, owners.id | FRAME_CURSORS_PROFILE_OFFSET);
+        assert_eq!(profile(cursors.id), Some(cursors));
+        let widths = before_byte_runs();
+        assert_eq!(widths.id, cursors.id | PROTOTYPE_WIDTHS_PROFILE_OFFSET);
+        assert_eq!(profile(widths.id), Some(widths));
+        let runs = before_frame_local_names();
+        assert_eq!(runs.id, widths.id | BYTE_RUNS_PROFILE_OFFSET);
+        assert_eq!(profile(runs.id), Some(runs));
+        let locals = before_frame_effect_operands();
+        assert_eq!(locals.id, runs.id | FRAME_LOCAL_NAMES_PROFILE_OFFSET);
+        assert_eq!(profile(locals.id), Some(locals));
+        let operands = before_spill_widths();
+        assert_eq!(
+            operands.id,
+            locals.id | FRAME_EFFECT_OPERANDS_PROFILE_OFFSET
+        );
+        assert_eq!(profile(operands.id), Some(operands));
+        let spilled = before_slot_types();
+        assert_eq!(spilled.id, operands.id | SPILL_WIDTHS_PROFILE_OFFSET);
+        assert_eq!(profile(spilled.id), Some(spilled));
+        let pointer_slots = before_byte_access();
+        assert_eq!(pointer_slots.id, spilled.id | SLOT_TYPES_PROFILE_OFFSET);
+        assert_eq!(profile(pointer_slots.id), Some(pointer_slots));
+        let typed = before_call_pointers();
+        assert_eq!(typed.id, pointer_slots.id | BYTE_ACCESS_PROFILE_OFFSET);
+        assert_eq!(typed.id, runs.id | X64_LOCAL_TYPE_OFFSETS);
+        assert_eq!(profile(typed.id), Some(typed));
+        let called = before_argument_slots();
+        assert_eq!(called.id, typed.id | CALL_POINTERS_PROFILE_OFFSET);
+        assert_eq!(profile(called.id), Some(called));
+        let stack_slots = before_named_objects();
+        assert_eq!(stack_slots.id, called.id | ARGUMENT_SLOTS_PROFILE_OFFSET);
+        assert_eq!(profile(stack_slots.id), Some(stack_slots));
+        assert_eq!(
+            upstream_023().id,
+            stack_slots.id | NAMED_OBJECTS_PROFILE_OFFSET
+        );
+        assert_eq!(profile(upstream_023().id), Some(upstream_023()));
+        assert_eq!(
+            upstream_023().passes,
+            pointers_layer
+                .passes
+                .union(PassSet::UNWIND_OWNERS)
+                .union(PassSet::FRAME_CURSORS)
+                .union(PassSet::PROTOTYPE_WIDTHS)
+                .union(PassSet::BYTE_RUNS)
+                .union(PassSet::CALL_POINTERS)
+                .union(PassSet::CALL_WIDTHS)
+                .union(PassSet::FRAME_LOCAL_NAMES)
+                .union(PassSet::FRAME_EFFECT_OPERANDS)
+                .union(PassSet::SPILL_WIDTHS)
+                .union(PassSet::SLOT_TYPES)
+                .union(PassSet::BYTE_ACCESS)
+                .union(PassSet::ARGUMENT_SLOTS)
+                .union(PassSet::NAMED_OBJECTS)
+        );
         assert_eq!(
             shared.passes,
             tail.passes.union(PassSet::ARM_SHARED_VOID_EXIT)
@@ -9233,6 +10567,112 @@ mod tests {
             upstream_profile().passes,
             coverage.passes.union(PassSet::X64_CALL_EVIDENCE)
         );
+        assert_eq!(
+            addresses.passes,
+            evidence.passes.union(PassSet::CODE_ADDRESSES)
+        );
+        assert_eq!(
+            frame.passes,
+            addresses.passes.union(PassSet::FRAME_POINTER_LOADS)
+        );
+        assert_eq!(replay.passes, frame.passes.union(PassSet::EXACT_DIVISION));
+        assert_eq!(names.passes, replay.passes.union(PassSet::FRAME_TYPES));
+        assert_eq!(spills.passes, names.passes.union(PassSet::SPILL_POINTERS));
+        assert_eq!(spills, with_spill_pointers(names));
+        assert_eq!(
+            compare.passes,
+            spills.passes.union(PassSet::FLOAT_COMPARE_OPERANDS)
+        );
+        assert_eq!(lanes.passes, compare.passes.union(PassSet::LANE_LOADS));
+        assert_eq!(roles.passes, lanes.passes.union(PassSet::OPERAND_ROLES));
+        assert_eq!(
+            coprocessors.passes,
+            roles.passes.union(PassSet::THUMB_COPROCESSORS)
+        );
+        assert_eq!(
+            svc.passes,
+            coprocessors.passes.union(PassSet::SVC_REGISTERS)
+        );
+        assert_eq!(targets.passes, svc.passes.union(PassSet::RETURN_TARGETS));
+        assert_eq!(targets, with_arm_operands(spills));
+        assert_eq!(
+            aliases.passes,
+            targets.passes.union(PassSet::FRAME_INDEX_ALIASES)
+        );
+        assert_eq!(
+            floats.passes,
+            aliases.passes.union(PassSet::FLOAT_RESULT_CALLS)
+        );
+        assert_eq!(
+            reach.passes,
+            floats.passes.union(PassSet::PAIR_RESULT_CALLS)
+        );
+        assert_eq!(reach, with_x64_reach(targets));
+        assert_eq!(
+            repeated.passes,
+            reach.passes.union(PassSet::REPEATED_TAIL_JUMPS)
+        );
+        assert_eq!(
+            mixed.passes,
+            repeated.passes.union(PassSet::MIXED_TAIL_JUMPS)
+        );
+        assert_eq!(
+            pointers_layer.passes,
+            mixed.passes.union(PassSet::FORWARDED_FLOATS)
+        );
+        assert_eq!(pointers_layer, with_tail_jumps(reach));
+        assert_eq!(before_frame_cursors(), with_unwind_owners(pointers_layer));
+        assert_eq!(
+            owners.passes,
+            pointers_layer.passes.union(PassSet::UNWIND_OWNERS)
+        );
+        assert_eq!(cursors.passes, owners.passes.union(PassSet::FRAME_CURSORS));
+        assert_eq!(cursors, with_frame_cursors(owners));
+        assert_eq!(
+            widths.passes,
+            cursors.passes.union(PassSet::PROTOTYPE_WIDTHS)
+        );
+        assert_eq!(widths, with_prototype_widths(cursors));
+        assert_eq!(runs.passes, widths.passes.union(PassSet::BYTE_RUNS));
+        assert_eq!(runs, with_byte_runs(widths));
+        assert_eq!(locals, with_frame_local_names(runs));
+        assert_eq!(
+            operands.passes,
+            locals.passes.union(PassSet::FRAME_EFFECT_OPERANDS)
+        );
+        assert_eq!(operands, with_frame_effect_operands(locals));
+        assert_eq!(spilled.passes, operands.passes.union(PassSet::SPILL_WIDTHS));
+        assert_eq!(spilled, with_spill_widths(operands));
+        assert_eq!(
+            pointer_slots.passes,
+            spilled.passes.union(PassSet::SLOT_TYPES)
+        );
+        assert_eq!(pointer_slots, with_slot_types(spilled));
+        assert_eq!(
+            typed.passes,
+            pointer_slots.passes.union(PassSet::BYTE_ACCESS)
+        );
+        assert_eq!(typed, with_byte_access(pointer_slots));
+        assert_eq!(typed, with_local_types(runs));
+        let calls = PassSet::CALL_POINTERS.union(PassSet::CALL_WIDTHS);
+        assert_eq!(called.passes, typed.passes.union(calls));
+        assert_eq!(called, with_call_pointers(typed));
+        assert_eq!(
+            stack_slots.passes,
+            called.passes.union(PassSet::ARGUMENT_SLOTS)
+        );
+        assert_eq!(stack_slots, with_argument_slots(called));
+        assert_eq!(
+            upstream_023().passes,
+            stack_slots.passes.union(PassSet::NAMED_OBJECTS)
+        );
+        assert_eq!(upstream_023(), with_named_objects(stack_slots));
+        let narrow = before_call_widths();
+        assert_eq!(upstream_023().id, narrow.id | CALL_WIDTHS_PROFILE_OFFSET);
+        assert_eq!(
+            upstream_023().passes,
+            narrow.passes.union(PassSet::CALL_WIDTHS)
+        );
         assert!(!linux.has_simd_conversions());
         assert!(upstream_profile().has_simd_conversions());
         assert!(upstream_profile().has_arm_subtract_zero_selects());
@@ -9255,7 +10695,10 @@ mod tests {
         );
         assert!(upstream_profile().has_valid_c());
         assert!(upstream_profile().has_pair_results() && upstream_profile().has_mba_add());
-        assert_eq!(current().id, upstream_profile().id | CURRENT_OFFSETS);
+        assert_eq!(
+            current().id,
+            upstream_profile().id | CURRENT_OFFSETS | REQUEST
+        );
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             without_readable_text(before_inferred_types()),
@@ -9650,6 +11093,19 @@ mod tests {
         assert_eq!(for_graph(row, &graph), native());
         graph.schema_version = crate::analysis::MACHO_ARMV7_THUMB_SCHEMA;
         assert_eq!(for_graph(row, &graph), row);
+        // ARMv7 Mach-O has no dedicated byte-run sweep key.
+        assert_eq!(
+            for_graph(before_slot_types(), &graph),
+            for_graph(before_byte_runs(), &graph)
+        );
+        assert_eq!(
+            for_graph_with_callees(before_slot_types(), &graph, &callees),
+            for_graph_with_callees(before_byte_runs(), &graph, &callees)
+        );
+        assert_eq!(
+            for_graph(upstream_023(), &graph),
+            with_slot_layers(for_graph(before_byte_runs(), &graph))
+        );
         graph.arm_mode = Some(crate::arm32::ArmMode::Arm);
         assert_eq!(for_graph(row, &graph), native());
         // A graph without a verified mode, or of another architecture,

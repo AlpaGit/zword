@@ -157,15 +157,14 @@ pub(super) fn infer(
     let strict = rows_rule == UnguardedRows::Strict && elf;
     let bounded = strict || (rows_rule == UnguardedRows::Bounded && elf);
     let proved = bounded || (rows_rule == UnguardedRows::Proved && elf);
-    // The rows a masked selector admits, when the setup's last write to it
-    // is `and` with an immediate to its 32- or 64-bit register.
-    let masked_rows = proved
-        .then(|| {
-            let load = load_idx?;
-            masked_selector_rows(setup.get(..load)?, selector, &mut info)
-        })
-        .flatten();
+    let mask = if proved {
+        masked_selector_rows(setup.get(..load_idx?)?, selector, &mut info, strict)?
+    } else {
+        None
+    };
+    let masked_rows = mask.map(|(rows, _)| rows);
     let max_rows = masked_rows.unwrap_or(MAX_ROWS);
+    let guard = mask.filter(|_| strict).map(|(_, ip)| ip);
     let aligned = |address: &u64| (address - table).is_multiple_of(4);
     // A masked selector needs every admitted row. Avoid building either
     // index in that case. The nearest aligned reference caps each chunk.
@@ -306,12 +305,12 @@ pub(super) fn infer(
     }
     Some(Dispatch {
         jump_address: jump.ip(),
-        protected_start: jump.ip(),
-        compare_address: before_jump.address,
+        protected_start: guard.map_or(jump.ip(), |ip| ip + 1),
+        compare_address: guard.unwrap_or(before_jump.address),
         evidence: JumpTableEvidence {
             encoding: "x86_64_rip_relative_i32".to_owned(),
             selector: format!("{selector:?}").to_ascii_lowercase(),
-            guard_address: load_address,
+            guard_address: guard.unwrap_or(load_address),
             alternate_guard_address: None,
             extra_guard_addresses: Vec::new(),
             reentry_guards: Vec::new(),
@@ -335,12 +334,14 @@ fn masked_selector_rows(
     before: &[crate::analysis::InstructionRecord],
     selector: Register,
     info: &mut InstructionInfoFactory,
-) -> Option<usize> {
-    for record in before.iter().rev() {
+    strict: bool,
+) -> Option<Option<(usize, u64)>> {
+    // A masked selector must use a contiguous low-bit mask at its last write.
+    // Keep scanning for evidence of a discarded mask only in the setup window.
+    let mut overwritten = false;
+    for (distance, record) in before.iter().rev().enumerate() {
         let instruction = decode_any(record)?;
-        if !writes_any(info, &instruction, &[selector]) {
-            continue;
-        }
+        let writes = !overwritten && writes_any(info, &instruction, &[selector]);
         let masked = matches!(
             instruction.code(),
             Code::And_rm32_imm8
@@ -351,17 +352,37 @@ fn masked_selector_rows(
                 | Code::And_RAX_imm32
         ) && instruction.op0_kind() == OpKind::Register
             && instruction.op0_register().full_register() == selector;
-        if !masked {
+        if writes && masked {
+            let rows = usize::try_from(instruction.immediate(1))
+                .ok()
+                .filter(|&mask| mask < MAX_ROWS)
+                .map(|mask| mask + 1);
+            if strict && !rows.is_some_and(|n| n >= 2 && n.is_power_of_two()) {
+                return None;
+            }
+            return Some(rows.map(|count| (count, instruction.ip())));
+        }
+        if strict
+            && distance < MAX_SETUP
+            && instruction.mnemonic() == iced_x86::Mnemonic::And
+            && instruction.op0_kind() == OpKind::Register
+            && matches!(
+                instruction.op1_kind(),
+                OpKind::Immediate8
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32
+                    | OpKind::Immediate32to64
+            )
+        {
             return None;
         }
-        let mask = instruction.immediate(1);
-        // A sign-extended negative mask keeps the high bits: no bound.
-        return usize::try_from(mask)
-            .ok()
-            .filter(|&mask| mask < MAX_ROWS)
-            .map(|mask| mask + 1);
+        overwritten |= writes;
+        if overwritten && (!strict || distance + 1 >= MAX_SETUP) {
+            break;
+        }
     }
-    None
+    Some(None)
 }
 
 /// Whether `address`, outside the function's declared extent, lies in a
@@ -801,7 +822,7 @@ mod tests {
 
     /// As [`build_elf`], the function symbol over the first `fn_len` bytes
     /// of `code` only: the rest is code outside the function's extent.
-    fn build_elf_sized(code: &[u8], rodata: &[u8], fn_len: u64) -> Vec<u8> {
+    pub(super) fn build_elf_sized(code: &[u8], rodata: &[u8], fn_len: u64) -> Vec<u8> {
         const TEXT_VA: u64 = 0x40_1000;
         const RODATA_VA: u64 = 0x40_2000;
         let strtab = b"\0switch_fn\0";
@@ -1032,7 +1053,7 @@ mod tests {
     }
 
     /// Rows of an i32 table at 0x402000 relative to it.
-    fn rows_to(targets: &[u64]) -> Vec<u8> {
+    pub(super) fn rows_to(targets: &[u64]) -> Vec<u8> {
         targets
             .iter()
             .flat_map(|&target| ((target as i64 - 0x40_2000) as i32).to_le_bytes())
@@ -1153,11 +1174,21 @@ mod tests {
             &code,
             &rodata,
             0x40_1014,
-            AnalysisProfile::Current,
+            AnalysisProfile::PreStrictTables,
             "negative",
         )?
         .expect("the rows are read as for any unguarded table");
         assert_eq!(table.entries.len(), 4);
+        assert!(
+            elf_table_under(
+                &code,
+                &rodata,
+                0x40_1014,
+                AnalysisProfile::Current,
+                "negative-current"
+            )?
+            .is_none()
+        );
         assert!(!table.assumptions.is_empty());
         Ok(())
     }
@@ -1616,5 +1647,257 @@ mod tests {
         })();
         std::fs::remove_file(&path)?;
         result
+    }
+}
+
+#[cfg(test)]
+pub(super) mod mask_tests {
+    use crate::analysis::{AnalysisProfile, FunctionGraph, Limits, analyze_function_with_profile};
+    use crate::image::Image;
+    use crate::jump_table::JumpTableEvidence;
+
+    const TEXT: u64 = 0x40_1000;
+    const RODATA: u64 = 0x40_2000;
+
+    /// The graph of the function at `TEXT` of the image `bytes` under
+    /// `profile`, and the table of its jump at `jump`, if one was read.
+    fn analyzed(
+        bytes: &[u8],
+        jump: u64,
+        profile: AnalysisProfile,
+        name: &str,
+    ) -> anyhow::Result<(FunctionGraph, Option<JumpTableEvidence>)> {
+        let path = std::env::temp_dir().join(format!(
+            "zword-unguarded-{name}-{:?}-{}",
+            std::thread::current().id(),
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes)?;
+        let image = Image::open(&path);
+        std::fs::remove_file(&path)?;
+        let limits = Limits {
+            max_instructions: 256,
+            max_blocks: 64,
+        };
+        let graph = analyze_function_with_profile(&image?, TEXT, limits, profile, None)?;
+        let table = graph
+            .blocks
+            .iter()
+            .filter_map(|block| block.instructions.last())
+            .find(|record| record.address == jump)
+            .and_then(|record| record.jump_table.as_deref().cloned());
+        Ok((graph, table))
+    }
+
+    fn targets(table: &JumpTableEvidence) -> Vec<u64> {
+        table.entries.iter().map(|row| row.target_address).collect()
+    }
+
+    fn build_elf(code: &[u8], function_size: u64, rodata: &[u8]) -> Vec<u8> {
+        super::tests::build_elf_sized(code, rodata, function_size)
+    }
+
+    use super::tests::rows_to;
+    fn masked_code(mask: [u8; 3]) -> Vec<u8> {
+        #[rustfmt::skip]
+        let mut code = vec![
+            0x89, 0xf8,                               // 0x401000 mov eax, edi
+            0, 0, 0,                                  // 0x401002 the mask
+            0x48, 0x8d, 0x0d, 0xf4, 0x0f, 0x00, 0x00, // 0x401005 lea rcx, [rip + 0xff4]
+            0x48, 0x63, 0x14, 0x81,                   // 0x40100c movsxd rdx, [rcx + rax*4]
+            0x48, 0x01, 0xca,                         // 0x401010 add rdx, rcx
+            0xff, 0xe2,                               // 0x401013 jmp rdx
+            0xb8, 1, 0, 0, 0, 0xc3,                   // 0x401015 mov eax, 1; ret
+            0xb8, 2, 0, 0, 0, 0xc3,                   // 0x40101b
+            0xb8, 3, 0, 0, 0, 0xc3,                   // 0x401021
+            0xb8, 4, 0, 0, 0, 0xc3,                   // 0x401027
+        ];
+        code[2..5].copy_from_slice(&mask);
+        code
+    }
+
+    /// The four cases of [`masked_code`].
+    const CASES: [u64; 4] = [0x40_1015, 0x40_101b, 0x40_1021, 0x40_1027];
+
+    /// An image whose function at 0x401000 masks its selector with
+    /// `and eax, 3` and jumps at 0x401013 through a table of the four rows
+    /// the mask admits, then a row into the first case's `mov`.
+    pub(crate) fn elf_fixture() -> Vec<u8> {
+        let code = masked_code([0x83, 0xe0, 0x03]);
+        let mut cases = CASES.to_vec();
+        cases.push(0x40_1016);
+        build_elf(&code, code.len() as u64, &rows_to(&cases))
+    }
+
+    #[test]
+    fn a_selector_masked_with_and_bounds_its_table_without_assumption() -> anyhow::Result<()> {
+        let image = elf_fixture();
+        let (_, table) = analyzed(&image, 0x40_1013, AnalysisProfile::Current, "mask")?;
+        let table = table.expect("the masked table");
+        // The fifth row, which the mask leaves out, is not read.
+        assert_eq!(targets(&table), CASES);
+        assert_eq!(table.default_address, None);
+        assert!(table.assumptions.is_empty(), "{:?}", table.assumptions);
+        // Sweep v186 keeps the jump unresolved.
+        let (_, frozen) = analyzed(
+            &image,
+            0x40_1013,
+            AnalysisProfile::PreUnguardedTables,
+            "mask-frozen",
+        )?;
+        assert!(frozen.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_mask_admitting_more_rows_than_lead_to_cases_refuses_the_table() -> anyhow::Result<()> {
+        let code = masked_code([0x83, 0xe0, 0x03]);
+        // Three rows, then one outside the image's code; then three rows and
+        // one into the first case's `mov`.
+        for (rows, name) in [
+            ([0x40_1015, 0x40_101b, 0x40_1021, 0x50_0000], "outside"),
+            ([0x40_1015, 0x40_101b, 0x40_1021, 0x40_1016], "inside"),
+        ] {
+            let image = build_elf(&code, code.len() as u64, &rows_to(&rows));
+            let (_, table) = analyzed(&image, 0x40_1013, AnalysisProfile::Current, name)?;
+            assert!(table.is_none(), "{name}: {table:?}");
+        }
+        Ok(())
+    }
+
+    /// A second `lea` names row 3 of an eight-row table: it does not shorten
+    /// the rows the mask bounds, and the function is complete, its dispatch
+    /// a switch with a case for each of them.
+    #[test]
+    fn a_reference_into_the_rows_does_not_shorten_a_masked_table() -> anyhow::Result<()> {
+        use crate::decompile::{DecompilationStatus, pipeline};
+        #[rustfmt::skip]
+        let code = [
+            0x89, 0xf8,                               // mov eax, edi
+            0x83, 0xe0, 0x07,                         // and eax, 7
+            0x48, 0x8d, 0x0d, 0xf4, 0x0f, 0x00, 0x00, // lea rcx, [0x402000]
+            0x4c, 0x8d, 0x05, 0xf9, 0x0f, 0x00, 0x00, // lea r8, [0x40200c]
+            0x48, 0x63, 0x04, 0x81,                   // movsxd rax, [rcx + rax*4]
+            0x48, 0x01, 0xc8, 0xff, 0xe0,             // add rax, rcx; jmp rax
+            0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3,
+            0xb8, 3, 0, 0, 0, 0xc3, 0xb8, 4, 0, 0, 0, 0xc3,
+            0xb8, 5, 0, 0, 0, 0xc3, 0xb8, 6, 0, 0, 0, 0xc3,
+            0xb8, 7, 0, 0, 0, 0xc3, 0xb8, 8, 0, 0, 0, 0xc3,
+        ];
+        let cases: [u64; 8] = std::array::from_fn(|i| 0x40_101c + i as u64 * 6);
+        let image = build_elf(&code, code.len() as u64, &rows_to(&cases));
+        let (graph, table) = analyzed(&image, 0x40_101a, AnalysisProfile::Current, "lea")?;
+        let table = table.expect("the table");
+        assert_eq!(targets(&table), cases);
+        assert!(table.assumptions.is_empty());
+        let document = pipeline::run(&graph, &pipeline::Context::current()).decompilation;
+        let text: String = document
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            text.contains("switch (") && text.contains("case 7:"),
+            "{text}"
+        );
+        assert_eq!(document.status, DecompilationStatus::Complete, "{text}");
+        Ok(())
+    }
+
+    /// The base a block before the dispatch sets is read from the
+    /// function's register facts.
+    #[test]
+    fn a_table_base_set_in_an_earlier_block_is_followed() -> anyhow::Result<()> {
+        #[rustfmt::skip]
+        let code = [
+            0x48, 0x8d, 0x1d, 0xf9, 0x0f, 0x00, 0x00, // 0x401000 lea rbx, [rip + 0xff9]
+            0x85, 0xff, 0x74, 0x02,                   // 0x401007 test edi, edi; je 0x40100d
+            0x31, 0xff,                               // 0x40100b xor edi, edi
+            0x83, 0xe0, 0x03,                         // 0x40100d and eax, 3
+            0x48, 0x63, 0x04, 0x83,                   // 0x401010 movsxd rax, [rbx + rax*4]
+            0x48, 0x01, 0xd8,                         // 0x401014 add rax, rbx
+            0xff, 0xe0,                               // 0x401017 jmp rax
+            0xb8, 1, 0, 0, 0, 0xc3,                   // 0x401019 mov eax, 1; ret
+            0xb8, 2, 0, 0, 0, 0xc3,                   // 0x40101f
+            0xb8, 3, 0, 0, 0, 0xc3,                   // 0x401025
+            0xb8, 4, 0, 0, 0, 0xc3,                   // 0x40102b
+        ];
+        let cases = [0x40_1019, 0x40_101f, 0x40_1025, 0x40_102b];
+        let image = build_elf(&code, code.len() as u64, &rows_to(&cases));
+        let (_, table) = analyzed(&image, 0x40_1017, AnalysisProfile::Current, "hoisted")?;
+        let table = table.expect("the table");
+        assert_eq!(targets(&table), cases);
+        assert_eq!(table.table_address, RODATA);
+        assert!(table.assumptions.is_empty());
+        Ok(())
+    }
+
+    /// A mask that does not bound the index register, or that leaves values
+    /// with no row of their own, or a later write to the index, or a 32-bit
+    /// address, bounds no table: the jump stays unresolved.
+    #[test]
+    fn a_mask_that_does_not_bound_the_index_reads_no_table() -> anyhow::Result<()> {
+        let four = rows_to(&CASES);
+        let six = rows_to(&[CASES[0], CASES[1], CASES[2], CASES[3], CASES[0], CASES[1]]);
+        let mut later = masked_code([0, 0, 0]);
+        // and eax, 3; mov eax, edi: the mask is not the last write.
+        later[..5].copy_from_slice(&[0x83, 0xe0, 0x03, 0x89, 0xf8]);
+        let mut narrow = masked_code([0x83, 0xe0, 0x03]);
+        // movsxd rdx, dword ptr [ecx + eax*4]: one byte longer.
+        narrow.splice(12..16, [0x67, 0x48, 0x63, 0x14, 0x81]);
+        let shifted = rows_to(&CASES.map(|case| case + 1));
+        for (code, rows, jump, name) in [
+            // and ecx, 3: another register than the index.
+            (masked_code([0x83, 0xe1, 0x03]), &four, 0x40_1013, "other"),
+            // and eax, 5 leaves 0, 1, 4 and 5, which no switch of six rows
+            // shows.
+            (masked_code([0x83, 0xe0, 0x05]), &six, 0x40_1013, "sparse"),
+            // and al, 3; nop: the upper bits stay.
+            (masked_code([0x24, 0x03, 0x90]), &four, 0x40_1013, "byte"),
+            (later, &four, 0x40_1013, "later"),
+            (narrow, &shifted, 0x40_1014, "address32"),
+        ] {
+            let image = build_elf(&code, code.len() as u64, rows);
+            let (_, table) = analyzed(&image, jump, AnalysisProfile::Current, name)?;
+            assert!(table.is_none(), "{name}: {table:?}");
+        }
+        Ok(())
+    }
+
+    /// `and rax, 7` bounds an eight-row table as `and eax, 7` does.
+    #[test]
+    fn a_64_bit_mask_bounds_its_table() -> anyhow::Result<()> {
+        #[rustfmt::skip]
+        let mut code = vec![
+            0x89, 0xf8,                               // 0x401000 mov eax, edi
+            0x48, 0x83, 0xe0, 0x07,                   // 0x401002 and rax, 7
+            0x48, 0x8d, 0x0d, 0xf3, 0x0f, 0x00, 0x00, // 0x401006 lea rcx, [rip + 0xff3]
+            0x48, 0x63, 0x14, 0x81,                   // 0x40100d movsxd rdx, [rcx + rax*4]
+            0x48, 0x01, 0xca,                         // 0x401011 add rdx, rcx
+            0xff, 0xe2,                               // 0x401014 jmp rdx
+        ];
+        let cases: [u64; 8] = std::array::from_fn(|i| 0x40_1016 + i as u64 * 6);
+        for value in 1..=8 {
+            code.extend([0xb8, value, 0, 0, 0, 0xc3]);
+        }
+        let image = build_elf(&code, code.len() as u64, &rows_to(&cases));
+        let (_, table) = analyzed(&image, 0x40_1014, AnalysisProfile::Current, "wide")?;
+        let table = table.expect("the table");
+        assert_eq!(targets(&table), cases);
+        assert_eq!(table.guard_address, 0x40_1002);
+        Ok(())
+    }
+
+    /// A row that enters the dispatch after the mask would reach the row
+    /// load with a selector no mask bounds: the table is dropped.
+    #[test]
+    fn a_row_into_the_dispatch_after_the_mask_drops_the_table() -> anyhow::Result<()> {
+        let code = masked_code([0x83, 0xe0, 0x03]);
+        // The last row is the row load at 0x40100c, after the mask.
+        let rows = rows_to(&[CASES[0], CASES[1], CASES[2], 0x40_100c]);
+        let image = build_elf(&code, code.len() as u64, &rows);
+        let (_, table) = analyzed(&image, 0x40_1013, AnalysisProfile::Current, "reenter")?;
+        assert!(table.is_none(), "{table:?}");
+        Ok(())
     }
 }

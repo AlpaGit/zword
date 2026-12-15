@@ -111,6 +111,16 @@ pub enum PartEvidence {
         /// An incomplete scan or conflicting owners prevent attribution.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pad_owner_unread: Option<String>,
+        /// The one function row whose direct jumps enter the part (profile
+        /// bit 110, `CalleeSource::unwind_entry_with`): absent when none
+        /// does, and for an answer made without the question.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_owner: Option<BranchOwner>,
+        /// Why the jumps into the part name no single function: several
+        /// rows jump into it, a jump could not be attributed, or the scan
+        /// was cut short.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_owner_unread: Option<String>,
     },
     /// An x64 PE `UNWIND_INFO` with `UNW_FLAG_CHAININFO`, whose chain of
     /// `RUNTIME_FUNCTION` records ends at the function's primary record.
@@ -308,6 +318,22 @@ impl UnwindEntry {
     }
 }
 
+/// The function row whose direct jumps are the only ones that enter a
+/// part: the compiler moved the part's blocks out of that function and left
+/// the branches to them behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchOwner {
+    pub start: u64,
+    pub end: u64,
+    /// The FDE that describes the row.
+    pub record: u64,
+    /// The first of the row's jumps into the part, and its target.
+    pub from: u64,
+    pub target: u64,
+    /// The row's jumps into the part.
+    pub jumps: u32,
+}
+
 /// Landing pads outside their rows one image may record.
 const MAX_PAD_OWNERS: usize = 1 << 16;
 /// Bounds across one image. Ubuntu's x86-64 libLLVM-20 has 126,595
@@ -345,6 +371,39 @@ impl PadOwners {
 }
 
 type OwnerScan = Result<std::sync::Arc<PadOwners>, &'static str>;
+
+/// Bytes of executable segments one image's branch scan reads.
+const MAX_BRANCH_SCAN_BYTES: u64 = 1 << 30;
+/// Byte patterns of a direct jump into a part kept for decoding.
+const MAX_BRANCH_HITS: usize = 1 << 20;
+/// Bytes of function rows decoded to confirm those patterns.
+const MAX_BRANCH_DECODE_BYTES: u64 = 1 << 30;
+const BRANCH_SCAN_LIMIT: &str = "branch owner scan exceeded its read limit";
+const BRANCH_HIT_LIMIT: &str = "branch owner scan found more jumps into unwind parts than it keeps";
+const BRANCH_UNREAD: &str = "branch owner scan could not read executable bytes";
+const BRANCH_CANCELLED: &str = "branch owner scan cancelled";
+const BRANCH_OUTSIDE: &str = "bytes outside every unwind row may hold a jump into it";
+const BRANCH_FROM_PART: &str = "a direct jump from another unwind part enters it";
+const BRANCH_UNDECODED: &str =
+    "an unwind row that may hold a jump into it does not decode from its start";
+
+/// Who jumps into one part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchSources {
+    /// The direct jumps of one function row, and of no other.
+    One(BranchOwner),
+    /// The direct jumps of two or more function rows; the first two.
+    Several(u64, u64),
+    /// A possible jump that no function row accounts for.
+    Unknown(&'static str),
+}
+
+/// For each part some direct jump may enter, by row index, who jumps into
+/// it. A part without an entry is the target of no direct jump.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BranchOwners(Vec<(usize, BranchSources)>);
+
+type BranchScan = Result<std::sync::Arc<BranchOwners>, &'static str>;
 
 /// The image's unwind rows, read once per image.
 #[derive(Debug)]
@@ -385,6 +444,7 @@ pub(crate) struct ElfRows {
     /// names them, by pad: read on the first question about a part.
     /// Slot 0: legacy, slot 1: x64_evidence, slot 2: x64_evidence + dotnet_eh.
     pad_owners: [std::sync::Mutex<Option<OwnerScan>>; 3],
+    branch_owners: std::sync::Mutex<Option<BranchScan>>,
 }
 
 /// The row's FDE and CIE were read, and the FDE starts at the row.
@@ -471,6 +531,7 @@ impl ElfRows {
             part_headers,
             dotnet,
             pad_owners: Default::default(),
+            branch_owners: Default::default(),
         })
     }
 
@@ -674,6 +735,289 @@ impl ElfRows {
         Ok(std::sync::Arc::new(found))
     }
 
+    /// The part row that covers `address`: its index.
+    fn part_at(&self, address: u64) -> Option<usize> {
+        let (index, start, _) = self.row_at(address)?;
+        let (length, flags) = self.facts[index];
+        (flags & (ROW_READ | ROW_PART) == (ROW_READ | ROW_PART)
+            && address - start < u64::from(length))
+        .then_some(index)
+    }
+
+    /// Keep the complete or failed answer once per image. Cancellation and
+    /// verified-capture failures are per request.
+    fn branch_owners(&self, image: &Image) -> BranchScan {
+        let mut held = self
+            .branch_owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(known) = &*held {
+            return known.clone();
+        }
+        let found = self
+            .scan_branch_owners(image, MAX_BRANCH_SCAN_BYTES, MAX_BRANCH_DECODE_BYTES)
+            .map(std::sync::Arc::new);
+        if super::cancel::requested() || matches!(found, Err(BRANCH_CANCELLED)) {
+            return Err(BRANCH_CANCELLED);
+        }
+        if image.capture_failure().is_some() {
+            return Err("branch owner scan could not read the capture");
+        }
+        *held = Some(found.clone());
+        found
+    }
+
+    /// Which function rows jump into each part, in two passes over the
+    /// image's executable bytes.
+    ///
+    /// The first pass reads the executable bytes from the first unwind row
+    /// to the end of the last once (headers and read-only data that share
+    /// a segment with the code lie outside the rows, and hold no code the
+    /// tables describe) and keeps each
+    /// position where the bytes of a direct jump (`jmp rel8/rel32`,
+    /// `jcc rel8/rel32`, `loop`, `jrcxz`) would target a part from outside
+    /// it. Every direct jump has its opcode at some position, so no jump
+    /// is missed; a position inside another instruction or in data may
+    /// match by chance. The second pass decodes each row that holds such
+    /// a position from its start, as the row's instructions lie one
+    /// after the other, and keeps the jumps the decoder confirms. A jump
+    /// from another part, and a position no row accounts for (outside
+    /// every row, or behind bytes that do not decode), leave the part it
+    /// would target without an owner by this rule.
+    fn scan_branch_owners(
+        &self,
+        image: &Image,
+        mut scan_bytes: u64,
+        mut decode_bytes: u64,
+    ) -> Result<BranchOwners, &'static str> {
+        let part_rows = || {
+            self.rows.iter().zip(&self.facts).filter(|(_, facts)| {
+                facts.1 & (ROW_READ | ROW_PART) == (ROW_READ | ROW_PART) && facts.0 != 0
+            })
+        };
+        let Some(low) = part_rows().map(|(row, _)| row.0).next() else {
+            return Ok(BranchOwners::default());
+        };
+        let high = part_rows()
+            .map(|(row, facts)| row.0.saturating_add(u64::from(facts.0)))
+            .max()
+            .unwrap_or(low);
+        let read_rows = || {
+            self.rows
+                .iter()
+                .zip(&self.facts)
+                .filter(|(_, facts)| facts.1 & ROW_READ != 0)
+        };
+        let first_row = read_rows().map(|(row, _)| row.0).next().unwrap_or(low);
+        let last_row = read_rows()
+            .map(|(row, facts)| row.0.saturating_add(u64::from(facts.0)))
+            .max()
+            .unwrap_or(high);
+        // (position of the opcode, part row index).
+        let mut hits: Vec<(u64, usize)> = Vec::new();
+        for segment in image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| segment.executable)
+        {
+            let end = segment
+                .address
+                .saturating_add(segment.file_size.min(segment.memory_size))
+                .min(last_row);
+            // The bytes not yet examined, from `base` on: an opcode needs
+            // up to five bytes after it, which the next read brings.
+            let mut window: Vec<u8> = Vec::with_capacity(READ_CHUNK + 8);
+            let mut base = segment.address.max(first_row);
+            if base >= end {
+                continue;
+            }
+            loop {
+                if super::cancel::requested() {
+                    return Err(BRANCH_CANCELLED);
+                }
+                let next = base.saturating_add(window.len() as u64);
+                if next < end {
+                    let want = usize::try_from(end - next)
+                        .unwrap_or(READ_CHUNK)
+                        .min(READ_CHUNK);
+                    let chunk = read(image, next, want)
+                        .filter(|chunk| !chunk.is_empty())
+                        .ok_or(BRANCH_UNREAD)?;
+                    scan_bytes = scan_bytes
+                        .checked_sub(chunk.len() as u64)
+                        .ok_or(BRANCH_SCAN_LIMIT)?;
+                    window.extend_from_slice(&chunk);
+                }
+                let last = base.saturating_add(window.len() as u64) >= end;
+                let stop = if last {
+                    window.len()
+                } else {
+                    window.len().saturating_sub(5)
+                };
+                for (at, &opcode) in window[..stop].iter().enumerate() {
+                    let (length, relative) = match opcode {
+                        0xe9 => match window.get(at + 1..at + 5) {
+                            Some(raw) => (
+                                5,
+                                i64::from(i32::from_le_bytes(raw.try_into().expect("four bytes"))),
+                            ),
+                            None => continue,
+                        },
+                        0xeb | 0x70..=0x7f | 0xe0..=0xe3 => match window.get(at + 1) {
+                            Some(&raw) => (2, i64::from(raw as i8)),
+                            None => continue,
+                        },
+                        0x0f => match (window.get(at + 1), window.get(at + 2..at + 6)) {
+                            (Some(0x80..=0x8f), Some(raw)) => (
+                                6,
+                                i64::from(i32::from_le_bytes(raw.try_into().expect("four bytes"))),
+                            ),
+                            _ => continue,
+                        },
+                        _ => continue,
+                    };
+                    let source = base + at as u64;
+                    let target = source.wrapping_add(length).wrapping_add_signed(relative);
+                    if target < low || target >= high {
+                        continue;
+                    }
+                    let Some(part) = self.part_at(target) else {
+                        continue;
+                    };
+                    // A jump inside the part is its own flow.
+                    if self.part_at(source) == Some(part) {
+                        continue;
+                    }
+                    if hits.len() == MAX_BRANCH_HITS {
+                        return Err(BRANCH_HIT_LIMIT);
+                    }
+                    hits.push((source, part));
+                }
+                window.drain(..stop);
+                base += stop as u64;
+                if last {
+                    break;
+                }
+            }
+        }
+        hits.sort_unstable();
+        let mut found: BTreeMap<usize, BranchSources> = BTreeMap::new();
+        let mut at = 0;
+        while at < hits.len() {
+            if super::cancel::requested() {
+                return Err(BRANCH_CANCELLED);
+            }
+            let (source, part) = hits[at];
+            // The row that holds the position, if one does: a function's
+            // or another part's.
+            let row = self.row_at(source).and_then(|(index, start, fde)| {
+                let (length, flags) = self.facts[index];
+                let end = start.saturating_add(u64::from(length));
+                (flags & ROW_READ != 0 && source < end).then_some((
+                    start,
+                    end,
+                    fde,
+                    (flags & ROW_PART != 0).then_some(index),
+                ))
+            });
+            let Some((start, end, fde, source_part)) = row else {
+                found.insert(part, BranchSources::Unknown(BRANCH_OUTSIDE));
+                at += 1;
+                continue;
+            };
+            let after = at + hits[at..].partition_point(|hit| hit.0 < end);
+            // Decode from the row's start through the last position kept:
+            // the longest instruction is 15 bytes.
+            let wanted = (hits[after - 1].0 - start)
+                .saturating_add(16)
+                .min(end - start);
+            decode_bytes = decode_bytes.checked_sub(wanted).ok_or(BRANCH_SCAN_LIMIT)?;
+            let bytes = read_up_to(image, start, usize::try_from(wanted).unwrap_or(usize::MAX));
+            let mut decoder =
+                iced_x86::Decoder::with_ip(64, &bytes, start, iced_x86::DecoderOptions::NONE);
+            let mut instruction = iced_x86::Instruction::default();
+            // Where decoding stopped: positions from there on are not
+            // accounted for.
+            let mut decoded_to = start;
+            while decoder.can_decode() {
+                decoder.decode_out(&mut instruction);
+                if instruction.is_invalid() {
+                    break;
+                }
+                decoded_to = instruction.next_ip();
+                if !matches!(
+                    instruction.flow_control(),
+                    iced_x86::FlowControl::UnconditionalBranch
+                        | iced_x86::FlowControl::ConditionalBranch
+                ) || !matches!(instruction.op0_kind(), iced_x86::OpKind::NearBranch64)
+                {
+                    continue;
+                }
+                let target = instruction.near_branch_target();
+                let Some(part) = self.part_at(target) else {
+                    continue;
+                };
+                if let Some(source_part) = source_part {
+                    // A part's jump into another part says the two belong
+                    // together, not to which function.
+                    if source_part != part {
+                        found.insert(part, BranchSources::Unknown(BRANCH_FROM_PART));
+                    }
+                    continue;
+                }
+                match found.entry(part) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(BranchSources::One(BranchOwner {
+                            start,
+                            end,
+                            record: fde,
+                            from: instruction.ip(),
+                            target,
+                            jumps: 1,
+                        }));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        match slot.get_mut() {
+                            BranchSources::One(owner) if owner.start == start => {
+                                owner.jumps = owner.jumps.saturating_add(1);
+                            }
+                            BranchSources::One(owner) => {
+                                let first = owner.start;
+                                slot.insert(BranchSources::Several(first, start));
+                            }
+                            BranchSources::Several(..) | BranchSources::Unknown(_) => {}
+                        }
+                    }
+                }
+            }
+            for &(source, part) in &hits[at..after] {
+                if source >= decoded_to {
+                    found.insert(part, BranchSources::Unknown(BRANCH_UNDECODED));
+                }
+            }
+            at = after;
+        }
+        Ok(BranchOwners(found.into_iter().collect()))
+    }
+
+    /// The one function row whose direct jumps enter the part at row
+    /// `index`: `Ok(None)` when no direct jump enters it, `Err` with why
+    /// the jumps name no single function.
+    fn branch_owner(&self, image: &Image, index: usize) -> Result<Option<BranchOwner>, String> {
+        let scan = self.branch_owners(image).map_err(str::to_owned)?;
+        let Ok(at) = scan.0.binary_search_by_key(&index, |entry| entry.0) else {
+            return Ok(None);
+        };
+        match scan.0[at].1 {
+            BranchSources::One(owner) => Ok(Some(owner)),
+            BranchSources::Several(first, second) => Err(format!(
+                "direct jumps from several unwind rows enter it (0x{first:x} and 0x{second:x} among them)"
+            )),
+            BranchSources::Unknown(reason) => Err(reason.to_owned()),
+        }
+    }
+
     /// An unread table invalidates a unique owner only when the part
     /// could contain a pad named by a row that was skipped.
     fn pad_owner(
@@ -798,6 +1142,7 @@ impl UnwindIndex {
     }
 
     /// See `CalleeSource::unwind_entry_for`.
+    #[cfg(test)]
     pub(crate) fn entry_for(
         &self,
         image: &Image,
@@ -805,10 +1150,28 @@ impl UnwindIndex {
         x64_evidence: bool,
         dotnet_eh: bool,
     ) -> Option<UnwindEntry> {
+        self.entry_with(image, entry, x64_evidence, dotnet_eh, false)
+    }
+
+    /// See `CalleeSource::unwind_entry_with`.
+    pub(crate) fn entry_with(
+        &self,
+        image: &Image,
+        entry: u64,
+        x64_evidence: bool,
+        dotnet_eh: bool,
+        branch_owner: bool,
+    ) -> Option<UnwindEntry> {
         match self {
-            Self::Elf(rows) => {
-                elf_entry(rows, image, entry, x64_evidence, dotnet_eh, &rows.ambiguous)
-            }
+            Self::Elf(rows) => elf_entry(
+                rows,
+                image,
+                entry,
+                x64_evidence,
+                dotnet_eh,
+                &rows.ambiguous,
+                branch_owner,
+            ),
             Self::Pe(rows) => rows.entry(image, entry),
         }
     }
@@ -821,7 +1184,7 @@ impl UnwindIndex {
         dotnet_eh: bool,
     ) -> Option<UnwindEntry> {
         match self {
-            Self::Elf(rows) => elf_entry(rows, image, entry, x64_evidence, dotnet_eh, &[]),
+            Self::Elf(rows) => elf_entry(rows, image, entry, x64_evidence, dotnet_eh, &[], false),
             Self::Pe(rows) => rows.entry(image, entry),
         }
     }
@@ -876,6 +1239,7 @@ fn elf_entry(
     x64_evidence: bool,
     dotnet_eh: bool,
     ambiguous: &[u64],
+    branch_owner: bool,
 ) -> Option<UnwindEntry> {
     let (index, start, fde) = elf.row_at(entry)?;
     if dotnet_eh
@@ -928,10 +1292,15 @@ fn elf_entry(
     }
     let part = description.mid_frame.map(|rule| {
         let owner = elf.pad_owner(image, start..description.end, x64_evidence, dotnet_eh);
+        let branch = branch_owner.then(|| elf.branch_owner(image, index));
         PartEvidence::ElfMidFrame {
             rule,
             pad_owner: owner.ok().flatten(),
             pad_owner_unread: owner.err().map(str::to_owned),
+            branch_owner: branch
+                .as_ref()
+                .and_then(|branch| branch.as_ref().ok().copied().flatten()),
+            branch_owner_unread: branch.and_then(Result::err),
         }
     });
     let exceptions = description
@@ -1700,7 +2069,9 @@ pub(super) fn report(
     let queries = super::callees::ResultQueries::new(callees, profile);
     let source = queries.source(profile.has_native_aot_eh());
     let answer = if profile.has_checked_edges() && graph.format == "elf" {
-        source.linked_unwind_entry(graph.entry)
+        source.linked_unwind_entry(graph.entry, profile.has_unwind_owners())
+    } else if profile.has_unwind_owners() {
+        callees.unwind_entry_with(graph.entry, profile.has_x64_call_evidence(), true)
     } else {
         source.unwind_entry_for(
             graph.entry,
@@ -1715,6 +2086,7 @@ pub(super) fn report(
             graph,
             callees,
             profile.has_checked_edges(),
+            profile.has_unwind_owners(),
         );
     }
     if let Some((at, depth)) = x87_result(graph) {
@@ -1743,23 +2115,33 @@ fn show_edge(report: &mut Report, edge: &LandingPad) {
 }
 
 /// What the unwind tables say of the function's start, into `report`.
+/// `owners` is the unwind-owners rule set (profile bit 110).
 fn from_unwind_entry(
     report: &mut Report,
     entry: &UnwindEntry,
     graph: &FunctionGraph,
     callees: &dyn CalleeSource,
     checked: bool,
+    owners: bool,
 ) {
     match &entry.part {
         Some(PartEvidence::ElfMidFrame {
             rule,
             pad_owner,
             pad_owner_unread,
+            branch_owner,
+            branch_owner_unread,
         }) => {
             elf_part(
                 report,
                 entry,
-                (rule, *pad_owner, pad_owner_unread.as_deref()),
+                rule,
+                *pad_owner,
+                pad_owner_unread.as_deref(),
+                owners.then_some(Branches {
+                    owner: *branch_owner,
+                    unread: branch_owner_unread.as_deref(),
+                }),
                 graph,
                 callees,
                 checked,
@@ -1855,7 +2237,7 @@ fn from_unwind_entry(
                 entry.start, entry.end
             ));
             if checked
-                && let Some(main) = callees.linked_unwind_entry(*main_start)
+                && let Some(main) = callees.linked_unwind_entry(*main_start, owners)
                 && main.start == *main_start
                 && Some(main.end) == *main_end
                 && main.part.is_none()
@@ -1903,14 +2285,68 @@ fn owner_name(address: u64, callees: &dyn CalleeSource) -> String {
         .map_or_else(String::new, |name| format!(" ({name})"))
 }
 
+/// What the branch scan says of a part, under the unwind-owners rules
+/// (profile bit 110).
+#[derive(Debug, Clone, Copy)]
+struct Branches<'a> {
+    owner: Option<BranchOwner>,
+    unread: Option<&'a str>,
+}
+
+/// Whether the code at `entry` is the lazy-binding header of a procedure
+/// linkage table: `push [rip+a]; jmp [rip+a+8]` (the second and third GOT
+/// words, System V x86-64 psABI) and nothing else. The header is entered
+/// from the table's entries and continues in the dynamic linker; the FDE
+/// that covers the table starts there with the frame those entries left
+/// (`DW_CFA_def_cfa_offset 16`), which reads as a frame entered elsewhere,
+/// but the header is a part of no function.
+fn plt_header(entry: &UnwindEntry, graph: &FunctionGraph) -> bool {
+    let mut records: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .collect();
+    records.sort_unstable_by_key(|record| record.address);
+    let [push, jump] = records.as_slice() else {
+        return false;
+    };
+    // The word a `rip`-relative operand names: the displacement counts
+    // from the end of the instruction.
+    let slot = |record: &crate::analysis::InstructionRecord, opcode: [u8; 2], bnd: bool| {
+        let bytes = record.bytes.as_slice();
+        let bytes = match bytes.strip_prefix(&[0xf2]) {
+            Some(rest) if bnd => rest,
+            _ => bytes,
+        };
+        let displacement: [u8; 4] = bytes.strip_prefix(&opcode)?.try_into().ok()?;
+        record
+            .address
+            .checked_add(record.bytes.as_slice().len() as u64)?
+            .checked_add_signed(i64::from(i32::from_le_bytes(displacement)))
+    };
+    let Some(pushed) = slot(push, [0xff, 0x35], false) else {
+        return false;
+    };
+    push.address == entry.start
+        && jump.address == push.address + 6
+        && slot(jump, [0xff, 0x25], true) == pushed.checked_add(8)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn elf_part(
     report: &mut Report,
     entry: &UnwindEntry,
-    (rule, pad_owner, pad_owner_unread): (&str, Option<PadOwner>, Option<&str>),
+    rule: &str,
+    pad_owner: Option<PadOwner>,
+    pad_owner_unread: Option<&str>,
+    branches: Option<Branches<'_>>,
     graph: &FunctionGraph,
     callees: &dyn CalleeSource,
     checked: bool,
 ) {
+    if branches.is_some() && plt_header(entry, graph) {
+        return;
+    }
     let own = entry.start..entry.end;
     // The jumps by which the part leaves its row: the graph follows them
     // into the code of the function the part belongs to.
@@ -1935,8 +2371,16 @@ fn elf_part(
     }
     let mut owners: BTreeMap<u64, (OwnerRow, u64, u64)> = BTreeMap::new();
     let mut unresolved = false;
+    // Under the unwind-owners rules, the jumps that enter another row at
+    // its first instruction, as (jump, target): a tail call leaves the
+    // part for another function and says nothing of the part's own.
+    let mut tail_calls: Vec<(u64, u64)> = Vec::new();
     for (&target, &from) in &exits {
         if let Some(row) = callees.unwind_owner(target) {
+            if branches.is_some() && row.start == target {
+                tail_calls.push((from, target));
+                continue;
+            }
             owners.entry(row.start).or_insert((row, from, target));
         } else if checked {
             unresolved = true;
@@ -1959,7 +2403,7 @@ fn elf_part(
         .map(|(_, v)| *v);
     let incoming = pad_owner
         .filter(|_| checked)
-        .and_then(|pad| callees.linked_unwind_entry(pad.start));
+        .and_then(|pad| callees.linked_unwind_entry(pad.start, branches.is_some()));
     let edge = pad_owner.and_then(|pad| protected_sites(incoming.as_deref()?, pad, entry));
     let pad_owner_unread = if checked && pad_owner.is_some() && edge.is_none() {
         Some("the protected ranges or landing pad could not be verified")
@@ -1968,11 +2412,29 @@ fn elf_part(
     } else {
         pad_owner_unread
     };
+    let branch = branches.and_then(|branches| branches.owner);
+    let branch_unread = branches.and_then(|branches| branches.unread);
+    let disagrees = |start: u64| branch.is_some_and(|branch| branch.start != start);
     let owner = match (by_jump, pad_owner) {
-        _ if exit_limit || pad_owner_unread.is_some() => None,
+        _ if pad_owner_unread.is_some() => None,
+        // More exits than are read: the rows of the exits not read are
+        // unknown, so the jumps out name no owner. The one function whose
+        // jumps enter the part still does, when no exit read reaches
+        // another function's row and no landing pad names another.
+        _ if exit_limit => branch
+            .filter(|branch| {
+                branch_unread.is_none()
+                    && owners.keys().all(|&start| start == branch.start)
+                    && pad_owner.is_none_or(|pad| pad.start == branch.start)
+            })
+            .map(|branch| branch.start),
         (Some((row, _, _)), Some(pad)) if pad.start != row.start => None,
+        (Some((row, _, _)), _) if disagrees(row.start) => None,
         (Some((row, _, _)), _) => Some(row.start),
-        (None, Some(pad)) if owners.is_empty() => Some(pad.start),
+        (None, Some(pad)) if owners.is_empty() && !disagrees(pad.start) => Some(pad.start),
+        (None, None) if owners.is_empty() && branch_unread.is_none() => {
+            branch.map(|branch| branch.start)
+        }
         _ => None,
     };
     let Some(owner) = owner else {
@@ -1985,6 +2447,13 @@ fn elf_part(
         if exit_limit {
             why.push(format!(
                 "the exit limit of {MAX_EXITS} distinct jump targets was exceeded"
+            ));
+        } else if owners.is_empty() && !tail_calls.is_empty() {
+            why.push(format!(
+                "its jumps out enter other unwind rows only at their first instruction, as a tail call does ({})",
+                listed(tail_calls.iter(), |(from, target)| format!(
+                    "0x{from:x} to 0x{target:x}"
+                ))
             ));
         } else if owners.is_empty() {
             why.push(
@@ -2007,6 +2476,18 @@ fn elf_part(
             )),
             (None, None) => {
                 why.push("no other row's exception table names a landing pad in it".to_owned())
+            }
+        }
+        if branches.is_some() {
+            match (branch_unread, branch) {
+                (Some(reason), _) => why.push(reason.to_owned()),
+                (None, Some(branch)) => why.push(format!(
+                    "the direct jumps into it lie in the unwind row 0x{:x} (0x{:x} to 0x{:x})",
+                    branch.start, branch.from, branch.target
+                )),
+                (None, None) => {
+                    why.push("no direct jump from another unwind row enters it".to_owned())
+                }
             }
         }
         report
@@ -2034,6 +2515,11 @@ fn elf_part(
             row.start, row.end, row.record
         ));
     }
+    if exit_limit {
+        report.lines.push(format!(
+            "// observed: it leaves by more than {MAX_EXITS} distinct jump targets; the first {MAX_EXITS} reach no other function's unwind row, the rest were not read"
+        ));
+    }
     if let Some(pad) = pad_owner
         && let Some(jump) = pad.via_jump
     {
@@ -2049,6 +2535,12 @@ fn elf_part(
     }
     if let Some(edge) = edge {
         show_edge(report, edge);
+    }
+    if let Some(branch) = branch {
+        report.lines.push(format!(
+            "// observed: the direct jumps into it ({}, the first at 0x{:x} to 0x{:x}) all lie in the unwind row 0x{:x}..0x{:x} (FDE at 0x{:x})",
+            branch.jumps, branch.from, branch.target, branch.start, branch.end, branch.record
+        ));
     }
     report.lines.push(format!(
         "// inferred: it belongs to the function at 0x{owner:x} and runs in its frame: what it reads before writing is that function's state, not arguments{}",
@@ -2607,3 +3099,7 @@ impl Header {
 #[cfg(test)]
 #[path = "unwind_parts_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "unwind_owner_tests.rs"]
+pub(crate) mod owner_tests;

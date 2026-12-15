@@ -1378,8 +1378,7 @@ fn format_i64_const(value: i64) -> String {
 
 fn format_bounded_list(items: &[String], max_items: usize, max_bytes: usize) -> String {
     let mut out = String::new();
-    let mut shown = 0usize;
-    for item in items {
+    for (shown, item) in items.iter().enumerate() {
         let sep = if shown == 0 { 0 } else { 2 };
         if shown >= max_items || (shown > 0 && out.len() + sep + item.len() > max_bytes) {
             let omitted = items.len() - shown;
@@ -1393,7 +1392,6 @@ fn format_bounded_list(items: &[String], max_items: usize, max_bytes: usize) -> 
             out.push_str(", ");
         }
         out.push_str(item);
-        shown += 1;
     }
     out
 }
@@ -1909,9 +1907,7 @@ mod tests {
             call_body.extend_from_slice(&[0x41, 7]);
         }
         call_body.extend_from_slice(&[0x10, 0]); // call f_0 (64 -> 64)
-        for _ in 0..64 {
-            call_body.push(0x1a); // drop
-        }
+        call_body.extend_from_slice(&[0x1a; 64]);
         call_body.push(0x0b); // end
         let mut callee_body = Vec::new();
         callee_body.push(0);

@@ -514,7 +514,7 @@ pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
     streams[BYTES].reserve(span_count * 5);
     let mut scratch = LINE_ENCODE_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
     scratch.origins.clear();
-    let result = (|| -> Result<u8> {
+    let version = {
         let (mut previous_entity, mut previous_end, mut previous_call_end) = (0_u64, 0_u64, 0_u64);
         let version = if binary_extra {
             BINARY_EXTRA_VERSION
@@ -642,13 +642,12 @@ pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
                 }
             }
         }
-        Ok(version)
-    })();
+        version
+    };
     if scratch.origins.by_variable.capacity() > 4096 {
         scratch.origins.by_variable = crate::fast_hash::FastHashMap::default();
     }
     LINE_ENCODE_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
-    let version = result?;
     let mut header = Vec::with_capacity(24);
     header.push(version);
     push_varint(&mut header, lines.len() as u64);

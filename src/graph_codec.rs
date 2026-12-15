@@ -1514,7 +1514,7 @@ mod evidence_codec {
         {
             out.push(0);
             push_varint(out, (text.len() / 2) as u64);
-            for pair in text.as_bytes().chunks_exact(2) {
+            for pair in text.as_bytes().as_chunks::<2>().0 {
                 let nibble = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
                 out.push((nibble(pair[0]) << 4) | nibble(pair[1]));
             }
@@ -3401,12 +3401,12 @@ mod tests {
         // 3. PeImportTransfer
         let pe = PeImportTransfer {
             use_site: PeImportUse {
-                slot_address: 0x14000_5000,
-                load_address: 0x14000_1010,
-                setup_address: Some(0x14000_1008),
+                slot_address: 0x0001_4000_5000,
+                load_address: 0x0001_4000_1010,
+                setup_address: Some(0x0001_4000_1008),
             },
             target: PeImportTarget {
-                slot_address: 0x14000_5000,
+                slot_address: 0x0001_4000_5000,
                 iat_file_offset: 0x4000,
                 descriptor_file_offset: 0x4100,
                 lookup_file_offset: 0x4200,

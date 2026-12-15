@@ -969,11 +969,11 @@ mod tests {
             tables.push(0);
         }
         let mut strings_padded = strings.to_vec();
-        while strings_padded.len() % 4 != 0 {
+        while !strings_padded.len().is_multiple_of(4) {
             strings_padded.push(0);
         }
         let mut blobs_padded = blobs.to_vec();
-        while blobs_padded.len() % 4 != 0 {
+        while !blobs_padded.len().is_multiple_of(4) {
             blobs_padded.push(0);
         }
 

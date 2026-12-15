@@ -273,8 +273,10 @@ impl DuffCopy {
         (body.len() == Self::SIZE
             && ret == 0xc3
             && steps
-                .chunks_exact(Self::STEP.len())
-                .all(|step| step == Self::STEP))
+                .as_chunks::<{ DuffCopy::STEP.len() }>()
+                .0
+                .iter()
+                .all(|step| *step == Self::STEP))
         .then_some(Self(address))
     }
 
@@ -288,7 +290,7 @@ impl DuffCopy {
 #[test]
 fn go_copy_only_accepts_complete_steps_and_aligned_entries() {
     let mut body = [0xc3; DuffCopy::SIZE];
-    for step in body.chunks_exact_mut(14) {
+    for step in body.as_chunks_mut::<14>().0 {
         step.copy_from_slice(&DuffCopy::STEP);
     }
     let copy = DuffCopy::verify(0x1000, &body).unwrap();

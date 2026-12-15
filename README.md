@@ -16,7 +16,7 @@
 
 ## About this fork
 
-This fork of [sai2fast/zword](https://github.com/sai2fast/zword) combines the 0.2.2 engine with additional x86 and Arm lifting, call and type recovery, and compact storage for native, CIL and WebAssembly sweeps. [Changes](CHANGELOG.md#fork-changes-alpagitzword) and [pseudocode semantics](docs/pseudocode-semantics.md) describe the differences.
+This fork of [sai2fast/zword](https://github.com/sai2fast/zword) combines the 0.2.3 engine with additional x86 and Arm lifting, call and type recovery, and compact storage for native, CIL and WebAssembly sweeps. [Changes](CHANGELOG.md#fork-changes-alpagitzword) and [pseudocode semantics](docs/pseudocode-semantics.md) describe the differences.
 
 ## Quick start
 
@@ -30,7 +30,7 @@ Use Rust 1.98.1 or later. To update a source build, run `git pull --ff-only` and
 
 ## Benchmarks
 
-Zword 0.2.2-alpagit (`d472666`) and Ghidra 12.2 ran on the same 8-core Linux VM with the same stripped public binaries. Each pair lists Zword first. Zword times and peak memory are medians of three fresh exports on December 15, 2026. All 51 runs met the preset CPU isolation limit. Ghidra ran on December 8.
+Zword 0.2.3-alpagit (`d472666`) and Ghidra 12.2 ran on the same 8-core Linux VM with the same stripped public binaries. Each pair lists Zword first. Zword times and peak memory are medians of three fresh exports on December 15, 2026. All 51 runs met the preset CPU isolation limit. Ghidra ran on December 8.
 
 | Binary | Target | MiB | Seconds | Speedup | Peak MiB | Functions found | Complete / OK | Call graph | Params | Calls resolved (sample) | Zword unknown (full) | Modeled |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

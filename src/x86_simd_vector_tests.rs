@@ -416,7 +416,7 @@ fn lifts_vpmaskmov_vpcompress_knot_evex_shifts_and_schema50_mem_shift_cl() {
     );
 
     // Exact evaluation of MaskLoad, MaskStore, and Compress (256-bit, zeroing & merging).
-    let mask = (1u128 << 63) | 0u128; // lane 0 active, lane 1 inactive
+    let mask = 1u128 << 63; // lane 0 active, lane 1 inactive
     let mem = 0x1111_2222_3333_4444u128 | (0x5555_6666_7777_8888u128 << 64);
     assert_eq!(
         evaluate(X86IntrinsicOp::MaskLoad { lane: 64 }, &[mask, mem]),

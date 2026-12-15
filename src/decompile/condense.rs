@@ -171,6 +171,9 @@ struct Planner<'a> {
     reader_call: Option<ValueId>,
     /// Calls, by value, that another call is folded into as an argument.
     into_call: Vec<bool>,
+    /// The lane-loads layer (`PassSet::LANE_LOADS`): a vector lane load
+    /// reads memory as a load does.
+    lane_loads: bool,
 }
 
 /// The exclusive-ors of a frame address with another value that serve only
@@ -194,12 +197,14 @@ pub fn plan(
     tree: &Tree,
     convention: Option<CallConvention>,
     use_types: bool,
+    lane_loads: bool,
 ) -> Plan {
     let count = function.values.len();
     let mut planner = Planner {
         function,
         calls,
         tree,
+        lane_loads,
         reads: vec![0; tree.vars.len()],
         plan: Plan {
             fold: vec![false; count],
@@ -395,7 +400,7 @@ impl Planner<'_> {
             }
         }
         self.give_back(operands);
-        if matches!(self.function.value(id).op, Op::Load { .. }) && reads == 0 {
+        if self.function.memory_read(id, self.lane_loads).is_some() && reads == 0 {
             unordered = true;
         }
         (reads, unordered)
@@ -1016,6 +1021,7 @@ impl Planner<'_> {
                             }
                         }
                         Op::Load { .. } => break,
+                        _ if function.memory_read(later, self.lane_loads).is_some() => break,
                         _ if writes_or_reads_memory(function, later) => break,
                         _ => {}
                     }
@@ -1061,6 +1067,19 @@ impl Planner<'_> {
             }
         };
         for (id, value) in function.values.iter().enumerate() {
+            // A printed vector lane load reads its slots as a load does;
+            // its arguments are values as before.
+            if matches!(value.op, Op::Intrinsic { .. })
+                && let Some((addr, bytes)) = function.memory_read(id as ValueId, self.lane_loads)
+                && self
+                    .tree
+                    .kind
+                    .get(id)
+                    .is_some_and(|kind| *kind != Kind::Skip)
+                && let Some(offset) = entry_stack_offset(function, addr, sp)
+            {
+                loaded.push((offset, bytes));
+            }
             match &value.op {
                 Op::Load { addr, .. } => {
                     if self
@@ -1154,7 +1173,12 @@ impl Planner<'_> {
                             .iter()
                             .any(|arg| match arg.place {
                                 super::calls::ArgPlace::Stack { offset: place } => {
-                                    arg.value == v
+                                    // 68000 family: the store writes the
+                                    // swap of the argument the call shows.
+                                    (arg.value == v
+                                        || (convention == Some(CallConvention::M68kGcc)
+                                            && super::emit::whole_byte_swap(function, v)
+                                                == Some(arg.value)))
                                         && sp_at_call.checked_add(i64::from(place)) == Some(offset)
                                 }
                                 super::calls::ArgPlace::Register(_) => false,
@@ -1283,8 +1307,9 @@ impl Planner<'_> {
             if self.tree.kind.get(store as usize) != Some(&Kind::Effect) {
                 continue;
             }
-            let read = function.values.iter().enumerate().any(|(id, load)| {
-                let Op::Load { addr, .. } = load.op else {
+            let lanes = self.lane_loads;
+            let read = function.values.iter().enumerate().any(|(id, _)| {
+                let Some((addr, bytes)) = function.memory_read(id as ValueId, lanes) else {
                     return false;
                 };
                 self.tree
@@ -1292,8 +1317,7 @@ impl Planner<'_> {
                     .get(id)
                     .is_some_and(|kind| *kind != Kind::Skip)
                     && entry_stack_offset(function, addr, sp).is_some_and(|start| {
-                        start < offset.saturating_add(8)
-                            && offset < start.saturating_add(i64::from(load.bits.div_ceil(8)))
+                        start < offset.saturating_add(8) && offset < start.saturating_add(bytes)
                     })
             });
             if !read {
@@ -1448,14 +1472,16 @@ impl Planner<'_> {
                 };
                 // Every load overlapping the slot is a left-out reload.
                 let only_checks = *only_checks[slot].get_or_insert_with(|| {
-                    function.values.iter().enumerate().all(|(other, load)| {
-                        let Op::Load { addr: at, .. } = load.op else {
+                    function.values.iter().enumerate().all(|(other, _)| {
+                        let Some((at, width)) =
+                            function.memory_read(other as ValueId, self.lane_loads)
+                        else {
                             return true;
                         };
                         let Some(start) = entry_stack_offset(function, at, sp) else {
                             return true;
                         };
-                        !overlaps(start, i64::from(load.bits.div_ceil(8)), offset, bytes)
+                        !overlaps(start, width, offset, bytes)
                             || is_reload[other]
                             || self
                                 .tree

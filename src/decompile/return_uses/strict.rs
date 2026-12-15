@@ -105,7 +105,7 @@ impl CallerIndex {
         {
             return Some(ResultRisk::SecondRegister);
         }
-        self.unread_handed_on_with_mask(entry, RAX, &mut Vec::new())
+        self.unread_handed_on_with_mask(entry, RAX, &mut Vec::new(), false)
             .map(|_| ResultRisk::Discard)
     }
 
@@ -419,7 +419,7 @@ impl CallerIndex {
             });
         }
         if depth < 2 {
-            for (_, pc) in self.tail_jumps.targeting(entry).iter().take(MAX_JUMPS) {
+            for (_, pc) in self.tail_jumps_to(entry).take(MAX_JUMPS) {
                 if let Some((owner, ins)) = self.owned(pc)
                     && owner != entry
                     && ins.flow_control() == FlowControl::UnconditionalBranch
@@ -580,6 +580,7 @@ impl CallerIndex {
             handed_on: Vec::new(),
             float_handed_on: false,
             vector: None,
+            reached_calls: Default::default(),
         };
         let mut remaining = MAX_EXPORT_CHECKS;
         self.check_callers(

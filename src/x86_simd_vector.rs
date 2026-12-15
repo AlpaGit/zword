@@ -2640,10 +2640,8 @@ fn lift_evex(instruction: &Instruction, schema_version: u32) -> Option<Vec<Effec
         Vpcompressq if !instruction.is_broadcast() => return lift_evex_compress(instruction, 64),
         _ => {}
     }
-    if avx512_ext {
-        if let Some(effects) = lift_evex_schema51(instruction) {
-            return Some(effects);
-        }
+    if avx512_ext && let Some(effects) = lift_evex_schema51(instruction) {
+        return Some(effects);
     }
     if instruction.is_broadcast()
         || instruction.op_mask() != Register::None

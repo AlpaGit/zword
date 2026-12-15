@@ -47,7 +47,7 @@ fn table(address: u64, class: usize, slots: &[u64]) -> Vtable {
     }
 }
 
-fn model() -> ClassModel {
+pub(super) fn model() -> ClassModel {
     let mut model = ClassModel {
         format: "elf".into(),
         architecture: "x86_64".into(),

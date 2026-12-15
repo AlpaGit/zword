@@ -45,12 +45,13 @@
 
 use crate::fast_hash::{FastHashMap as HashMap, FastHashSet as HashSet};
 
-use super::id_hash::IdMap;
+use super::id_hash::{IdMap, IdSet};
 
 use super::calls::CallTable;
 use super::emit::{self, Node, Tree, VarIx};
 use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
+pub use argument_slots::{ArgumentInputs, ArgumentSlot};
 pub use frame::{FrameInputs, Named, Place};
 use globals::MIN_GLOBAL;
 pub use propagated::{
@@ -67,9 +68,12 @@ pub enum Decl {
     Uint(u16),
     /// `bool`, for a value that is only ever 0 or 1.
     Bool,
-    /// `uintN_t *`: a pointer every access through which reads or writes N
-    /// bits.
+    /// `uintN_t *`: a pointer with element width inferred from accesses
+    /// or, for bytes, from argument flow across calls.
     Pointer(u16),
+    /// A parameter used as a field base or passed as a pointer across a
+    /// call. The pointed-to type is unknown.
+    VoidPointer,
     /// `int32_t`: a 32-bit value read as a signed number.
     Int32,
     /// `int64_t`: a 64-bit value read as a signed number (the cast-types
@@ -89,6 +93,7 @@ impl Decl {
             Decl::Uint(bits) => format!("uint{bits}_t"),
             Decl::Bool => "bool".to_owned(),
             Decl::Pointer(bits) => format!("uint{bits}_t *"),
+            Decl::VoidPointer => "void *".to_owned(),
             Decl::Int32 => "int32_t".to_owned(),
             Decl::Int64 => "int64_t".to_owned(),
             // Spelled by `Inferred::spelling`, which knows the name.
@@ -103,6 +108,7 @@ impl Decl {
             Decl::Uint(_) => "every read takes only these low bits",
             Decl::Bool => "every value given is 0 or 1",
             Decl::Pointer(_) => "every access through it is of this width",
+            Decl::VoidPointer => "a reloaded parameter addresses memory at a field offset",
             Decl::Int32 | Decl::Int64 => "its reads are signed comparisons and sign extensions",
             Decl::Struct(_) => "every access is a field at a constant offset",
             Decl::String => "every value given is a string and every read a pointer",
@@ -187,6 +193,11 @@ pub struct InferOptions<'a> {
     pub fields: bool,
     /// The use-types layer: signed parameters, 128-bit elements, data
     /// names as pointers, frame objects and data symbols as globals.
+    pub prototype_widths: Option<&'a super::library_types::Rendered<'a>>,
+    pub byte_runs: bool,
+    pub spill_widths: bool,
+    pub call_width: Option<&'a dyn Fn(VarId) -> Option<u16>>,
+    pub arguments: Option<ArgumentInputs>,
     pub uses: bool,
     /// The recorded-answers layer: an escaped stack region whose inside the
     /// function compares as an address is no stack structure.
@@ -290,6 +301,25 @@ pub struct Inferred {
     /// prototype sizes, which the function lets go of, with the field
     /// that starts there (`&local_b8.field_20`).
     pub inner_fields: HashMap<ValueId, StructField>,
+    /// The slot-types layer: the named slots declared with a library
+    /// pointer type (`library_types::Rendered::library_slot`), by slot.
+    pub library_slots: IdMap<usize, super::library_types::LibrarySlot>,
+    /// The argument-slots layer: the stack arguments the header declares,
+    /// in order (`argument_slots`).
+    pub argument_slots: Vec<ArgumentSlot>,
+    /// The address values of the accesses of the named ones, with the slot.
+    pub argument_at: IdMap<ValueId, usize>,
+    /// The argument-slots layer: whether addresses have 32 bits, so that a
+    /// typed pointer read as an integer is `(uint32_t)p`.
+    pub word32: bool,
+    /// Semantic bit 126: the named frame slots that the one memory operand
+    /// of an x86 divide, one-operand multiply or SSE scalar operation reads
+    /// (`frame::EffectRead`), by the operand's base register value, its
+    /// displacement and its width: the operand prints as the slot.
+    pub effect_slots: HashMap<(ValueId, i64, u16), usize>,
+    /// Semantic bit 124: the parameters whose width is what the functions
+    /// they are passed to read.
+    pub call_widths: smallvec::SmallVec<[VarId; 2]>,
 }
 
 impl Inferred {
@@ -517,6 +547,11 @@ pub fn infer(
         fields,
         uses,
         regions_compared,
+        prototype_widths,
+        byte_runs,
+        spill_widths,
+        call_width,
+        arguments,
     } = options;
     let mut pass = Pass {
         library_pointer,
@@ -598,6 +633,15 @@ pub fn infer(
         }
     }
     let mut inferred = Inferred::default();
+    // The spill-widths rule reads frame addresses from the entry stack
+    // pointer.
+    let entry_sp = spill_widths
+        .then(|| {
+            (0..function.vars.len())
+                .filter_map(|index| VarId::try_from(index).ok())
+                .find(|&var| function.var_is(var, "rsp"))
+        })
+        .flatten();
     for (var, values) in &entry {
         if typed_param(*var) {
             continue;
@@ -606,8 +650,28 @@ pub fn infer(
         if values.iter().any(|&id| function.value(id).bits != bits) {
             continue;
         }
+        if byte_runs && pointers && bits == 32 && pass.byte_run(values, &mut inferred) {
+            inferred.params.insert(*var, Decl::Pointer(8));
+            continue;
+        }
         if let Some(width) = pass.narrow(bits, values, None) {
             inferred.params.insert(*var, Decl::Uint(width));
+        } else if bits == 64
+            && let Some(types) = prototype_widths
+            && pass.prototype_low32(calls, types, values)
+        {
+            inferred.params.insert(*var, Decl::Uint(32));
+        } else if bits == 64
+            && let Some(sp) = entry_sp
+            && let Some(width) = pass.spill_width(calls, *var, values, sp)
+        {
+            inferred.params.insert(*var, Decl::Uint(width));
+        } else if bits == 64
+            && let Some(width) = call_width.and_then(|width| width(*var))
+            && pass.forwarded_width(values, width)
+        {
+            inferred.params.insert(*var, Decl::Uint(width));
+            inferred.call_widths.push(*var);
         }
         // The use-types layer: a parameter of 32 bits (or read only at its
         // low 32) or of 64 bits, read as a signed number by the rule of the
@@ -637,8 +701,18 @@ pub fn infer(
     // before the plain pointer rule so their library type stays untouched.
     let mut nodes: Vec<(Owner, Vec<ValueId>)> = Vec::new();
     let mut refined: Vec<bool> = Vec::new();
+    // The argument-slots layer: the variables and argument registers of 32
+    // bits, which no pointer rule below takes.
+    let mut word_variables: Vec<(VarIx, Vec<ValueId>)> = Vec::new();
+    let mut word_registers: Vec<(VarId, Vec<ValueId>)> = Vec::new();
     for (var, values) in members.into_iter().enumerate() {
         let info = tree.vars[var];
+        if arguments.is_some() && info.class == Class::Int && info.bits == 32 {
+            if !typed(var as VarIx) {
+                word_variables.push((var as VarIx, values));
+            }
+            continue;
+        }
         if info.class == Class::Int && info.bits == 64 && vars[var].is_none() && !values.is_empty()
         {
             let is_typed = typed(var as VarIx);
@@ -652,6 +726,10 @@ pub fn infer(
         }
     }
     for (register, values) in entry {
+        if arguments.is_some() && !typed_param(register) {
+            word_registers.push((register, values.to_vec()));
+            continue;
+        }
         if !inferred.params.contains_key(&register)
             && !typed_param(register)
             && values.iter().all(|&id| function.value(id).bits == 64)
@@ -664,9 +742,20 @@ pub fn infer(
         nodes.clear();
         refined.clear();
     }
+    // The argument-slots layer, for code with 32-bit addresses: no value of
+    // it is in `nodes`, which holds 64-bit ones.
+    if let Some(inputs) = arguments.filter(|_| pointers) {
+        inferred.word32 = true;
+        pass.argument_slots(&inputs, &mut inferred);
+        if !inputs.registers {
+            word_registers.clear();
+        }
+    }
     let sp = (0..function.vars.len())
         .filter_map(|index| VarId::try_from(index).ok())
-        .find(|&var| matches!(function.var_name(var).as_str(), "rsp" | "sp" | "esp"));
+        .find(|&var| {
+            function.var_is(var, "rsp") || function.var_is(var, "sp") || function.var_is(var, "esp")
+        });
     // Pointers to structures (struct-types layer), before the pointer rule,
     // which then skips them. `structs` is the function's entry address,
     // which names them.
@@ -700,6 +789,9 @@ pub fn infer(
             }
         }
     }
+    // The frame pass only needs the resolved types. Release the candidate
+    // sets before it constructs the per-block store states.
+    drop(nodes);
     inferred.vars = vars;
     if fields && let Some(entry) = structs {
         pass.nested_field_structs(entry, &typed, &mut inferred);
@@ -725,6 +817,33 @@ pub fn infer(
             structs,
             &mut inferred,
         );
+        // The argument-slots layer: pointers of 32 bits, among what the
+        // arguments and the frame slots their values are kept in hold.
+        let word = |values: &[ValueId]| {
+            !values.is_empty() && values.iter().all(|&id| function.value(id).bits == 32)
+        };
+        word_registers
+            .retain(|(register, values)| !inferred.params.contains_key(register) && word(values));
+        if !inferred.argument_at.is_empty() || !word_registers.is_empty() {
+            let variables = word_variables
+                .into_iter()
+                .filter(|(var, values)| inferred.vars[*var as usize].is_none() && word(values))
+                .map(|(var, values)| (Owner::Var(var), values))
+                .collect();
+            let registers = word_registers
+                .into_iter()
+                .map(|(register, values)| (Owner::Param(register), values))
+                .collect();
+            for (owner, bits) in pass.argument_pointers(registers, variables, &mut inferred) {
+                let decl = Decl::Pointer(bits);
+                match owner {
+                    Owner::Var(var) => inferred.vars[var as usize] = Some(decl),
+                    Owner::Param(register) => {
+                        inferred.params.insert(register, decl);
+                    }
+                }
+            }
+        }
         pass.symbol_names(calls, &mut inferred);
     }
     // The propagated-types layer, over what the rules above decided.
@@ -747,6 +866,8 @@ pub fn infer(
     inferred
 }
 
+mod argument_slots;
+mod byte_run;
 mod frame;
 mod globals;
 mod rules;
@@ -817,11 +938,10 @@ impl Pass<'_> {
                         push(&mut self.users, target, User::Whole(index as u32));
                         push(&mut self.printed, target, User::Whole(index as u32));
                     }
-                    let args: Vec<ValueId> = call
-                        .map(|call| call.args.iter().map(|arg| arg.value).collect())
-                        .unwrap_or_default();
                     block.term.for_each_operand(|operand| {
-                        if !args.contains(&operand) {
+                        if !call
+                            .is_some_and(|call| call.args.iter().any(|arg| arg.value == operand))
+                        {
                             push(&mut self.users, operand, User::Whole(index as u32));
                         }
                     });
@@ -1192,9 +1312,8 @@ impl Pass<'_> {
                 _ => entry.0 = Some(0),
             }
         }
-        let mut slots: Vec<_> = loads.into_iter().collect();
-        slots.sort_unstable_by_key(|(slot, _)| *slot);
-        for (slot, (width, ids)) in slots {
+        // Slot decisions are independent. The printer follows named order.
+        for (slot, (width, ids)) in loads {
             let Some(width @ (8 | 16 | 32 | 64)) = width else {
                 continue;
             };
@@ -1221,11 +1340,16 @@ impl Pass<'_> {
     /// the index and the scale. The scaled value has no variable and one
     /// printed reader, so printing `p[i]` leaves nothing of it out.
     fn scaled_index(&self, value: ValueId) -> Option<(ValueId, u64)> {
+        self.scaled_index_of(value, 64)
+    }
+
+    /// [`Pass::scaled_index`] in code whose addresses have `word` bits.
+    fn scaled_index_of(&self, value: ValueId, word: u16) -> Option<(ValueId, u64)> {
         if !self.arrays || self.tree.var(value).is_some() {
             return None;
         }
         let shown = self.function.value(value);
-        if shown.class != Class::Int || shown.bits != 64 {
+        if shown.class != Class::Int || shown.bits != word {
             return None;
         }
         let (index, bytes) = match shown.op {
@@ -1242,7 +1366,7 @@ impl Pass<'_> {
             }
             _ => return None,
         };
-        if !matches!(bytes, 2 | 4 | 8) || self.function.value(index).bits != 64 {
+        if !matches!(bytes, 2 | 4 | 8) || self.function.value(index).bits != word {
             return None;
         }
         match self.printed.of(value) {

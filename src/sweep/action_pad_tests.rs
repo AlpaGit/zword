@@ -499,7 +499,7 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
             default.sweep_id,
             profile_id_for(
                 limits,
-                &newest_key(profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE))
+                &current_rendering(newest_key(profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE)))
             )?
         );
         assert_ne!(

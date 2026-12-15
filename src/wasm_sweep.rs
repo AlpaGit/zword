@@ -629,6 +629,18 @@ mod tests {
     use crate::store::{Materialization, snapshot_input};
     use std::io::Write;
 
+    fn remove_snapshot(path: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            // Clear the private test snapshot's read-only attribute on Windows only.
+            let mut perms = fs::metadata(path)?.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)?;
+        }
+        fs::remove_file(path)
+    }
+
     struct TestRoot {
         path: PathBuf,
         cleanup: bool,
@@ -789,13 +801,7 @@ mod tests {
             assert_eq!(&targeted.artifact_id, artifact_id);
         }
 
-        #[cfg(windows)]
-        {
-            let mut permissions = fs::metadata(&snapshot.path).unwrap().permissions();
-            permissions.set_readonly(false);
-            fs::set_permissions(&snapshot.path, permissions).unwrap();
-        }
-        fs::remove_file(&snapshot.path).unwrap();
+        remove_snapshot(&snapshot.path).unwrap();
         let done = resumed
             .run_with_snapshot(2, || panic!("completed sweep needs no snapshot"))
             .unwrap();
@@ -947,13 +953,7 @@ mod tests {
         assert_eq!(fs::read_dir(&results_dir)?.count(), 2);
 
         // Remove snapshot and verify offline pinned reads, expression folding, and integrity.
-        #[cfg(windows)]
-        {
-            let mut perms = fs::metadata(&snapshot.path)?.permissions();
-            perms.set_readonly(false);
-            fs::set_permissions(&snapshot.path, perms)?;
-        }
-        fs::remove_file(&snapshot.path)?;
+        remove_snapshot(&snapshot.path)?;
         let p0 = read_page(root, binary_id, &prepared.sweep_id, 0, 32)?;
         let p_last = read_page(root, binary_id, &prepared.sweep_id, 299, 1)?;
         let first_id = p0.entries[0]

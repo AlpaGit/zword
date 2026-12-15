@@ -49,7 +49,7 @@ use super::hir::{
     ValueOp, VarId,
 };
 use super::limits::{Budget, LimitHit, Stage};
-use super::liveness::{self, BitMatrix};
+use super::liveness::{self, BitMatrix, SparseRows};
 use super::origin::InsnIx;
 use super::summary::returned_value;
 use super::switch::Switches;
@@ -1329,6 +1329,7 @@ pub(crate) fn big_endian_memory(convention: Option<CallConvention>) -> bool {
                 | CallConvention::Ppc32Sysv
                 | CallConvention::Sparc32
                 | CallConvention::Sparc64
+                | CallConvention::M68kGcc
                 | CallConvention::Mips32O32Be
                 | CallConvention::MipsN32Be
                 | CallConvention::MipsN64Be
@@ -1389,6 +1390,7 @@ fn hide_saves(
     marked: &[bool],
     kind: &mut [Kind],
     home_spills: bool,
+    lane_loads: bool,
     saves: Option<&FrameSaves>,
 ) -> (Vec<String>, Vec<String>) {
     let Some(convention) = convention else {
@@ -1409,10 +1411,10 @@ fn hide_saves(
     let mut read: Vec<(i64, i64)> = Vec::new();
     for (slot, value) in function.values.iter().enumerate() {
         if marked[slot]
-            && let Op::Load { addr, .. } = value.op
+            && let Some((addr, bytes)) = function.memory_read(slot as ValueId, lane_loads)
             && let Some(offset) = entry_stack_offset(function, addr, sp)
         {
-            read.push((offset, i64::from(value.bits.div_ceil(8))));
+            read.push((offset, bytes));
         } else if pushes.is_some()
             && let Op::Call(site) = &value.op
             && let Some(call) = calls.of_value(slot as ValueId)
@@ -1474,7 +1476,10 @@ fn hide_saves(
             let width: u16 = if convention == CallConvention::Ppc32Sysv
                 || matches!(
                     convention,
-                    CallConvention::I386(_) | CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp
+                    CallConvention::I386(_)
+                        | CallConvention::Aapcs32
+                        | CallConvention::Aapcs32Vfp
+                        | CallConvention::M68kGcc
                 ) {
                 32
             } else if let Some(variant) = mips {
@@ -1624,6 +1629,7 @@ fn plan(
     aliasing: Option<&super::condense_alias::Aliasing>,
     home_spills: bool,
     read_once: bool,
+    lane_loads: bool,
     saves: Option<&FrameSaves>,
     budget: &mut Budget,
 ) -> Result<Plan, LimitHit> {
@@ -1818,6 +1824,7 @@ fn plan(
         &marked,
         &mut kind,
         home_spills,
+        lane_loads,
         saves,
     );
     super::condense_loads::rematerialize(
@@ -1966,19 +1973,21 @@ fn coalesce(
     }
     let blocks = function.blocks.len();
     let total = candidates.len();
-    let mut uses = BitMatrix::new(blocks, total);
-    let mut defs = BitMatrix::new(blocks, total);
+    // A block reads and defines few of the candidates: its uses and
+    // definitions are listed, not kept as rows of `total` bits.
+    let mut uses = SparseRows::new(total);
+    let mut defs = SparseRows::new(total);
     let mut exit_uses = BitMatrix::new(blocks, total);
     // Last position in each block at which a candidate is read.
     let mut last_use: FastHashMap<(u32, u32), i64> = FastHashMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
-        let mut touch = |operand: ValueId, at: i64, uses: &mut BitMatrix| {
+        let mut touch = |operand: ValueId, at: i64, uses: &mut SparseRows| {
             let candidate = number[operand as usize];
             if candidate == NONE {
                 return;
             }
             if positions.block[operand as usize] != index as u32 {
-                uses.set(index, candidate as usize);
+                uses.set(candidate as usize);
             }
             let slot = last_use.entry((candidate, index as u32)).or_insert(at);
             *slot = (*slot).max(at);
@@ -1986,7 +1995,7 @@ fn coalesce(
         for &phi in &block.phis {
             budget.spend(1)?;
             if number[phi as usize] != NONE {
-                defs.set(index, number[phi as usize] as usize);
+                defs.set(number[phi as usize] as usize);
             }
         }
         for (position, &id) in block.body.iter().enumerate() {
@@ -1996,7 +2005,7 @@ fn coalesce(
                 .op
                 .for_each_operand(|operand| touch(operand, position as i64, &mut uses));
             if number[id as usize] != NONE {
-                defs.set(index, number[id as usize] as usize);
+                defs.set(number[id as usize] as usize);
             }
         }
         block
@@ -2019,6 +2028,8 @@ fn coalesce(
                 }
             }
         }
+        uses.end_row();
+        defs.end_row();
     }
     let succs: Vec<&[u32]> = function
         .blocks
@@ -2030,7 +2041,9 @@ fn coalesce(
         .iter()
         .map(|block| block.preds.as_slice())
         .collect();
-    let live = liveness::solve_from(&succs, &preds, &uses, &defs, &exit_uses, budget)?;
+    // Only `live_out` is read from here on.
+    let live_out = liveness::solve_live_out(&succs, &preds, &uses, &defs, exit_uses, budget)?;
+    drop((uses, defs, succs, preds));
 
     // Whether `a` is still needed just after `b` is defined.
     let live_after = |a: ValueId, b: ValueId| {
@@ -2039,7 +2052,7 @@ fn coalesce(
         if candidate == NONE || block == NONE {
             return true;
         }
-        live.live_out.get(block as usize, candidate as usize)
+        live_out.get(block as usize, candidate as usize)
             || last_use
                 .get(&(candidate, block))
                 .is_some_and(|&at| at > positions.index[b as usize])
@@ -2434,6 +2447,10 @@ struct Builder<'a> {
     /// The source-returns layer found an unoptimized frame
     /// (`source_returns`): returns stand where the binary has them.
     source_returns: bool,
+    /// The lane-loads layer (`PassSet::LANE_LOADS`): a vector lane load
+    /// reads memory as a load does, so a tree that reads one is written
+    /// out before memory changes.
+    lane_loads: bool,
     /// Under that layer, the arm each two-way branch falls through to
     /// (`NONE` where unknown).
     fall: Vec<u32>,
@@ -2463,6 +2480,12 @@ fn clobbered(
 }
 
 impl Builder<'_> {
+    /// Whether the value itself reads memory: a load, or under the
+    /// lane-loads layer a vector lane load.
+    fn reads_memory(&self, value: ValueId) -> bool {
+        self.function.memory_read(value, self.lane_loads).is_some()
+    }
+
     fn temp(&mut self, value: ValueId) -> VarIx {
         let source = self.function.value(value);
         let var = self.plan.vars.len() as VarIx;
@@ -2519,7 +2542,7 @@ impl Builder<'_> {
                 reads.size += 3;
                 // A load printed at each reader (`condense_loads`): a tree
                 // that reads it is written out before memory changes.
-                if matches!(self.function.value(operand).op, Op::Load { .. }) {
+                if self.reads_memory(operand) {
                     reads.loads.push(operand);
                 }
             }
@@ -2603,7 +2626,7 @@ impl Builder<'_> {
                 loads: TreeLoads::new(),
                 vars: TreeVars::new(),
             };
-            if matches!(function.value(id).op, Op::Load { .. }) {
+            if self.reads_memory(id) {
                 reads.loads.push(id);
             }
             let consumed = self.consume_all(&operands, &mut reads, out);
@@ -5563,7 +5586,9 @@ pub fn build_with_layout_options(
         false,
         false,
         false,
+        false,
         None,
+        false,
     )
 }
 
@@ -5590,6 +5615,11 @@ pub fn build_with_layout_options(
 /// a load is not printed again at each reader when one of them is written
 /// out to a temporary (`condense_loads::rematerialize`). It changes which
 /// values are variables, not the layout, so every layout tried keeps it.
+///
+/// `frame_indexes` is semantic profile bit 90
+/// (`PassSet::FRAME_INDEX_ALIASES`): a load or store through a frame
+/// address plus an index may touch any byte of the frame
+/// (`condense_alias`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_shaped(
     function: &Function,
@@ -5606,7 +5636,9 @@ pub fn build_shaped(
     source: bool,
     source_returns: bool,
     read_once: bool,
+    lane_loads: bool,
     saves: Option<&FrameSaves>,
+    frame_indexes: bool,
 ) -> Result<Tree, EmitError> {
     let structured = structured && readable;
     if !readable {
@@ -5626,7 +5658,9 @@ pub fn build_shaped(
             false,
             false,
             read_once,
+            lane_loads,
             saves,
+            frame_indexes,
         );
     }
     if source_returns {
@@ -5646,7 +5680,9 @@ pub fn build_shaped(
             structured && source,
             true,
             read_once,
+            lane_loads,
             saves,
+            frame_indexes,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5671,7 +5707,9 @@ pub fn build_shaped(
             true,
             false,
             read_once,
+            lane_loads,
             saves,
+            frame_indexes,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5696,7 +5734,9 @@ pub fn build_shaped(
             false,
             false,
             read_once,
+            lane_loads,
             saves,
+            frame_indexes,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5722,7 +5762,9 @@ pub fn build_shaped(
         false,
         false,
         read_once,
+        lane_loads,
         saves,
+        frame_indexes,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5743,7 +5785,9 @@ pub fn build_shaped(
         false,
         false,
         read_once,
+        lane_loads,
         saves,
+        frame_indexes,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5764,7 +5808,9 @@ pub fn build_shaped(
         false,
         false,
         read_once,
+        lane_loads,
         saves,
+        frame_indexes,
     )
 }
 
@@ -5785,7 +5831,9 @@ fn build_inner(
     source: bool,
     source_returns: bool,
     read_once: bool,
+    lane_loads: bool,
     saves: Option<&FrameSaves>,
+    frame_indexes: bool,
 ) -> Result<Tree, EmitError> {
     let source = source && structured;
     let mut budget = budget;
@@ -5794,7 +5842,8 @@ fn build_inner(
         return Err(EmitError::Internal("function has no blocks"));
     }
     let mut graph = Graph::new(function, &mut budget, cycles)?;
-    let aliasing = super::condense_alias::Aliasing::new(function, convention);
+    let aliasing =
+        super::condense_alias::Aliasing::for_profile(function, convention, frame_indexes);
     let plan = plan(
         function,
         calls,
@@ -5804,6 +5853,7 @@ fn build_inner(
         declared.then_some(&aliasing),
         use_types,
         read_once,
+        lane_loads,
         saves,
         &mut budget,
     )?;
@@ -5825,7 +5875,7 @@ fn build_inner(
                     Kind::Fold => {
                         folded += 1;
                         folded <= MAX_REPEATED_RETURN_NODES
-                            && !matches!(function.value(id).op, Op::Load { .. })
+                            && function.memory_read(id, lane_loads).is_none()
                     }
                     _ => false,
                 })
@@ -5980,6 +6030,7 @@ fn build_inner(
             clean_loops,
             source,
             source_returns,
+            lane_loads,
             fall: fall.clone(),
             fallback_tail: fallback_tail.clone(),
             fallback_passing: fallback_passing.clone(),

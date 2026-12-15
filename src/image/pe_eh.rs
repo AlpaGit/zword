@@ -346,7 +346,7 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
     let mut previous_end = 0;
     let mut unwind_rvas = Vec::with_capacity(valid_rows.len());
     let mut runtimes = BTreeMap::new();
-    let mut declared_ranges = BTreeMap::new();
+    let mut declared_ranges = Vec::new();
     for (index, start, end, unwind, row) in valid_rows {
         if start <= previous_start || start < previous_end {
             return Err("overlapping or empty PE exception owners");
@@ -360,7 +360,7 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
             let owner_end = base
                 .checked_add(end)
                 .ok_or("PE exception owner address overflow")?;
-            declared_ranges.insert(owner_start, owner_end);
+            declared_ranges.push((owner_start, owner_end));
         }
         if unwind != 0 && unwind.is_multiple_of(4) {
             unwind_rvas.push(unwind);
@@ -494,7 +494,7 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
         let _ = image
             .function_evidence
             .pe_x64_declared_unwind_ranges
-            .set(declared_ranges);
+            .set(declared_ranges.into_iter().collect());
     }
     let mut handler_slots = BTreeMap::new();
     let mut results = BTreeMap::new();

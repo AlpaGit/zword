@@ -222,6 +222,10 @@ pub(crate) fn is_noreturn_name(name: &str, defined: bool) -> bool {
 pub(crate) enum InstructionSet {
     X86,
     X86_32,
+    /// 16-bit x86 in real-addressed mode: the code of a 16-bit NE module,
+    /// decoded with iced-x86's 16-bit decoder over the segment-linearized
+    /// address space.
+    X86_16,
     Aarch64,
     Arm32(ArmMode),
     MipsI,
@@ -233,6 +237,7 @@ pub(crate) enum InstructionSet {
     Avr,
     Xtensa,
     Mips(crate::mips64::Variant),
+    M68k(crate::m68k::Cpu),
 }
 
 impl InstructionSet {
@@ -252,6 +257,8 @@ impl InstructionSet {
         match architecture {
             "x86_64" => Some(Self::X86),
             "i386" if matches!(format, "elf" | "pe" | crate::xbe::FORMAT) => Some(Self::X86_32),
+            // A 16-bit NE module is 16-bit x86 code, segmented.
+            crate::ne::ARCHITECTURE if format == crate::ne::FORMAT => Some(Self::X86_16),
             // Raw ARM32 firmware views (raw_firmware) decode like ARM ELF code.
             "arm" if matches!(format, "elf" | "raw_firmware") => Some(Self::Arm32(ArmMode::Arm)),
             "mipsel" if matches!(format, "elf" | "ps-x-exe") => Some(Self::MipsI),
@@ -278,6 +285,10 @@ impl InstructionSet {
             architecture if format == "elf" && crate::xtensa::is_xtensa(architecture) => {
                 Some(Self::Xtensa)
             }
+            // Raw 68000-family images (raw_firmware views with a load address).
+            architecture if format == "raw_firmware" => {
+                crate::m68k::Cpu::for_architecture(architecture).map(Self::M68k)
+            }
             architecture
                 if format == "elf"
                     && crate::mips64::Variant::for_architecture(architecture).is_some() =>
@@ -293,7 +304,7 @@ impl InstructionSet {
 
     pub(crate) fn max_instruction_bytes(self) -> usize {
         match self {
-            Self::X86 | Self::X86_32 => MAX_X86_INSTRUCTION_BYTES as usize,
+            Self::X86 | Self::X86_32 | Self::X86_16 => MAX_X86_INSTRUCTION_BYTES as usize,
             Self::Aarch64 => aarch64::INSTRUCTION_BYTES,
             Self::Arm32(_)
             | Self::MipsI
@@ -305,6 +316,7 @@ impl InstructionSet {
             | Self::Avr => 4,
             Self::Xtensa => 3,
             Self::Mips(_) => 4,
+            Self::M68k(_) => crate::m68k::MAX_INSTRUCTION_BYTES,
             // Power10 prefixed instructions are 8 bytes.
             Self::Power(_) => 8,
         }
@@ -322,13 +334,15 @@ impl InstructionSet {
             Self::Mips(_) => address.is_multiple_of(4),
             // Compressed instructions align every instruction to 2 bytes.
             Self::Arm32(ArmMode::Thumb) | Self::Riscv(_) | Self::Avr => address.is_multiple_of(2),
+            // 68000-family instructions are whole words at even addresses.
+            Self::M68k(_) => address.is_multiple_of(2),
             _ => true,
         }
     }
 
     pub(crate) fn address_space_end(self) -> u64 {
         match self {
-            Self::X86_32 | Self::Arm32(_) | Self::MipsI | Self::R5900 => 1 << 32,
+            Self::X86_32 | Self::X86_16 | Self::Arm32(_) | Self::MipsI | Self::R5900 => 1 << 32,
             Self::Cell(isa) => isa.address_space_end(),
             Self::Riscv(xlen) => xlen.address_space_end(),
             Self::Power(variant) => variant.address_space_end(),
@@ -336,6 +350,7 @@ impl InstructionSet {
             Self::Avr => crate::avr::PROGRAM_END,
             Self::Xtensa => 1 << 32,
             Self::Mips(variant) => variant.address_space_end(),
+            Self::M68k(_) => crate::m68k::ADDRESS_SPACE_END,
             _ => u64::MAX,
         }
     }
@@ -478,6 +493,8 @@ pub(crate) enum DecodedInstruction {
     /// MIPS32/MIPS64 (`crate::mips64`): the decode, its length and the
     /// variant (for register names and address wrap).
     Mips(Option<crate::mips64::Insn>, usize, crate::mips64::Variant),
+    /// A 68000-family decode (`crate::m68k`), decoded again for its text.
+    M68k(crate::m68k::Compact),
 }
 
 impl DecodedInstruction {
@@ -495,6 +512,7 @@ impl DecodedInstruction {
             Self::Sparc(compact) => usize::from(compact.len),
             Self::Avr(compact) => usize::from(compact.len),
             Self::Xtensa(compact) => usize::from(compact.len),
+            Self::M68k(compact) => usize::from(compact.len),
             Self::Mips(_, len, _) => *len,
         }
     }
@@ -515,6 +533,7 @@ impl DecodedInstruction {
             Self::Sparc(compact) => compact.next_ip(address),
             Self::Avr(compact) => compact.next_ip(address),
             Self::Xtensa(compact) => compact.next_ip(address),
+            Self::M68k(compact) => compact.next_ip(address),
             Self::Mips(_, len, variant) => variant.advance(address, *len as u64),
             Self::Arm32(..) | Self::MipsI(..) | Self::R5900(..) => {
                 u64::from((address as u32).wrapping_add(self.len() as u32))
@@ -538,6 +557,7 @@ impl DecodedInstruction {
             Self::Sparc(compact) => compact.flow(),
             Self::Avr(compact) => compact.flow(),
             Self::Xtensa(compact) => compact.flow(),
+            Self::M68k(compact) => compact.flow(),
             Self::Mips(Some(instruction), _, _) => Some(crate::mips64::flow_control(instruction)),
             _ => None,
         }
@@ -552,7 +572,22 @@ impl DecodedInstruction {
                     OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
                 ) =>
             {
-                Some(instruction.near_branch_target())
+                let target = instruction.near_branch_target();
+                if instruction.code_size() == iced_x86::CodeSize::Code16 {
+                    // 16-bit code (an NE segment) is linearized one segment
+                    // per 64 KiB window. A near branch with a 16-bit operand
+                    // wraps within the instruction's window; one with a
+                    // 32-bit operand (0x66) that leaves the window faults,
+                    // so it has no target. 32-bit and 64-bit code, where a
+                    // 0x66 branch truncates EIP, keep iced's target.
+                    let base = address & !0xffff;
+                    match instruction.op0_kind() {
+                        OpKind::NearBranch16 => Some(base | (target & 0xffff)),
+                        _ => (target >> 16 == address >> 16).then_some(target),
+                    }
+                } else {
+                    Some(target)
+                }
             }
             Self::Aarch64(Ok(instruction), _) => aarch64::direct_target(address, instruction),
             Self::Aarch64Ext(instruction) => instruction.direct_target(address),
@@ -566,6 +601,7 @@ impl DecodedInstruction {
             Self::Sparc(compact) => compact.target,
             Self::Avr(compact) => compact.target(),
             Self::Xtensa(compact) => compact.target(),
+            Self::M68k(compact) => compact.target(),
             Self::Mips(Some(instruction), _, _) => instruction.target,
             _ => None,
         }
@@ -583,6 +619,7 @@ impl DecodedInstruction {
             Self::Sparc(compact) => compact.unknown_flow(),
             Self::Avr(compact) => compact.unknown_flow(),
             Self::Xtensa(compact) => compact.unknown_flow(),
+            Self::M68k(compact) => compact.unknown_flow(),
             Self::Mips(None, 4, _) => true,
             _ => {
                 matches!(self, Self::Aarch64(_, aarch64::INSTRUCTION_BYTES))
@@ -679,6 +716,7 @@ impl DecodedInstruction {
             Self::Sparc(compact) => compact.text(),
             Self::Avr(compact) => compact.text(),
             Self::Xtensa(compact) => compact.text(),
+            Self::M68k(compact) => compact.text(),
             Self::Mips(Some(instruction), _, variant) => instruction.text(variant.names()),
             Self::Mips(None, _, variant) => {
                 format!("unrecognized {} word", variant.architecture())
@@ -739,6 +777,12 @@ pub(crate) enum InstructionDecoder<'a> {
         ip: u64,
         position: usize,
     },
+    M68k {
+        remaining: &'a [u8],
+        ip: u64,
+        position: usize,
+        cpu: crate::m68k::Cpu,
+    },
     Mips64 {
         remaining: &'a [u8],
         ip: u64,
@@ -789,6 +833,9 @@ impl<'a> InstructionDecoder<'a> {
             InstructionSet::X86 => Self::X86(Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE)),
             InstructionSet::X86_32 => {
                 Self::X86(Decoder::with_ip(32, bytes, ip, DecoderOptions::NONE))
+            }
+            InstructionSet::X86_16 => {
+                Self::X86(Decoder::with_ip(16, bytes, ip, DecoderOptions::NONE))
             }
             InstructionSet::Aarch64 => Self::Aarch64 {
                 remaining: bytes,
@@ -844,6 +891,12 @@ impl<'a> InstructionDecoder<'a> {
                 ip,
                 position: 0,
             },
+            InstructionSet::M68k(cpu) => Self::M68k {
+                remaining: bytes,
+                ip,
+                position: 0,
+                cpu,
+            },
             InstructionSet::Arm32(mode) => Self::Arm32 {
                 remaining: bytes,
                 ip,
@@ -865,7 +918,8 @@ impl<'a> InstructionDecoder<'a> {
             | Self::Power { remaining, .. }
             | Self::Sparc { remaining, .. }
             | Self::Avr { remaining, .. }
-            | Self::Xtensa { remaining, .. } => !remaining.is_empty(),
+            | Self::Xtensa { remaining, .. }
+            | Self::M68k { remaining, .. } => !remaining.is_empty(),
             Self::Mips64 { remaining, .. } => !remaining.is_empty(),
         }
     }
@@ -881,7 +935,8 @@ impl<'a> InstructionDecoder<'a> {
             | Self::Power { position, .. }
             | Self::Sparc { position, .. }
             | Self::Avr { position, .. }
-            | Self::Xtensa { position, .. } => *position,
+            | Self::Xtensa { position, .. }
+            | Self::M68k { position, .. } => *position,
             Self::Mips64 { position, .. } => *position,
         }
     }
@@ -897,7 +952,8 @@ impl<'a> InstructionDecoder<'a> {
             | Self::Power { ip, .. }
             | Self::Sparc { ip, .. }
             | Self::Avr { ip, .. }
-            | Self::Xtensa { ip, .. } => *ip,
+            | Self::Xtensa { ip, .. }
+            | Self::M68k { ip, .. } => *ip,
             Self::Mips64 { ip, .. } => *ip,
         }
     }
@@ -1029,6 +1085,19 @@ impl<'a> InstructionDecoder<'a> {
                 *position += len;
                 *ip = compact.next_ip(*ip);
                 DecodedInstruction::Xtensa(compact)
+            }
+            Self::M68k {
+                remaining,
+                ip,
+                position,
+                cpu,
+            } => {
+                let compact = crate::m68k::Compact::decode(*ip, remaining, *cpu);
+                let len = usize::from(compact.len).clamp(1, remaining.len().max(1));
+                *remaining = &remaining[len.min(remaining.len())..];
+                *position += len;
+                *ip = compact.next_ip(*ip);
+                DecodedInstruction::M68k(compact)
             }
             Self::Mips64 {
                 remaining,
@@ -2014,7 +2083,7 @@ pub(crate) fn analyze_landing_pad_in_range(
     Ok(graph)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AnalysisProfile {
     Direct,
     X86Tables,
@@ -2153,6 +2222,12 @@ pub(crate) enum AnalysisProfile {
     /// for short signed CMP and AND immediates in shifted dispatches.
     /// Otherwise identical to Current, including PE no-return closure.
     PreSignedDispatch,
+    /// `Current` as sweep v186 saved it for ELF x86-64, and one-function
+    /// commands before v191: a jump with no guard whose selector a mask
+    /// bounds stays unresolved (not read as under
+    /// `jump_table::DispatchForms::unguarded`). Identical
+    /// to `Current` for every other format and architecture.
+    PreUnguardedTables,
     /// `Current` as sweep v133 saves it for little-endian ELF AArch64, and
     /// one-function commands before v180: a system call (`svc #0`) ends
     /// its path as a trap. Identical to `Current` for every other format
@@ -2249,13 +2324,19 @@ pub(crate) enum AnalysisProfile {
     /// forms of [`dispatch_forms`] are recovered on every PE x64 image, a
     /// large directory's included (analyzer
     /// `+reachable-disassembly-pe-tolerant-directory-v1`).
-    /// A PE i386 function is analyzed as under `I386Abi`.
+    /// A PE i386 function is analyzed as under `I386CallerCleanup`.
     Current,
-    /// Sweep v120 for PE i386 inputs, and one-function commands on them
-    /// (`Current`): the graphs of v70
+    /// Sweeps v120 and v128 for PE i386 inputs: the graphs of v70
     /// (`PreXbeKernelImports`) with import slots and callee stack evidence
     /// for 32-bit calls (`crate::x86_32_abi::annotate`).
     I386Abi,
+    /// Sweep v187 on PE i386: `I386Abi` with
+    /// inferred return cleanup when a nested call hides the stack depth.
+    I386Returns,
+    /// Sweep v188 and one-function commands on PE i386 distinguish
+    /// caller cleanup from a conditional plain return and bound nested
+    /// return inference.
+    I386CallerCleanup,
 }
 
 impl AnalysisProfile {
@@ -2293,6 +2374,7 @@ impl AnalysisProfile {
                 | Self::PrePeTolerantDirectory
                 | Self::PreShiftedDispatch
                 | Self::PreSignedDispatch
+                | Self::PreUnguardedTables
                 | Self::PreLinuxSyscalls
                 | Self::PreMachoUnwindRows
                 | Self::PreDarwinSyscalls
@@ -2341,6 +2423,7 @@ impl AnalysisProfile {
             | Self::PrePeTolerantDirectory
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
+            | Self::PreUnguardedTables
             | Self::PreLinuxSyscalls
             | Self::PreMachoUnwindRows
             | Self::PreDarwinSyscalls
@@ -2393,6 +2476,7 @@ impl AnalysisProfile {
             Self::Current
             | Self::PreShiftedDispatch
             | Self::PreSignedDispatch
+            | Self::PreUnguardedTables
             | Self::PeAnySizeDirectory => PeUnwindRule::ANY_SIZE,
             Self::PrePeTolerantDirectory | Self::PreUnoptimizedDispatch => PeUnwindRule {
                 in_code: true,
@@ -2449,7 +2533,7 @@ fn go_call_evidence(
     });
     let file_offset = |offset| index.table_file_offset.checked_add(offset);
     let callee = target
-        .filter(|_| isa != InstructionSet::X86_32)
+        .filter(|_| !matches!(isa, InstructionSet::X86_32 | InstructionSet::X86_16))
         .and_then(|function| {
             let proof = function.arg_liveness?;
             Some(GoCallTargetEvidence {
@@ -2849,8 +2933,13 @@ fn analyze_whole_function(
         profile,
         Policy::PreRustTables | Policy::PreRowBounds | Policy::PreElfClosure
     );
+    // Only `Current` itself reads the ELF x86-64 tables no guard bounds
+    // (sweeps from v191, one-function commands). Sweep v186 arrives as
+    // `PreUnguardedTables`, every other profile that is `Current` here as
+    // itself, and keeps the graphs it was saved with.
+    let unguarded_tables = profile == AnalysisProfile::Current;
     let legacy_shifted_immediates = profile == AnalysisProfile::PreSignedDispatch;
-    let profile = if legacy_shifted_immediates {
+    let profile = if legacy_shifted_immediates || profile == AnalysisProfile::PreUnguardedTables {
         AnalysisProfile::Current
     } else {
         profile
@@ -3052,6 +3141,9 @@ fn analyze_whole_function(
     let unoptimized_dispatch = crate::jump_table::DispatchForms {
         clamped: clamped_tables,
         legacy_shifted_immediates,
+        unguarded: unguarded_tables
+            && image.info.format == "elf"
+            && image.info.architecture == "x86_64",
         ..dispatch_forms(image, profile)
     };
     // Only `Current` itself settles the calls of PE x64 code that do not
@@ -3096,7 +3188,7 @@ fn analyze_whole_function(
             image,
             entry,
             limits,
-            AnalysisProfile::I386Abi,
+            AnalysisProfile::I386CallerCleanup,
             inferred_arm_mode,
             scratch,
         );
@@ -3249,6 +3341,9 @@ pub(crate) fn dispatch_forms(
         shifted: matches!(profile, AnalysisProfile::Current) && (elf || pe),
         legacy_shifted_immediates: false,
         clamped: false,
+        // Only `Current` itself reads them, decided before the profiles
+        // that are `Current` here are reduced to it (`analyze_whole_function`).
+        unguarded: false,
     }
 }
 
@@ -3470,6 +3565,7 @@ fn unguarded_rows_of(image: &Image, profile: AnalysisProfile) -> crate::jump_tab
         return UnguardedRows::Extent;
     }
     match profile {
+        AnalysisProfile::PreUnguardedTables => UnguardedRows::Disabled,
         AnalysisProfile::Current => UnguardedRows::Strict,
         AnalysisProfile::PreStrictTables
         | AnalysisProfile::PreUnoptimizedDispatch
@@ -3636,7 +3732,12 @@ fn analyze_function_as(
     darwin_syscalls: bool,
     pad_owner: Option<LandingPadOwner<'_>>,
 ) -> Result<FunctionGraph> {
-    if matches!(profile, AnalysisProfile::I386Abi) {
+    if matches!(
+        profile,
+        AnalysisProfile::I386Abi
+            | AnalysisProfile::I386Returns
+            | AnalysisProfile::I386CallerCleanup
+    ) {
         let mut graph = analyze_function_as(
             image,
             entry,
@@ -3659,7 +3760,7 @@ fn analyze_function_as(
             darwin_syscalls,
             pad_owner,
         )?;
-        crate::x86_32_abi::annotate(image, &mut graph);
+        crate::x86_32_abi::annotate(image, &mut graph, profile);
         return Ok(graph);
     }
     let profile = match profile {
@@ -4026,6 +4127,9 @@ fn analyze_function_as(
     }
     if annotate_imports {
         annotate_pe_imports(image, &mut graph, isa);
+    }
+    if image.info.format == crate::ne::FORMAT {
+        annotate_ne_relocations(image, &mut graph);
     }
     if xbe_kernel_imports {
         annotate_xbe_kernel_imports(image, &mut graph);
@@ -4782,6 +4886,79 @@ fn aarch64_slot_jump(block: &Block, index: usize) -> Option<pe_import_calls::PeI
             setup_address: Some(setup),
         }),
         Known::Address(..) => None,
+    }
+}
+
+/// Name the far calls and far jumps a 16-bit NE module's relocation records
+/// patch. Each record patches a far pointer; a far call or far jump whose
+/// inline pointer sits at a patched place becomes a call to the record's
+/// target — an internal address, or an import the decompiler names.
+fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
+    let relocations = match image.ne_relocation_index() {
+        Ok(Some(relocations)) => relocations,
+        Ok(None) => return,
+        Err(error) => {
+            // Far calls and jumps stay unsupported in the lift; say why.
+            graph.warnings.push(format!(
+                "NE relocation records were not read, so far calls and jumps are not resolved: {error}"
+            ));
+            return;
+        }
+    };
+    for block in &mut graph.blocks {
+        for record in &mut block.instructions {
+            // A far call (`9a`) or far jump (`ea`) with its inline 4-byte
+            // pointer: the pointer begins one byte into the instruction.
+            let bytes = record.bytes.as_str();
+            if record.size != 5 || !(bytes.starts_with("9a") || bytes.starts_with("ea")) {
+                continue;
+            }
+            let pointer = record.address + 1;
+            let Some(target) = relocations.get(&pointer) else {
+                continue;
+            };
+            record.pe_import = Some(Box::new(ne_relocation_transfer(pointer, target)));
+        }
+    }
+}
+
+/// The import-transfer record for an NE relocation: an internal target keeps
+/// an empty library (the decompiler resolves it as a direct address), an
+/// import keeps its module name and function name or ordinal.
+pub(crate) fn ne_relocation_transfer(
+    pointer: u64,
+    target: &crate::ne::NeRelocation,
+) -> PeImportTransfer {
+    let (slot_address, library, name, ordinal) = match target {
+        crate::ne::NeRelocation::Internal { address } => (*address, String::new(), None, None),
+        crate::ne::NeRelocation::Import {
+            library,
+            name,
+            ordinal,
+        } => (pointer, library.clone(), name.clone(), *ordinal),
+    };
+    PeImportTransfer {
+        use_site: pe_import_calls::PeImportUse {
+            slot_address: pointer,
+            load_address: pointer - 1,
+            setup_address: None,
+        },
+        target: crate::pe_metadata::PeImportTarget {
+            slot_address,
+            iat_file_offset: 0,
+            descriptor_file_offset: 0,
+            lookup_file_offset: 0,
+            library: crate::pe_metadata::PeString {
+                text: library,
+                file_offset: 0,
+            },
+            name: name.map(|text| crate::pe_metadata::PeString {
+                text,
+                file_offset: 0,
+            }),
+            ordinal,
+            table: crate::pe_metadata::PeImportTable::NeRelocation,
+        },
     }
 }
 
@@ -5656,9 +5833,7 @@ fn aarch64_stack_offsets(graph: &FunctionGraph) -> BTreeMap<u64, i64> {
             if matches!(record.flow.as_str(), "call" | "indirect_call") {
                 state = [None; 32];
                 state[SP] = before[SP];
-                for reg in 19..=29 {
-                    state[reg] = before[reg];
-                }
+                state[19..=29].copy_from_slice(&before[19..=29]);
                 continue;
             }
             // Pure control transfers and hint instructions write no GPR or SP.
@@ -6392,7 +6567,7 @@ fn after_call(
         }
         let rest = bytes.get(offset as usize..)?;
         match isa {
-            InstructionSet::X86 | InstructionSet::X86_32 => {
+            InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16 => {
                 let DecodedInstruction::X86(instruction) =
                     InstructionDecoder::new(isa, rest, cursor).decode()
                 else {
@@ -6438,7 +6613,8 @@ fn after_call(
             | InstructionSet::Sparc(_)
             | InstructionSet::Avr
             | InstructionSet::Xtensa
-            | InstructionSet::Mips(_) => {
+            | InstructionSet::Mips(_)
+            | InstructionSet::M68k(_) => {
                 return None;
             }
         }
@@ -7213,7 +7389,8 @@ pub(crate) fn is_x86_noreturn_trap(record: &InstructionRecord) -> bool {
 
 fn is_true_noreturn_trap(isa: InstructionSet, record: &InstructionRecord) -> bool {
     match isa {
-        InstructionSet::X86 | InstructionSet::X86_32 => {
+        InstructionSet::M68k(_) => false,
+        InstructionSet::X86_16 | InstructionSet::X86 | InstructionSet::X86_32 => {
             matches!(record.bytes.as_slice(), [0x0f, 0x0b] | [0xcd, 0x29])
         }
         InstructionSet::Aarch64 => {
@@ -7656,7 +7833,7 @@ fn examine_no_return(
                 // UD2 and INT 29h (__fastfail) on x86; UDF and BRK #1 on
                 // AArch64. A breakpoint can be continued and proves nothing.
                 "trap" => match isa {
-                    InstructionSet::X86 | InstructionSet::X86_32 => {
+                    InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16 => {
                         matches!(&*record.bytes.as_str(), "0f0b" | "cd29")
                     }
                     InstructionSet::Aarch64 => {
@@ -7675,6 +7852,9 @@ fn examine_no_return(
                         matches!(&*record.bytes.as_str(), "000000" | "6df0")
                     }
                     InstructionSet::Mips(_) => false,
+                    // `illegal` (0x4afc) takes the illegal-instruction
+                    // exception by definition; a handler may resume.
+                    InstructionSet::M68k(_) => false,
                     // UNIMP (C.UNIMP, or CSRRW zero, cycle, zero) is
                     // illegal by definition; EBREAK can be continued.
                     InstructionSet::Riscv(_) => {
@@ -8653,8 +8833,10 @@ fn analyze_seeded_with_text_scratch<const RENDER_TEXT: bool, const DEFER_X86_TEX
                 let current = decoder.ip();
                 // Refresh the buffer before decoding a potentially split instruction.
                 if bytes.len() - position < max_instruction_bytes
-                    && ((!matches!(isa, InstructionSet::X86_32 | InstructionSet::Arm32(_)))
-                        || position != 0)
+                    && ((!matches!(
+                        isa,
+                        InstructionSet::X86_32 | InstructionSet::X86_16 | InstructionSet::Arm32(_)
+                    )) || position != 0)
                     && current
                         .checked_add(max_instruction_bytes as u64 - 1)
                         .is_some_and(|last| last < read_end && source.is_executable_address(last))
@@ -9138,6 +9320,15 @@ fn analyze_seeded_with_text_scratch<const RENDER_TEXT: bool, const DEFER_X86_TEX
                     stop_path = true;
                     break;
                 }
+                if isa == InstructionSet::X86_16 && (next >> 16) != (current >> 16) {
+                    // A 16-bit fall-through leaves its segment's 64 KiB
+                    // window: the next segment is a separate code window.
+                    if leaders.insert(next) {
+                        queue.push_back(next);
+                    }
+                    stop_path = true;
+                    break;
+                }
             }
 
             if stop_path {
@@ -9318,7 +9509,6 @@ fn remove_illegal_it_entries(
 
 fn finalize(
     entry: u64,
-    extra_entries: &[u64],
     decoded: impl IntoIterator<Item = (u64, InstructionRecord)>,
     leaders: BTreeSet<u64>,
     calls: BTreeMap<u64, u64>,
@@ -9328,7 +9518,7 @@ fn finalize(
 ) -> FunctionGraph {
     finalize_tracked(
         entry,
-        extra_entries,
+        &[],
         decoded,
         |address| leaders.contains(&address),
         |address| calls.get(&address).copied(),
@@ -9525,7 +9715,8 @@ fn push_block(blocks: &mut Vec<Block>, current: &mut Vec<InstructionRecord>) {
     }
     // Keep the assembly buffer for the next block and size the retained
     // allocation to this block's instruction count.
-    let instructions: Vec<_> = current.drain(..).collect();
+    // The block now owns the decoded records. Draining would allocate a second buffer.
+    let instructions = std::mem::take(current);
     let start = instructions[0].address;
     let successors = instructions
         .last()
