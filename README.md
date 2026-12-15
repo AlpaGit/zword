@@ -30,35 +30,35 @@ Use Rust 1.98.1 or later. To update a source build, run `git pull --ff-only` and
 
 ## Benchmarks
 
-Zword 0.2.2-alpagit (`2c65587`) and Ghidra 12.2 ran on the same 8-core Linux VM with the same stripped public binaries. Each pair lists Zword first. Zword times and peak memory are medians of three fresh exports on December 15, 2026. Ghidra ran on December 8.
+Zword 0.2.2-alpagit (`c2227e0`) and Ghidra 12.2 ran on the same 8-core Linux VM with the same stripped public binaries. Each pair lists Zword first. Zword times and peak memory are medians of three fresh exports on December 15, 2026. Ghidra ran on December 8.
 
 | Binary | Target | MiB | Seconds | Speedup | Peak MiB | Functions found | Complete / OK | Call graph | Params | Calls resolved (sample) | Zword unknown (full) | Modeled |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| inventory-gcc | ELF x64 C | 0.02 | 0.0217 / 10.04 | 461.8x | 32 / 567 | - | 89.5% / 100.0% | - | - | - / 100.0% (16/16) | 1 | 100.0% / 100.0% |
-| inventory.exe | PE x64 C | 0.14 | 0.13 / 17.09 | 128.3x | 50 / 810 | - | 84.6% / 100.0% | - | - | - / 76.8% (43/56) | 68 | 100.0% / 100.0% |
-| tar | ELF x64 C | 0.44 | 0.43 / 20.02 | 47.1x | 69 / 934 | - | 92.7% / 99.9% | - | - | - / 100.0% (133/133) | 53 | 99.9% / 100.0% |
-| sqlite3 | ELF x64 C | 1.68 | 1.26 / 48.54 | 38.6x | 101 / 1797 | 100.0% / 63.2% | 89.3% / 100.0% | 100.0% / 94.8% | 76.9% / 100.0% | 100.0% (171/171) / 98.1% (106/108) | 181 | 100.0% / 100.0% |
-| zstd | ELF x64 C | 0.81 | 0.79 / 26.94 | 34.0x | 86 / 1211 | 100.0% / 66.2% | 89.4% / 100.0% | 100.0% / 58.2% | 86.7% / 90.0% | 100.0% (161/161) / 100.0% (139/139) | 23 | 100.0% / 100.0% |
+| inventory-gcc | ELF x64 C | 0.02 | 0.0213 / 10.04 | 471.0x | 32 / 567 | - | 89.5% / 100.0% | - | - | - / 100.0% (16/16) | 1 | 100.0% / 100.0% |
+| inventory.exe | PE x64 C | 0.14 | 0.13 / 17.09 | 126.9x | 50 / 810 | - | 85.0% / 100.0% | - | - | - / 76.8% (43/56) | 68 | 100.0% / 100.0% |
+| tar | ELF x64 C | 0.44 | 0.44 / 20.02 | 45.3x | 68 / 934 | - | 93.5% / 99.9% | - | - | - / 100.0% (133/133) | 53 | 99.9% / 100.0% |
+| sqlite3 | ELF x64 C | 1.68 | 1.29 / 48.54 | 37.6x | 100 / 1797 | 100.0% / 63.2% | 89.6% / 100.0% | 100.0% / 94.8% | 76.9% / 100.0% | 100.0% (171/171) / 98.1% (106/108) | 181 | 100.0% / 100.0% |
+| zstd | ELF x64 C | 0.81 | 0.77 / 26.94 | 35.2x | 86 / 1211 | 100.0% / 66.2% | 90.2% / 100.0% | 100.0% / 58.2% | 86.7% / 90.0% | 100.0% (161/161) / 100.0% (139/139) | 23 | 100.0% / 100.0% |
 | simdjson-cli | ELF x64 C++ | 0.50 | 0.35 / 22.34 | 63.5x | 110 / 1021 | 100.0% / 32.8% | 88.4% / 100.0% | 100.0% / 85.0% | 71.4% / 88.9% | 100.0% (306/306) / 99.1% (223/225) | 9 | 100.0% / 100.0% |
-| ninja | ELF x64 C++ | 0.43 | 0.49 / 21.58 | 43.8x | 70 / 994 | 100.0% / 69.6% | 78.0% / 99.8% | 100.0% / 62.4% | 64.3% / 66.7% | 100.0% (555/555) / 100.0% (204/204) | 67 | 100.0% / 100.0% |
-| ripgrep | ELF x64 Rust | 5.14 | 2.63 / 79.73 | 30.4x | 127 / 2064 | 100.0% / 40.7% | 64.4% / 99.5% | 100.0% / 60.3% | 28.6% / 27.3% | 100.0% (933/933) / 96.1% (222/231) | 67 | 100.0% / 100.0% |
-| esbuild | ELF x64 Go | 10.59 | 3.31 / 174.19 | 52.6x | 165 / 4734 | 100.0% / 59.3% | 95.1% / 100.0% | 100.0% / 89.8% | 33.3% / 21.4% | 100.0% (311/311) / 100.0% (283/283) | 122 | 100.0% / 100.0% |
-| dotnet-aot | ELF x64 C# AOT | 3.22 | 2.45 / 78.76 | 32.1x | 122 / 1634 | 100.0% / 60.0% | 97.0% / 100.0% | 100.0% / 67.7% | 85.7% / 77.8% | 100.0% (229/229) / 100.0% (85/85) | 401 | 100.0% / 100.0% |
-| redis-server | ELF x64 C | 3.81 | 4.35 / 72.76 | 16.7x | 103 / 1742 | 100.0% / 80.7% | 84.3% / 100.0% | 100.0% / 64.7% | 86.7% / 90.0% | 100.0% (298/298) / 100.0% (131/131) | 417 | 100.0% / 100.0% |
-| zword-self | ELF x64 Rust | 34.50 | 23.27 / >600 | - | 351 / 4201 | 100.0% / 80.0% | 82.0% / - | 100.0% / 84.1% | 20.0% / 23.1% | 100.0% (1203/1203) / 99.8% (601/602) | 489 | 100.0% / 100.0% |
-| caddy | ELF x64 Go | 56.04 | 15.49 / error | - | 406 / 2879 | 100.0% / - | 98.7% / - | 100.0% / - | - | - | 126 | - |
-| sqlite3-pe | PE x64 C | 1.61 | 2.01 / 93.88 | 46.6x | 109 / 1703 | 99.9% / 97.3% | 94.7% / 100.0% | 100.0% / 100.0% | 86.7% / 80.0% | 100.0% (94/94) / 100.0% (89/89) | 153 | 100.0% / 100.0% |
-| zstd-pe | PE x64 C | 0.86 | 0.68 / 56.68 | 83.8x | 87 / 1475 | 100.0% / 94.9% | 93.0% / 100.0% | 100.0% / 100.0% | 86.7% / 86.7% | 100.0% (166/166) / 100.0% (201/201) | 55 | 100.0% / 100.0% |
-| sqlite3-arm64 | ELF Arm64 C | 1.64 | 1.85 / 58.36 | 31.5x | 92 / 2333 | 100.0% / 74.2% | 90.7% / 100.0% | 100.0% / 98.4% | 100.0% / 100.0% | 100.0% (148/148) / 100.0% (81/81) | 19 | 100.0% / 100.0% |
-| zstd-arm64 | ELF Arm64 C | 0.76 | 0.53 / 41.73 | 78.6x | 85 / 1246 | 100.0% / 76.7% | 96.1% / 100.0% | 100.0% / 79.7% | 93.3% / 83.3% | 100.0% (551/551) / 100.0% (255/255) | 17 | 100.0% / 100.0% |
+| ninja | ELF x64 C++ | 0.43 | 0.42 / 21.58 | 51.3x | 70 / 994 | 100.0% / 69.6% | 78.7% / 99.8% | 100.0% / 62.4% | 64.3% / 66.7% | 100.0% (555/555) / 100.0% (204/204) | 67 | 100.0% / 100.0% |
+| ripgrep | ELF x64 Rust | 5.14 | 2.47 / 79.73 | 32.3x | 123 / 2064 | 100.0% / 40.7% | 83.9% / 99.5% | 100.0% / 60.3% | 28.6% / 27.3% | 100.0% (933/933) / 96.1% (222/231) | 67 | 100.0% / 100.0% |
+| esbuild | ELF x64 Go | 10.59 | 3.16 / 174.19 | 55.2x | 165 / 4734 | 100.0% / 59.3% | 95.4% / 100.0% | 100.0% / 89.8% | 33.3% / 21.4% | 100.0% (311/311) / 100.0% (283/283) | 122 | 100.0% / 100.0% |
+| dotnet-aot | ELF x64 C# AOT | 3.22 | 2.40 / 78.76 | 32.8x | 125 / 1634 | 100.0% / 60.0% | 97.2% / 100.0% | 100.0% / 67.7% | 85.7% / 77.8% | 100.0% (229/229) / 100.0% (85/85) | 401 | 100.0% / 100.0% |
+| redis-server | ELF x64 C | 3.81 | 3.13 / 72.76 | 23.3x | 104 / 1742 | 100.0% / 80.7% | 85.8% / 100.0% | 100.0% / 64.7% | 86.7% / 90.0% | 100.0% (298/298) / 100.0% (131/131) | 417 | 100.0% / 100.0% |
+| zword-self | ELF x64 Rust | 34.50 | 23.54 / >600 | - | 348 / 4201 | 100.0% / 80.0% | 87.5% / - | 100.0% / 84.1% | 20.0% / 23.1% | 100.0% (1203/1203) / 99.8% (601/602) | 489 | 100.0% / 100.0% |
+| caddy | ELF x64 Go | 56.04 | 15.96 / error | - | 412 / 2879 | 100.0% / - | 99.0% / - | 100.0% / - | - | - | 126 | - |
+| sqlite3-pe | PE x64 C | 1.61 | 2.22 / 93.88 | 42.3x | 111 / 1703 | 99.9% / 97.3% | 94.8% / 100.0% | 100.0% / 100.0% | 86.7% / 80.0% | 100.0% (94/94) / 100.0% (89/89) | 153 | 100.0% / 100.0% |
+| zstd-pe | PE x64 C | 0.86 | 0.76 / 56.68 | 75.0x | 86 / 1475 | 100.0% / 94.9% | 93.0% / 100.0% | 100.0% / 100.0% | 86.7% / 86.7% | 100.0% (166/166) / 100.0% (201/201) | 55 | 100.0% / 100.0% |
+| sqlite3-arm64 | ELF Arm64 C | 1.64 | 1.93 / 58.36 | 30.2x | 95 / 2333 | 100.0% / 74.2% | 91.0% / 100.0% | 100.0% / 98.4% | 100.0% / 100.0% | 100.0% (148/148) / 100.0% (81/81) | 19 | 100.0% / 100.0% |
+| zstd-arm64 | ELF Arm64 C | 0.76 | 0.56 / 41.73 | 75.1x | 84 / 1246 | 100.0% / 76.7% | 96.9% / 100.0% | 100.0% / 79.7% | 93.3% / 83.3% | 100.0% (551/551) / 100.0% (255/255) | 17 | 100.0% / 100.0% |
 
 Zword requires strict completion. Ghidra includes partial output. Function recall uses debug twins. Graph and parameter checks use samples. Modeled counts functions without opaque operations in the sample or, for the three smaller fixtures without debug twins, in the full export. A dash means no measurement. Ghidra timed out on Zword and failed on Caddy.
 
-Of 154,283 candidates, 140,807 met the strict completion criteria, 13,476 were partial and none failed. Input counts matched 101,680 of 146,214 headers, up 286 net from `acd0782`. In C, C++ and Rust, 5,423 of 177,531 explicit argument lists conflicted with debug information.
+Of 154,283 candidates, 144,814 met the strict completion criteria (up 4,007 net from `2c65587`), 9,469 were partial and none failed. Input counts matched 101,680 of 146,214 headers. In C, C++ and Rust, 5,423 of 177,531 explicit argument lists conflicted with debug information.
 
 Call samples differ by tool. Zword checks literal `(?)` markers in the sample. The full sweep includes unknown argument comments and trailing output bindings. Its 2,268 occurrences span 1,830 instruction and destination pairs. All 25,497 rendered Caddy bounds checks matched their encoded operands. Another 160 sites were outside the rendered output. Across eight Go assembly helpers, 4,585 of 4,591 direct calls matched the expected input locations. Six remained unknown after writes to X15. Argument values remain unverified.
 
-On full Go sweeps, input counts matched debug declarations in 6,617 of 8,573 esbuild functions and 55,762 of 72,078 Caddy functions. Return presence matched in 7,265 of 8,520 on esbuild, 68,095 of 71,721 on Caddy and 6,379 of 6,414 on dotnet-aot. Ambiguous results were excluded. Return counts and values remain unverified.
+On full Go sweeps, input counts matched debug declarations in 6,617 of 8,573 esbuild functions and 55,762 of 72,078 Caddy functions. Return presence matched in 7,267 of 8,520 on esbuild, 68,096 of 71,721 on Caddy and 6,379 of 6,414 on dotnet-aot. Ambiguous results were excluded. Return counts and values remain unverified.
 
 New sweeps store tokens and semantic documents directly when they decode a landing pad. This increases disk use on Rust, C++ and NativeAOT binaries. For older pins that lack the landing pad graph, run a fresh sweep to read those documents.
 
