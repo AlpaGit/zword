@@ -5302,7 +5302,7 @@ impl ProfileSource<'_> {
         let has_table = parts.go_table.get_or_init(|| {
             image
                 .go_call_index()
-                .is_some_and(|index| index.table.layout == crate::go_pclntab::Go120)
+                .is_some_and(|index| index.table.layout == crate::go_pclntab::GoPclnLayout::Go120)
         });
         has_table.then(|| for_binary(root, binary_id, Some(image)))
     }
