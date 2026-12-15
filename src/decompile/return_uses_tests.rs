@@ -49,6 +49,39 @@ fn strict67_index(after: &[u8], extra: &[(u64, &[u8])]) -> CallerIndex {
 }
 
 #[test]
+fn strict67_each_indirection_needs_a_unique_immutable_slot() {
+    let rows = [(0x2008, 0x2100), (0x2120, 0x1100)];
+    let run = |before: &[u8], slots: &[(u64, u64)], writable: Option<u64>| {
+        let body = [
+            &[0x48, 0x8d, 0x0d, 0x79, 0x0f, 0, 0][..], // lea rcx, [rip + 0xf79]
+            &[0x48, 0x8b, 0x41, 8],                    // mov rax, [rcx + 8]
+            before,
+            &[0xff, 0x50, 0x20, 0x48, 0x85, 0xd2, 0xc3],
+        ]
+        .concat();
+        let mut idx = strict67_index(&[0xc3], &[(0x80, &body)]);
+        idx.exact_vtables(
+            slots,
+            &[(0x2000, 0x1080)],
+            std::slice::from_ref(&(0x2000..0x2200)),
+            |s| writable != Some(s),
+        );
+        idx.second_result_precise(0x1100, true)
+    };
+    assert_eq!(
+        run(&[], &rows, None),
+        Some(SecondResult::ReadViaVtable { call: 0x108b })
+    );
+    for (slot, _) in rows {
+        assert_eq!(run(&[], &rows, Some(slot)), None);
+    }
+    assert_eq!(run(&[], &[rows[0], rows[1], rows[1]], None), None);
+    assert_eq!(run(&[], &[rows[0], (0x211c, 0x1100), rows[1]], None), None);
+    assert_eq!(run(&[0x48, 0x89, 0x07], &rows, None), None); // possible alias
+    assert_eq!(run(&[0x48, 0x83, 0xc0, 8], &rows, None), None); // transformed pointer
+}
+
+#[test]
 fn strict67_callee_reads_live_results_before_killing_rax() {
     let next = [call(5, 0x180).as_slice(), &[0xc3]].concat();
     for read in [
@@ -70,6 +103,23 @@ fn strict67_indirect_call_can_consume_live_results() {
             .unread_result(0x1100)
             .is_none()
     );
+}
+
+#[test]
+fn strict67_unresolved_predecessor_cannot_clear_a_possible_second_use() {
+    let after = [
+        &[0xff, 0xe0][..],
+        call(7, 0x100).as_slice(),
+        &[0x48, 0x89, 0xc1, 0x48, 0x89, 0xd3, 0xc3],
+    ]
+    .concat();
+    let idx = strict67_index(&after, &[]);
+    let source = Callers {
+        unread: None,
+        documented: false,
+    };
+    assert!(idx.uncertain_result(0x1100, &source));
+    assert_eq!(idx.second_result_precise(0x1100, true), None);
 }
 
 #[test]

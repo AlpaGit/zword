@@ -1797,7 +1797,11 @@ fn native_with_scratch(
                 convention,
                 crate::ir::CallConvention::GoInternalAmd64 | crate::ir::CallConvention::SysvAmd64
             ) && callees.go_return(ir.entry) == Some(crate::go_pclntab::GoReturn::Void))
-            || (profile.has_return_precision()
+            // The aggregate Go classification excludes a float bank but
+            // cannot prove which integer results a returning path supplies.
+            // In particular a bare RET may forward several input registers.
+            || (!profile.strict_returns()
+                && profile.has_return_precision()
                 && matches!(
                     convention,
                     crate::ir::CallConvention::GoInternalAmd64

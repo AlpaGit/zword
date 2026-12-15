@@ -89,57 +89,73 @@ impl CallerIndex {
             .targeting(entry)
             .iter()
             .take(MAX_CALL_SITES)
-            .any(|(_, next)| {
-                let Some((owner, end)) = self.range_bounds(next - 5) else {
-                    return false;
-                };
-                self.linear_use(next, owner, &mut factory, false) == RdxAccess::Read
-                    && self.possible_call(owner, end, next, entry)
-            })
+            .any(|(_, next)| self.possible_second_use(next, entry, &mut factory))
     }
 
-    /// Explore both successors for warnings only. Feasibility would need
-    /// a separate proof before this could certify a pair.
-    fn possible_call(&self, owner: u64, end: u64, next: u64, target: u64) -> bool {
-        let mut work = [owner; 32];
-        let mut count = 1;
-        let mut budget = MAX_STEPS;
-        while count != 0 {
-            count -= 1;
-            let mut at = work[count];
-            while budget > 0 && (owner..end).contains(&at) {
-                budget -= 1;
-                let Some(ins) = self.decode_at(at) else { break };
-                if ins.next_ip() > end {
-                    break;
-                }
-                if at == next - 5 {
-                    return ins.flow_control() == FlowControl::Call
-                        && near_target(&ins) == Some(target)
-                        && ins.next_ip() == next;
-                }
-                at = ins.next_ip();
-                match ins.flow_control() {
-                    FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {}
-                    FlowControl::UnconditionalBranch => {
-                        let Some(dest) = near_target(&ins) else { break };
-                        at = dest;
-                    }
-                    FlowControl::ConditionalBranch => {
-                        if count == work.len() {
-                            return true;
-                        }
-                        let Some(dest) = near_target(&ins) else { break };
-                        work[count] = dest;
-                        count += 1;
-                    }
-                    _ => break,
-                }
-            }
+    /// The caller graph may be open, for example after an indirect branch.
+    /// A missing edge cannot prove a consumer impossible. Check the decoded
+    /// continuation for an ambiguity only. It never supplies a Read answer.
+    fn possible_second_use(
+        &self,
+        next: u64,
+        target: u64,
+        factory: &mut InstructionInfoFactory,
+    ) -> bool {
+        let site = next - 5;
+        let Some(call) = self.decode_at(site) else {
+            return false;
+        };
+        if call.flow_control() != FlowControl::Call
+            || near_target(&call) != Some(target)
+            || call.next_ip() != next
+        {
+            return false;
         }
-        // An exhausted search cannot exclude the suspected consumer.
-        // This only retains an issue. It never certifies a call or jump.
-        budget == 0
+        let mut at = next;
+        for _ in 0..32 {
+            let Some(ins) = self.decode_at(at) else {
+                return false;
+            };
+            match rdx_access(factory, &ins) {
+                RdxAccess::Read => return !self.inside_instruction(site),
+                RdxAccess::None => {}
+                _ => return false,
+            }
+            if !matches!(
+                ins.flow_control(),
+                FlowControl::Next | FlowControl::ConditionalBranch
+            ) {
+                return false;
+            }
+            at = ins.next_ip();
+        }
+        false
+    }
+
+    /// Rule out byte matches inside a decoded operand. Once control flow
+    /// forks, missing ownership blocks a positive proof but cannot show
+    /// that an apparent reader is dead.
+    fn inside_instruction(&self, site: u64) -> bool {
+        let Some((mut at, _)) = self.range_bounds(site) else {
+            return false;
+        };
+        for _ in 0..MAX_STEPS {
+            if at >= site {
+                break;
+            }
+            let Some(ins) = self.decode_at(at) else { break };
+            if ins.next_ip() > site {
+                return true;
+            }
+            if !matches!(
+                ins.flow_control(),
+                FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                break;
+            }
+            at = ins.next_ip();
+        }
+        false
     }
 
     pub(super) fn exact_vtables(

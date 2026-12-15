@@ -1640,6 +1640,30 @@ fn strict67_scalar_width_must_agree_at_each_return() {
 }
 
 #[test]
+fn strict67_nonfloat_bank_does_not_render_a_forwarded_go_result() {
+    struct Aggregate;
+    impl super::calls::CalleeSource for Aggregate {
+        fn go_compiled_entry(&self, _: u64) -> bool {
+            true
+        }
+        fn go_return(&self, _: u64) -> Option<crate::go_pclntab::GoReturn> {
+            Some(crate::go_pclntab::GoReturn::NonVoid)
+        }
+        fn go_return_non_float(&self, _: u64) -> bool {
+            true
+        }
+    }
+    let mut f = block(&[RET]);
+    f.format = "elf".to_owned();
+    let out = super::pipeline::run_with(
+        &f,
+        &super::pipeline::Context::for_profile(profile::current()),
+        &Aggregate,
+    );
+    assert_eq!(out.decompilation.status, DecompilationStatus::Partial);
+}
+
+#[test]
 fn strict67_store_does_not_disprove_entry_on_a_sibling_path() {
     let mut f = graph(&[
         (&[&[0x48, 0x85, 0xff], &[0x74, 6]], &[1, 2]),
