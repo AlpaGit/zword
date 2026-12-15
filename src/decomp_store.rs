@@ -4858,6 +4858,9 @@ mod callee_log {
     const GO_MAP_INITIALIZER: u8 = 77;
     const READ_RDX_VIA_SLOT: u8 = 78;
     const UNREAD_XMM0_BY_EXITS: u8 = 79;
+    const READ_RDX_VIA_CHAIN: u8 = 80;
+    const READ_LOW_XMM0_F32: u8 = 81;
+    const READ_LOW_XMM0_F64: u8 = 82;
 
     use crate::decompile::calls::ResultProof;
 
@@ -4868,6 +4871,9 @@ mod callee_log {
             ResultProof::GoMapInitializer => GO_MAP_INITIALIZER,
             ResultProof::ReadRdxViaSlot => READ_RDX_VIA_SLOT,
             ResultProof::UnreadXmm0ByExits => UNREAD_XMM0_BY_EXITS,
+            ResultProof::ReadRdxViaChain => READ_RDX_VIA_CHAIN,
+            ResultProof::ReadLowXmm0F32 => READ_LOW_XMM0_F32,
+            ResultProof::ReadLowXmm0F64 => READ_LOW_XMM0_F64,
         }
     }
     const STRICT_RETURN_VERSION: u8 = 54;
@@ -4878,6 +4884,8 @@ mod callee_log {
     const DARWIN_STACK_CHECK_RESULT_PROOF_VERSION: u8 = 59;
     const EXIT_PROOF_VERSION: u8 = 60;
     const DARWIN_STACK_CHECK_EXIT_PROOF_VERSION: u8 = 61;
+    const OPERAND_PROOF_VERSION: u8 = 62;
+    const DARWIN_STACK_CHECK_OPERAND_PROOF_VERSION: u8 = 63;
     const SEARCH_INCOMPLETE_JSON: &str = "\"search_incomplete\"";
 
     fn non_float_return_tag(convention: CallConvention) -> Option<u8> {
@@ -5058,6 +5066,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_RESULT_PROOF_VERSION
                     | EXIT_PROOF_VERSION
                     | DARWIN_STACK_CHECK_EXIT_PROOF_VERSION
+                    | OPERAND_PROOF_VERSION
+                    | DARWIN_STACK_CHECK_OPERAND_PROOF_VERSION
             )
         })
     }
@@ -6312,7 +6322,7 @@ mod callee_log {
                     let max_tag = if strict_returns {
                         // The canonical check binds the highest tag to
                         // its version even in a mixed journal.
-                        UNREAD_XMM0_BY_EXITS
+                        READ_LOW_XMM0_F64
                     } else if allow_return_precision {
                         GO_ARM64_NON_FLOAT_RETURN
                     } else if allow_wide_call_arity {
@@ -6344,6 +6354,9 @@ mod callee_log {
                             | GO_MAP_INITIALIZER
                             | READ_RDX_VIA_SLOT
                             | UNREAD_XMM0_BY_EXITS
+                            | READ_RDX_VIA_CHAIN
+                            | READ_LOW_XMM0_F32
+                            | READ_LOW_XMM0_F64
                             | UNREAD_FLOAT_RESULT
                             | SYSV_NON_FLOAT_RETURN
                             | WIN64_NON_FLOAT_RETURN
@@ -7124,6 +7137,9 @@ mod callee_log {
                     | GO_ARM64_NON_FLOAT_RETURN => profile.has_return_precision(),
                     UNCERTAIN_RESULT => profile.strict_returns(),
                     UNREAD_XMM0_BY_EXITS => profile.has_exit_summaries(),
+                    READ_RDX_VIA_CHAIN | READ_LOW_XMM0_F32 | READ_LOW_XMM0_F64 => {
+                        profile.has_operand_chains()
+                    }
                     UNREAD_XMM0 | UNREAD_RDX | GO_MAP_INITIALIZER | READ_RDX_VIA_SLOT => {
                         profile.has_register_discard_proofs()
                     }
@@ -7320,7 +7336,10 @@ mod callee_log {
             let strict = input_tag == Some(UNCERTAIN_RESULT) || self.extension.has_uncertain_body();
             let incomplete = self.extension.incomplete_search();
             let proof = input_tag.is_some_and(|tag| tag >= UNREAD_XMM0);
+            let operands = input_tag.is_some_and(|tag| tag >= READ_RDX_VIA_CHAIN);
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if operands => OPERAND_PROOF_VERSION,
+                (true, false) if operands => DARWIN_STACK_CHECK_OPERAND_PROOF_VERSION,
                 (true, true) if input_tag == Some(UNREAD_XMM0_BY_EXITS) => EXIT_PROOF_VERSION,
                 (true, false) if input_tag == Some(UNREAD_XMM0_BY_EXITS) => {
                     DARWIN_STACK_CHECK_EXIT_PROOF_VERSION
@@ -7520,7 +7539,12 @@ mod callee_log {
                 version,
                 EXIT_PROOF_VERSION | DARWIN_STACK_CHECK_EXIT_PROOF_VERSION
             );
-            let proof = exits
+            let operands = matches!(
+                version,
+                OPERAND_PROOF_VERSION | DARWIN_STACK_CHECK_OPERAND_PROOF_VERSION
+            );
+            let proof = operands
+                || exits
                 || matches!(
                     version,
                     RESULT_PROOF_VERSION | DARWIN_STACK_CHECK_RESULT_PROOF_VERSION
@@ -7636,6 +7660,7 @@ mod callee_log {
                 | SEARCH_INCOMPLETE_VERSION
                 | RESULT_PROOF_VERSION
                 | EXIT_PROOF_VERSION
+                | OPERAND_PROOF_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7665,6 +7690,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_SEARCH_INCOMPLETE_VERSION
                 | DARWIN_STACK_CHECK_RESULT_PROOF_VERSION
                 | DARWIN_STACK_CHECK_EXIT_PROOF_VERSION
+                | DARWIN_STACK_CHECK_OPERAND_PROOF_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7802,7 +7828,8 @@ mod callee_log {
                 || has_vtable_second
                 || input_tag.is_some_and(|tag| tag >= GO_RETURN_NON_FLOAT);
             ensure!(
-                exits == (input_tag == Some(UNREAD_XMM0_BY_EXITS))
+                operands == input_tag.is_some_and(|tag| tag >= READ_RDX_VIA_CHAIN)
+                    && exits == (input_tag == Some(UNREAD_XMM0_BY_EXITS))
                     && proof == needs_proof
                     && incomplete == (needs_incomplete && !needs_proof)
                     && strict_returns == needs_strict
@@ -12777,6 +12804,50 @@ mod tests {
         assert!(CalleeLog::decode_for(&bytes, ENTRY, old).is_err());
         bytes[0] = 52;
         assert!(CalleeLog::decode_for(&bytes, ENTRY, current).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn chain73_operand_answers_are_canonical_only_from_generation_fourteen() -> Result<()> {
+        use crate::decompile::{
+            calls::{CalleeSource, ResultProof},
+            profile,
+        };
+        struct Yes;
+        impl CalleeSource for Yes {
+            fn result_proof(&self, _: u64, _: ResultProof) -> bool {
+                true
+            }
+            fn darwin_stack_check_slot(&self, _: u64) -> bool {
+                true
+            }
+        }
+        let current = profile::current();
+        for darwin in [false, true] {
+            for proof in [
+                ResultProof::ReadRdxViaChain,
+                ResultProof::ReadLowXmm0F32,
+                ResultProof::ReadLowXmm0F64,
+            ] {
+                let rec = Recording::for_profile(&Yes, current);
+                if darwin {
+                    assert!(rec.darwin_stack_check_slot(ENTRY));
+                }
+                assert!(rec.result_proof(ENTRY, ResultProof::UnreadXmm0ByExits));
+                assert!(rec.result_proof(ENTRY, proof));
+                let mut wire = rec.into_log().encode_v2(ENTRY)?;
+                assert_eq!(wire[0], if darwin { 63 } else { 62 });
+                assert!(CalleeLog::decode_for(&wire, ENTRY, current)?.result_proof(ENTRY, proof));
+                for n in 0u128..=13 {
+                    let id = (current.id & !profile::GENERATION_FIELD) | (1 << 127) | (n << 115);
+                    assert!(
+                        CalleeLog::decode_for(&wire, ENTRY, profile::profile(id).unwrap()).is_err()
+                    );
+                }
+                wire[0] -= 2;
+                assert!(CalleeLog::decode_for(&wire, ENTRY, current).is_err());
+            }
+        }
         Ok(())
     }
 

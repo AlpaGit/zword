@@ -1,6 +1,152 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use super::*;
 
+// Two immutable words. The first names the second and the second names
+// the subject. Changing the selected displacement must change the proof.
+fn chain73_image(caller: &[u8], flags: u8, first: u64) -> Vec<u8> {
+    use crate::decompile::unwind_parts::tests::{CHECK_RANGE, elf_with_parts};
+    let mut b = elf_with_parts();
+    b[56] = 4;
+    b[0x40 + 56 + 4] = flags;
+    let mut words = |at, values: &[u64]| {
+        for (dst, n) in b[at..].as_chunks_mut::<8>().0.iter_mut().zip(values) {
+            dst.copy_from_slice(&n.to_le_bytes());
+        }
+    };
+    words(
+        0x40 + 3 * 56,
+        &[0x400000002, 0x2340, 0x402340, 0x402340, 64, 64, 8],
+    );
+    words(0x2340, &[7, 0x402380, 8, 48, 9, 24, 0, 0]);
+    words(0x2380, &[first, 8, 0x4023b8, 0x4023c0, 8, CHECK_RANGE]);
+    assert!(caller.len() <= 17);
+    b[0x1000..0x1060].fill(0xcc);
+    b[0x1000..0x1000 + caller.len()].copy_from_slice(caller);
+    b[0x1020..0x102b].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xba, 2, 0, 0, 0, 0xc3]);
+    b
+}
+
+#[test]
+fn chain73_relocated_pointer_copy_field_and_register_call() {
+    use crate::decompile::DecompilationStatus::{Complete, Partial};
+    for caller in [
+        // mov rax,[rip+slot]; mov rcx,rax; call rcx; mov esi,edx
+        &[
+            0x48, 0x8b, 5, 0xb9, 0x13, 0, 0, 0x48, 0x89, 0xc1, 0xff, 0xd1, 0x89, 0xd6, 0xc3,
+        ][..],
+        // lea rax,[rip+object]; mov rcx,[rax+8]; call rcx
+        &[
+            0x48, 0x8d, 5, 0xb1, 0x13, 0, 0, 0x48, 0x8b, 0x48, 8, 0xff, 0xd1, 0x48, 0x89, 0xd6,
+            0xc3,
+        ],
+        // mov rax,[rip+object]; call [rax+8]
+        &[
+            0x48, 0x8b, 5, 0xb1, 0x13, 0, 0, 0xff, 0x50, 8, 0x89, 0xd6, 0xc3,
+        ],
+    ] {
+        let b = chain73_image(caller, 4, 0x4023b8);
+        let forward = audit71_results(b.clone(), &[13, 0]);
+        let reverse = audit71_results(b, &[0, 13]);
+        for (i, want) in [Partial, Complete].into_iter().enumerate() {
+            let (out, wire) = &forward[i];
+            assert_eq!(out.status, want, "{caller:x?} {:?}", out.unknowns);
+            assert_eq!(wire, &reverse[1 - i].1);
+            assert_eq!(out.text(), reverse[1 - i].0.text());
+        }
+        assert!(forward[1].0.text().contains("uint128_t "));
+    }
+}
+
+#[test]
+fn chain73_rejects_aliases_other_slots_and_unreachable_consumers() {
+    use crate::decompile::DecompilationStatus::Partial;
+    for (flags, slot, prefix, tail) in [
+        (6, 0x4023b8, 0x48, &[0xff, 0xd0, 0x89, 0xd6][..]),
+        (4, 0x4023bc, 0x48, &[0xff, 0xd0, 0x89, 0xd6]),
+        (4, 0x4023b8, 0x48, &[0xb0, 0, 0xff, 0xd0, 0x89, 0xd6]),
+        (4, 0x4023b8, 0x48, &[0x74, 2, 0xff, 0xd0, 0x89, 0xd6]),
+        (4, 0x4023b8, 0x48, &[0xff, 0xd7, 0xff, 0xd0, 0x89, 0xd6]),
+        (
+            4,
+            0x4023b8,
+            0x48,
+            &[0xff, 0xd0, 0x30, 0xd2, 0x0f, 0xb6, 0xca],
+        ),
+        (4, 0x4023b8, 0x48, &[0xff, 0xd0, 0x74, 2, 0x89, 0xd6]),
+        (4, 0x4023b8, 0x40, &[0xff, 0xd0, 0x89, 0xd6]),
+    ] {
+        let mut caller = vec![prefix, 0x8b, 5, 0xb9, 0x13, 0, 0];
+        caller.extend_from_slice(tail);
+        let b = chain73_image(&caller, flags, slot);
+        assert_eq!(
+            audit71_results(b, &[0, 13])[0].0.status,
+            Partial,
+            "{caller:x?}"
+        );
+    }
+}
+
+#[test]
+fn chain73_scalar_transfer_keeps_source_order_unresolved() {
+    use crate::decompile::DecompilationStatus::Partial;
+    for (op, read, shown) in [
+        (0xf2, 0xf2, true),
+        (0xf3, 0xf3, true),
+        (0xf2, 0xf3, false),
+        (0xf3, 0xf2, false),
+    ] {
+        let mut b = chain73_image(&[], 4, 0x4023b8);
+        // Integer and scalar banks coexist. The callee stores its low
+        // lane, then transfers to an unknown body.
+        b[0x1020..0x102c]
+            .copy_from_slice(&[0x89, 0xf7, op, 0x0f, 0x10, 0x02, 0xe8, 29, 0, 0, 0, 0xc3]);
+        b[0x1048..0x104e].copy_from_slice(&[read, 0x0f, 0x11, 0x07, 0xff, 0xe1]);
+        let results = audit71_results(b, &[13, 0]);
+        let (out, _) = &results[1];
+        assert_eq!(out.status, Partial, "{}", out.text());
+        assert_eq!(
+            out.text().contains("physical inputs"),
+            shown,
+            "{}",
+            out.text()
+        );
+        if shown {
+            assert!(out.text().contains("xmm0"), "{}", out.text());
+            assert!(
+                out.unknowns
+                    .iter()
+                    .any(|u| u.reason.contains("source order"))
+            );
+        }
+    }
+}
+
+#[test]
+fn chain73_scalar_store_requires_an_untouched_lane_and_owned_site() {
+    use crate::decompile::callee_reads::StoredReads;
+    use crate::decompile::calls::{CalleeSource, ResultProof};
+    for (prefix, known) in [
+        (&[][..], true),
+        (&[0x0f, 0x57, 0xc0], false),
+        (&[0x74, 4], false),
+        (&[0x0f, 0xae, 0x07], false),
+        (&[0xff, 0xd1], false),
+    ] {
+        let mut bytes = chain73_image(&[], 4, 0x4023b8);
+        let at = 0x1048 + prefix.len();
+        bytes[0x1048..at].copy_from_slice(prefix);
+        bytes[at..at + 4].copy_from_slice(&[0xf2, 0x0f, 0x11, 0x07]);
+        let image = Image::open_snapshot_bytes(Path::new("lane.elf"), bytes.into()).unwrap();
+        let mut names = CalleeNames::build(&image, None);
+        names.reads = Some(StoredReads::with_image(image));
+        assert_eq!(
+            names.result_proof(0x401048, ResultProof::ReadLowXmm0F64),
+            known
+        );
+        assert!(!names.result_proof(0x401048, ResultProof::ReadLowXmm0F32));
+    }
+}
+
 #[test]
 fn flow72_joined_continuations_are_independent_of_request_order() {
     use crate::decompile::DecompilationStatus::{Complete, Partial};

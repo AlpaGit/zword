@@ -891,7 +891,9 @@ fn evidence(
         && view.strict
         && (view.past_branches || profile.has_checked_origins())
         && positive.is_none()
-        && proofs.result_proof(entry, super::calls::ResultProof::ReadRdxViaSlot);
+        && (proofs.result_proof(entry, super::calls::ResultProof::ReadRdxViaSlot)
+            || (profile.has_operand_chains()
+                && proofs.result_proof(entry, super::calls::ResultProof::ReadRdxViaChain)));
     if slot_read
         || (view.strict
             && matches!(

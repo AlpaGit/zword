@@ -623,16 +623,22 @@ pub(crate) fn return_sites_from(entries: &[Hidden]) -> Sites {
 /// The places whose value the text of a recovered function shows: an
 /// argument register among the displayed arguments of a call, and the
 /// return register as the value a return statement shows.
-pub(crate) fn rendered(
-    function: &Function,
-    calls: &CallTable,
-    convention: FloatConvention,
-) -> Sites {
+fn rendered(function: &mut Function, calls: &CallTable, convention: FloatConvention) -> Sites {
     let mut sites = Sites::default();
     for call in &calls.calls {
         let Some(insn) = function.insns.get(call.instruction as usize) else {
             continue;
         };
+        if call.physical_inputs {
+            if function.issues.len() < MAX_ISSUES {
+                function.issues.push(Issue {
+                    kind: IssueKind::PhysicalCallInputs,
+                    address: Some(insn.address),
+                });
+            } else {
+                function.omitted_issues += 1;
+            }
+        }
         for arg in call.displayed_arguments() {
             if let ArgPlace::Register(var) = arg.place
                 && arg.float.is_some()

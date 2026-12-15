@@ -184,6 +184,8 @@ pub enum IssueKind {
     /// A register-only helper has live vector or mask outputs outside
     /// the available calling convention.
     RegisterOutputs,
+    /// A mixed register transfer has no recovered source order or arity.
+    PhysicalCallInputs,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

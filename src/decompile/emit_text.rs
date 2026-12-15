@@ -4415,6 +4415,10 @@ impl Printer<'_> {
                 line.text.push('(');
             }
         }
+        if call.physical_inputs {
+            line.text
+                .push_str("/* physical inputs, source order unknown */ ");
+        }
         let unknown_arguments = self.explicit_call_arguments
             && (call.hide_arguments
                 || call.incomplete_arguments
@@ -4474,7 +4478,15 @@ impl Printer<'_> {
                     ArgPlace::Stack { .. } => String::new(),
                 };
                 let origin = function.value(arg.value).origin;
-                self.float_label(line, lane, &register, origin, call.assumption);
+                if call.physical_inputs {
+                    line.text.push_str(match lane {
+                        FloatLane::Float => "/* xmm0 low 32 bits */ ",
+                        FloatLane::Double => "/* xmm0 low 64 bits */ ",
+                        FloatLane::Register => "/* xmm0 */ ",
+                    });
+                } else {
+                    self.float_label(line, lane, &register, origin, call.assumption);
+                }
                 self.float_operand(line, arg.value, lane, TERNARY + 1);
                 continue;
             }

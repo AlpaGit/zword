@@ -175,6 +175,8 @@ pub struct CallerIndex {
     /// Generation 11 only. Sorted entries with a verified consumer
     /// after a call through an immutable RIP-relative word.
     slot_rdx_reads: Vec<u64>,
+    /// Generation 14. Only the exact final targets, never a table range.
+    chain_rdx_reads: Vec<u64>,
 }
 
 /// The executable bytes of a [`CallerIndex`]: held whole, or, for an image
@@ -928,6 +930,8 @@ pub struct PeLayout {
 struct DataSites {
     leas: Vec<(u64, u64)>,
     calls: Vec<u64>,
+    // Recycle these raw FF /2 hits for the final sorted positive set.
+    indirect: Vec<u64>,
 }
 
 type BuiltIndex = (CallerIndex, Vec<u64>, DataSites);
@@ -964,14 +968,20 @@ impl CallerIndex {
             "elf" => None,
             _ => return None,
         };
-        if let Some(reader) = image.code_capture()
-            && let Some(built) = Self::build_paged(image, pe.as_ref(), reader, checked)
-        {
-            let (index, taken, data_leas) = built?;
-            return Self::finish_build(image, pe.as_ref(), index, taken, data_leas, strict);
+        // Read once before scanning so a static image needs no extra sites.
+        let (relocations, more) = image.elf_relative_relocations(MAX_RELOCATIONS).ok()?;
+        if more {
+            return None;
         }
-        let (index, taken, data_leas) = Self::build_held(image, pe.as_ref(), checked)?;
-        Self::finish_build(image, pe.as_ref(), index, taken, data_leas, strict)
+        let chains = checked && !relocations.is_empty();
+        let built = match image
+            .code_capture()
+            .and_then(|reader| Self::build_paged(image, pe.as_ref(), reader, checked, chains))
+        {
+            Some(built) => built?,
+            None => Self::build_held(image, pe.as_ref(), checked, chains)?,
+        };
+        Self::finish_build(image, pe.as_ref(), built, strict, relocations)
     }
 
     /// Readable non-executable segment extents, as far as their bytes are backed.
@@ -1025,6 +1035,7 @@ impl CallerIndex {
         pe: Option<&PeLayout>,
         reader: CaptureReader,
         checked: bool,
+        chains: bool,
     ) -> Option<Option<BuiltIndex>> {
         let whole = Self::whole_code(image);
         if whole.is_empty() {
@@ -1038,6 +1049,7 @@ impl CallerIndex {
         };
         let mut scan = CodeScan::new(whole.clone(), data_ranges, Self::lowest_address(image));
         scan.checked = checked;
+        scan.chains = chains;
         let mut segments = Vec::new();
         let mut taken = Vec::new();
         let (mut code_bytes, mut data_bytes) = (0u64, 0u64);
@@ -1111,7 +1123,12 @@ impl CallerIndex {
 
     /// [`build`](Self::build) with the executable bytes held whole: the
     /// index and the addresses the data segments may take.
-    fn build_held(image: &Image, pe: Option<&PeLayout>, checked: bool) -> Option<BuiltIndex> {
+    fn build_held(
+        image: &Image,
+        pe: Option<&PeLayout>,
+        checked: bool,
+        chains: bool,
+    ) -> Option<BuiltIndex> {
         // The data segments are scanned as they are read, against the
         // executable segments' extents, and not kept: an image's data is
         // often larger than its code. The extents are those of the segments
@@ -1175,8 +1192,13 @@ impl CallerIndex {
         } else {
             Vec::new()
         };
-        let (index, data_leas) =
-            Self::scan_code_with_data(code, data_ranges, Self::lowest_address(image), checked);
+        let (index, data_leas) = Self::scan_code_with_data(
+            code,
+            data_ranges,
+            Self::lowest_address(image),
+            checked,
+            chains,
+        );
         Some((index, taken, data_leas))
     }
 
@@ -1185,10 +1207,9 @@ impl CallerIndex {
     fn finish_build(
         image: &Image,
         pe: Option<&PeLayout>,
-        mut index: Self,
-        mut taken: Vec<u64>,
-        sites: DataSites,
+        (mut index, mut taken, sites): BuiltIndex,
         strict: bool,
+        mut elf_relocs: Vec<(u64, u64)>,
     ) -> Option<Self> {
         index.strict = strict;
         index.taken.append(&mut taken);
@@ -1196,7 +1217,6 @@ impl CallerIndex {
         if let Some(entry) = image.info.entry {
             index.taken.push(entry);
         }
-        let mut elf_relocs: Vec<(u64, u64)> = Vec::new();
         if pe.is_some() {
             let (rows, more) = image.pe_guard_cf_functions(MAX_GUARD_ROWS).ok()?;
             if more {
@@ -1206,14 +1226,9 @@ impl CallerIndex {
                 .taken
                 .extend(rows.into_iter().map(|(address, _)| address));
         } else {
-            let (relocations, more) = image.elf_relative_relocations(MAX_RELOCATIONS).ok()?;
-            if more {
-                return None;
-            }
             index
                 .taken
-                .extend(relocations.iter().map(|&(_, addend)| addend));
-            elf_relocs = relocations;
+                .extend(elf_relocs.iter().map(|&(_, addend)| addend));
         }
         index.taken.sort_unstable();
         index.taken.dedup();
@@ -1250,12 +1265,16 @@ impl CallerIndex {
             index.set_functions(functions);
             if !index.functions_from_go
                 && !elf_relocs.is_empty()
-                && (!sites.leas.is_empty() || (strict && !sites.calls.is_empty()))
+                && (!sites.leas.is_empty()
+                    || (strict && (!sites.calls.is_empty() || !sites.indirect.is_empty())))
             {
                 let data_ranges = Self::whole_data(image);
                 if strict {
                     if image.unique_relative_slots(&mut elf_relocs).ok()? {
                         let checked = index.checked;
+                        if !sites.indirect.is_empty() {
+                            index.index_chains(image, &elf_relocs, sites.indirect);
+                        }
                         index.exact_indirect_calls(
                             &elf_relocs,
                             &sites.leas,
@@ -1845,7 +1864,7 @@ impl CallerIndex {
     /// The calls, jumps and addresses taken of the executable bytes `code`
     /// (see [`scan`](Self::scan)); the addresses are not sorted yet.
     fn scan_code(code: Vec<(u64, Vec<u8>)>, lowest: u64) -> Self {
-        Self::scan_code_with_data(code, Vec::new(), lowest, true).0
+        Self::scan_code_with_data(code, Vec::new(), lowest, true, false).0
     }
 
     fn scan_code_with_data(
@@ -1853,9 +1872,11 @@ impl CallerIndex {
         data_ranges: Vec<Range<u64>>,
         lowest: u64,
         checked: bool,
+        chains: bool,
     ) -> (Self, DataSites) {
         let mut scan = CodeScan::new(code_ranges(&code), data_ranges, lowest);
         scan.checked = checked;
+        scan.chains = chains;
         for (start, bytes) in &code {
             scan.piece(bytes, *start, bytes.len());
         }
@@ -3135,6 +3156,7 @@ const SCAN_SPAN: usize = 10;
 /// documentation), fed a piece of a segment at a time.
 struct CodeScan {
     checked: bool,
+    chains: bool,
     /// The extent of each executable segment.
     ranges: Vec<Range<u64>>,
     /// Readable non-executable data segment extents (for aligned static vtable
@@ -3159,6 +3181,7 @@ impl CodeScan {
         Self {
             absolute32: lowest >= 0x10000 && highest <= u64::from(u32::MAX),
             checked: true,
+            chains: false,
             calls: Sites::for_code(base, highest),
             jumps: Sites::for_code(base, highest),
             tail_jumps: Sites::for_code(base, highest),
@@ -3177,6 +3200,7 @@ impl CodeScan {
             ranges,
             data_ranges,
             checked,
+            chains,
             absolute32,
             calls,
             jumps,
@@ -3237,6 +3261,11 @@ impl CodeScan {
                         && in_data(at(offset + 6).wrapping_add_signed(d))
                     {
                         sites.calls.push(at(offset));
+                    }
+                }
+                0xff if *chains && bytes.get(offset + 1).is_some_and(|b| b & 0x38 == 0x10) => {
+                    if sites.indirect.len() < MAX_POSITIVE_SITES * MAX_CALL_SITES {
+                        sites.indirect.push(at(offset));
                     }
                 }
                 // `lea r, [rip + disp32]`: the only way x86-64 code
@@ -3330,6 +3359,7 @@ impl CodeScan {
                 vtable_rdx_reads: Vec::new(),
                 vtable_rdx_past_branch_reads: Vec::new(),
                 slot_rdx_reads: Vec::new(),
+                chain_rdx_reads: Vec::new(),
             },
             sites,
         )

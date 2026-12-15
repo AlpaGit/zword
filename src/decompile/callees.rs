@@ -292,6 +292,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_exit_summaries() {
         hasher.update(b"\0exit-summaries-and-go-stack-results/v1");
     }
+    if semantic.has_operand_chains() {
+        hasher.update(b"\0relocated-call-chains-and-scalar-inputs/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2868,6 +2871,21 @@ impl CalleeSource for CalleeNames {
 
     fn result_proof(&self, address: u64, proof: calls::ResultProof) -> bool {
         use calls::ResultProof;
+        if matches!(
+            proof,
+            ResultProof::ReadLowXmm0F32 | ResultProof::ReadLowXmm0F64
+        ) && !self
+            .reads
+            .as_ref()
+            .and_then(|reads| reads.image())
+            .is_some_and(|image| {
+                image.info.format == "elf"
+                    && image.is_executable_code_address(address)
+                    && !image.is_interposable_elf_export_strict(address)
+            })
+        {
+            return false;
+        }
         if proof == ResultProof::GoMapInitializer {
             if !self
                 .go_returns

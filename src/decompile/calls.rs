@@ -427,6 +427,9 @@ pub enum ResultProof {
     GoMapInitializer,
     ReadRdxViaSlot,
     UnreadXmm0ByExits,
+    ReadRdxViaChain,
+    ReadLowXmm0F32,
+    ReadLowXmm0F64,
 }
 
 /// The seam through which facts from outside the function reach call
@@ -2543,6 +2546,9 @@ pub struct RecoveredCall {
     pub signature_evidence: Option<SignatureEvidence>,
     #[serde(skip)]
     pub(crate) incomplete_arguments: bool,
+    /// Two register banks are visible, their source order is not.
+    #[serde(skip)]
+    pub(super) physical_inputs: bool,
     /// System V stack slots the callee reads but mixed integer and XMM
     /// arguments prevented us from placing. Their stores remain visible.
     #[serde(skip)]
@@ -6266,6 +6272,7 @@ fn sysv_float_arguments(
     args: &mut Vec<RecoveredArg>,
     source: &mut Source,
     unplaced_sysv_slots: &mut u32,
+    physical: Option<&mut bool>,
 ) {
     if site.convention != Some(CallConvention::SysvAmd64) {
         return;
@@ -6287,6 +6294,27 @@ fn sysv_float_arguments(
             .find(|arg| arg.loc == ArgLoc::Register(var))
     });
     if listed.iter().all(Option::is_none) {
+        return;
+    }
+    if let Some(physical) = physical
+        && prototype.is_none()
+        && !args.is_empty()
+        && args.iter().all(|arg| arg.float.is_none())
+        && let [Some(arg), None, None, None, None, None, None, None] = listed
+        && let Target::Direct { address } = site.target
+        && let Some(transfer) = scalar_transfer(function, arg, address, callees)
+    {
+        if let ScalarTransfer::Matched(input) = transfer {
+            // These are physical inputs. Keep the integer prefix and the
+            // outgoing stores even if we cannot place a stack argument.
+            if let Some(reads) =
+                callees.stack_argument_reads_for(address, CallConvention::SysvAmd64, cover_stores)
+            {
+                *unplaced_sysv_slots = reads.slots;
+            }
+            args.push(input);
+            *physical = true;
+        }
         return;
     }
     // The integer arguments the call keeps.
@@ -6457,6 +6485,49 @@ fn sysv_float_arguments(
     if !declared {
         *source = Source::Summary;
     }
+}
+
+// The callee observes the low lane of XMM0, not necessarily a source
+// float. Keep every integer input, including a possible hidden pointer.
+// A width mismatch must not fall through to the register-only mask.
+enum ScalarTransfer {
+    Matched(RecoveredArg),
+    Mismatch,
+}
+
+fn scalar_transfer(
+    function: &Function,
+    arg: &Arg,
+    address: u64,
+    callees: &dyn CalleeSource,
+) -> Option<ScalarTransfer> {
+    let ArgLoc::Register(var) = arg.loc;
+    if arg.spare || !arg.written {
+        return None;
+    }
+    let (value, lane) = float_lane(function, arg.value)?;
+    if !matches!(
+        function.value(arg.value).op,
+        Op::Ext { signed: false, .. } | Op::Insert { lo: 0, .. }
+    ) {
+        return None;
+    }
+    let (same, other) = match lane {
+        FloatLane::Float => (ResultProof::ReadLowXmm0F32, ResultProof::ReadLowXmm0F64),
+        FloatLane::Double => (ResultProof::ReadLowXmm0F64, ResultProof::ReadLowXmm0F32),
+        FloatLane::Register => return None,
+    };
+    if !callees.result_proof(address, same) {
+        return callees
+            .result_proof(address, other)
+            .then_some(ScalarTransfer::Mismatch);
+    }
+    Some(ScalarTransfer::Matched(RecoveredArg {
+        place: ArgPlace::Register(var),
+        value,
+        confidence: Confidence::Medium,
+        float: Some(lane),
+    }))
 }
 
 /// The System V AMD64 vector argument registers.
@@ -7172,6 +7243,7 @@ fn describe(
         }
     });
     let proved_assembly = assembly_args.is_some();
+    let mut physical_inputs = false;
     let mut unplaced_sysv_slots = 0;
     let lookup = || stack_widths(site, prototype, declared, callees);
     let mut stack = StackEvidence::default();
@@ -7278,6 +7350,10 @@ fn describe(
                 &mut args,
                 &mut arity,
                 &mut unplaced_sysv_slots,
+                (import.is_none()
+                    && slot.is_none()
+                    && profile.is_some_and(|p| p.has_operand_chains()))
+                .then_some(&mut physical_inputs),
             );
         }
         (args, arity)
@@ -7368,7 +7444,8 @@ fn describe(
                 .is_some_and(|argument| argument.place == ArgPlace::Register(receiver))
         });
     let incomplete_arguments = explicit_call_arguments
-        && (stack.incomplete
+        && (physical_inputs
+            || stack.incomplete
             || (!tail && unplaced_sysv_slots != 0)
             || i386::incomplete(site.convention, args.len())
             || match arity {
@@ -7429,6 +7506,7 @@ fn describe(
     let float_duplicated = variadic_float_duplicates(function, site, &args);
     let float_withheld = ambiguous_floats(function, site, &args) & !float_duplicated;
     RecoveredCall {
+        physical_inputs,
         unplaced_sysv_slots,
         float_withheld,
         float_duplicated,

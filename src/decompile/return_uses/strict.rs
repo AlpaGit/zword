@@ -3,6 +3,7 @@
 //! flow invalidates a negative proof and cannot supply a positive one.
 use super::*;
 mod exits;
+mod operands;
 
 pub(super) enum Follow<'a> {
     Plain,
@@ -693,6 +694,12 @@ impl CallerIndex {
             }
             ResultProof::ReadRdxViaSlot => {
                 return self.slot_rdx_reads.binary_search(&entry).is_ok();
+            }
+            ResultProof::ReadRdxViaChain => {
+                return self.checked && self.chain_rdx_reads.binary_search(&entry).is_ok();
+            }
+            ResultProof::ReadLowXmm0F32 | ResultProof::ReadLowXmm0F64 => {
+                return self.checked && self.scalar_store(entry) == Some(proof);
             }
             ResultProof::GoMapInitializer => return false,
         };
