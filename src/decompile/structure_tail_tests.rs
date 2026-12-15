@@ -594,7 +594,10 @@ fn a_dispatcher_over_starts_only_the_function_table_declares_is_a_tail_call() {
         vec![write("rax", constant(0x5000)), jump_to("rax")],
     )]);
     let now = run_under(&one, current(), &Unnamed);
-    assert!(now.contains("/* tail call */") && now.contains("5000"), "{now}");
+    assert!(
+        now.contains("/* tail call */") && now.contains("5000"),
+        "{now}"
+    );
 }
 
 /// `ldr x8, [x0, x1, lsl #3]; ldr x8, [x8, #0x30]; ldr x16, [x8, #0x18];
