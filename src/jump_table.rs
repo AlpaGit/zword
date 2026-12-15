@@ -327,7 +327,7 @@ pub(crate) struct DispatchForms {
     /// wherever the base of the table is set, every row the mask admits
     /// leading to a case of the function (`unguarded::infer`, a Rust
     /// `match`): ELF x86-64 under `AnalysisProfile::Current` itself
-    /// (one-function commands, sweep v187).
+    /// (one-function commands, sweep v191).
     pub unguarded: bool,
 }
 

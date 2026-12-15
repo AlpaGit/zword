@@ -10,15 +10,18 @@
 //! jmp    rJ
 //! ```
 //!
-//! The setup's last write to the selector is `and` with an immediate to its
-//! 32- or 64-bit register. The selector is then at most the mask (a 32-bit
+//! The setup's last write to the selector is `and` with an immediate
+//! `2^k - 1` to its 32- or 64-bit register. The selector is then at most the mask (a 32-bit
 //! destination also clears the upper half, Intel SDM volume 1, section
 //! 3.4.1.1), so the table has at most the mask plus one rows, and that bound
 //! holds whatever else points into the table. The table is read only when
 //! every one of those rows leads to a case the function can reach: inside
 //! the function extent the ELF function table declares, or in a part of the
 //! function outside it, and not inside an instruction the function's graph
-//! decodes. Its evidence then assumes nothing of the rows. A jump whose
+//! decodes. As for `general::infer_masked`, nothing may enter the
+//! instructions after the `and` but the `and` itself
+//! (`analysis::verified_dispatch`). Its evidence then names the `and` as
+//! the guard and assumes nothing of the rows. A jump whose
 //! selector no mask bounds stays unresolved.
 
 use iced_x86::{Code, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register};
@@ -89,7 +92,7 @@ pub(super) fn infer(
                 // An FS/GS base or 32-bit address calculation changes the table.
                 super::decode(record)?;
                 selector = instruction.memory_index().full_register();
-                load = Some((at, instruction.ip()));
+                load = Some(at);
                 step = Step::Lea;
                 continue;
             }
@@ -113,10 +116,10 @@ pub(super) fn infer(
             return None;
         }
     }
-    let (load_at, load_address) = load?;
+    let load_at = load?;
     // Checked first: it is the bound, and a jump without one needs nothing
     // else read.
-    let rows = masked_selector_rows(setup.get(..load_at)?, selector, &mut info)?;
+    let (rows, mask_address) = masked_selector_rows(setup.get(..load_at)?, selector, &mut info)?;
     let extent = function_extent(image, graph.entry)?;
     if !extent.contains(&jump.ip()) {
         return None;
@@ -131,12 +134,14 @@ pub(super) fn infer(
     };
     let (table_file_offset, bytes) = image.read_static_dispatch_table(table, rows * 4).ok()?;
     let jump_range = jump.ip()..jump.next_ip();
+    let table_range = table..table.saturating_add((rows * 4) as u64);
     let mut entries = Vec::with_capacity(rows);
     for (index, row) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let target_address = table.checked_add_signed(i64::from(i32::from_le_bytes(*row)))?;
         // Every row the mask admits must lead to a case.
         if (!extent.contains(&target_address) && !in_function_part(image, graph, target_address))
             || jump_range.contains(&target_address)
+            || table_range.contains(&target_address)
             || inside_instruction(graph, target_address)
         {
             return None;
@@ -163,12 +168,16 @@ pub(super) fn infer(
     };
     Some(Dispatch {
         jump_address: jump.ip(),
-        protected_start: jump.ip(),
-        compare_address: before_jump.address,
+        // Nothing may enter the instructions after the mask but the mask
+        // itself (`analysis::verified_dispatch`): an edge into them, a row
+        // of this table included, would reach the load with a selector no
+        // mask bounds.
+        protected_start: mask_address.checked_add(1)?,
+        compare_address: mask_address,
         evidence: JumpTableEvidence {
             encoding: "x86_64_rip_relative_i32".to_owned(),
             selector: format!("{selector:?}").to_ascii_lowercase(),
-            guard_address: load_address,
+            guard_address: mask_address,
             alternate_guard_address: None,
             reentry_guards: Vec::new(),
             default_address: None,
@@ -183,14 +192,15 @@ pub(super) fn infer(
     })
 }
 
-/// The rows a selector admits when the last write to it in `before` (the
-/// setup ahead of the row load) is `and` with an immediate to its 32- or
-/// 64-bit register: at most the mask plus one, from 2 to `MAX_ROWS`.
+/// The rows a selector admits, and the address of the mask, when the last
+/// write to it in `before` (the setup ahead of the row load) is `and` with
+/// an immediate `2^k - 1` to its 32- or 64-bit register: exactly the mask
+/// plus one, from 2 to `MAX_ROWS`, as `general::infer_masked` reads them.
 fn masked_selector_rows(
     before: &[InstructionRecord],
     selector: Register,
     info: &mut InstructionInfoFactory,
-) -> Option<usize> {
+) -> Option<(usize, u64)> {
     for record in before.iter().rev() {
         let instruction = decode_any(record)?;
         if !writes_any(info, &instruction, &[selector]) {
@@ -209,11 +219,13 @@ fn masked_selector_rows(
         if !masked {
             return None;
         }
-        // A sign-extended negative mask keeps the high bits: no bound.
+        // A sign-extended negative mask keeps the high bits: no bound. A
+        // mask that is not all low bits leaves values with no row of their
+        // own between its bits, which the switch cannot show.
         return usize::try_from(instruction.immediate(1))
             .ok()
-            .filter(|mask| (1..MAX_ROWS).contains(mask))
-            .map(|mask| mask + 1);
+            .filter(|mask| (1..MAX_ROWS).contains(mask) && (mask + 1).is_power_of_two())
+            .map(|mask| (mask + 1, instruction.ip()));
     }
     None
 }
@@ -290,8 +302,10 @@ fn is_row_load(instruction: &Instruction, destination: Register, base: Register)
     instruction.code() == Code::Movsxd_r64_rm32
         && instruction.op0_register().full_register() == destination
         && instruction.op1_kind() == OpKind::Memory
-        && instruction.memory_base().full_register() == base
-        && instruction.memory_index() != Register::None
+        // A 64-bit address: a 32-bit one would truncate the base.
+        && instruction.memory_base() == base
+        && instruction.memory_index().is_gpr64()
+        && instruction.memory_index() != base
         && instruction.memory_index_scale() == 4
         && instruction.memory_displacement64() == 0
 }
@@ -493,6 +507,24 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_masked_table_requires_plain_addressing_at_the_row_load() -> anyhow::Result<()> {
+        let mut code = masked_code([0x83, 0xe0, 0x03]);
+        // A NOP before movsxd keeps the jump and all four cases at the
+        // same addresses as when a prefix occupies that byte.
+        code.insert(12, 0x90);
+        let rows = rows_to(&CASES.map(|address| address + 1));
+        let mut found = [false; 4];
+        for (slot, byte) in found.iter_mut().zip([0x90, 0x64, 0x65, 0x67]) {
+            code[12] = byte;
+            let image = build_elf(&code, code.len() as u64, &rows);
+            let (_, table) = analyzed(&image, 0x40_1014, AnalysisProfile::Current, "address")?;
+            *slot = table.is_some();
+        }
+        assert_eq!(found, [true, false, false, false], "NOP, FS, GS, addr32");
+        Ok(())
+    }
+
+    #[test]
     fn a_selector_masked_with_and_bounds_its_table_without_assumption() -> anyhow::Result<()> {
         let image = elf_fixture();
         let (_, table) = analyzed(&image, 0x40_1013, AnalysisProfile::Current, "mask")?;
@@ -509,24 +541,6 @@ pub(super) mod tests {
             "mask-frozen",
         )?;
         assert!(frozen.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn a_masked_table_requires_plain_addressing_at_the_row_load() -> anyhow::Result<()> {
-        let mut code = masked_code([0x83, 0xe0, 0x03]);
-        // A NOP before movsxd keeps the jump and all four cases at the
-        // same addresses as when a prefix occupies that byte.
-        code.insert(12, 0x90);
-        let rows = rows_to(&CASES.map(|address| address + 1));
-        let mut found = [false; 4];
-        for (slot, byte) in found.iter_mut().zip([0x90, 0x64, 0x65, 0x67]) {
-            code[12] = byte;
-            let image = build_elf(&code, code.len() as u64, &rows);
-            let (_, table) = analyzed(&image, 0x40_1014, AnalysisProfile::Current, "address")?;
-            *slot = table.is_some();
-        }
-        assert_eq!(found, [true, false, false, false], "NOP, FS, GS, addr32");
         Ok(())
     }
 
@@ -661,6 +675,75 @@ pub(super) mod tests {
         assert_eq!(targets(&table), cases);
         assert_eq!(table.table_address, RODATA);
         assert!(table.assumptions.is_empty());
+        Ok(())
+    }
+
+    /// A mask that does not bound the index register, or that leaves values
+    /// with no row of their own, or a later write to the index, or a 32-bit
+    /// address, bounds no table: the jump stays unresolved.
+    #[test]
+    fn a_mask_that_does_not_bound_the_index_reads_no_table() -> anyhow::Result<()> {
+        let four = rows_to(&CASES);
+        let six = rows_to(&[CASES[0], CASES[1], CASES[2], CASES[3], CASES[0], CASES[1]]);
+        let mut later = masked_code([0, 0, 0]);
+        // and eax, 3; mov eax, edi: the mask is not the last write.
+        later[..5].copy_from_slice(&[0x83, 0xe0, 0x03, 0x89, 0xf8]);
+        let mut narrow = masked_code([0x83, 0xe0, 0x03]);
+        // movsxd rdx, dword ptr [ecx + eax*4]: one byte longer.
+        narrow.splice(12..16, [0x67, 0x48, 0x63, 0x14, 0x81]);
+        let shifted = rows_to(&CASES.map(|case| case + 1));
+        for (code, rows, jump, name) in [
+            // and ecx, 3: another register than the index.
+            (masked_code([0x83, 0xe1, 0x03]), &four, 0x40_1013, "other"),
+            // and eax, 5 leaves 0, 1, 4 and 5, which no switch of six rows
+            // shows.
+            (masked_code([0x83, 0xe0, 0x05]), &six, 0x40_1013, "sparse"),
+            // and al, 3; nop: the upper bits stay.
+            (masked_code([0x24, 0x03, 0x90]), &four, 0x40_1013, "byte"),
+            (later, &four, 0x40_1013, "later"),
+            (narrow, &shifted, 0x40_1014, "address32"),
+        ] {
+            let image = build_elf(&code, code.len() as u64, rows);
+            let (_, table) = analyzed(&image, jump, AnalysisProfile::Current, name)?;
+            assert!(table.is_none(), "{name}: {table:?}");
+        }
+        Ok(())
+    }
+
+    /// `and rax, 7` bounds an eight-row table as `and eax, 7` does.
+    #[test]
+    fn a_64_bit_mask_bounds_its_table() -> anyhow::Result<()> {
+        #[rustfmt::skip]
+        let mut code = vec![
+            0x89, 0xf8,                               // 0x401000 mov eax, edi
+            0x48, 0x83, 0xe0, 0x07,                   // 0x401002 and rax, 7
+            0x48, 0x8d, 0x0d, 0xf3, 0x0f, 0x00, 0x00, // 0x401006 lea rcx, [rip + 0xff3]
+            0x48, 0x63, 0x14, 0x81,                   // 0x40100d movsxd rdx, [rcx + rax*4]
+            0x48, 0x01, 0xca,                         // 0x401011 add rdx, rcx
+            0xff, 0xe2,                               // 0x401014 jmp rdx
+        ];
+        let cases: [u64; 8] = std::array::from_fn(|i| 0x40_1016 + i as u64 * 6);
+        for value in 1..=8 {
+            code.extend([0xb8, value, 0, 0, 0, 0xc3]);
+        }
+        let image = build_elf(&code, code.len() as u64, &rows_to(&cases));
+        let (_, table) = analyzed(&image, 0x40_1014, AnalysisProfile::Current, "wide")?;
+        let table = table.expect("the table");
+        assert_eq!(targets(&table), cases);
+        assert_eq!(table.guard_address, 0x40_1002);
+        Ok(())
+    }
+
+    /// A row that enters the dispatch after the mask would reach the row
+    /// load with a selector no mask bounds: the table is dropped.
+    #[test]
+    fn a_row_into_the_dispatch_after_the_mask_drops_the_table() -> anyhow::Result<()> {
+        let code = masked_code([0x83, 0xe0, 0x03]);
+        // The last row is the row load at 0x40100c, after the mask.
+        let rows = rows_to(&[CASES[0], CASES[1], CASES[2], 0x40_100c]);
+        let image = build_elf(&code, code.len() as u64, &rows);
+        let (_, table) = analyzed(&image, 0x40_1013, AnalysisProfile::Current, "reenter")?;
+        assert!(table.is_none(), "{table:?}");
         Ok(())
     }
 }
