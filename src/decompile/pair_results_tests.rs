@@ -1794,6 +1794,39 @@ fn strict67_vtable_reads_only_the_loaded_field() {
 }
 
 #[test]
+fn strict67_void_text_does_not_exclude_a_forwarded_go_argument() {
+    use crate::decompile::library_types::{BodyReturn, BodySignature};
+    struct GoBody;
+    impl CalleeSource for GoBody {
+        fn go_compiled_entry(&self, address: u64) -> bool {
+            address != ENTRY
+        }
+        fn body_signature(
+            &self,
+            _: u64,
+            _: &'static SemanticProfile,
+        ) -> Option<Arc<BodySignature>> {
+            // The test source shares the same kind of signature as the image cache.
+            Some(Arc::new(BodySignature {
+                name: "identity".into(),
+                params: Vec::new(),
+                returns: BodyReturn::Void,
+            }))
+        }
+    }
+    let wrapper = sysv(&[&[0xe8, 0x00, 0x20, 0x00, 0x00], X86_RET]);
+    let forwarded = decompile(&wrapper, &GoBody);
+    assert_eq!(forwarded.status(), DecompilationStatus::Partial);
+    assert!(
+        forwarded
+            .function()
+            .issues
+            .iter()
+            .any(|issue| issue.kind == IssueKind::UncertainResult)
+    );
+}
+
+#[test]
 fn strict67_unresolved_callee_only_affects_the_value_it_supplies() {
     use crate::decompile::library_types::{BodyReturn, BodySignature};
     struct Uncertain;

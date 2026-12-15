@@ -1111,24 +1111,39 @@ pub fn void_call_results(
 }
 
 impl<'a> Pass<'a> {
+    // Go can return an argument in its incoming register. A callee whose
+    // text shows no assignment cannot certify a void result in that ABI.
+    fn go_register_return(&self, call: &RecoveredCall) -> bool {
+        call.convention == Some(CallConvention::GoInternalAmd64)
+            || call
+                .target
+                .is_some_and(|pc| self.callees.go_compiled_entry(pc))
+    }
+
+    fn uncertain_body(&self, call: &RecoveredCall) -> bool {
+        self.body_of(call).is_some_and(|body| {
+            body.returns == BodyReturn::Uncertain
+                || (body.returns == BodyReturn::Void && self.go_register_return(call))
+        })
+    }
+
     /// Follow the actual returned values. An unrelated uncertain call in
     /// the same function has no bearing on the wrapper's return contract.
     fn forwards_uncertain_result(&self) -> bool {
         if !self
             .bodies
             .values()
-            .any(|b| b.returns == BodyReturn::Uncertain)
+            .any(|b| matches!(b.returns, BodyReturn::Uncertain | BodyReturn::Void))
         {
             return false;
         }
-        let uncertain = |call: &RecoveredCall| {
-            self.body_of(call)
-                .is_some_and(|b| b.returns == BodyReturn::Uncertain)
-        };
         (0u32..)
             .zip(&self.function.blocks)
             .any(|(i, b)| match &b.term {
-                Terminator::TailCall { .. } => self.table.of_block(i).is_some_and(uncertain),
+                Terminator::TailCall { .. } => self
+                    .table
+                    .of_block(i)
+                    .is_some_and(|call| self.uncertain_body(call)),
                 Terminator::Return { values, .. } => {
                     super::emit::returned_at(self.function, values)
                         .is_some_and(|(_, v)| self.uncertain_origin(v, &mut 64))
@@ -1149,8 +1164,7 @@ impl<'a> Pass<'a> {
             Op::CallResult { call, .. } => self
                 .table
                 .of_value(*call)
-                .and_then(|call| self.body_of(call))
-                .is_some_and(|b| b.returns == BodyReturn::Uncertain),
+                .is_some_and(|call| self.uncertain_body(call)),
             Op::Ext { v, .. } | Op::Extract { v, .. } => self.uncertain_origin(*v, budget),
             Op::Phi { inputs, .. } => inputs
                 .iter()
@@ -1400,7 +1414,10 @@ impl<'a> Pass<'a> {
                 self.convention,
                 Some(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
             );
-            return (x86_64 && body.returns == BodyReturn::Void).then(|| VoidCallee {
+            return (x86_64
+                && body.returns == BodyReturn::Void
+                && !(self.function.strict_returns && self.go_register_return(call)))
+            .then(|| VoidCallee {
                 name: body.name.clone(),
                 by_symbol: false,
                 from_body: true,

@@ -2391,6 +2391,7 @@ fn native_with_scratch(
                         );
                     }
                 }
+                function.strict_returns = profile.strict_returns();
                 if profile.has_return_precision()
                     && let Some(convention) = float_convention
                 {
@@ -3357,7 +3358,6 @@ fn refine_float_returns(
     use super::hir::{RetLoc, Terminator};
 
     if profile.strict_returns() {
-        function.strict_returns = true;
         let Some(abi) = calls::function_convention(ir, side) else {
             return;
         };
