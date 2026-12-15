@@ -142,6 +142,7 @@ impl UnreadResult {
 #[derive(Debug, Default)]
 pub struct CallerIndex {
     strict: bool,
+    checked: bool,
     stack_growth: [Option<u64>; 2],
     /// The executable segments' bytes, read again where a walk needs them.
     code: Code,
@@ -941,6 +942,14 @@ impl CallerIndex {
     }
 
     pub fn build_for(image: &Image, strict: bool) -> Option<Self> {
+        Self::build_under(image, strict, strict)
+    }
+
+    pub(crate) fn build_prior_strict(image: &Image) -> Option<Self> {
+        Self::build_under(image, true, false)
+    }
+
+    fn build_under(image: &Image, strict: bool, checked: bool) -> Option<Self> {
         if image.info.architecture == "arm" && image.info.format == "elf" {
             return Some(Self {
                 arm32: Some(arm32_handlers(image)?),
@@ -956,12 +965,12 @@ impl CallerIndex {
             _ => return None,
         };
         if let Some(reader) = image.code_capture()
-            && let Some(built) = Self::build_paged(image, pe.as_ref(), reader)
+            && let Some(built) = Self::build_paged(image, pe.as_ref(), reader, checked)
         {
             let (index, taken, data_leas) = built?;
             return Self::finish_build(image, pe.as_ref(), index, taken, data_leas, strict);
         }
-        let (index, taken, data_leas) = Self::build_held(image, pe.as_ref())?;
+        let (index, taken, data_leas) = Self::build_held(image, pe.as_ref(), checked)?;
         Self::finish_build(image, pe.as_ref(), index, taken, data_leas, strict)
     }
 
@@ -1015,6 +1024,7 @@ impl CallerIndex {
         image: &Image,
         pe: Option<&PeLayout>,
         reader: CaptureReader,
+        checked: bool,
     ) -> Option<Option<BuiltIndex>> {
         let whole = Self::whole_code(image);
         if whole.is_empty() {
@@ -1027,6 +1037,7 @@ impl CallerIndex {
             Vec::new()
         };
         let mut scan = CodeScan::new(whole.clone(), data_ranges, Self::lowest_address(image));
+        scan.checked = checked;
         let mut segments = Vec::new();
         let mut taken = Vec::new();
         let (mut code_bytes, mut data_bytes) = (0u64, 0u64);
@@ -1100,7 +1111,7 @@ impl CallerIndex {
 
     /// [`build`](Self::build) with the executable bytes held whole: the
     /// index and the addresses the data segments may take.
-    fn build_held(image: &Image, pe: Option<&PeLayout>) -> Option<BuiltIndex> {
+    fn build_held(image: &Image, pe: Option<&PeLayout>, checked: bool) -> Option<BuiltIndex> {
         // The data segments are scanned as they are read, against the
         // executable segments' extents, and not kept: an image's data is
         // often larger than its code. The extents are those of the segments
@@ -1165,7 +1176,7 @@ impl CallerIndex {
             Vec::new()
         };
         let (index, data_leas) =
-            Self::scan_code_with_data(code, data_ranges, Self::lowest_address(image));
+            Self::scan_code_with_data(code, data_ranges, Self::lowest_address(image), checked);
         Some((index, taken, data_leas))
     }
 
@@ -1244,12 +1255,19 @@ impl CallerIndex {
                 let data_ranges = Self::whole_data(image);
                 if strict {
                     if image.unique_relative_slots(&mut elf_relocs).ok()? {
+                        let checked = index.checked;
                         index.exact_indirect_calls(
                             &elf_relocs,
                             &sites.leas,
                             sites.calls,
                             &data_ranges,
-                            |pc| image.is_elf_relro_or_readonly(pc),
+                            |pc| {
+                                if checked {
+                                    image.is_elf_relro_or_readonly(pc)
+                                } else {
+                                    image.prior_relro_or_readonly(pc)
+                                }
+                            },
                         );
                     }
                 } else {
@@ -1827,15 +1845,17 @@ impl CallerIndex {
     /// The calls, jumps and addresses taken of the executable bytes `code`
     /// (see [`scan`](Self::scan)); the addresses are not sorted yet.
     fn scan_code(code: Vec<(u64, Vec<u8>)>, lowest: u64) -> Self {
-        Self::scan_code_with_data(code, Vec::new(), lowest).0
+        Self::scan_code_with_data(code, Vec::new(), lowest, true).0
     }
 
     fn scan_code_with_data(
         code: Vec<(u64, Vec<u8>)>,
         data_ranges: Vec<Range<u64>>,
         lowest: u64,
+        checked: bool,
     ) -> (Self, DataSites) {
         let mut scan = CodeScan::new(code_ranges(&code), data_ranges, lowest);
+        scan.checked = checked;
         for (start, bytes) in &code {
             scan.piece(bytes, *start, bytes.len());
         }
@@ -3114,6 +3134,7 @@ const SCAN_SPAN: usize = 10;
 /// The scan of a [`CallerIndex`]'s executable bytes (see the module
 /// documentation), fed a piece of a segment at a time.
 struct CodeScan {
+    checked: bool,
     /// The extent of each executable segment.
     ranges: Vec<Range<u64>>,
     /// Readable non-executable data segment extents (for aligned static vtable
@@ -3137,6 +3158,7 @@ impl CodeScan {
         let base = ranges.iter().map(|range| range.start).min().unwrap_or(0);
         Self {
             absolute32: lowest >= 0x10000 && highest <= u64::from(u32::MAX),
+            checked: true,
             calls: Sites::for_code(base, highest),
             jumps: Sites::for_code(base, highest),
             tail_jumps: Sites::for_code(base, highest),
@@ -3154,6 +3176,7 @@ impl CodeScan {
         let Self {
             ranges,
             data_ranges,
+            checked,
             absolute32,
             calls,
             jumps,
@@ -3187,7 +3210,9 @@ impl CodeScan {
                         }
                     }
                 }
-                0xeb | 0x70..=0x7f => {
+                // Include LOOPcc and J*CXZ in the exclusion index only.
+                // Scanning at E3 also covers 67 E3, with the same end PC.
+                0xeb | 0x70..=0x7f | 0xe0..=0xe3 if *checked || !(0xe0..=0xe3).contains(&byte) => {
                     if let Some(&displacement) = bytes.get(offset + 1) {
                         let target =
                             at(offset + 2).wrapping_add_signed(i64::from(displacement as i8));
@@ -3292,6 +3317,7 @@ impl CodeScan {
         (
             CallerIndex {
                 strict: false,
+                checked: self.checked,
                 stack_growth: [None; 2],
                 code,
                 calls,
@@ -3601,6 +3627,14 @@ enum RdxAccess {
 /// may use only the part written, as `setg dl; or eax, edx; mov [m], al`
 /// does.
 fn rdx_access(factory: &mut InstructionInfoFactory, instruction: &Instruction) -> RdxAccess {
+    rdx_access_under(factory, instruction, false)
+}
+
+fn rdx_access_under(
+    factory: &mut InstructionInfoFactory,
+    instruction: &Instruction,
+    checked: bool,
+) -> RdxAccess {
     let mnemonic = instruction.mnemonic();
     if matches!(mnemonic, Mnemonic::Nop) {
         return RdxAccess::None;
@@ -3620,6 +3654,7 @@ fn rdx_access(factory: &mut InstructionInfoFactory, instruction: &Instruction) -
     {
         return match instruction.op0_register() {
             Register::RDX | Register::EDX => RdxAccess::Write,
+            _ if checked => RdxAccess::Unknown,
             _ => RdxAccess::None,
         };
     }

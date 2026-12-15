@@ -131,7 +131,7 @@ impl CallerIndex {
             let Some(ins) = self.decode_at(at) else {
                 return false;
             };
-            match rdx_access(factory, &ins) {
+            match rdx_access_under(factory, &ins, self.checked) {
                 RdxAccess::Read => return !self.inside_instruction(site),
                 RdxAccess::None => {}
                 _ => return false,
@@ -480,7 +480,7 @@ impl CallerIndex {
             if ins.next_ip() > end {
                 break;
             }
-            match rdx_access(factory, &ins) {
+            match rdx_access_under(factory, &ins, self.checked) {
                 RdxAccess::None => {}
                 RdxAccess::Read if ins.mnemonic() == Mnemonic::Push => break,
                 access => return access,
@@ -512,6 +512,12 @@ impl CallerIndex {
     /// The entry block and its unique straight continuation suffice. A
     /// conditional predecessor needs a feasibility proof we do not have.
     fn owned(&self, pc: u64) -> Option<(u64, Instruction)> {
+        self.decode_prefix(pc, !self.checked)
+    }
+
+    // A previous call might never return. Crossing it is sound only when
+    // adding obligations to a universal proof, or replaying an older plan.
+    fn decode_prefix(&self, pc: u64, cross_calls: bool) -> Option<(u64, Instruction)> {
         let (owner, end) = self.range_bounds(pc)?;
         let mut at = owner;
         for _ in 0..MAX_STEPS {
@@ -525,11 +531,10 @@ impl CallerIndex {
             if at == pc {
                 return Some((owner, ins));
             }
-            if !matches!(
-                ins.flow_control(),
-                FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall
-            ) {
-                break;
+            match ins.flow_control() {
+                FlowControl::Next => {}
+                FlowControl::Call | FlowControl::IndirectCall if cross_calls => {}
+                _ => break,
             }
             at = ins.next_ip();
         }
@@ -548,7 +553,7 @@ impl CallerIndex {
         let jumps = self.jumps.targeting(entry);
         jumps.len() <= MAX_JUMPS
             && jumps.iter().all(|(_, site)| {
-                self.owned(site).is_some_and(|(owner, ins)| {
+                self.decode_prefix(site, true).is_some_and(|(owner, ins)| {
                     owner == entry
                         && matches!(
                             ins.flow_control(),
@@ -625,7 +630,13 @@ impl CallerIndex {
             out.calls.reserve(sites.len());
         }
         for (_, next) in sites.iter() {
-            let owner = self.call_owner(next, entry)?;
+            let (owner, call) = self.decode_prefix(next.checked_sub(5)?, true)?;
+            if call.flow_control() != FlowControl::Call
+                || call.next_ip() != next
+                || near_target(&call) != Some(entry)
+            {
+                return None;
+            }
             let mut steps = MAX_STEPS;
             let bank = if go { Bank::Go } else { Bank::Native };
             let kept = self.walk_live(next, owner, mask, bank, 0, &mut steps, factory)?;
@@ -795,7 +806,7 @@ impl CallerIndex {
                 }
                 // XSAVE and its relatives access implicit register banks.
                 // Only an ordinary near return can hand our bit back.
-                if bank == Bank::Single
+                if (self.checked || bank == Bank::Single)
                     && (ins.is_save_restore_instruction()
                         || (ins.flow_control() == FlowControl::Return
                             && ins.mnemonic() != Mnemonic::Ret))
@@ -836,6 +847,71 @@ impl CallerIndex {
             }
         }
         Some(kept)
+    }
+
+    // The compiler outlines a map constructor into a helper called from
+    // the package init task. Do not infer this from an ignored value alone.
+    pub(crate) fn map_initializer(&self, entry: u64, table: &crate::go_pclntab::GoTable) -> bool {
+        let sites = self.calls.targeting(entry);
+        if !self.functions_from_go
+            || sites.len() != 1
+            || self.taken.binary_search(&entry).is_ok()
+            || !self.local_jumps(entry)
+        {
+            return false;
+        }
+        let Some((_, next)) = sites.iter().next() else {
+            return false;
+        };
+        let Some(owner) = next.checked_sub(5).and_then(|pc| self.go_function_of(pc)) else {
+            return false;
+        };
+        if !table.package_initializes(owner, entry)
+            || self.first_go_call(owner) != Some((entry, next))
+        {
+            return false;
+        }
+        let Some((constructor, _)) = self.first_go_call(entry) else {
+            return false;
+        };
+        if !matches!(
+            table.exact_name(constructor),
+            Some("runtime.makemap" | "runtime.makemap_small" | "runtime.makemap64")
+        ) {
+            return false;
+        }
+        // A proven void init may leave registers live at RET. No read is
+        // allowed before that point, including in the following callee.
+        let mut steps = MAX_STEPS;
+        self.walk_live(
+            next,
+            owner,
+            GO_ALL,
+            Bank::Go,
+            0,
+            &mut steps,
+            &mut InstructionInfoFactory::new(),
+        )
+        .is_some()
+    }
+
+    fn first_go_call(&self, owner: u64) -> Option<(u64, u64)> {
+        let mut at = self.split_normal(owner).unwrap_or(owner);
+        let (_, end) = self.range_bounds(owner)?;
+        for _ in 0..MAX_STEPS {
+            let ins = self.decode_at(at)?;
+            if ins.next_ip() > end {
+                return None;
+            }
+            match ins.flow_control() {
+                FlowControl::Next => at = ins.next_ip(),
+                FlowControl::Call if ins.len() == 5 => {
+                    return Some((near_target(&ins)?, ins.next_ip()));
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// A verified stack-growth path restores the saved arguments and

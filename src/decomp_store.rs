@@ -8473,6 +8473,7 @@ mod callee_log {
     /// A callee source that records the answers of another.
     pub(crate) struct Recording<'a> {
         inner: &'a dyn CalleeSource,
+        prior: Option<crate::decompile::callees::PriorProofs<'a>>,
         /// Whether the run also gives and keeps the answers recorded runs
         /// lost before the `recorded-answers/v1` digest
         /// (`callees::records_every_answer`). Under an earlier profile they
@@ -8493,6 +8494,12 @@ mod callee_log {
     }
 
     impl<'a> Recording<'a> {
+        fn proofs(&self, strict: bool) -> &dyn CalleeSource {
+            match &self.prior {
+                Some(prior) if strict => prior,
+                _ => self.inner,
+            }
+        }
         // The profile pins which question was asked. The recorded answer
         // says only that the physical input list is empty. Neither query
         // runs when there is a library prototype at this address.
@@ -8558,6 +8565,11 @@ mod callee_log {
         ) -> Self {
             Self {
                 same_answers: profile.has_same_callee_answers(),
+                prior: if profile.has_integer_limits() && !profile.has_checked_origins() {
+                    inner.prior_proofs()
+                } else {
+                    None
+                },
                 return_recovery: profile.has_return_recovery(),
                 ..Self::with_every_answer(
                     inner,
@@ -8570,6 +8582,7 @@ mod callee_log {
             Self {
                 inner,
                 every_answer,
+                prior: None,
                 log: RefCell::default(),
                 same_answers: false,
                 return_recovery: false,
@@ -9177,7 +9190,7 @@ mod callee_log {
         }
 
         fn uncertain_result(&self, address: u64) -> Option<crate::decompile::calls::ResultRisk> {
-            let risk = self.inner.uncertain_result(address)?;
+            let risk = self.proofs(true).uncertain_result(address)?;
             self.log.borrow_mut().extension.callee_arities.insert(
                 (address, UNCERTAIN_RESULT),
                 CalleeArity {
@@ -9190,7 +9203,7 @@ mod callee_log {
         }
 
         fn result_proof(&self, address: u64, proof: ResultProof) -> bool {
-            if !self.inner.result_proof(address, proof) {
+            if !self.proofs(true).result_proof(address, proof) {
                 return false;
             }
             self.log.borrow_mut().extension.callee_arities.insert(
@@ -9205,7 +9218,7 @@ mod callee_log {
         }
 
         fn unread_float_result(&self, address: u64, strict: bool) -> bool {
-            if !self.inner.unread_float_result(address, strict) {
+            if !self.proofs(strict).unread_float_result(address, strict) {
                 return false;
             }
             self.log.borrow_mut().extension.callee_arities.insert(
@@ -9584,7 +9597,7 @@ mod callee_log {
 
         /// The callers' evidence, as this run's caller index gave it.
         fn unread_result(&self, address: u64, strict: bool) -> Option<Arc<UnreadResult>> {
-            let answer = self.inner.unread_result(address, strict);
+            let answer = self.proofs(strict).unread_result(address, strict);
             if let Some(unread) = &answer {
                 self.log
                     .borrow_mut()
@@ -9603,7 +9616,7 @@ mod callee_log {
             address: u64,
             view: crate::decompile::pair_results::SecondResultView,
         ) -> Option<Arc<SecondResult>> {
-            let answer = self.inner.second_result(address, view);
+            let answer = self.proofs(view.strict).second_result(address, view);
             if let Some(second) = &answer
                 && let Ok(json) = serde_json::to_string(&**second)
             {
@@ -9626,7 +9639,9 @@ mod callee_log {
             x64_evidence: bool,
             dotnet_eh: bool,
         ) -> Option<Arc<UnwindEntry>> {
-            let answer = self.inner.unwind_entry_for(entry, x64_evidence, dotnet_eh);
+            let answer = self
+                .proofs(dotnet_eh)
+                .unwind_entry_for(entry, x64_evidence, dotnet_eh);
             if let Some(found) = &answer
                 && let Ok(json) = serde_json::to_string(&**found)
             {
@@ -9737,7 +9752,7 @@ mod callee_log {
             if !self.same_answers {
                 return None;
             }
-            let answer = self.inner.unread_result_handed_on(address, strict);
+            let answer = self.proofs(strict).unread_result_handed_on(address, strict);
             if let Some(unread) = &answer
                 && let Ok(json) = serde_json::to_string(&**unread)
             {
@@ -9754,7 +9769,7 @@ mod callee_log {
             if !self.same_answers {
                 return None;
             }
-            let answer = self.inner.unread_result_go(address, strict);
+            let answer = self.proofs(strict).unread_result_go(address, strict);
             if let Some(unread) = &answer
                 && let Ok(json) = serde_json::to_string(&**unread)
             {

@@ -286,6 +286,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_register_discard_proofs() {
         hasher.update(b"\0result-registers-and-map-init/v1");
     }
+    if semantic.has_checked_origins() {
+        hasher.update(b"\0checked-result-origins/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2221,7 +2224,95 @@ impl std::fmt::Debug for DyldView {
     }
 }
 
+/// Frozen answers for a resumed plan. Reuse the image and the immutable
+/// unwind index. Keep the older caller index out of current answer caches.
+pub struct PriorProofs<'a>(&'a CalleeNames);
+
+impl PriorProofs<'_> {
+    fn index(&self) -> Option<Arc<super::return_uses::CallerIndex>> {
+        self.0.reads.as_ref()?.prior_callers()
+    }
+}
+
+// The recording and the journal share each returned row. Historical
+// questions are infrequent, so they need no separate per-PC result cache.
+impl CalleeSource for PriorProofs<'_> {
+    fn result_proof(&self, pc: u64, proof: calls::ResultProof) -> bool {
+        if proof == calls::ResultProof::GoMapInitializer {
+            return self
+                .0
+                .go_returns
+                .as_ref()
+                .is_some_and(|r| r.map_initializer(pc));
+        }
+        self.index()
+            .is_some_and(|i| i.register_proof(pc, proof, self.0))
+    }
+
+    fn uncertain_result(&self, pc: u64) -> Option<calls::ResultRisk> {
+        self.index()?.uncertain_result(pc, self.0)
+    }
+
+    fn unread_result(&self, pc: u64, _: bool) -> Option<Arc<super::return_uses::UnreadResult>> {
+        self.index()?.unread_result(pc).map(Arc::new)
+    }
+
+    fn unread_result_handed_on(
+        &self,
+        pc: u64,
+        _: bool,
+    ) -> Option<Arc<super::return_uses::UnreadResult>> {
+        self.index()?.unread_result_handed_on(pc).map(Arc::new)
+    }
+
+    fn unread_result_go(&self, pc: u64, _: bool) -> Option<Arc<super::return_uses::UnreadResult>> {
+        use crate::go_pclntab::GoReturn;
+        self.index()?
+            .unread_result_go(pc, &|p| self.0.go_return(p) == Some(GoReturn::Void), &|p| {
+                self.0.go_return(p) == Some(GoReturn::NonVoid)
+            })
+            .map(Arc::new)
+    }
+
+    fn unread_float_result(&self, pc: u64, _: bool) -> bool {
+        self.index()
+            .and_then(|i| i.unread_float_result(pc))
+            .is_some_and(|r| {
+                r.jumps.is_empty()
+                    && !self.0.exported_entry(pc)
+                    && r.handed_on.iter().all(|&p| !self.0.exported_entry(p))
+            })
+    }
+
+    fn second_result(
+        &self,
+        pc: u64,
+        view: super::pair_results::SecondResultView,
+    ) -> Option<Arc<super::pair_results::SecondResult>> {
+        let answer = self
+            .index()?
+            .second_result_precise(pc, view.past_branches, view.extended_search)
+            .map(Arc::new);
+        super::pair_results::visible_second_result(answer, view)
+    }
+
+    fn unwind_entry_for(
+        &self,
+        pc: u64,
+        x64: bool,
+        dotnet: bool,
+    ) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
+        let (image, index) = self.0.reads.as_ref()?.unwind_index()?;
+        let row = index.prior_entry(image, pc, x64, dotnet)?;
+        image.capture_failure().is_none().then(|| Arc::new(row))
+    }
+}
+
 impl CalleeSource for CalleeNames {
+    fn prior_proofs(&self) -> Option<PriorProofs<'_>> {
+        Some(PriorProofs(self))
+    }
+
     fn native_aot_signature(&self, address: u64) -> Option<calls::ManagedSignature> {
         self.native_aot_empty.signature(address)
     }
@@ -2729,10 +2820,23 @@ impl CalleeSource for CalleeNames {
     fn result_proof(&self, address: u64, proof: calls::ResultProof) -> bool {
         use calls::ResultProof;
         if proof == ResultProof::GoMapInitializer {
-            return self
+            if !self
                 .go_returns
                 .as_ref()
-                .is_some_and(|r| r.map_initializer(address));
+                .is_some_and(|r| r.map_initializer(address))
+                || self.exported_entry(address)
+            {
+                return false;
+            }
+            let Some(reads) = self.reads.as_ref() else {
+                return false;
+            };
+            let Some(go) = reads.image().and_then(Image::go_call_index) else {
+                return false;
+            };
+            return reads
+                .caller_index()
+                .is_some_and(|index| index.map_initializer(address, &go.table));
         }
         self.reads
             .as_ref()

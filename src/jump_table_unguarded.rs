@@ -115,6 +115,8 @@ pub(super) fn infer(
                 continue;
             }
             Step::Load if is_row_load(&instruction, destination, base) => {
+                // An FS/GS base or 32-bit address calculation changes the table.
+                super::decode(record)?;
                 selector = instruction.memory_index().full_register();
                 load_address = instruction.ip();
                 load_idx = Some(idx);
@@ -888,6 +890,26 @@ mod tests {
             .iter()
             .flat_map(|&target| ((target as i64 - 0x40_2000) as i32).to_le_bytes())
             .collect()
+    }
+
+    #[test]
+    fn audit71_masked_table_requires_plain_addressing() -> anyhow::Result<()> {
+        for prefix in [0x90, 0x64, 0x65, 0x67] {
+            let code = [
+                0x89, 0xf8, 0x83, 0xe0, 3, 0x48, 0x8d, 0x0d, 0xf4, 0x0f, 0, 0, prefix, 0x48, 0x63,
+                0x14, 0x81, 0x48, 1, 0xca, 0xff, 0xe2, 0xc3, 0xc3, 0xc3, 0xc3,
+            ];
+            let rows = rows_to(&[0x401016, 0x401017, 0x401018, 0x401019]);
+            let table = elf_table_under(
+                &code,
+                &rows,
+                0x401014,
+                crate::analysis::AnalysisProfile::Current,
+                "address",
+            )?;
+            assert_eq!(table.is_some(), prefix == 0x90, "prefix {prefix:x}");
+        }
+        Ok(())
     }
 
     #[test]

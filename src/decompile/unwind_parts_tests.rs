@@ -2456,6 +2456,58 @@ fn audit68_keep_suspect_funclet(edit: impl FnOnce(&mut [u8])) {
 }
 
 #[test]
+fn audit71_duplicate_fde_owner_or_fragment_in_either_order() {
+    // Replace a neighbouring row with a second FDE for the same start.
+    // Keep its different LSDA and update its PC-relative initial location.
+    for index in [1, 2] {
+        for reverse in [false, true] {
+            audit68_keep_suspect_funclet(|bytes| {
+                let row = 0x220c + 8 * index;
+                let other = if index == 1 { row - 8 } else { row + 8 };
+                let rel = |p: usize| i32::from_le_bytes(bytes[p..p + 4].try_into().unwrap());
+                let start = 0x2200 + rel(row);
+                let fde = 0x2200 + rel(other + 4);
+                let field = usize::try_from(fde + 8).unwrap();
+                bytes[field..field + 4].copy_from_slice(&(start - fde - 8).to_le_bytes());
+                bytes.copy_within(row..row + 4, other);
+                let row = row.min(other);
+                if reverse {
+                    bytes[row..row + 16].rotate_left(8);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn audit71_only_fully_protected_words_are_immutable() {
+    let le32 = |b: &mut [u8], at: usize, n: u32| b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    let le64 = |b: &mut [u8], at: usize, n: u64| b[at..at + 8].copy_from_slice(&n.to_le_bytes());
+    for (size, overlap, expected) in [
+        (0x1000, false, true),
+        (0x3c8, false, false),
+        (0x1000, true, false),
+    ] {
+        let mut b = elf_with_parts();
+        b[56] = if overlap { 5 } else { 4 };
+        b[0x40 + 56 + 4] = 6;
+        le64(&mut b, 0x40 + 56 + 40, 0x1000);
+        let at = 0x40 + 3 * 56;
+        le32(&mut b, at, 0x6474_e552);
+        le64(&mut b, at + 16, DATA);
+        le64(&mut b, at + 40, size);
+        if overlap {
+            b.copy_within(0x40 + 56..0x40 + 112, at + 56);
+            b[at + 60] = 4;
+        }
+        let image =
+            Image::open_snapshot_bytes(std::path::Path::new("relro.elf"), b.into()).unwrap();
+        assert_eq!(image.is_elf_relro_or_readonly(DATA + 0x3c0), expected);
+        assert!(!image.is_elf_relro_or_readonly(DATA + 0xff9));
+    }
+}
+
+#[test]
 fn audit68_truncated_funclet_is_a_candidate() {
     audit68_keep_suspect_funclet(|bytes| {
         bytes[0x34e0..0x34e8].copy_from_slice(&14u64.to_le_bytes())

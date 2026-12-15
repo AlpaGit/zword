@@ -134,6 +134,7 @@ pub(crate) enum Evidence {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plan {
     pub strict: bool,
+    checked_origins: bool,
     pub convention: PairConvention,
     /// The returns the register reaches with a value the function wrote.
     pub written: BTreeSet<u64>,
@@ -167,14 +168,16 @@ pub(crate) fn plan(
 ) -> Option<Plan> {
     let convention = PairConvention::of(convention)?;
     let strict = profile.strict_returns() && convention == PairConvention::SysVAmd64;
+    let checked_origins = strict && profile.has_checked_origins();
     let (written, returns) = written_returns(ir, convention);
     if written.is_empty() {
         return None;
     }
     let mut unused = None;
-    let sysv_precise = x64_precision
+    let whole = x64_precision
         && convention == PairConvention::SysVAmd64
-        && every_return_whole_written(ir, convention)
+        && every_return_written_mode(ir, convention, true, checked_origins);
+    let sysv_precise = whole
         && !unused
             .get_or_insert_with(|| unused_returns(ir, convention))
             .is_empty();
@@ -193,21 +196,21 @@ pub(crate) fn plan(
         call_reads: call_reads && convention == PairConvention::Aapcs64,
         x64_precision: sysv_precise,
     };
-    let (evidence, from_past_branch) = evidence(
-        ir,
-        convention,
-        callees,
-        call_boundaries,
-        view,
-        profile.has_register_discard_proofs(),
-    )?;
+    let (evidence, from_past_branch) =
+        evidence(ir, convention, callees, call_boundaries, view, profile)?;
     if evidence != Evidence::Unknown {
         return Some(Plan {
             strict,
+            checked_origins,
             convention,
             written,
             returns,
-            evidence,
+            // A reader establishes demand, not that every path supplies it.
+            evidence: if checked_origins && !whole {
+                Evidence::Conflict
+            } else {
+                evidence
+            },
             from_past_branch,
         });
     }
@@ -220,6 +223,7 @@ pub(crate) fn plan(
     }
     Some(Plan {
         strict,
+        checked_origins,
         convention,
         written: unused.clone(),
         returns: unused,
@@ -677,20 +681,14 @@ pub(crate) fn written_returns(
 /// wrote after its last call (a must-reach form of [`written_returns`]),
 /// and there is such a return.
 pub(crate) fn every_return_written(ir: &FunctionIr, convention: PairConvention) -> bool {
-    every_return_written_mode(ir, convention, false)
-}
-
-/// Like [`every_return_written`], but requires each defining write to overwrite
-/// the whole second register ([`explicit_destination`]), excluding partial
-/// 8/16-bit writes (`mov dl, imm`) that would expose `LiveIn(rdx)` in a pair.
-fn every_return_whole_written(ir: &FunctionIr, convention: PairConvention) -> bool {
-    every_return_written_mode(ir, convention, true)
+    every_return_written_mode(ir, convention, false, false)
 }
 
 fn every_return_written_mode(
     ir: &FunctionIr,
     convention: PairConvention,
     whole_only: bool,
+    checked_origins: bool,
 ) -> bool {
     let root = convention.second_register();
     let schema = ir.schema_version;
@@ -706,6 +704,12 @@ fn every_return_written_mode(
                     for effect in &instruction.effects {
                         match effect {
                             Effect::Call { .. } | Effect::AbiCall { .. } => result = Some(false),
+                            // CMOV meets a new definition with the incoming one.
+                            // Its false arm keeps exactly the preceding state.
+                            Effect::Write {
+                                value: Value::Select { .. },
+                                ..
+                            } if checked_origins => {}
                             Effect::Opaque { .. } | Effect::BoundedOpaque { .. } => {}
                             _ if keeps(effect, root) => {
                                 if result == Some(false) {
@@ -838,8 +842,9 @@ fn evidence(
     callees: &dyn CalleeSource,
     call_boundaries: bool,
     view: SecondResultView,
-    register_proofs: bool,
+    profile: &super::profile::SemanticProfile,
 ) -> Option<(Evidence, bool)> {
+    let register_proofs = profile.has_register_discard_proofs();
     let entry = ir.entry;
     if let Some(prototype) = callees.prototype(&Callee::Address(entry))
         && let Some(row) = protos::by_row_id(protos::RowId(prototype.row))
@@ -878,11 +883,11 @@ fn evidence(
         // search alone establishes neither a consumer nor a discard.
         return Some((Evidence::Unknown, false));
     }
-    // On strict SysV this bit already requires a whole RDX definition
-    // on every return. A slot identifies just the one relocated entry.
+    // Keep the witness even if construction fails. Only an eligible
+    // definition can turn the recorded demand into a pair.
     let slot_read = register_proofs
         && view.strict
-        && view.past_branches
+        && (view.past_branches || profile.has_checked_origins())
         && positive.is_none()
         && callees.result_proof(entry, super::calls::ResultProof::ReadRdxViaSlot);
     if slot_read
@@ -899,7 +904,7 @@ fn evidence(
         let conflict = callees.unread_result(entry, true).is_some()
             || callees.unread_result_handed_on(entry, true).is_some();
         return Some((
-            if conflict {
+            if conflict || (slot_read && !view.past_branches) {
                 Evidence::Conflict
             } else {
                 Evidence::Returned
@@ -1111,7 +1116,7 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
             continue;
         };
         if super::emit::pair_returned(function, values).is_none()
-            || unknown_on_a_path(function, high)
+            || unknown_on_a_path(function, high, plan.checked_origins)
         {
             proven = false;
         }
@@ -1138,7 +1143,8 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
             .map(|insn| insn.address)
             .filter(|address| plan.written.contains(address));
         let known = values.iter().all(|&(loc, value)| {
-            !matches!(loc, RetLoc::Second(_)) || !unknown_on_a_path(function, value)
+            !matches!(loc, RetLoc::Second(_))
+                || !unknown_on_a_path(function, value, plan.checked_origins)
         });
         let second = values
             .iter()
@@ -1154,7 +1160,7 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
                     if super::summary::returned_value(function, var, value))
             });
         if let Some(address) = address
-            && known
+            && (known || plan.checked_origins)
             && second
             && first
         {
@@ -1237,12 +1243,14 @@ pub(crate) fn unsettle(function: &mut Function, plan: &Plan) {
         let second = values
             .iter()
             .any(|(loc, _)| matches!(loc, RetLoc::Second(_)));
-        if !second {
-            continue;
-        }
         let first = values
             .iter()
             .any(|(loc, _)| matches!(loc, RetLoc::Integer(_)));
+        // A failed origin check removed the expression in settle, but its
+        // warning must survive as long as the primary return survives.
+        if !second && !(plan.checked_origins && first) {
+            continue;
+        }
         if first {
             let last = (block.first_insn + block.insn_count).checked_sub(1);
             if let Some(insn) = last.and_then(|last| function.insns.get(last as usize)) {
@@ -1283,7 +1291,36 @@ pub(crate) fn unsettle(function: &mut Function, plan: &Plan) {
 /// a call left in a register after its first result: a call's further
 /// result (`call_results::name_extra_results`, printed `__result_rdx()`),
 /// which a reader of the text cannot run past either.
-fn unknown_on_a_path(function: &Function, value: ValueId) -> bool {
+// Follow value operands only. A copy shares its SSA id. Bound both
+// nesting and total work across branches, including cyclic phis.
+fn known_origin(function: &Function, id: ValueId, depth: u8, left: &mut u8) -> bool {
+    if depth > 8 || *left == 0 {
+        return false;
+    }
+    *left -= 1;
+    let mut known = |v| known_origin(function, v, depth + 1, left);
+    match &function.value(id).op {
+        Op::Unknown { .. } => false,
+        Op::LiveIn(var) => !function.var_is(*var, "rdx"),
+        Op::CallResult { loc, .. } => matches!(loc, RetLoc::Integer(_) | RetLoc::Memory(_)),
+        Op::Phi { inputs, .. } => !inputs.is_empty() && inputs.iter().all(|&(_, v)| known(v)),
+        Op::Select { t, f, .. } | Op::Insert { into: t, v: f, .. } | Op::Bin(_, t, f) => {
+            known(*t) && known(*f)
+        }
+        Op::Ext { v, .. }
+        | Op::Extract { v, .. }
+        | Op::Not(v)
+        | Op::Neg(v)
+        | Op::Result { of: v, .. } => known(*v),
+        Op::Intrinsic { args, .. } => args.iter().copied().all(known),
+        _ => true,
+    }
+}
+
+fn unknown_on_a_path(function: &Function, value: ValueId, checked: bool) -> bool {
+    if checked {
+        return !known_origin(function, value, 0, &mut 64);
+    }
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![(value, 0u8)];
     while let Some((id, depth)) = work.pop() {

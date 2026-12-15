@@ -49,6 +49,116 @@ fn strict67_index(after: &[u8], extra: &[(u64, &[u8])]) -> CallerIndex {
 }
 
 #[test]
+fn audit71_partial_self_write_cannot_witness_a_read() {
+    for opcode in [0x30, 0x28, 0x18] {
+        for (body, read) in [
+            (&[opcode, 0xd2][..], 0xca),
+            (&[opcode, 0xf6], 0xce),
+            (&[0x66, opcode | 1, 0xd2], 0xca),
+        ] {
+            let read = [0x0f, 0xb6, read, 0xc3];
+            let direct = [body, &read].concat();
+            let next = [call(5, 0x180).as_slice(), &read].concat();
+            let leaf = [body, &[0xc3]].concat();
+            for idx in [
+                strict67_index(&direct, &[]),
+                strict67_index(&next, &[(0x180, &leaf)]),
+            ] {
+                assert_eq!(idx.second_result_precise(0x1100, true, true), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn audit71_short_loop_family_blocks_negative_and_shared_read() {
+    for opcode in 0xe0..=0xe3 {
+        for prefix in [&[][..], &[0x67]] {
+            let branch = [prefix, &[opcode, 62 - prefix.len() as u8]].concat();
+            let idx = strict67_index(&[0x0f, 0x0b], &[(0xc0, &branch)]);
+            assert!(idx.unread_float_result(0x1100).is_none());
+            let back = [prefix, &[opcode, 0x83 - prefix.len() as u8]].concat();
+            let idx = strict67_index(&[0x89, 0xd1, 0xc3], &[(0x80, &back)]);
+            assert_eq!(idx.second_result_precise(0x1100, true, true), None);
+        }
+    }
+}
+
+#[test]
+fn audit71_implicit_save_or_far_return_blocks_discard() {
+    for body in [&[0x0f, 0xae, 0x04, 0x24, 0xc3][..], &[0xcb]] {
+        let next = [call(5, 0x180).as_slice(), &[0xc3]].concat();
+        for mut idx in [
+            strict67_index(body, &[]),
+            strict67_index(&next, &[(0x180, body)]),
+        ] {
+            idx.functions_from_go = true;
+            assert!(
+                idx.unread_result_go(0x1100, &|pc| pc == 0x1000, &|_| false)
+                    .is_none()
+            );
+            idx.functions_from_go = false;
+            assert!(idx.unread_result(0x1100).is_none());
+        }
+    }
+}
+
+#[test]
+fn audit71_init_task_must_own_and_ignore_the_constructor() {
+    use crate::go_pclntab::{self, GoPclnLayout, GoReturns};
+    let (b, _) = go_pclntab::tests::fixture(GoPclnLayout::Go120, 0, 8);
+    let mut go = go_pclntab::parse(&b, 0x9000..0x9030, 2).unwrap();
+    go.entries.push(
+        go_pclntab::parse(&b, 0x9000..0x9030, 2)
+            .unwrap()
+            .entries
+            .remove(0),
+    );
+    for (row, (pc, n)) in go.entries.iter_mut().zip([
+        (0x1000, "p.init"),
+        (0x1100, "p.map.init.0"),
+        (0x1180, "runtime.makemap"),
+    ]) {
+        row.address = pc;
+        row.name = Some(n.into());
+    }
+    go.returns = Some(Arc::new(GoReturns::from_rows(vec![(
+        0x1000,
+        GoReturns::VOID,
+    )])));
+    let constructor = call(0x100, 0x180);
+    let build = |after: &[u8]| {
+        let mut idx = strict67_index(after, &[(0x100, &constructor)]);
+        idx.functions_from_go = true;
+        idx
+    };
+    let mut idx = build(&[0xc3]);
+    assert!(idx.map_initializer(0x1100, &go));
+    assert!(!build(&[0x85, 0xc0, 0xc3]).map_initializer(0x1100, &go));
+    idx.taken.push(0x1100);
+    assert!(!idx.map_initializer(0x1100, &go));
+    go.entries[0].name = Some("other.init".into());
+    assert!(!build(&[0xc3]).map_initializer(0x1100, &go));
+}
+
+#[test]
+fn audit71_unreachable_call_cannot_prove_a_read() {
+    for before in [call(0x80, 0x180).to_vec(), vec![0xff, 0xd6]] {
+        let other = [
+            before.as_slice(),
+            &call(0x80 + before.len() as u64, 0x100),
+            &[0x89, 0xd1, 0xc3],
+        ]
+        .concat();
+        let idx = strict67_index(
+            &[0x31, 0xd2, 0xc3],
+            &[(0x80, &other), (0x180, &[0x0f, 0x0b])],
+        );
+        assert_eq!(idx.second_result_precise(0x1100, true, true), None);
+    }
+}
+
+#[test]
 fn audit68_only_the_last_of_65_callers_reads_rdx() {
     let mut bytes = vec![0xcc; 0x500];
     let mut functions = Vec::new();

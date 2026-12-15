@@ -261,7 +261,7 @@ impl GoReturns {
     pub(crate) const VOID: u8 = 1;
     pub(crate) const NON_VOID: u8 = 2;
     pub(crate) const NON_VOID_NO_FLOAT: u8 = 3;
-    // Kept out of both legacy lookup methods. Only generation 11 asks.
+    // Kept out of both lookup methods. Only generation 11 trusted it alone.
     const MAP_INITIALIZER: u8 = 4;
 
     pub(crate) fn map_initializer(&self, pc: u64) -> bool {
@@ -349,6 +349,27 @@ pub(crate) struct GoTable {
     pub total: usize,
     pub truncated: bool,
     pub invalid_names: bool,
+}
+
+impl GoTable {
+    pub(crate) fn exact_name(&self, pc: u64) -> Option<&str> {
+        if self.truncated || self.invalid_names {
+            return None;
+        }
+        let i = self.entries.binary_search_by_key(&pc, |e| e.address).ok()?;
+        self.entries[i].name.as_deref()
+    }
+
+    pub(crate) fn package_initializes(&self, owner: u64, entry: u64) -> bool {
+        let Some((package, _)) = self
+            .exact_name(entry)
+            .and_then(|n| n.rsplit_once(".map.init."))
+        else {
+            return false;
+        };
+        self.exact_name(owner).and_then(|n| n.strip_suffix(".init")) == Some(package)
+            && self.returns.as_ref().and_then(|r| r.lookup(owner)) == Some(GoReturn::Void)
+    }
 }
 
 pub(crate) struct GoFunction {

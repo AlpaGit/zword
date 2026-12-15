@@ -2681,6 +2681,40 @@ impl Image {
     }
 
     pub(crate) fn is_elf_relro_or_readonly(&self, slot: u64) -> bool {
+        let Some(end) = slot.checked_add(8) else {
+            return false;
+        };
+        let mut rights = None;
+        let mut covered = false;
+        for segment in &self.info.segments {
+            if segment.memory_size == 0 || segment.address >= end {
+                continue;
+            }
+            let Some(limit) = segment.address.checked_add(segment.memory_size) else {
+                return false;
+            };
+            if slot >= limit {
+                continue;
+            }
+            let flags = (segment.writable, segment.executable);
+            if !segment.readable || rights.replace(flags).is_some_and(|prior| prior != flags) {
+                return false;
+            }
+            covered |= segment.address <= slot && end <= limit;
+        }
+        // The AMD64 loader protects whole 4 KiB pages. Other page
+        // geometries need their own proof before accepting writable LOADs.
+        covered
+            && (matches!(rights, Some((false, _)))
+                || (self.info.architecture == "x86_64"
+                    && self
+                        .elf_metadata
+                        .relro_ranges
+                        .iter()
+                        .any(|range| slot >= range.start && end <= range.end & !4095)))
+    }
+
+    pub(crate) fn prior_relro_or_readonly(&self, slot: u64) -> bool {
         let Some(slot_end) = slot.checked_add(8) else {
             return false;
         };
@@ -5023,6 +5057,7 @@ impl Image {
     /// from `elf_dotnet_eh_layout()` with zero extra file reads.
     pub(crate) fn unwind_function_starts_splitting_dotnet_funclets(
         &self,
+        unique_funclets: bool,
     ) -> Result<(Vec<u64>, Vec<u64>)> {
         let rows = self.unwind_index_rows()?;
         let Some(layout) = self.elf_dotnet_eh_layout() else {
@@ -5068,13 +5103,14 @@ impl Image {
             })
         };
         let mut last = None;
-        for &(start, fde) in &rows {
+        for (i, &(start, fde)) in rows.iter().enumerate() {
             if last == Some(start) {
                 continue;
             }
             last = Some(start);
             let is_funclet = start >= layout.managed_code.0
                 && start < layout.managed_code.1
+                && !(unique_funclets && rows.get(i + 1).is_some_and(|row| row.0 == start))
                 && describe(start, fde).is_some_and(|description| {
                     if description.has_personality || description.end > layout.managed_code.1 {
                         return false;

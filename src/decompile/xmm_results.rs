@@ -1348,6 +1348,128 @@ pub(crate) fn has_fp_op(ir: &FunctionIr) -> bool {
     })
 }
 
+/// Every path that returns the original lane needs a matching scalar
+/// use. An integer read or an opaque step is a barrier even on a sibling
+/// path, since the incoming register has a single ABI class.
+pub(crate) fn proves_scalar_entry(
+    ir: &FunctionIr,
+    convention: FloatConvention,
+    lane: super::calls::FloatLane,
+) -> bool {
+    use crate::ir::{Aarch64FloatOp as A, Arm32FloatOp as V, X86FloatOp as X};
+    let scalar = |ins: &InstructionIr| match ins.effects.as_slice() {
+        [
+            Effect::X86Float {
+                op:
+                    X::CompareOrdered
+                    | X::CompareUnordered
+                    | X::Add
+                    | X::Subtract
+                    | X::Multiply
+                    | X::Divide
+                    | X::Minimum
+                    | X::Maximum,
+                bits,
+                ..
+            },
+        ]
+        | [
+            Effect::Aarch64Float {
+                op:
+                    A::Compare | A::CompareSignaling | A::Add | A::Subtract | A::Multiply | A::Divide,
+                bits,
+                merge_from: None,
+                ..
+            },
+        ]
+        | [
+            Effect::Arm32Float {
+                op:
+                    V::Compare | V::CompareSignaling | V::Add | V::Subtract | V::Multiply | V::Divide,
+                bits,
+                ..
+            },
+        ] => *bits == lane.bits(),
+        _ => false,
+    };
+    if !ir
+        .blocks
+        .windows(2)
+        .all(|pair| pair[0].start < pair[1].start)
+    {
+        return false;
+    }
+    let index = |pc| ir.blocks.binary_search_by_key(&pc, |block| block.start);
+    let Ok(entry) = index(ir.entry) else {
+        return false;
+    };
+    // One byte per block for the two possible states. Process a state
+    // only once even on loops, without allocating per edge or instruction.
+    let mut pending = vec![0u8; ir.blocks.len()];
+    pending[entry] = 1;
+    let mut witnessed = false;
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (i, block) in ir.blocks.iter().enumerate() {
+            let mut state = pending[i] & 3;
+            if state == 0 {
+                continue;
+            }
+            pending[i] = (pending[i] & !3) | (state << 2);
+            for ins in &block.instructions {
+                match zero_step(ins, convention)
+                    .unwrap_or_else(|| step(ins, ir.schema_version, &Sites::NONE, convention).0)
+                {
+                    Step::Unknown => return false,
+                    Step::Call { .. } => {
+                        state = 0;
+                        break;
+                    }
+                    Step::Plain { reads, writes, .. } => {
+                        if reads & 1 != 0 {
+                            if !scalar(ins) {
+                                return false;
+                            }
+                            state = 2;
+                        }
+                        if writes & 1 != 0 {
+                            state = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+            if state == 0 {
+                continue;
+            }
+            if block.successors.is_empty() {
+                if state != 2
+                    || !block.instructions.last().is_some_and(|ins| {
+                        ins.effects
+                            .iter()
+                            .any(|e| matches!(e, Effect::Return { .. }))
+                    })
+                {
+                    return false;
+                }
+                witnessed = true;
+            }
+            for &pc in &block.successors {
+                let Ok(next) = index(pc) else {
+                    return false;
+                };
+                let new = state & !(pending[next] | pending[next] >> 2);
+                pending[next] |= new;
+                changed |= new != 0;
+            }
+        }
+        if !changed {
+            return witnessed;
+        }
+    }
+    false
+}
+
 /// Whether any path from `ir.entry` may read the incoming value of the
 /// convention's floating-point return register (`xmm0`/`v0`) before writing it
 /// or calling a callee.

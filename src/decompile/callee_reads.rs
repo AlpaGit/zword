@@ -3746,6 +3746,7 @@ pub struct StoredReads {
     /// use; `Some(None)` when the image has none.
     callers: Mutex<Option<Option<Arc<CallerIndex>>>>,
     legacy_callers: Mutex<Option<Option<Arc<CallerIndex>>>>,
+    prior_strict: Mutex<Option<Option<Arc<CallerIndex>>>>,
     /// Unread-result answers (the return-types layer), by entry.
     unread: ShardedCache<(u64, bool), Option<Arc<UnreadResult>>>,
     /// Per-body preserved-register summaries (`PassSet::CALLEE_PRESERVED_REGS`),
@@ -3935,6 +3936,7 @@ impl StoredReads {
             signatures: Mutex::new(Partitions::default()),
             callers: Mutex::new(None),
             legacy_callers: Mutex::new(None),
+            prior_strict: Mutex::new(None),
             unread: ShardedCache::new(MAX_CACHED),
             preserved_bodies: ShardedCache::new(MAX_CACHED),
             preserved_masks: ShardedCache::new(MAX_CACHED),
@@ -3968,7 +3970,7 @@ impl StoredReads {
         self.snapshot = Some(snapshot);
     }
 
-    fn image(&self) -> Option<&Image> {
+    pub(super) fn image(&self) -> Option<&Image> {
         self.image
             .get_or_init(|| {
                 if let Some(snapshot) = &self.snapshot {
@@ -4258,7 +4260,7 @@ impl StoredReads {
 
     /// The image's unwind rows (the unwind-parts layer, see
     /// `unwind_parts`), read once; `None` when the image has none.
-    fn unwind_index(&self) -> Option<(&Image, Arc<super::unwind_parts::UnwindIndex>)> {
+    pub(super) fn unwind_index(&self) -> Option<(&Image, Arc<super::unwind_parts::UnwindIndex>)> {
         let image = self.image()?;
         let mut index = self
             .unwind
@@ -5177,7 +5179,17 @@ impl StoredReads {
     }
 
     fn caller_index_for(&self, strict: bool) -> Option<Arc<CallerIndex>> {
-        let mut callers = if strict {
+        self.caller_index_under(strict, false)
+    }
+
+    pub(super) fn prior_callers(&self) -> Option<Arc<CallerIndex>> {
+        self.caller_index_under(true, true)
+    }
+
+    fn caller_index_under(&self, strict: bool, prior: bool) -> Option<Arc<CallerIndex>> {
+        let mut callers = if prior {
+            &self.prior_strict
+        } else if strict {
             &self.callers
         } else {
             &self.legacy_callers
@@ -5188,13 +5200,19 @@ impl StoredReads {
             return known.clone();
         }
         let image = self.image()?;
-        let built = CallerIndex::build_for(image, strict).map(Arc::new);
+        // Share one immutable index among workers of the same generation family.
+        let built = if prior {
+            CallerIndex::build_prior_strict(image)
+        } else {
+            CallerIndex::build_for(image, strict)
+        }
+        .map(Arc::new);
         if image.capture_failure().is_some() {
             // An index cut short by a failed read of the verified capture
             // is not kept, and the sweep keeps nothing computed after it.
             return None;
         }
-        *callers = Some(built.clone());
+        *callers = Some(built.as_ref().map(Arc::clone));
         built
     }
 

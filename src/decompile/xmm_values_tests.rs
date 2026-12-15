@@ -1619,6 +1619,37 @@ fn strict67_consumed_integer_can_still_be_a_mixed_return() {
 }
 
 #[test]
+fn audit71_integer_or_wrong_width_read_cannot_prove_double_input() {
+    for read in [&[0x66, 0x0f, 0x7e, 0xc1][..], &[0x0f, 0x2e, 0xc0]] {
+        let mut f = graph(&[
+            (
+                &[
+                    &[0x85, 0xff],
+                    &[0x74, u8::try_from(read.len() + 5).unwrap()],
+                ],
+                &[1, 2],
+            ),
+            (&[read, &[0xf2, 0x0f, 0x10, 6], RET], &[]),
+            (&[RET], &[]),
+        ]);
+        f.format = "elf".to_owned();
+        let out = super::pipeline::run_with(
+            &f,
+            &super::pipeline::Context::for_profile(profile::current()),
+            &NoCallees,
+        );
+        let text = out.decompilation.text();
+        let hir = out.hir.as_ref().or_else(|| out.ssa.hir()).unwrap();
+        assert_eq!(hir.float_passthrough_lane, None, "{text}");
+        assert_eq!(
+            out.decompilation.status,
+            DecompilationStatus::Partial,
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn strict67_single_path_integer_write_blocks_scalar_at_a_join() {
     let mut f = graph(&[
         (&[&[0x85, 0xff], &[0x75, 11]], &[1, 2]),
@@ -1751,6 +1782,9 @@ fn generation_seven_float_return_rendering_and_non_float_proofs() {
         (&[RET], &[]),
     ]);
     pass_graph.format = "elf".to_owned();
+    let (status, text) = run_with_callees(&pass_graph, profile::current(), &NoCallees);
+    assert_eq!(status, DecompilationStatus::Complete, "{text}");
+    assert!(text.contains("return /*xmm0*/ xmm0;"), "{text}");
     let (st7, txt7) = run_with_callees(&pass_graph, current, &NoCallees);
     assert_eq!(st7, DecompilationStatus::Complete, "{txt7}");
     assert!(txt7.contains("/*double*/"), "{txt7}");

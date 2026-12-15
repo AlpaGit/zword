@@ -650,6 +650,7 @@ mod tests {
                     macho_unwind_starts: false,
                     macho_unwind_libunwind_rows: false,
                     elf_x64_refined_discovery: false,
+                    unique_funclets: false,
                 },
             );
             assert!(
@@ -678,6 +679,7 @@ mod tests {
                     macho_unwind_starts: false,
                     macho_unwind_libunwind_rows: false,
                     elf_x64_refined_discovery: false,
+                    unique_funclets: false,
                 },
             );
             let resolver = result

@@ -659,6 +659,8 @@ pub(crate) struct DiscoveryPolicy {
     /// functions reached via cross-FDE / `pop rbp; jmp` tail jumps or
     /// 16-byte-aligned RIP-relative `lea` references.
     pub elf_x64_refined_discovery: bool,
+    /// v207 keeps a standalone candidate for every ambiguous funclet.
+    pub unique_funclets: bool,
 }
 
 impl DiscoveryPolicy {
@@ -679,6 +681,7 @@ impl DiscoveryPolicy {
         macho_unwind_starts: false,
         macho_unwind_libunwind_rows: false,
         elf_x64_refined_discovery: true,
+        unique_funclets: true,
     };
 
     /// How this policy reads a Mach-O compact unwind index.
@@ -1108,7 +1111,7 @@ fn discover_core(
         }
     }
     if policy.elf_x64_refined_discovery {
-        match image.unwind_function_starts_splitting_dotnet_funclets() {
+        match image.unwind_function_starts_splitting_dotnet_funclets(policy.unique_funclets) {
             Ok((starts, funclets)) => {
                 for address in starts {
                     state.candidate(

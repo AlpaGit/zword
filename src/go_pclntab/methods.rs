@@ -551,7 +551,7 @@ const fn uncommon_offset(kind_low: u8) -> usize {
 
 // cmd/compile/internal/staticinit creates map.init.N with an empty
 // signature. PathToPrefix escapes dots in the last path component.
-// Neither a method nor an ordinary function can have this suffix.
+// The suffix is only a candidate. Linker names can be supplied by hand.
 fn outlined_map(entry: &GoFunction) -> bool {
     if entry.flag != 0 || entry.func_id != 0 || entry.args_size != Some(0) {
         return false;
@@ -908,7 +908,8 @@ pub(crate) fn returns(
             {
                 rows.push((entry.address, super::GoReturns::VOID));
             } else if matches!(wrapper_id, 22 | 23) && outlined_map(entry) {
-                // Reuse the sparse index and its conflict check. No second table.
+                // This tag stays out of lookup. Current readers also need
+                // the package init task and decoded caller and body evidence.
                 rows.push((entry.address, super::GoReturns::MAP_INITIALIZER));
             }
         }

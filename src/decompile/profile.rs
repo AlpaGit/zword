@@ -1208,6 +1208,10 @@ impl SemanticProfile {
         self.has_integer_limits() && self.generation() >= 11
     }
 
+    pub(crate) const fn has_checked_origins(&self) -> bool {
+        self.has_integer_limits() && self.generation() >= 12
+    }
+
     pub(crate) const fn has_go_headers(&self) -> bool {
         self.id & GO_HEADERS_PROFILE_OFFSET != 0
     }
@@ -1983,7 +1987,7 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
 const GENERATION_MARKER: ProfileId = 1 << 127;
 pub(crate) const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
-const CURRENT_GENERATION: u16 = 11;
+const CURRENT_GENERATION: u16 = 12;
 const fn generation_bits(number: u16) -> ProfileId {
     assert!(number < 4096);
     GENERATION_MARKER | ((number as ProfileId) << 115)
@@ -2004,7 +2008,7 @@ pub(crate) const CURRENT_GENERATION_BITS: ProfileId = generation_bits(CURRENT_GE
 
 /// All binary generations using the v206 discovery rules, newest first.
 pub(crate) fn owner_generations() -> impl Iterator<Item = ProfileId> {
-    (9..=CURRENT_GENERATION).rev().map(generation_bits)
+    (9..=11).rev().map(generation_bits)
 }
 pub(crate) const EXTENDED_OFFSETS: ProfileId = ProfileId::MAX << 77;
 pub(crate) const CURRENT_OFFSETS: ProfileId =
@@ -8000,8 +8004,25 @@ mod tests {
     }
 
     #[test]
-    fn proof70_binary_profile_and_digest() {
+    fn audit71_current_generation_has_an_isolated_digest() {
         let id = current().id;
+        let low = id & !GENERATION_FIELD;
+        assert_eq!(id, low | (1 << 127) | (12 << 115));
+        for n in 0..=11 {
+            let old = low | generation_bits(n);
+            assert_eq!(profile(old).unwrap().id, old);
+            assert_ne!(
+                crate::decompile::callees::source_digest_for_profile(old),
+                crate::decompile::callees::source_digest_for_profile(id)
+            );
+        }
+    }
+
+    #[test]
+    fn proof70_binary_profile_and_digest() {
+        let id = profile((current().id & !GENERATION_FIELD) | generation_bits(11))
+            .unwrap()
+            .id;
         let low = id & !GENERATION_FIELD;
         assert_eq!(id, low | (1 << 127) | (11 << 115));
         for n in 0..=10 {

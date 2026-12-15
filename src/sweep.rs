@@ -1514,6 +1514,7 @@ const MACHO_UNWIND_STARTS_DISCOVERY: &str = concat!(identity_version!(), "+image
 const ELF_X64_REFINED_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v205");
 /// A NativeAOT funclet needs a distinct main FDE with the matching LSDA.
 const ELF_X64_OWNER_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v206");
+const ELF_X64_UNIQUE_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v207");
 
 /// The key of a new plan: the latest semantic key, plus the discovery
 /// marker of the formats whose discovery a later sweep version changes
@@ -2161,7 +2162,12 @@ fn owner_key(key: ProfileKey, generation: u128) -> ProfileKey {
     let mut key = unary_integer_limit_key(key);
     if key.name == ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE {
         // The key owns its marker after the source profile is dropped.
-        ELF_X64_OWNER_DISCOVERY.clone_into(key.discovery.get_or_insert_with(String::new));
+        let marker = if generation == semantic_profiles::CURRENT_GENERATION_BITS {
+            ELF_X64_UNIQUE_DISCOVERY
+        } else {
+            ELF_X64_OWNER_DISCOVERY
+        };
+        marker.clone_into(key.discovery.get_or_insert_with(String::new));
     }
     key.semantic_profile =
         (key.semantic_profile & !semantic_profiles::GENERATION_FIELD) | generation;
@@ -2171,7 +2177,7 @@ fn owner_key(key: ProfileKey, generation: u128) -> ProfileKey {
 }
 
 // Check every field, including discovery marker and callee digest. Match
-// generations from 9 under v206 discovery, generations 8 to 4
+// generation 12 under v207, 11 to 9 under v206, generations 8 to 4
 // under v205 discovery, then generations 3 to 0 and the original unary key under v125.
 fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if *key == latest {
@@ -2180,7 +2186,10 @@ fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if latest.semantic_profile & semantic_profiles::GENERATION_FIELD == 0 {
         return false;
     }
-    for bits in semantic_profiles::owner_generations().skip(1) {
+    if latest.discovery.as_deref() == Some(ELF_X64_UNIQUE_DISCOVERY) {
+        ELF_X64_OWNER_DISCOVERY.clone_into(latest.discovery.get_or_insert_with(String::new));
+    }
+    for bits in semantic_profiles::owner_generations() {
         latest.semantic_profile =
             (latest.semantic_profile & !semantic_profiles::GENERATION_FIELD) | bits;
         crate::decompile::callees::source_digest_for_profile(latest.semantic_profile)
@@ -3993,7 +4002,9 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         .or_else(|| arm_integer_limits(&key.name).then_some(&newest))
         .cloned();
     let current = owner.into_iter().flat_map(|base| {
-        semantic_profiles::owner_generations().map(move |bits| owner_key(base.clone(), bits))
+        std::iter::once(semantic_profiles::CURRENT_GENERATION_BITS)
+            .chain(semantic_profiles::owner_generations())
+            .map(move |bits| owner_key(base.clone(), bits))
     });
     let older = [
         headers.clone().map(generation_eight_key),
@@ -6057,12 +6068,18 @@ fn prepare_sweep_plan<'a, T>(
                             STUB_PADDING_DISCOVERY
                                 | ELF_X64_REFINED_DISCOVERY
                                 | ELF_X64_OWNER_DISCOVERY
+                                | ELF_X64_UNIQUE_DISCOVERY
                         )
                     ),
                     elf_x64_refined_discovery: matches!(
                         profile.discovery.as_deref(),
-                        Some(ELF_X64_REFINED_DISCOVERY | ELF_X64_OWNER_DISCOVERY)
+                        Some(
+                            ELF_X64_REFINED_DISCOVERY
+                                | ELF_X64_OWNER_DISCOVERY
+                                | ELF_X64_UNIQUE_DISCOVERY
+                        )
                     ),
+                    unique_funclets: profile.discovery.as_deref() == Some(ELF_X64_UNIQUE_DISCOVERY),
                     user_starts: definitions.starts.clone(),
                     pe_any_size_runtime_table: profile.name
                         == PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE,
@@ -13970,6 +13987,45 @@ user-definitions
     }
 
     #[test]
+    fn audit71_cold_keys_match_only_their_own_digest_and_discovery() {
+        for (cpu, name) in [
+            (SnapshotCpu::X64, ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
+            (SnapshotCpu::Other, ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE),
+        ] {
+            let current = cpu.newest_key(name);
+            let low = current.semantic_profile & !semantic_profiles::GENERATION_FIELD;
+            let mut digests = std::collections::BTreeSet::new();
+            for generation in 8u128..=12 {
+                let mut expected = current.clone();
+                expected.semantic_profile = low | (1 << 127) | (generation << 115);
+                let digest =
+                    crate::decompile::callees::source_digest_for_profile(expected.semantic_profile);
+                assert!(digests.insert(digest));
+                expected.callee_sources = Some(digest.to_owned());
+                if name == ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE {
+                    expected.discovery = Some(
+                        match generation {
+                            8 => ELF_X64_REFINED_DISCOVERY,
+                            9..=11 => concat!(identity_version!(), "+image-sweep-v206"),
+                            _ => concat!(identity_version!(), "+image-sweep-v207"),
+                        }
+                        .to_owned(),
+                    );
+                }
+                assert!(
+                    matches_snapshot_key(&expected, current.clone()),
+                    "{generation}"
+                );
+                assert!(detached_semantic_keys(profile(name)).any(|k| k == expected));
+                let mut wrong = expected.clone();
+                wrong.callee_sources = None;
+                assert!(!matches_snapshot_key(&wrong, current.clone()));
+                assert!(!detached_semantic_keys(profile(name)).any(|k| k == wrong));
+            }
+        }
+    }
+
+    #[test]
     fn proof70_cold_reader_checks_the_generation_ten_digest() {
         for (cpu, name) in [
             (SnapshotCpu::X64, ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
@@ -13977,6 +14033,9 @@ user-definitions
         ] {
             let current = cpu.newest_key(name);
             let mut prior = current.clone();
+            if prior.discovery.as_deref() == Some(ELF_X64_UNIQUE_DISCOVERY) {
+                prior.discovery = Some(ELF_X64_OWNER_DISCOVERY.to_owned());
+            }
             prior.semantic_profile = (current.semantic_profile
                 & !semantic_profiles::GENERATION_FIELD)
                 | (1 << 127)
@@ -14003,7 +14062,7 @@ user-definitions
                 semantic_profiles::CURRENT_GENERATION_BITS
             );
             let mut gen6 = new.clone();
-            if gen6.discovery.as_deref() == Some(ELF_X64_OWNER_DISCOVERY) {
+            if gen6.discovery.as_deref() == Some(ELF_X64_UNIQUE_DISCOVERY) {
                 gen6.discovery = Some(ELF_X64_REFINED_DISCOVERY.to_owned());
             }
             gen6.semantic_profile = (gen6.semantic_profile & !semantic_profiles::GENERATION_FIELD)
@@ -14106,6 +14165,7 @@ user-definitions
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
         assert!(keys.starts_with(&[
             now.clone(),
+            owner_key(old.clone(), (1 << 127) | (11 << 115)),
             owner_key(old.clone(), (1 << 127) | (10 << 115)),
             generation_nine_key(old.clone()),
             generation_eight_key(old.clone()),

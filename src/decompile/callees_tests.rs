@@ -47,6 +47,119 @@ fn proof70_image(bytes: Vec<u8>, reverse: bool) -> (crate::decompile::Decompilat
 }
 
 #[test]
+fn audit71_select_keeps_both_origins_and_read_evidence() {
+    use crate::decompile::DecompilationStatus::{Complete, Partial};
+    let caller = [0xe8, 27, 0, 0, 0, 0x89, 0xd1, 0xc3];
+    for (body, expected) in [
+        (
+            &[
+                0xff, 0xd7, 0x85, 0xc0, 0x48, 0x0f, 0x44, 0xc3, 0x49, 0x0f, 0x44, 0xd6, 0xc3,
+            ][..],
+            Partial,
+        ),
+        (
+            &[0x89, 0xf2, 0x89, 0xf0, 0x85, 0xff, 0x0f, 0x44, 0xd7, 0xc3],
+            Complete,
+        ),
+    ] {
+        let mut b = crate::decompile::unwind_parts::tests::elf_with_parts();
+        b[0x1000..0x1060].fill(0xcc);
+        b[0x1000..0x1000 + caller.len()].copy_from_slice(&caller);
+        b[0x1020..0x1020 + body.len()].copy_from_slice(body);
+        let (out, _) = audit71_results(b, &[0]).pop().unwrap();
+        assert_eq!(out.status, expected, "{} {:?}", out.text(), out.unknowns);
+    }
+}
+
+fn audit71_results(
+    bytes: Vec<u8>,
+    generations: &[u128],
+) -> Vec<(crate::decompile::Decompilation, Vec<u8>)> {
+    use crate::decomp_store::Recording;
+    use crate::decompile::{callee_reads::StoredReads, pipeline, profile, unwind_parts};
+    let image = Image::open_snapshot_bytes(Path::new("order.elf"), bytes.into()).unwrap();
+    let pc = unwind_parts::tests::CHECK_RANGE;
+    let graph = crate::analysis::analyze_function(&image, pc, unwind_parts::PAD_LIMITS).unwrap();
+    let mut names = CalleeNames::build(&image, None);
+    names.reads = Some(StoredReads::with_image(image));
+    generations
+        .iter()
+        .map(|&g| {
+            let p = if g == 0 {
+                profile::current()
+            } else {
+                profile::profile(
+                    (profile::current().id & !profile::GENERATION_FIELD) | (1 << 127) | (g << 115),
+                )
+                .unwrap()
+            };
+            let rec = Recording::for_profile(&names, p);
+            let out = pipeline::run_with(&graph, &pipeline::Context::for_profile(p), &rec);
+            let log = rec.into_log();
+            if generations.len() == 1 {
+                use crate::decompile::pair_results::{SecondResult, SecondResultView};
+                let view = SecondResultView {
+                    strict: true,
+                    extended_search: true,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    log.second_result(pc, view).as_deref(),
+                    Some(&SecondResult::Read { call: 0x401000 })
+                );
+            }
+            (out.decompilation, log.encode_v2(pc).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn audit71_old_and_new_readers_are_independent_in_both_orders() {
+    let mut bytes = crate::decompile::unwind_parts::tests::elf_with_parts();
+    bytes[0x1000..0x1060].fill(0xcc);
+    bytes[0x1000..0x100b].copy_from_slice(&[0xe8, 27, 0, 0, 0, 0x30, 0xd2, 0x0f, 0xb6, 0xca, 0xc3]);
+    bytes[0x1020..0x102b].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xba, 2, 0, 0, 0, 0xc3]);
+    let forward = audit71_results(bytes.clone(), &[8, 9, 10, 11, 0]);
+    let backward = audit71_results(bytes, &[0, 11, 10, 9, 8]);
+    for ((a, l), (b, r)) in forward.iter().zip(backward.iter().rev()) {
+        assert_eq!((a.text(), a.status, l), (b.text(), b.status, r));
+    }
+    assert!(forward[3].0.text().contains("uint128_t "));
+    assert_eq!(
+        forward[4].0.status,
+        crate::decompile::DecompilationStatus::Partial
+    );
+}
+
+#[test]
+fn audit71_map_name_alone_does_not_make_a_void_contract() {
+    use crate::go_pclntab::{self, GoPclnLayout};
+    let (bytes, _) = go_pclntab::tests::fixture(GoPclnLayout::Go120, 0, 8);
+    let mut table = go_pclntab::parse(&bytes, 0x9000..0x9030, 2).unwrap();
+    let f = &mut table.entries[0];
+    f.flag = 0;
+    f.func_id = 0;
+    f.args_size = Some(0);
+    f.name = Some("p.map.init.1".into());
+    let index = go_pclntab::methods::returns(
+        std::slice::from_ref(f),
+        0,
+        &[],
+        0,
+        None,
+        None,
+        None,
+        None,
+        Some(23),
+    );
+    let names = CalleeNames {
+        go_returns: Some(Arc::new(index)),
+        ..Default::default()
+    };
+    assert!(!names.result_proof(f.address, calls::ResultProof::GoMapInitializer));
+}
+
+#[test]
 fn proof70_xmm_overwrite_in_the_next_callee() {
     use crate::decompile::DecompilationStatus::{Complete, Partial};
     // Both arms join at RET. One passes XMM0 through, the other stores zero.
@@ -170,11 +283,15 @@ fn proof70_go_outlined_map_initializer() {
             ..Default::default()
         };
         let run = |p| {
-            pipeline::run_with(&graph, &pipeline::Context::for_profile(p), &names)
+            let rec = crate::decomp_store::Recording::for_profile(&names, p);
+            pipeline::run_with(&graph, &pipeline::Context::for_profile(p), &rec)
                 .decompilation
                 .text()
         };
-        let now = profile::current();
+        let now = profile::profile(
+            (profile::current().id & !profile::GENERATION_FIELD) | (1 << 127) | (11 << 115),
+        )
+        .unwrap();
         let old =
             profile::profile((now.id & !profile::GENERATION_FIELD) | (1 << 127) | (10 << 115))
                 .unwrap();

@@ -3560,7 +3560,11 @@ fn refine_float_returns(
         if declared.is_none()
             && (integer
                 || (passthrough
-                    && !super::xmm_results::reads_entry_return_register(ir, float_convention)))
+                    && !(if profile.has_checked_origins() {
+                        super::xmm_results::proves_scalar_entry(ir, float_convention, width)
+                    } else {
+                        super::xmm_results::reads_entry_return_register(ir, float_convention)
+                    })))
         {
             return;
         }

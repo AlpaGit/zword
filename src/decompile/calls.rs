@@ -433,6 +433,12 @@ pub enum ResultProof {
 /// nothing, so a function decompiled without any index gets the same
 /// output wherever it is decompiled.
 pub trait CalleeSource {
+    /// Only live images need an alternate reader. Replayed logs already
+    /// contain the answers of the originating profile.
+    fn prior_proofs(&self) -> Option<super::callees::PriorProofs<'_>> {
+        None
+    }
+
     /// The image is a linked ARM ELF that declares the hard-float AAPCS32
     /// (`Image::arm32_vfp_arguments`): its ARM32 functions pass and return
     /// floating-point values in VFP registers (semantic row 85 only).

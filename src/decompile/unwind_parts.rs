@@ -343,6 +343,8 @@ pub(crate) enum UnwindIndex {
 pub(crate) struct ElfRows {
     /// (function start, FDE), sorted.
     rows: Vec<(u64, u64)>,
+    /// Only duplicate managed starts need storage after compacting the rows.
+    ambiguous: Vec<u64>,
     /// For each row, what its FDE says, read once when the rows are read:
     /// the length of the range it covers and [`ROW_READ`], [`ROW_PART`],
     /// [`ROW_LSDA`]. A question about a row neither flag marks reads
@@ -432,6 +434,7 @@ impl ElfRows {
         part_headers.sort_unstable();
         Some(Self {
             rows,
+            ambiguous: Vec::new(),
             facts,
             owner_tables,
             part_headers,
@@ -734,10 +737,25 @@ impl UnwindIndex {
                 if rows.is_empty() {
                     return None;
                 }
-                // Keep folded aliases for cover checks, but choose the
-                // first FDE per start for the strictly ordered part index.
-                rows.dedup_by_key(|row| row.0);
-                ElfRows::read(image, rows).map(|rows| Self::Elf(Box::new(rows)))
+                // Keep the first row for historical readers. Only store duplicate
+                // PCs, once per image, instead of keeping a second index.
+                let mut ambiguous = Vec::new();
+                let managed = image
+                    .elf_dotnet_eh_layout()
+                    .map(|layout| layout.managed_code);
+                rows.dedup_by(|a, b| {
+                    let same = a.0 == b.0;
+                    if same
+                        && managed.is_some_and(|(lo, hi)| (lo..hi).contains(&a.0))
+                        && ambiguous.last() != Some(&a.0)
+                    {
+                        ambiguous.push(a.0);
+                    }
+                    same
+                });
+                let mut index = ElfRows::read(image, rows)?;
+                index.ambiguous = ambiguous;
+                Some(Self::Elf(Box::new(index)))
             }
             "pe" => PeRows::read(image).map(Self::Pe),
             _ => None,
@@ -758,7 +776,22 @@ impl UnwindIndex {
         dotnet_eh: bool,
     ) -> Option<UnwindEntry> {
         match self {
-            Self::Elf(rows) => elf_entry(rows, image, entry, x64_evidence, dotnet_eh),
+            Self::Elf(rows) => {
+                elf_entry(rows, image, entry, x64_evidence, dotnet_eh, &rows.ambiguous)
+            }
+            Self::Pe(rows) => rows.entry(image, entry),
+        }
+    }
+
+    pub(crate) fn prior_entry(
+        &self,
+        image: &Image,
+        entry: u64,
+        x64_evidence: bool,
+        dotnet_eh: bool,
+    ) -> Option<UnwindEntry> {
+        match self {
+            Self::Elf(rows) => elf_entry(rows, image, entry, x64_evidence, dotnet_eh, &[]),
             Self::Pe(rows) => rows.entry(image, entry),
         }
     }
@@ -812,8 +845,30 @@ fn elf_entry(
     entry: u64,
     x64_evidence: bool,
     dotnet_eh: bool,
+    ambiguous: &[u64],
 ) -> Option<UnwindEntry> {
     let (index, start, fde) = elf.row_at(entry)?;
+    if dotnet_eh && start == entry && ambiguous.binary_search(&start).is_ok() {
+        // No extent or record is authoritative. Report only the common PC.
+        return Some(UnwindEntry {
+            start,
+            end: start,
+            record: None,
+            record_file_offset: None,
+            part: None,
+            exceptions: Some(ExceptionTable {
+                lsda: None,
+                lsda_file_offset: None,
+                // The journal outlives this lookup and owns the diagnostic.
+                unread: Some("ambiguous NativeAOT unwind start".to_owned()),
+                pads: Vec::new(),
+                rows: 0,
+                stopped_at: None,
+                split_header: false,
+                dotnet: true,
+            }),
+        });
+    }
     // Only a part or a row with an exception table has anything to say.
     let row_flags = elf.facts[index].1;
     if start != entry || row_flags & (ROW_PART | ROW_LSDA) == 0 {
@@ -825,7 +880,15 @@ fn elf_entry(
         && let Some(layout) = elf.dotnet
         && let Some(Ok(lsda)) = description.lsda
     {
-        return dotnet_eh_entry(elf, image, start, fde, &description, lsda, layout);
+        return dotnet_eh_entry(
+            elf,
+            image,
+            (start, fde),
+            &description,
+            lsda,
+            layout,
+            ambiguous,
+        );
     }
     let part = description.mid_frame.map(|rule| {
         let owner = elf.pad_owner(image, start..description.end, x64_evidence, dotnet_eh);
@@ -885,11 +948,11 @@ fn read_native_unsigned(bytes: &mut &[u8]) -> Option<u32> {
 fn dotnet_eh_entry(
     elf: &ElfRows,
     image: &Image,
-    start: u64,
-    fde: u64,
+    (start, fde): (u64, u64),
     description: &unwind_fragments::FdeDescription,
     lsda: u64,
     layout: crate::image::DotnetEhLayout,
+    ambiguous: &[u64],
 ) -> Option<UnwindEntry> {
     const FUNCLET_MASK: u8 = 0x03;
     const HAS_EH_INFO: u8 = 0x04;
@@ -942,6 +1005,9 @@ fn dotnet_eh_entry(
             |pc, fde| unwind_fragments::describe(pc, fde, |at, limit| read(image, at, limit)),
             |at| read(image, at, 1)?.first().copied(),
         ) {
+            Ok((pc, _)) if ambiguous.binary_search(&pc).is_ok() => {
+                return unread_entry("ambiguous NativeAOT funclet owner");
+            }
             Ok(owner) => owner,
             Err(reason) => return unread_entry(reason),
         };
