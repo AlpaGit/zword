@@ -308,6 +308,21 @@ impl CalleeSource for ElfPltExports<'_> {
         self.proofs?.go_return(address)
     }
 
+    fn go_return_non_float(&self, address: u64) -> bool {
+        self.proofs
+            .is_some_and(|proofs| proofs.go_return_non_float(address))
+    }
+
+    fn unread_float_result(&self, address: u64) -> bool {
+        self.proofs
+            .is_some_and(|proofs| proofs.unread_float_result(address))
+    }
+
+    fn non_float_return(&self, address: u64, convention: crate::ir::CallConvention) -> bool {
+        self.proofs
+            .is_some_and(|proofs| proofs.non_float_return(address, convention))
+    }
+
     fn native_aot_return(&self, address: u64) -> Option<super::calls::ManagedReturn> {
         self.proofs?.native_aot_return(address)
     }

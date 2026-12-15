@@ -136,6 +136,13 @@ pub(crate) struct Plan {
     /// Every return of the function: where the builder observes it.
     pub returns: BTreeSet<u64>,
     pub evidence: Evidence,
+    /// Generation 7: `Evidence::Returned` came from SysV `x64_precision`
+    /// (`second_result_precise`: dominated post-branch read, `ReadPastBranch`,
+    /// `ReadViaVtable`, `>64` callers, or `tail_jumps`). If `settle` cannot
+    /// prove every return path forms a valid pair, fall back to
+    /// `Evidence::Unknown` (`named`) instead of marking all written returns
+    /// partial.
+    pub from_past_branch: bool,
 }
 
 /// The plan for a function of `convention`, or `None` where nothing is to
@@ -143,6 +150,7 @@ pub(crate) struct Plan {
 /// value the function wrote, or the evidence says the register holds no
 /// result. `call_boundaries`: the call-boundaries layer, under which the
 /// callers of a function the image exports are not all in the image.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     ir: &FunctionIr,
     convention: CallConvention,
@@ -151,15 +159,21 @@ pub(crate) fn plan(
     x1_past_branches: bool,
     a64_gaps: bool,
     call_reads: bool,
+    x64_precision: bool,
 ) -> Option<Plan> {
     let convention = PairConvention::of(convention)?;
     let (written, returns) = written_returns(ir, convention);
     if written.is_empty() {
         return None;
     }
-    let past_branches = x1_past_branches
+    let sysv_precise = x64_precision
+        && convention == PairConvention::SysVAmd64
+        && every_return_whole_written(ir, convention)
+        && !unused_returns(ir, convention).is_empty();
+    let past_branches = (x1_past_branches
         && convention == PairConvention::Aapcs64
-        && every_return_written(ir, convention);
+        && every_return_written(ir, convention))
+        || sysv_precise;
     let view = SecondResultView {
         // A forwarded value alone is no evidence of a pair. Only the
         // export check asks the index for the forwarding chain.
@@ -167,14 +181,16 @@ pub(crate) fn plan(
         past_branches,
         extensions: a64_gaps,
         call_reads: call_reads && convention == PairConvention::Aapcs64,
+        x64_precision: sysv_precise,
     };
-    let evidence = evidence(ir, callees, call_boundaries, view)?;
+    let (evidence, from_past_branch) = evidence(ir, convention, callees, call_boundaries, view)?;
     if evidence == Evidence::Returned {
         return Some(Plan {
             convention,
             written,
             returns,
             evidence,
+            from_past_branch,
         });
     }
     // Without evidence either way, only a value made for the return alone
@@ -189,6 +205,7 @@ pub(crate) fn plan(
         written: unused.clone(),
         returns: unused,
         evidence,
+        from_past_branch: false,
     })
 }
 
@@ -641,6 +658,21 @@ pub(crate) fn written_returns(
 /// wrote after its last call (a must-reach form of [`written_returns`]),
 /// and there is such a return.
 pub(crate) fn every_return_written(ir: &FunctionIr, convention: PairConvention) -> bool {
+    every_return_written_mode(ir, convention, false)
+}
+
+/// Like [`every_return_written`], but requires each defining write to overwrite
+/// the whole second register ([`explicit_destination`]), excluding partial
+/// 8/16-bit writes (`mov dl, imm`) that would expose `LiveIn(rdx)` in a pair.
+fn every_return_whole_written(ir: &FunctionIr, convention: PairConvention) -> bool {
+    every_return_written_mode(ir, convention, true)
+}
+
+fn every_return_written_mode(
+    ir: &FunctionIr,
+    convention: PairConvention,
+    whole_only: bool,
+) -> bool {
     let root = convention.second_register();
     let schema = ir.schema_version;
     let last_steps: Vec<Option<bool>> = ir
@@ -662,7 +694,10 @@ pub(crate) fn every_return_written(ir: &FunctionIr, convention: PairConvention) 
                                 }
                             }
                             _ => {
-                                if writes_root(effect, schema, root) {
+                                if writes_root(effect, schema, root)
+                                    && (!whole_only
+                                        || explicit_destination(instruction, convention, root))
+                                {
                                     result = Some(true);
                                 }
                             }
@@ -780,10 +815,11 @@ fn writes_root(effect: &Effect, schema: u32, root: &str) -> bool {
 /// semantic profile bit 69.
 fn evidence(
     ir: &FunctionIr,
+    _convention: PairConvention,
     callees: &dyn CalleeSource,
     call_boundaries: bool,
     view: SecondResultView,
-) -> Option<Evidence> {
+) -> Option<(Evidence, bool)> {
     let entry = ir.entry;
     if let Some(prototype) = callees.prototype(&Callee::Address(entry))
         && let Some(row) = protos::by_row_id(protos::RowId(prototype.row))
@@ -796,7 +832,7 @@ fn evidence(
         if let TypeKind::Int(kind) = result.resolved().kind()
             && kind.bytes(DataModel::Lp64) == 16
         {
-            return Some(Evidence::Returned);
+            return Some((Evidence::Returned, false));
         }
         if result.size(DataModel::Lp64).is_some_and(|size| size <= 8) {
             return None;
@@ -821,12 +857,17 @@ fn evidence(
         return None;
     }
     match callees.second_result(entry, view).as_deref() {
-        Some(SecondResult::Read { .. }) => Some(Evidence::Returned),
-        Some(SecondResult::ReadPastBranch { .. }) if view.past_branches => Some(Evidence::Returned),
+        Some(SecondResult::Read { .. }) => Some((Evidence::Returned, view.x64_precision)),
+        Some(SecondResult::ReadViaVtable { .. }) if view.x64_precision => {
+            Some((Evidence::Returned, true))
+        }
+        Some(SecondResult::ReadPastBranch { .. }) if view.past_branches => {
+            Some((Evidence::Returned, view.x64_precision))
+        }
         Some(SecondResult::ReadThroughExtension { past_branch, .. })
             if view.extensions && (!past_branch || view.past_branches) =>
         {
-            Some(Evidence::Returned)
+            Some((Evidence::Returned, false))
         }
         Some(SecondResult::Unread { jumps, .. }) if own_jumps(jumps) && !outside() => None,
         Some(SecondResult::CallReaches { calls }) if view.call_reads => {
@@ -834,9 +875,9 @@ fn evidence(
                 .iter()
                 .any(|&(_, callee)| reads_second_argument(callees, callee))
             {
-                Some(Evidence::Returned)
+                Some((Evidence::Returned, false))
             } else {
-                Some(Evidence::Unknown)
+                Some((Evidence::Unknown, false))
             }
         }
         Some(SecondResult::Overwritten { jumps, .. })
@@ -844,7 +885,7 @@ fn evidence(
         {
             None
         }
-        _ => Some(Evidence::Unknown),
+        _ => Some((Evidence::Unknown, false)),
     }
 }
 
@@ -916,15 +957,20 @@ pub struct SecondResultView {
     /// [`SecondResult::CallReaches`] and [`SecondResult::Overwritten`]
     /// (semantic profile bit 72).
     pub call_reads: bool,
+    /// Generation 7 x86-64 pair-return precision: dominated post-branch reads,
+    /// `ReadPastBranch` / `CallReaches`, `>64` caller reads, direct `tail_jumps`
+    /// wrappers, and static vtable-array indirect call reads (`ReadViaVtable`).
+    pub x64_precision: bool,
 }
 
 /// What a callee source answers for `second_result`: `answer`, but no
 /// [`SecondResult::Forwarded`] without `view.call_boundaries` (bit 52), no
 /// [`SecondResult::ReadPastBranch`] without `view.past_branches` (semantic
 /// profile bit 67) and no [`SecondResult::ReadThroughExtension`] without
-/// `view.extensions` (bit 69), and no [`SecondResult::CallReaches`] or
-/// [`SecondResult::Overwritten`] without `view.call_reads` (bit 72), so a
-/// profile before the bit reads, and records, what it read before the
+/// `view.extensions` (bit 69), no [`SecondResult::CallReaches`] or
+/// [`SecondResult::Overwritten`] without `view.call_reads` (bit 72), and no
+/// [`SecondResult::ReadViaVtable`] without `view.x64_precision` (generation 7),
+/// so a profile before the bit reads, and records, what it read before the
 /// answer existed.
 pub(crate) fn visible_second_result(
     answer: Option<std::sync::Arc<SecondResult>>,
@@ -935,6 +981,7 @@ pub(crate) fn visible_second_result(
         SecondResult::ReadPastBranch { .. } => view.past_branches,
         SecondResult::ReadThroughExtension { .. } => view.extensions,
         SecondResult::CallReaches { .. } | SecondResult::Overwritten { .. } => view.call_reads,
+        SecondResult::ReadViaVtable { .. } => view.x64_precision,
         _ => true,
     })
 }
@@ -1006,10 +1053,12 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
         let second = values
             .iter()
             .any(|(loc, _)| matches!(loc, RetLoc::Second(_)));
-        // Without evidence, the first register must hold a value the
-        // function made too: with what it received there, or nothing it
-        // returns, there is no result the second could be half of.
-        let first = plan.evidence == Evidence::Returned
+        // Without evidence (or when SysV `ReadPastBranch` failed `proven`),
+        // the first register must hold a value the function made too: with what
+        // it received there, or nothing it returns, there is no result the
+        // second could be half of.
+        let strict_evidence = plan.evidence == Evidence::Returned && !plan.from_past_branch;
+        let first = strict_evidence
             || values.iter().any(|&(loc, value)| {
                 matches!(loc, RetLoc::Integer(var)
                     if super::summary::returned_value(function, var, value))
@@ -1030,10 +1079,11 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
             values.retain(|(loc, _)| !matches!(loc, RetLoc::Second(_)));
         }
     }
-    // Without evidence, a function is partial for this reason only where a
-    // return names the value: one the construction found otherwise than
-    // [`unused_returns`] did (an unknown on some path) is left as it was.
-    let addresses = if plan.evidence == Evidence::Unknown {
+    // Without evidence (or when SysV `ReadPastBranch` failed `proven`), a
+    // function is partial for this reason only where a return names the value:
+    // one the construction found otherwise than [`unused_returns`] did (an
+    // unknown on some path) is left as it was.
+    let addresses = if plan.evidence == Evidence::Unknown || plan.from_past_branch {
         named
     } else {
         plan.written.clone()
@@ -1070,7 +1120,10 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
 /// first value shows no second either, and without evidence the function
 /// is no longer partial for a second register it does not name.
 pub(crate) fn unsettle(function: &mut Function, plan: &Plan) {
-    if plan.evidence != Evidence::Unknown {
+    let kind = plan.convention.issue();
+    if plan.evidence != Evidence::Unknown
+        && !(plan.from_past_branch && function.issues.iter().any(|issue| issue.kind == kind))
+    {
         return;
     }
     let mut named = BTreeSet::new();
@@ -1098,7 +1151,6 @@ pub(crate) fn unsettle(function: &mut Function, plan: &Plan) {
             changed = true;
         }
     }
-    let kind = plan.convention.issue();
     let before = function.issues.len();
     function.issues.retain(|issue| {
         issue.kind != kind
@@ -1204,6 +1256,10 @@ pub enum SecondResult {
     /// reading it, and nothing else may reach the entry (x86-64 only, from
     /// the same address evidence as `return_uses::UnreadResult`).
     Unread { calls: Vec<u64>, jumps: Vec<u64> },
+    /// Generation 7: an indirect call at `call` through a verified read-only
+    /// static vtable array reads `rdx` after dispatching through the slot
+    /// holding this function.
+    ReadViaVtable { call: u64 },
 }
 
 /// The direct calls (`bl`) of one AArch64 image, read once from its bytes,

@@ -296,6 +296,18 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.go_return(address)
     }
 
+    fn go_return_non_float(&self, address: u64) -> bool {
+        self.inner.go_return_non_float(address)
+    }
+
+    fn unread_float_result(&self, address: u64) -> bool {
+        self.inner.unread_float_result(address)
+    }
+
+    fn non_float_return(&self, address: u64, convention: crate::ir::CallConvention) -> bool {
+        self.inner.non_float_return(address, convention)
+    }
+
     fn string_at(&self, address: u64) -> Option<(String, bool)> {
         self.inner.string_at(address)
     }

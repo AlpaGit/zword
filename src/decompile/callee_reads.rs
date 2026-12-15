@@ -3758,6 +3758,12 @@ pub struct StoredReads {
     a64_taken: Mutex<Option<Option<Arc<A64Taken>>>>,
     /// Second-result answers (the pair-results layer), by entry.
     second: Mutex<HashMap<u64, Option<Arc<SecondResult>>>>,
+    /// Generation 7 x86-64 pair-result answers, by `(entry, past_branches)`.
+    second_precise: ShardedCache<(u64, bool), Option<Arc<SecondResult>>>,
+    /// Generation 7 caller-side unread-float-result proofs, by entry.
+    unread_float: ShardedCache<u64, bool>,
+    /// Generation 7 inductive non-float return proofs, by `(entry, conv_key)`.
+    non_float_returns: ShardedCache<(u64, u8), bool>,
     /// Closed bodies (the valid-C layer, `analyze_closed`), by entry and
     /// convention.
     closed: Mutex<HashMap<(u64, std::mem::Discriminant<CallConvention>), Option<ClosedBody>>>,
@@ -3929,6 +3935,9 @@ impl StoredReads {
             a64_callers: Mutex::new(None),
             a64_taken: Mutex::new(None),
             second: Mutex::new(HashMap::new()),
+            second_precise: ShardedCache::new(MAX_CACHED),
+            unread_float: ShardedCache::new(MAX_CACHED),
+            non_float_returns: ShardedCache::new(MAX_CACHED),
             closed: Mutex::new(HashMap::new()),
             unread_handed_on: Mutex::new(HashMap::new()),
             unread_go: Mutex::new(HashMap::new()),
@@ -4526,7 +4535,428 @@ impl StoredReads {
         found
     }
 
-    /// As `unread_result`, where a caller that hands the result on to
+    /// Generation 7 x86-64 pair-result evidence (dominated post-branch reads,
+    /// `ReadPastBranch`, `CallReaches`, `>64` callers, direct `tail_jumps`,
+    /// and static vtable-array indirect calls).
+    pub fn second_result_precise(
+        &self,
+        entry: u64,
+        past_branches: bool,
+    ) -> Option<Arc<SecondResult>> {
+        let key = (entry, past_branches);
+        if let Some(known) = self.second_precise.get(entry, &key) {
+            return known;
+        }
+        let image = self.image()?;
+        let found = match image.info.architecture.as_str() {
+            "x86_64" => self
+                .caller_index()?
+                .second_result_precise(entry, past_branches)
+                .map(Arc::new),
+            _ => self.second_result(entry),
+        };
+        if self.capture_failed() {
+            return found;
+        }
+        self.second_precise
+            .insert(entry, key, found.as_ref().map(Arc::clone));
+        found
+    }
+
+    /// Generation 7: true when every caller in the image overwrites all result
+    /// registers including XMM0/ST0, recursively through callers that hand them
+    /// on, with no taken address, no external export, and only own jumps.
+    pub fn unread_float_result(&self, entry: u64, callees: &dyn CalleeSource) -> bool {
+        if let Some(known) = self.unread_float.get(entry, &entry) {
+            return known;
+        }
+        let found = self
+            .caller_index()
+            .and_then(|index| index.unread_float_result(entry))
+            .is_some_and(|unread| {
+                !unread.float_handed_on
+                    && !super::return_uses::called_outside(callees, entry, &unread.handed_on)
+            });
+        if self.capture_failed() {
+            return found;
+        }
+        self.unread_float.insert(entry, entry, found);
+        found
+    }
+
+    /// Generation 7: inductive proof that `entry` has at least one returning
+    /// exit (not `noreturn`) and cannot return a floating-point value under
+    /// `convention`.
+    pub fn non_float_return(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        callees: &dyn CalleeSource,
+    ) -> bool {
+        let target = callees.local_plt_target(entry).unwrap_or(entry);
+        let conv_key = convention_key(convention);
+        let key = (target, conv_key);
+        if let Some(known) = self.non_float_returns.get(target, &key) {
+            return known;
+        }
+        let mut budget = 32usize;
+        let mut stack = [0u64; 8];
+        let found =
+            self.non_float_return_rec(target, convention, callees, &mut budget, &mut stack, 0);
+        let tainted = self.capture_failed() || super::cancel::requested();
+        if !tainted {
+            self.non_float_returns.insert(target, key, found);
+        }
+        found
+    }
+
+    fn non_float_return_rec(
+        &self,
+        entry: u64,
+        convention: CallConvention,
+        callees: &dyn CalleeSource,
+        budget: &mut usize,
+        stack: &mut [u64; 8],
+        depth: usize,
+    ) -> bool {
+        let target = callees.local_plt_target(entry).unwrap_or(entry);
+        let conv_key = convention_key(convention);
+        if let Some(known) = self.non_float_returns.get(target, &(target, conv_key)) {
+            return known;
+        }
+        if callees
+            .prototype(&super::calls::Callee::Address(target))
+            .is_some_and(super::xmm_results::is_non_float_prototype)
+            || callees.returns_void(&super::calls::Callee::Address(target))
+        {
+            return true;
+        }
+        if callees.native_aot_return(target).is_some_and(|ret| {
+            matches!(
+                ret,
+                super::calls::ManagedReturn::Void | super::calls::ManagedReturn::Integer
+            )
+        }) || callees.go_return_non_float(target)
+        {
+            return true;
+        }
+        if depth >= stack.len() || *budget == 0 || stack[..depth].contains(&target) {
+            return false;
+        }
+        let Some(fc) = super::xmm_results::FloatConvention::of(convention) else {
+            return false;
+        };
+        let Some(image) = self.image() else {
+            return false;
+        };
+        // Reject interposable ELF shared-library exports.
+        if image.info.format == "elf" && image.is_interposable_elf_export_strict(target) {
+            return false;
+        }
+        *budget -= 1;
+        stack[depth] = target;
+
+        let Ok(graph) = crate::analysis::analyze_function_with_profile(
+            image,
+            target,
+            LIMITS_WIDE,
+            crate::analysis::AnalysisProfile::Current,
+            None,
+        ) else {
+            return false;
+        };
+        // Record whether the graph has only benign non-indirect-branch warnings,
+        // or also indirect-branch warnings that we will verify below are all
+        // known GOT/RELRO slot tail jumps (`tail_slots`).
+        let mut has_indirect_branch_warning = false;
+        let graph_warnings_ok = graph.status == AnalysisStatus::Complete
+            || (graph.status == AnalysisStatus::Partial
+                && graph.warnings.iter().all(|warning| {
+                    if warning.starts_with("indirect branch at ")
+                        || warning.starts_with("unresolved indirect branch at ")
+                        || warning.starts_with("indirect jump at ")
+                        || warning.contains("indirect branch")
+                        || warning.contains("indirect jump")
+                    {
+                        has_indirect_branch_warning = true;
+                        true
+                    } else {
+                        warning.starts_with(crate::analysis::TAIL_JUMP_WARNING_PREFIX)
+                            || warning.starts_with(crate::analysis::NORETURN_WARNING_PREFIX)
+                            || warning.starts_with(crate::analysis::FUNCTION_END_WARNING_PREFIX)
+                            || warning.starts_with(crate::analysis::PLT_EXPORT_WARNING_PREFIX)
+                            || warning.starts_with(crate::analysis::REGISTER_BRANCH_WARNING_PREFIX)
+                            || warning.starts_with(crate::analysis::SLOT_CALL_WARNING_PREFIX)
+                            || warning.starts_with(crate::analysis::HANDLER_PROVENANCE_PREFIX)
+                            || warning
+                                .starts_with(crate::callee_effects::CALLEE_PRESERVES_WARNING_PREFIX)
+                            || warning
+                                .starts_with(crate::callee_effects::CALLEE_WRITES_WARNING_PREFIX)
+                            || warning.starts_with(
+                                crate::callee_effects::CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX,
+                            )
+                            || warning.starts_with("unresolved indirect call at ")
+                            || warning.starts_with("interrupt or exception at ")
+                    }
+                }));
+        if !graph_warnings_ok {
+            return false;
+        }
+        // Only allocated when an indirect-branch warning exists, to distinguish
+        // resolved jump-table switches from unresolved indirect jumps.
+        let unresolved_indirect_branches: Vec<u64> = if has_indirect_branch_warning {
+            graph
+                .warnings
+                .iter()
+                .filter_map(|warning| {
+                    let hex = warning.strip_prefix("unresolved indirect branch at 0x")?;
+                    let end = hex
+                        .find(|c: char| !c.is_ascii_hexdigit())
+                        .unwrap_or(hex.len());
+                    u64::from_str_radix(&hex[..end], 16).ok()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let Some(pinned) = super::profile::profile(super::profile::X86_SIMD_PROFILE) else {
+            return false;
+        };
+        let ir_schema = super::profile::for_graph(pinned, &graph).ir_schema;
+        let ir = crate::ir::lift_function_for_schema(&graph, ir_schema);
+        drop(graph);
+
+        let block_starts: std::collections::BTreeSet<u64> =
+            ir.blocks.iter().map(|b| b.start).collect();
+        let mut has_return = false;
+        let mut has_body_write = false;
+        let mut has_unverified_indirect_branch = false;
+        let mut tail_direct: Vec<u64> = Vec::new();
+        let mut tail_slots: Vec<u64> = Vec::new();
+        let mut call_direct_by_pc: Vec<(u64, u64)> = Vec::new();
+        let mut call_slot_by_pc: Vec<(u64, u64)> = Vec::new();
+
+        let resolved_slot = |address: &crate::ir::EffectiveAddress| -> Option<u64> {
+            address.absolute.or_else(|| {
+                (address.base.is_none() && address.index.is_none() && address.displacement > 0)
+                    .then_some(address.displacement as u64)
+            })
+        };
+
+        for block in &ir.blocks {
+            for insn in &block.instructions {
+                for effect in &insn.effects {
+                    match effect {
+                        crate::ir::Effect::Return { .. }
+                        | crate::ir::Effect::RegisterReturn { .. }
+                        | crate::ir::Effect::Arm32Return { .. }
+                        | crate::ir::Effect::MipsReturn { .. } => {
+                            has_return = true;
+                        }
+                        crate::ir::Effect::Call {
+                            target: crate::ir::ControlTarget::Direct { address },
+                            ..
+                        }
+                        | crate::ir::Effect::AbiCall {
+                            target: crate::ir::ControlTarget::Direct { address },
+                            ..
+                        } => {
+                            has_body_write = true;
+                            call_direct_by_pc.push((insn.address, *address));
+                        }
+                        crate::ir::Effect::Call {
+                            target:
+                                crate::ir::ControlTarget::Indirect {
+                                    value: crate::ir::Value::Read { location },
+                                },
+                            ..
+                        }
+                        | crate::ir::Effect::AbiCall {
+                            target:
+                                crate::ir::ControlTarget::Indirect {
+                                    value: crate::ir::Value::Read { location },
+                                },
+                            ..
+                        } => {
+                            has_body_write = true;
+                            if let crate::ir::Location::Memory { address, .. } = location.as_ref()
+                                && let Some(slot) = resolved_slot(address)
+                            {
+                                call_slot_by_pc.push((insn.address, slot));
+                            }
+                        }
+                        crate::ir::Effect::Call { .. } | crate::ir::Effect::AbiCall { .. } => {
+                            has_body_write = true;
+                        }
+                        crate::ir::Effect::Branch {
+                            target: crate::ir::ControlTarget::Direct { address },
+                            condition: None,
+                        } if !block_starts.contains(address) => {
+                            if !tail_direct.contains(address) {
+                                tail_direct.push(*address);
+                            }
+                        }
+                        crate::ir::Effect::Branch {
+                            target: crate::ir::ControlTarget::Indirect { value },
+                            condition: None,
+                        } if block.successors.is_empty() => {
+                            if let crate::ir::Value::Read { location } = value
+                                && let crate::ir::Location::Memory { address, .. } =
+                                    location.as_ref()
+                                && let Some(slot) = resolved_slot(address)
+                            {
+                                if !tail_slots.contains(&slot) {
+                                    tail_slots.push(slot);
+                                }
+                            } else {
+                                has_unverified_indirect_branch = true;
+                            }
+                        }
+                        crate::ir::Effect::Branch {
+                            target: crate::ir::ControlTarget::Indirect { .. },
+                            ..
+                        } => {
+                            if unresolved_indirect_branches.contains(&insn.address) {
+                                has_unverified_indirect_branch = true;
+                            }
+                        }
+                        crate::ir::Effect::Write { .. }
+                        | crate::ir::Effect::StorePair { .. }
+                        | crate::ir::Effect::StoreMemoryLanes { .. }
+                        | crate::ir::Effect::Flags { .. } => {
+                            has_body_write = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if has_unverified_indirect_branch || (has_indirect_branch_warning && tail_slots.is_empty())
+        {
+            return false;
+        }
+        // A bare `ret` with no body writes or calls cannot be proven non-float.
+        if !has_body_write && tail_direct.is_empty() && tail_slots.is_empty() {
+            return false;
+        }
+        // Any written floating-point return disqualifies the callee immediately.
+        let hidden = super::xmm_results::hidden(
+            &ir,
+            &super::xmm_results::Sites::NONE,
+            fc,
+            super::xmm_results::Observed::EntryAndResults,
+        );
+        if hidden
+            .iter()
+            .any(|h| h.kind == super::hir::IssueKind::FloatReturnNotRendered && h.is_written())
+        {
+            return false;
+        }
+        // Any read of the incoming float return register (xmm0/v0) before write
+        // disqualifies the callee (could be `double f(double x) { ... return x; }`).
+        if super::xmm_results::reads_entry_return_register(&ir, fc) {
+            return false;
+        }
+
+        let slot_is_non_float = |slot: u64, budget: &mut usize, stack: &mut [u64; 8]| -> bool {
+            if callees
+                .prototype(&super::calls::Callee::Slot(slot))
+                .is_some_and(super::xmm_results::is_non_float_prototype)
+                || callees.returns_void(&super::calls::Callee::Slot(slot))
+            {
+                return true;
+            }
+            if let Some(dest) = image
+                .local_plt_slot_target(slot)
+                .or_else(|| image.elf_relro_code_slots().get(&slot).copied())
+            {
+                return self.non_float_return_rec(
+                    dest,
+                    convention,
+                    callees,
+                    budget,
+                    stack,
+                    depth + 1,
+                );
+            }
+            false
+        };
+
+        // If the graph had an indirect-branch warning, every indirect tail slot
+        // must be proven non-float (no unverified indirect exit allowed).
+        if has_indirect_branch_warning
+            && !tail_slots
+                .iter()
+                .all(|&slot| slot_is_non_float(slot, budget, stack))
+        {
+            return false;
+        }
+
+        // A returning (non-noreturn) tail call to a proven non-float callee
+        // clobbers `xmm0`/`v0` on return, proving this callee itself cannot
+        // have a floating-point return ABI (when no written float return exists
+        // and incoming `xmm0`/`v0` is never read).
+        let has_non_float_tail = tail_slots
+            .iter()
+            .any(|&slot| slot_is_non_float(slot, budget, stack))
+            || tail_direct.iter().any(|&dest| {
+                self.non_float_return_rec(dest, convention, callees, budget, stack, depth + 1)
+            });
+        if has_non_float_tail {
+            return true;
+        }
+        // Must have at least one returning exit (rules out `noreturn` functions).
+        if !has_return {
+            return false;
+        }
+        if self.unread_float_result(target, callees) {
+            return true;
+        }
+
+        // Every call whose untouched `xmm0`/`v0` result reaches a return MUST
+        // itself be proven non-float; an unproven reaching call could return a float.
+        let reaching = super::xmm_results::reaching_return_calls(&ir, fc);
+        let mut has_clobbered_non_float_return = false;
+        if !reaching.by_return.is_empty() {
+            if !reaching.converged {
+                return false;
+            }
+            for state in reaching.by_return.values() {
+                let Some(pcs) = state.calls.as_ref() else {
+                    return false;
+                };
+                for &pc in pcs {
+                    let proven = if let Some(&(_, dest)) = call_direct_by_pc
+                        .iter()
+                        .find(|&&(call_pc, _)| call_pc == pc)
+                    {
+                        self.non_float_return_rec(
+                            dest,
+                            convention,
+                            callees,
+                            budget,
+                            stack,
+                            depth + 1,
+                        )
+                    } else if let Some(&(_, slot)) =
+                        call_slot_by_pc.iter().find(|&&(call_pc, _)| call_pc == pc)
+                    {
+                        slot_is_non_float(slot, budget, stack)
+                    } else {
+                        false
+                    };
+                    if !proven {
+                        return false;
+                    }
+                }
+                if !pcs.is_empty() || state.written_reaches {
+                    has_clobbered_non_float_return = true;
+                }
+            }
+        }
+        has_clobbered_non_float_return && !super::xmm_results::has_fp_op(&ir)
+    }
     /// callers that ignore it does not read it (the source-structure layer,
     /// `CallerIndex::unread_result_handed_on`), read once per process.
     pub fn unread_result_handed_on(&self, entry: u64) -> Option<Arc<UnreadResult>> {

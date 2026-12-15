@@ -1197,6 +1197,7 @@ fn a_read_past_a_branch_is_hidden_from_profiles_before_bit_67() {
         past_branches,
         extensions,
         call_reads: false,
+        x64_precision: false,
     };
     assert_eq!(visible_second_result(past.clone(), view(false, true)), None);
     assert_eq!(visible_second_result(past.clone(), view(true, false)), past);
@@ -1480,4 +1481,260 @@ fn a_second_argument_is_read_by_prototype_or_summary() {
     assert!(reads_second_argument(&Proto(None, Some(0b11)), 0x9000));
     assert!(!reads_second_argument(&Proto(None, Some(0b01)), 0x9000));
     assert!(!reads_second_argument(&Proto(None, None), 0x9000));
+}
+
+#[test]
+fn generation_seven_sysv_pair_proofs_and_vtable_arrays() {
+    // Pair-returning System V AMD64 function:
+    //   mov rax, rdi; mov rdx, rsi; ret
+    let pair_fn = sysv(&[&[0x48, 0x89, 0xf8], &[0x48, 0x89, 0xf2], &[0xc3]]);
+    let current = profile::current();
+    let gen6 =
+        profile::profile((current.id & !profile::GENERATION_FIELD) | profile::GENERATION_SIX_BITS)
+            .expect("valid gen6 profile");
+
+    // 1. Without evidence, an unproven pair stays partial in generation 7.
+    let unproven = decompile(&pair_fn, &NoCallees);
+    assert_eq!(unproven.status(), DecompilationStatus::Partial);
+    assert_eq!(
+        unproven.pair_issues(),
+        [(IssueKind::SecondResultInRdx, ENTRY + 6)]
+    );
+
+    // 2. ReadViaVtable proves the pair in generation 7 and stays hidden in generation 6.
+    let via_vt = Callers {
+        second: Some(SecondResult::ReadViaVtable { call: 0x20000 }),
+    };
+    let ok_vt = decompile(&pair_fn, &via_vt);
+    assert_eq!(
+        ok_vt.status(),
+        DecompilationStatus::Complete,
+        "{}",
+        ok_vt.text()
+    );
+    assert!(
+        ok_vt.signature().starts_with("uint128_t "),
+        "{}",
+        ok_vt.text()
+    );
+    let old_vt = run_with(&pair_fn, gen6, &via_vt);
+    assert_eq!(
+        old_vt.status(),
+        DecompilationStatus::Partial,
+        "{}",
+        old_vt.text()
+    );
+
+    // 3. ReadPastBranch proves the pair on SysV AMD64 in generation 7 only when
+    //    every return writes RDX; a function with one return leaving RDX untouched
+    //    stays partial.
+    let past = Callers {
+        second: Some(SecondResult::ReadPastBranch { call: 0x20010 }),
+    };
+    let ok_past = decompile(&pair_fn, &past);
+    assert_eq!(
+        ok_past.status(),
+        DecompilationStatus::Complete,
+        "{}",
+        ok_past.text()
+    );
+    assert!(
+        ok_past.signature().starts_with("uint128_t "),
+        "{}",
+        ok_past.text()
+    );
+    let old_past = run_with(&pair_fn, gen6, &past);
+    assert_eq!(
+        old_past.status(),
+        DecompilationStatus::Partial,
+        "{}",
+        old_past.text()
+    );
+
+    // Function where only one branch writes RDX:
+    //   test rdi, rdi; jz ret_only; mov rax, rdi; mov rdx, rsi; ret; ret_only: xor eax, eax; ret
+    let partial_rdx = sysv_blocks(&[
+        (&[&[0x48, 0x85, 0xff], &[0x74, 0x07]], &[1, 2]),
+        (&[&[0x48, 0x89, 0xf8], &[0x48, 0x89, 0xf2], &[0xc3]], &[]),
+        (&[&[0x31, 0xc0], &[0xc3]], &[]),
+    ]);
+    let still_partial = decompile(&partial_rdx, &past);
+    assert_eq!(
+        still_partial.status(),
+        DecompilationStatus::Partial,
+        "{}",
+        still_partial.text()
+    );
+
+    // 4. CallerIndex::second_result_precise proves:
+    //    (a) dominated fallthrough read after a conditional branch,
+    //    (b) straight-line direct call whose callee unconditionally reads RDX,
+    //    (c) static vtable-array indirect calls surviving across stack-spilled calls,
+    //    while preserving SecondResult::Unread when a callee overwrites RDX.
+    let code_base = 0x10000u64;
+    let fn_a = 0x10000u64; // mov rax, rdi; mov rdx, rsi; ret (7 bytes)
+    let fn_b = 0x10010u64; // mov rax, rdi; mov rdx, rsi; ret (7 bytes)
+    let must_rdx = 0x10020u64; // mov r14, rdx; ret (4 bytes)
+    let clobber_rdx = 0x10030u64; // xor edx, edx; ret (3 bytes)
+    let caller_fall = 0x10040u64; // call fn_a; test rax, rax; jz +4; mov rbx, rdx; ret; xor eax, eax; ret
+    let caller_call = 0x10060u64; // call fn_b; call must_rdx; ret
+    let fn_unread = 0x10080u64; // mov rax, rdi; mov rdx, rsi; ret
+    let caller_unread = 0x10090u64; // call fn_unread; call clobber_rdx; ret
+    let vt_caller = 0x100b0u64;
+    let arr_va = 0x20000u64;
+    let vt0 = 0x20100u64;
+    let vt1 = 0x20200u64;
+    let vt_fn0_s20 = 0x10100u64;
+    let vt_fn1_s20 = 0x10110u64;
+    let vt_fn0_s28 = 0x10120u64;
+    let vt_fn1_s28 = 0x10130u64;
+
+    let mut code = vec![0xccu8; 0x180];
+    let put = |buf: &mut [u8], addr: u64, bytes: &[u8]| {
+        let off = (addr - code_base) as usize;
+        buf[off..off + bytes.len()].copy_from_slice(bytes);
+    };
+    let rel32 = |from_next: u64, to: u64| (to.wrapping_sub(from_next) as i32).to_le_bytes();
+    let call_ins = |at: u64, to: u64| {
+        let r = rel32(at + 5, to);
+        [0xe8, r[0], r[1], r[2], r[3]]
+    };
+
+    for addr in [
+        fn_a, fn_b, fn_unread, vt_fn0_s20, vt_fn1_s20, vt_fn0_s28, vt_fn1_s28,
+    ] {
+        put(&mut code, addr, &[0x48, 0x89, 0xf8, 0x48, 0x89, 0xf2, 0xc3]);
+    }
+    put(&mut code, must_rdx, &[0x49, 0x89, 0xd6, 0xc3]);
+    put(&mut code, clobber_rdx, &[0x31, 0xd2, 0xc3]);
+
+    // caller_fall: call fn_a; test rax, rax; jz +4; mov rbx, rdx; ret; xor eax, eax; ret
+    put(&mut code, caller_fall, &call_ins(caller_fall, fn_a));
+    put(
+        &mut code,
+        caller_fall + 5,
+        &[
+            0x48, 0x85, 0xc0, 0x74, 0x04, 0x48, 0x89, 0xd3, 0xc3, 0x31, 0xc0, 0xc3,
+        ],
+    );
+    // caller_call: call fn_b; call must_rdx; ret
+    put(&mut code, caller_call, &call_ins(caller_call, fn_b));
+    put(
+        &mut code,
+        caller_call + 5,
+        &call_ins(caller_call + 5, must_rdx),
+    );
+    put(&mut code, caller_call + 10, &[0xc3]);
+    // caller_unread: call fn_unread; call clobber_rdx; ret
+    put(
+        &mut code,
+        caller_unread,
+        &call_ins(caller_unread, fn_unread),
+    );
+    put(
+        &mut code,
+        caller_unread + 5,
+        &call_ins(caller_unread + 5, clobber_rdx),
+    );
+    put(&mut code, caller_unread + 10, &[0xc3]);
+
+    // vt_caller:
+    //   lea rcx, [rip + (arr_va - (vt_caller + 7))]
+    //   mov rax, [rcx + 8]
+    //   mov [rsp + 0x20], rax
+    //   call [rax + 0x20]         ; next call must_rdx reads rdx!
+    //   call must_rdx
+    //   mov rdx, [rsp + 0x20]     ; spill survives across calls!
+    //   call [rdx + 0x28]
+    //   test rdx, rdx
+    //   ret
+    let lea_disp = rel32(vt_caller + 7, arr_va);
+    let mut p = vt_caller;
+    put(
+        &mut code,
+        p,
+        &[
+            0x48,
+            0x8d,
+            0x0d,
+            lea_disp[0],
+            lea_disp[1],
+            lea_disp[2],
+            lea_disp[3],
+        ],
+    );
+    p += 7;
+    put(&mut code, p, &[0x48, 0x8b, 0x41, 0x08]); // mov rax, [rcx+8]
+    p += 4;
+    put(&mut code, p, &[0x48, 0x89, 0x44, 0x24, 0x20]); // mov [rsp+0x20], rax
+    p += 5;
+    let call_s20 = p;
+    put(&mut code, p, &[0xff, 0x50, 0x20]); // call [rax+0x20]
+    p += 3;
+    put(&mut code, p, &call_ins(p, must_rdx));
+    p += 5;
+    put(&mut code, p, &[0x48, 0x8b, 0x54, 0x24, 0x20]); // mov rdx, [rsp+0x20]
+    p += 5;
+    let call_s28 = p;
+    put(&mut code, p, &[0xff, 0x52, 0x28]); // call [rdx+0x28]
+    p += 3;
+    put(&mut code, p, &[0x48, 0x85, 0xd2, 0xc3]); // test rdx, rdx; ret
+
+    let mut index = CallerIndex::scan(vec![(code_base, code)], &[], None, code_base);
+    index.set_functions(vec![
+        (fn_a, fn_a + 7),
+        (fn_b, fn_b + 7),
+        (must_rdx, must_rdx + 4),
+        (clobber_rdx, clobber_rdx + 3),
+        (caller_fall, caller_fall + 17),
+        (caller_call, caller_call + 11),
+        (fn_unread, fn_unread + 7),
+        (caller_unread, caller_unread + 11),
+        (vt_caller, vt_caller + 40),
+        (vt_fn0_s20, vt_fn0_s20 + 7),
+        (vt_fn1_s20, vt_fn1_s20 + 7),
+        (vt_fn0_s28, vt_fn0_s28 + 7),
+        (vt_fn1_s28, vt_fn1_s28 + 7),
+    ]);
+    index.attach_vtable_relocations(
+        vec![
+            (arr_va + 8, vt0),
+            (arr_va + 24, vt1),
+            (vt0 + 0x20, vt_fn0_s20),
+            (vt1 + 0x20, vt_fn1_s20),
+            (vt0 + 0x28, vt_fn0_s28),
+            (vt1 + 0x28, vt_fn1_s28),
+        ],
+        vec![(arr_va, vt_caller)],
+        std::slice::from_ref(&(0x20000..0x20400)),
+    );
+
+    assert_eq!(
+        index.second_result_precise(fn_a, false),
+        Some(SecondResult::Read { call: caller_fall })
+    );
+    assert_eq!(
+        index.second_result_precise(fn_b, false),
+        Some(SecondResult::Read { call: caller_call })
+    );
+    assert!(matches!(
+        index.second_result_precise(fn_unread, false),
+        Some(SecondResult::Unread { .. })
+    ));
+    assert_eq!(
+        index.second_result_precise(vt_fn0_s20, false),
+        Some(SecondResult::ReadViaVtable { call: call_s20 })
+    );
+    assert_eq!(
+        index.second_result_precise(vt_fn1_s20, false),
+        Some(SecondResult::ReadViaVtable { call: call_s20 })
+    );
+    assert_eq!(
+        index.second_result_precise(vt_fn0_s28, false),
+        Some(SecondResult::ReadViaVtable { call: call_s28 })
+    );
+    assert_eq!(
+        index.second_result_precise(vt_fn1_s28, false),
+        Some(SecondResult::ReadViaVtable { call: call_s28 })
+    );
 }

@@ -596,14 +596,23 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
     });
     let float = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Vector(var)
-            if (function.var_is(var, "xmm0")
+            if function.var_is(var, "xmm0")
                 || function.var_is(var, "v0")
-                || function.var_is(var, "arm_d0"))
-                && returned_value(function, var, value) =>
+                || function.var_is(var, "arm_d0") =>
         {
-            // The lane itself where the register holds it zero-extended;
-            // nothing where it holds a vector.
-            vector_lane(function, var, value).map(|(shown, _)| (loc, shown))
+            if returned_value(function, var, value)
+                && let Some((shown, _)) = vector_lane(function, var, value)
+            {
+                // The lane itself where the register holds it zero-extended;
+                // nothing where it holds a vector.
+                Some((loc, shown))
+            } else if let Some(lane) = function.float_passthrough_lane
+                && float_passthrough_matches(function, var, value, lane, 0)
+            {
+                Some((loc, value))
+            } else {
+                None
+            }
         }
         _ => None,
     });
@@ -698,15 +707,108 @@ pub fn float_returned_lane(
 ) -> Option<super::calls::FloatLane> {
     float_returned(function, values)?;
     values.iter().find_map(|&(loc, value)| match loc {
-        RetLoc::Vector(var) => vector_lane(function, var, value).map(|(_, lane)| lane),
+        RetLoc::Vector(var) => vector_lane(function, var, value)
+            .map(|(_, lane)| lane)
+            .or_else(|| {
+                let lane = function.float_passthrough_lane?;
+                float_passthrough_matches(function, var, value, lane, 0).then_some(lane)
+            }),
         _ => None,
     })
+}
+
+/// Whether `value` at a return of floating-point register `var` is the entry
+/// value passed through unchanged, or a join combining the entry value with
+/// values of the proven scalar `lane`.
+pub(super) fn float_passthrough_matches(
+    function: &Function,
+    var: VarId,
+    value: ValueId,
+    lane: super::calls::FloatLane,
+    depth: u8,
+) -> bool {
+    use super::calls::FloatLane;
+    if !matches!(lane, FloatLane::Float | FloatLane::Double) {
+        return false;
+    }
+    match &function.value(value).op {
+        Op::LiveIn(same) => *same == var,
+        Op::Phi { inputs, .. } if depth < 4 && inputs.len() <= 16 => {
+            let mut saw_live_in = false;
+            for &(_, input) in inputs.iter() {
+                if input == value {
+                    continue;
+                }
+                if matches!(function.value(input).op, Op::LiveIn(same) if same == var) {
+                    saw_live_in = true;
+                    continue;
+                }
+                if let Some((_, here)) = vector_lane(function, var, input)
+                    && (here == lane || here == FloatLane::Register)
+                {
+                    continue;
+                }
+                if float_passthrough_matches(function, var, input, lane, depth + 1) {
+                    saw_live_in = true;
+                    continue;
+                }
+                return false;
+            }
+            saw_live_in
+        }
+        _ => false,
+    }
+}
+
+/// The scalar floating-point lane of a `Phi` that combines `Op::LiveIn(var)`
+/// with one or more values that all agree on a single scalar lane (`Float` or
+/// `Double`). Returns `None` when any non-entry arm has an unknown or vector
+/// lane or when arms disagree.
+pub(super) fn phi_passthrough_lane(
+    function: &Function,
+    var: VarId,
+    value: ValueId,
+    depth: u8,
+) -> Option<super::calls::FloatLane> {
+    use super::calls::FloatLane;
+    let Op::Phi { inputs, .. } = &function.value(value).op else {
+        return None;
+    };
+    if depth >= 4 || inputs.len() > 16 {
+        return None;
+    }
+    let mut saw_live_in = false;
+    let mut scalar: Option<FloatLane> = None;
+    for &(_, input) in inputs.iter() {
+        if input == value {
+            continue;
+        }
+        if matches!(function.value(input).op, Op::LiveIn(same) if same == var) {
+            saw_live_in = true;
+            continue;
+        }
+        let here = if let Some((_, lane)) = vector_lane(function, var, input) {
+            lane
+        } else {
+            let lane = phi_passthrough_lane(function, var, input, depth + 1)?;
+            saw_live_in = true;
+            lane
+        };
+        if here == FloatLane::Register {
+            continue;
+        }
+        if scalar.is_some_and(|prev| prev != here) {
+            return None;
+        }
+        scalar = Some(here);
+    }
+    saw_live_in.then_some(scalar).flatten()
 }
 
 /// The value a return shows from its floating-point return register and
 /// the value's lane: `calls::float_lane` for XMM0 and V0; for the AAPCS32
 /// VFP register D0, [`arm32_d0_lane`].
-fn vector_lane(
+pub(super) fn vector_lane(
     function: &Function,
     var: VarId,
     value: ValueId,

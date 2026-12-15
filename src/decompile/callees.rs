@@ -271,6 +271,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_wide_call_arity() {
         hasher.update(b"\0wide-call-arity/v1");
     }
+    if semantic.has_return_precision() {
+        hasher.update(b"\0return-precision/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2699,6 +2702,24 @@ impl CalleeSource for CalleeNames {
         self.go_returns.as_ref()?.lookup(address)
     }
 
+    fn go_return_non_float(&self, address: u64) -> bool {
+        self.go_returns
+            .as_ref()
+            .is_some_and(|r| r.lookup_non_float(address))
+    }
+
+    fn unread_float_result(&self, address: u64) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.unread_float_result(address, self))
+    }
+
+    fn non_float_return(&self, address: u64, convention: crate::ir::CallConvention) -> bool {
+        self.reads
+            .as_ref()
+            .is_some_and(|reads| reads.non_float_return(address, convention, self))
+    }
+
     fn go_legacy_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
         match self.functions.get(&address)?.go_proof? {
             go_spills::Proof::Assembly { legacy, .. } => legacy,
@@ -2873,10 +2894,14 @@ impl CalleeSource for CalleeNames {
         address: u64,
         view: super::pair_results::SecondResultView,
     ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
-        super::pair_results::visible_second_result(
-            self.reads.as_ref()?.second_result(address),
-            view,
-        )
+        let answer = if view.x64_precision {
+            self.reads
+                .as_ref()?
+                .second_result_precise(address, view.past_branches)
+        } else {
+            self.reads.as_ref()?.second_result(address)
+        };
+        super::pair_results::visible_second_result(answer, view)
     }
 
     fn unread_result_handed_on(

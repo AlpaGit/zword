@@ -848,13 +848,13 @@ fn a_segment_scanned_in_pieces_gives_the_whole_scan() {
         }
     }
     let ranges = vec![base..base + bytes.len() as u64];
-    let mut whole = CodeScan::new(ranges.clone(), base);
+    let mut whole = CodeScan::new(ranges.clone(), Vec::new(), base);
     whole.piece(&bytes, base, bytes.len());
-    let whole = whole.into_index(Code::default());
+    let (whole, _) = whole.into_index(Code::default());
     assert!(!site_rows(&whole.calls).is_empty() && !site_rows(&whole.tail_jumps).is_empty());
     assert!(!whole.taken.is_empty());
     for size in [1, 2, 3, 9, 10, 11, 64, 1000, 6000, 10_000] {
-        let mut scan = CodeScan::new(ranges.clone(), base);
+        let mut scan = CodeScan::new(ranges.clone(), Vec::new(), base);
         let (mut pending, mut at) = (Vec::new(), base);
         let mut read = 0;
         while read < bytes.len() {
@@ -863,7 +863,7 @@ fn a_segment_scanned_in_pieces_gives_the_whole_scan() {
             read = end;
         }
         assert!(pending.is_empty());
-        let pieces = scan.into_index(Code::default());
+        let (pieces, _) = scan.into_index(Code::default());
         assert_eq!(site_rows(&pieces.calls), site_rows(&whole.calls), "{size}");
         assert_eq!(site_rows(&pieces.jumps), site_rows(&whole.jumps), "{size}");
         assert_eq!(

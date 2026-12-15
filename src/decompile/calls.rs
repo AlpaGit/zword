@@ -552,6 +552,27 @@ pub trait CalleeSource {
         None
     }
 
+    /// Verified Go runtime metadata proving the function returns no floating-point
+    /// register (generation 7: either void or all `abi.FuncType` return values
+    /// recursively contain no float/complex fields).
+    fn go_return_non_float(&self, _address: u64) -> bool {
+        false
+    }
+
+    /// Generation 7: every caller in the image overwrites all result registers
+    /// including XMM0/ST0, recursively through callers that hand them on, with
+    /// no address taken, no external export, and only own jumps to the entry.
+    fn unread_float_result(&self, _address: u64) -> bool {
+        false
+    }
+
+    /// Generation 7: inductive proof that `address` has at least one returning
+    /// exit (not `noreturn`) and cannot return a floating-point value under
+    /// `convention`.
+    fn non_float_return(&self, _address: u64, _convention: CallConvention) -> bool {
+        false
+    }
+
     fn go_legacy_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
         self.go_assembly(address)
     }

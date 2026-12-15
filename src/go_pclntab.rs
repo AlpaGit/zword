@@ -249,14 +249,20 @@ impl GoReturn {
 
 /// Compact sorted table of verified Go return contracts (9 bytes per entry;
 /// empty on non-Go images so zero bytes are allocated there).
+/// Encoded byte per PC: 1 = Void, 2 = NonVoid (float possible), 3 = NonVoid
+/// with every `abi.FuncType` return value verified free of float/complex fields.
 #[derive(Debug, Default)]
 pub(crate) struct GoReturns {
     pcs: Vec<u64>,
-    kinds: Vec<GoReturn>,
+    kinds: Vec<u8>,
 }
 
 impl GoReturns {
-    pub(crate) fn from_rows(mut rows: Vec<(u64, GoReturn)>) -> Self {
+    pub(crate) const VOID: u8 = 1;
+    pub(crate) const NON_VOID: u8 = 2;
+    pub(crate) const NON_VOID_NO_FLOAT: u8 = 3;
+
+    pub(crate) fn from_rows(mut rows: Vec<(u64, u8)>) -> Self {
         if rows.is_empty() {
             return Self::default();
         }
@@ -266,12 +272,17 @@ impl GoReturns {
         let mut kinds = Vec::with_capacity(rows.len());
         let mut i = 0;
         while i < rows.len() {
-            let (pc, kind) = rows[i];
+            let (pc, mut kind) = rows[i];
             i += 1;
             let mut conflict = false;
             while i < rows.len() && rows[i].0 == pc {
-                if rows[i].1 != kind {
+                let other = rows[i].1;
+                if (kind == Self::VOID) != (other == Self::VOID) {
                     conflict = true;
+                } else if kind == Self::NON_VOID_NO_FLOAT && other == Self::NON_VOID
+                    || kind == Self::NON_VOID && other == Self::NON_VOID_NO_FLOAT
+                {
+                    kind = Self::NON_VOID;
                 }
                 i += 1;
             }
@@ -287,7 +298,20 @@ impl GoReturns {
 
     pub(crate) fn lookup(&self, pc: u64) -> Option<GoReturn> {
         let index = self.pcs.binary_search(&pc).ok()?;
-        Some(self.kinds[index])
+        match self.kinds[index] {
+            Self::VOID => Some(GoReturn::Void),
+            Self::NON_VOID | Self::NON_VOID_NO_FLOAT => Some(GoReturn::NonVoid),
+            _ => None,
+        }
+    }
+
+    /// Generation 7: true when verified Go runtime metadata proves `pc`
+    /// returns no floating-point register (either void or integer-only outputs).
+    pub(crate) fn lookup_non_float(&self, pc: u64) -> bool {
+        self.pcs
+            .binary_search(&pc)
+            .ok()
+            .is_some_and(|index| matches!(self.kinds[index], Self::VOID | Self::NON_VOID_NO_FLOAT))
     }
 
     pub(crate) fn is_empty(&self) -> bool {

@@ -2117,10 +2117,10 @@ fn generation_five_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
-fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+fn generation_six_key(key: ProfileKey) -> ProfileKey {
     let mut key = with_elf_x64_refined_discovery(unary_integer_limit_key(key));
     key.semantic_profile = (key.semantic_profile & !semantic_profiles::GENERATION_FIELD)
-        | semantic_profiles::CURRENT_GENERATION_BITS;
+        | semantic_profiles::GENERATION_SIX_BITS;
     // Generation 6 adds wide demanded call arity, A63-04 cleanup, cross-register and
     // phi-preserved extra call results, intra-FDE landing pads, and ELF import rows.
     crate::decompile::callees::source_digest_for_profile(key.semantic_profile)
@@ -2128,7 +2128,18 @@ fn integer_limit_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
-// Check every field, including discovery marker and callee digest. Match generations 6, 5 and 4
+fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+    let mut key = with_elf_x64_refined_discovery(unary_integer_limit_key(key));
+    key.semantic_profile = (key.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+        | semantic_profiles::CURRENT_GENERATION_BITS;
+    // Generation 7 adds sound floating-point return rendering, non-float return proofs,
+    // and x86-64 pair-return caller and static vtable-array evidence.
+    crate::decompile::callees::source_digest_for_profile(key.semantic_profile)
+        .clone_into(key.callee_sources.get_or_insert_with(String::new));
+    key
+}
+
+// Check every field, including discovery marker and callee digest. Match generations 7 to 4
 // under v205 discovery, then generations 3 to 0 and the original unary key under v125.
 fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if *key == latest {
@@ -2138,6 +2149,7 @@ fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
         return false;
     }
     for bits in [
+        semantic_profiles::GENERATION_SIX_BITS,
         semantic_profiles::GENERATION_FIVE_BITS,
         semantic_profiles::GENERATION_FOUR_BITS,
     ] {
@@ -3933,6 +3945,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         // Each candidate plan needs its own digest.
         headers.clone().map(integer_limit_key),
         arm_integer_limits(&key.name).then(|| integer_limit_key(newest.clone())),
+        headers.clone().map(generation_six_key),
+        arm_integer_limits(&key.name).then(|| generation_six_key(newest.clone())),
         headers.clone().map(generation_five_key),
         arm_integer_limits(&key.name).then(|| generation_five_key(newest.clone())),
         headers.clone().map(generation_four_key),
@@ -13903,7 +13917,12 @@ user-definitions
                 new.semantic_profile & semantic_profiles::GENERATION_FIELD,
                 semantic_profiles::CURRENT_GENERATION_BITS
             );
-            let mut gen5 = new.clone();
+            let mut gen6 = new.clone();
+            gen6.semantic_profile = (gen6.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+                | semantic_profiles::GENERATION_SIX_BITS;
+            crate::decompile::callees::source_digest_for_profile(gen6.semantic_profile)
+                .clone_into(gen6.callee_sources.get_or_insert_with(String::new));
+            let mut gen5 = gen6.clone();
             gen5.semantic_profile = (gen5.semantic_profile & !semantic_profiles::GENERATION_FIELD)
                 | semantic_profiles::GENERATION_FIVE_BITS;
             crate::decompile::callees::source_digest_for_profile(gen5.semantic_profile)
@@ -13938,7 +13957,8 @@ user-definitions
                 .clone_into(gen0.callee_sources.get_or_insert_with(String::new));
             let mut old = gen0.clone();
             old.semantic_profile &= !semantic_profiles::GENERATION_FIELD;
-            assert_ne!(new.callee_sources, gen5.callee_sources);
+            assert_ne!(new.callee_sources, gen6.callee_sources);
+            assert_ne!(gen6.callee_sources, gen5.callee_sources);
             assert_ne!(gen5.callee_sources, gen4.callee_sources);
             assert_ne!(gen4.callee_sources, gen3.callee_sources);
             assert_ne!(gen3.callee_sources, gen2.callee_sources);
@@ -13947,6 +13967,7 @@ user-definitions
             assert_eq!(gen0.callee_sources, old.callee_sources);
             let keys: Vec<_> = detached_semantic_keys(profile(name)).collect();
             assert!(keys.contains(&new));
+            assert!(keys.contains(&gen6));
             assert!(keys.contains(&gen5));
             assert!(keys.contains(&gen4));
             assert!(keys.contains(&gen3));
@@ -13997,6 +14018,7 @@ user-definitions
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
         assert!(keys.starts_with(&[
             now.clone(),
+            generation_six_key(old.clone()),
             generation_five_key(old.clone()),
             generation_four_key(old.clone()),
             generation_three_key(old.clone()),

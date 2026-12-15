@@ -367,6 +367,65 @@ impl Types<'_> {
         cursor.take(0xff)?;
         Some(size)
     }
+    /// Verified check that a Go `abi.Type` recursively contains no floating-point
+    /// or complex scalar fields (`Float32`, `Float64`, `Complex64`, `Complex128`),
+    /// so returning it under Go ABIInternal never uses `xmm0`/`v0`.
+    fn type_has_no_float(&self, ty: &[u8], depth: u8) -> bool {
+        if depth >= 8 {
+            return false;
+        }
+        let Some(&raw_kind) = ty.get(23) else {
+            return false;
+        };
+        match raw_kind & 31 {
+            // Bool, Int..Uintptr, Chan, Func, Interface, Map, Pointer, Slice, String, UnsafePointer.
+            1..=12 | 18..=24 | 26 => true,
+            // Float32, Float64, Complex64, Complex128.
+            13..=16 => false,
+            // ArrayType: element type at offset 48.
+            17 => word(ty, 48)
+                .and_then(|va| self.at(va))
+                .is_some_and(|elem| self.type_has_no_float(elem, depth + 1)),
+            // StructType: slice of 24-byte StructFields at offset 56, field Type* at +8.
+            25 => self.slice(ty, 56, 24).is_some_and(|fields| {
+                let count = fields.len() / 24;
+                count <= 64
+                    && fields.as_chunks::<24>().0.iter().all(|field| {
+                        word(field, 8)
+                            .and_then(|va| self.at(va))
+                            .is_some_and(|ft| self.type_has_no_float(ft, depth + 1))
+                    })
+            }),
+            _ => false,
+        }
+    }
+
+    /// Classify an `abi.FuncType`'s return contract: `VOID`, `NON_VOID_NO_FLOAT`
+    /// when every output type is recursively proven free of float/complex fields,
+    /// or `NON_VOID` otherwise.
+    fn func_return_kind(&self, mtyp: &[u8]) -> Option<u8> {
+        let in_cnt = count(mtyp, 48)?;
+        let out_cnt = count(mtyp, 50)? & 0x7fff;
+        if out_cnt == 0 {
+            return Some(super::GoReturns::VOID);
+        }
+        let first: usize = if *mtyp.get(20)? & 1 != 0 { 72 } else { 56 };
+        let all_non_float = out_cnt <= 32
+            && (0..out_cnt).all(|k| {
+                in_cnt
+                    .checked_add(k)
+                    .and_then(|idx| idx.checked_mul(8))
+                    .and_then(|delta| first.checked_add(delta))
+                    .and_then(|off| word(mtyp, off))
+                    .and_then(|va| self.at(va))
+                    .is_some_and(|out_ty| self.type_has_no_float(out_ty, 0))
+            });
+        Some(if all_non_float {
+            super::GoReturns::NON_VOID_NO_FLOAT
+        } else {
+            super::GoReturns::NON_VOID
+        })
+    }
 }
 
 pub(crate) fn resolve(
@@ -499,23 +558,16 @@ pub(crate) fn returns(
     const MAX_TYPES: usize = 131_072;
     const MAX_METHODS: usize = 262_144;
     let types = Types { base, data, text };
-    let mut rows: Vec<(u64, super::GoReturn)> = Vec::new();
+    let mut rows: Vec<(u64, u8)> = Vec::new();
     let is_compiled = |pc: u64| {
         entries
             .binary_search_by_key(&pc, |e| e.address)
             .ok()
             .is_some_and(|i| entries[i].flag == 0)
     };
-    let mut record = |pc: u64, non_void: bool| {
+    let mut record = |pc: u64, kind: u8| {
         if is_compiled(pc) {
-            rows.push((
-                pc,
-                if non_void {
-                    super::GoReturn::NonVoid
-                } else {
-                    super::GoReturn::Void
-                },
-            ));
+            rows.push((pc, kind));
         }
     };
 
@@ -589,11 +641,11 @@ pub(crate) fn returns(
                     if mtyp.get(23).is_none_or(|&k| k & 31 != 19) {
                         continue;
                     }
-                    let Some(out_cnt) = count(mtyp, 50) else {
+                    let Some(ret_kind) = types.func_return_kind(mtyp) else {
                         continue;
                     };
                     if let Some(fpc) = word(tab, 24 + j * 8) {
-                        record(fpc, (out_cnt & 0x7fff) > 0);
+                        record(fpc, ret_kind);
                     }
                 }
             }
@@ -686,16 +738,15 @@ pub(crate) fn returns(
                 if mtyp.get(23).is_none_or(|&k| k & 31 != 19) {
                     continue;
                 }
-                let Some(out_cnt) = count(mtyp, 50) else {
+                let Some(ret_kind) = types.func_return_kind(mtyp) else {
                     continue;
                 };
-                let non_void = (out_cnt & 0x7fff) > 0;
                 for slot in [8, 12] {
                     if let Some(fn_o) = offset(m, slot)
                         && fn_o > 0
                         && let Some(fpc) = text.checked_add(fn_o as u64)
                     {
-                        record(fpc, non_void);
+                        record(fpc, ret_kind);
                     }
                 }
             }
@@ -761,7 +812,7 @@ pub(crate) fn returns(
             }
             if valid {
                 for fpc in task_pcs {
-                    rows.push((fpc, super::GoReturn::Void));
+                    rows.push((fpc, super::GoReturns::VOID));
                 }
             }
         }
@@ -778,7 +829,7 @@ pub(crate) fn returns(
                     .as_deref()
                     .is_some_and(is_compiler_void_wrapper_name)
             {
-                rows.push((entry.address, super::GoReturn::Void));
+                rows.push((entry.address, super::GoReturns::VOID));
             }
         }
     }
@@ -1072,5 +1123,94 @@ mod tests {
         assert_eq!(found.lookup(0x1100), Some(super::super::GoReturn::Void));
         assert_eq!(found.lookup(0x1120), None);
         assert_eq!(found.lookup(0x1140), None);
+    }
+
+    #[test]
+    fn go_returns_non_float_distinguishes_integer_and_float_outputs() {
+        let mut data = vec![0u8; 2048];
+        fn put16(data: &mut [u8], at: usize, n: u16) {
+            data[at..at + 2].copy_from_slice(&n.to_le_bytes());
+        }
+        fn put32(data: &mut [u8], at: usize, n: u32) {
+            data[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        fn put64(data: &mut [u8], at: usize, n: u64) {
+            data[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        }
+        // Struct type at 0 with TFlagUncommon and 2 methods at offset 96 (80 + 16).
+        data[20] = 1;
+        data[23] = 25;
+        put16(&mut data, 80 + 4, 2);
+        put32(&mut data, 80 + 8, 16);
+        // Method 0: mtyp=400 (returns int -> non-float), tfn=0x40
+        put32(&mut data, 96, 300);
+        put32(&mut data, 100, 400);
+        put32(&mut data, 104, 0x40);
+        put32(&mut data, 108, 0x40);
+        // Method 1: mtyp=480 (returns struct { int; float64 } -> float!), tfn=0x80
+        put32(&mut data, 112, 304);
+        put32(&mut data, 116, 480);
+        put32(&mut data, 120, 0x80);
+        put32(&mut data, 124, 0x80);
+        data[300..303].copy_from_slice(&[0, 1, b'I']);
+        data[304..307].copy_from_slice(&[0, 1, b'F']);
+        // FuncType at 400: 0 inputs, 1 output -> int type at 600
+        data[400 + 23] = 19;
+        data[400 + 50] = 1;
+        put64(&mut data, 400 + 56, 0x2000 + 600);
+        // FuncType at 480: 0 inputs, 1 output -> struct type at 700
+        data[480 + 23] = 19;
+        data[480 + 50] = 1;
+        put64(&mut data, 480 + 56, 0x2000 + 700);
+        // int type at 600 (kind 2)
+        data[600 + 23] = 2;
+        // float64 type at 650 (kind 14)
+        data[650 + 23] = 14;
+        // struct type at 700 (kind 25, fields slice at +56: ptr=800, len=2, cap=2)
+        data[700 + 23] = 25;
+        put64(&mut data, 700 + 56, 0x2000 + 800);
+        put64(&mut data, 700 + 64, 2);
+        put64(&mut data, 700 + 72, 2);
+        // StructField 0 at 800 (24 bytes): typ at +8 -> int (600)
+        put64(&mut data, 800 + 8, 0x2000 + 600);
+        // StructField 1 at 824: typ at +8 -> float64 (650)
+        put64(&mut data, 824 + 8, 0x2000 + 650);
+
+        let mk = |addr: u64, name: &str| GoFunction {
+            address: addr,
+            end: addr + 0x20,
+            table_offset: 0,
+            name: Some(name.to_owned()),
+            func_id: 0,
+            func_id_offset: 40,
+            flag: 0,
+            flag_offset: 41,
+            args_size: Some(8),
+            args_size_offset: 8,
+            defer_return: None,
+            arg_liveness: None,
+            input_groups: None,
+            header: None,
+            stack_pair: None,
+            legacy_groups: None,
+            legacy_stack_pair: None,
+        };
+        let entries = [mk(0x1040, "p.T.I"), mk(0x1080, "p.T.F")];
+        let typelinks = 0u32.to_le_bytes();
+        let found = returns(
+            &entries,
+            0x2000,
+            &data,
+            0x1000,
+            Some(&typelinks),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(found.lookup(0x1040), Some(super::super::GoReturn::NonVoid));
+        assert_eq!(found.lookup(0x1080), Some(super::super::GoReturn::NonVoid));
+        assert!(found.lookup_non_float(0x1040));
+        assert!(!found.lookup_non_float(0x1080));
     }
 }

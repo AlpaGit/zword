@@ -1580,3 +1580,276 @@ fn a_float_parameter_and_a_stack_parameter_keep_their_positions() {
         .collect();
     assert_eq!(params, ["xmm0", "rdx", "r8", "r9", "stack_28"]);
 }
+
+#[test]
+fn generation_seven_float_return_rendering_and_non_float_proofs() {
+    use super::calls::{Callee, CalleeSource, Prototype};
+    use crate::decompile::pipeline;
+    use crate::ir::CallConvention;
+
+    let current = profile::current();
+    let gen6 =
+        profile::profile((current.id & !profile::GENERATION_FIELD) | profile::GENERATION_SIX_BITS)
+            .expect("valid gen6 profile");
+
+    let run_with_callees =
+        |g: &FunctionGraph, prof: &'static SemanticProfile, c: &dyn CalleeSource| {
+            let out = pipeline::run_with(g, &pipeline::Context::for_profile(prof), c);
+            let text: String = out
+                .decompilation
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (out.decompilation.status, text)
+        };
+
+    // 1. Consumed Op::Ext integer leftover:
+    //    mov eax, [rdi]; test eax, eax; jz b2; movsd xmm0, [rsi]; ret; b2: movsd xmm0, [rdx]; ret
+    let mut ext_graph = graph(&[
+        (&[&[0x8b, 0x07], &[0x85, 0xc0], &[0x74, 0x05]], &[1, 2]),
+        (&[&[0xf2, 0x0f, 0x10, 0x06], RET], &[]),
+        (&[&[0xf2, 0x0f, 0x10, 0x02], RET], &[]),
+    ]);
+    ext_graph.format = "elf".to_owned();
+    let (st7, txt7) = run_with_callees(&ext_graph, current, &NoCallees);
+    assert_eq!(st7, DecompilationStatus::Complete, "{txt7}");
+    assert!(txt7.contains("/*double*/"), "{txt7}");
+    let (st6, txt6) = run_with_callees(&ext_graph, gen6, &NoCallees);
+    assert_eq!(st6, DecompilationStatus::Partial, "{txt6}");
+
+    // 2. Float passthrough return (reads entry xmm0, returns xmm0 untouched on early exit):
+    //    ucomisd xmm0, xmm0; jp b2; addsd xmm0, xmm1; ret; b2: ret
+    let mut pass_graph = graph(&[
+        (&[&[0x66, 0x0f, 0x2e, 0xc0], &[0x7a, 0x05]], &[1, 2]),
+        (&[&[0xf2, 0x0f, 0x58, 0xc1], RET], &[]),
+        (&[RET], &[]),
+    ]);
+    pass_graph.format = "elf".to_owned();
+    let (st7, txt7) = run_with_callees(&pass_graph, current, &NoCallees);
+    assert_eq!(st7, DecompilationStatus::Complete, "{txt7}");
+    assert!(txt7.contains("/*double*/"), "{txt7}");
+    assert!(
+        txt7.contains("return /*xmm0*/ xmm0;"),
+        "expected passthrough return of entry xmm0:\n{txt7}"
+    );
+    let (st6, txt6) = run_with_callees(&pass_graph, gen6, &NoCallees);
+    assert_eq!(st6, DecompilationStatus::Partial, "{txt6}");
+
+    // 3. Sound non-float return proof vs counterexample:
+    //    (a) Returning non-float tail call excuses untouched ENTRY float issue:
+    //        test rdi, rdi; jz b2; jmp non_float_callee; b2: ret
+    let mut tail_graph = graph(&[
+        (&[&[0x48, 0x85, 0xff], &[0x74, 0x05]], &[1, 2]),
+        (&[&[0xe9, 0x00, 0x10, 0x00, 0x00]], &[]),
+        (&[RET], &[]),
+    ]);
+    tail_graph.format = "elf".to_owned();
+    let tail_target = tail_graph.blocks[1].instructions[0].address + 5 + 0x1000;
+    struct NonFloatCallees {
+        free_addr: u64,
+        abort_addr: u64,
+        unread_entry: u64,
+        free_proto: Prototype,
+        abort_proto: Prototype,
+    }
+    impl CalleeSource for NonFloatCallees {
+        fn name(&self, address: u64) -> Option<String> {
+            if address == self.free_addr {
+                Some("free".to_owned())
+            } else if address == self.abort_addr {
+                Some("abort".to_owned())
+            } else {
+                None
+            }
+        }
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            match *callee {
+                Callee::Address(a) if a == self.free_addr => Some(self.free_proto),
+                Callee::Address(a) if a == self.abort_addr => Some(self.abort_proto),
+                _ => None,
+            }
+        }
+        fn unread_float_result(&self, address: u64) -> bool {
+            address == self.unread_entry
+        }
+        fn non_float_return(&self, address: u64, _convention: CallConvention) -> bool {
+            address == self.free_addr
+        }
+    }
+    let free_row =
+        super::protos::lookup_exact(super::protos::Family::Posix, "free").expect("free row");
+    let abort_row =
+        super::protos::lookup_exact(super::protos::Family::Posix, "abort").expect("abort row");
+    let proto_of = |row: super::protos::Prototype| Prototype {
+        parameters: row.param_count() as u8,
+        variadic: row.is_variadic(),
+        row: row.row_id().0,
+    };
+
+    let c_free = NonFloatCallees {
+        free_addr: tail_target,
+        abort_addr: 0,
+        unread_entry: 0,
+        free_proto: proto_of(free_row),
+        abort_proto: proto_of(abort_row),
+    };
+    let (st7, txt7) = run_with_callees(&tail_graph, current, &c_free);
+    assert_eq!(st7, DecompilationStatus::Complete, "{txt7}");
+    let (st6, txt6) = run_with_callees(&tail_graph, gen6, &c_free);
+    assert_eq!(st6, DecompilationStatus::Partial, "{txt6}");
+
+    //    (b) Counterexample: noreturn tail call (`abort`) must NOT excuse the float issue!
+    let c_abort = NonFloatCallees {
+        free_addr: 0,
+        abort_addr: tail_target,
+        unread_entry: 0,
+        free_proto: proto_of(free_row),
+        abort_proto: proto_of(abort_row),
+    };
+    let (st_abort, txt_abort) = run_with_callees(&tail_graph, current, &c_abort);
+    assert_eq!(st_abort, DecompilationStatus::Partial, "{txt_abort}");
+
+    //    (c) `unread_float_result` excuses untouched ENTRY float issue on a
+    //        128-bit memory-zeroing function (`xorps xmm1, xmm1; movups [rdi], xmm1; ret`).
+    let mut body_graph = block(&[&[0x0f, 0x57, 0xc9], &[0x0f, 0x11, 0x0f], RET]);
+    body_graph.format = "elf".to_owned();
+    let c_unread = NonFloatCallees {
+        free_addr: 0,
+        abort_addr: 0,
+        unread_entry: ENTRY,
+        free_proto: proto_of(free_row),
+        abort_proto: proto_of(abort_row),
+    };
+    let (st_u7, txt_u7) = run_with_callees(&body_graph, current, &c_unread);
+    assert_eq!(st_u7, DecompilationStatus::Complete, "{txt_u7}");
+    let (st_u6, txt_u6) = run_with_callees(&body_graph, gen6, &c_unread);
+    assert_eq!(st_u6, DecompilationStatus::Partial, "{txt_u6}");
+
+    //    (d) Counterexample: a function with `float_touch = true` that calls `free`
+    //        and conditionally calls an unproven callee before returning (`rax` joins
+    //        entry `rax` so no integer return is shown) MUST stay partial!
+    let mut mixed_graph = graph(&[
+        (
+            &[
+                &[0x0f, 0x57, 0xc9], // xorps xmm1, xmm1
+                &[0x0f, 0x11, 0x0e], // movups [rsi], xmm1
+                &[0x48, 0x85, 0xff], // test rdi, rdi
+                &[0x74, 0x0a],       // jz b2
+            ],
+            &[1, 2],
+        ),
+        (
+            &[
+                &[0xe8, 0x00, 0x10, 0x00, 0x00], // call free
+                &[0xe8, 0x00, 0x20, 0x00, 0x00], // call unknown_callee
+            ],
+            &[2],
+        ),
+        (&[RET], &[]),
+    ]);
+    mixed_graph.format = "elf".to_owned();
+    let free_call_target = mixed_graph.blocks[1].instructions[0].address + 5 + 0x1000;
+    let c_mixed = NonFloatCallees {
+        free_addr: free_call_target,
+        abort_addr: 0,
+        unread_entry: 0,
+        free_proto: proto_of(free_row),
+        abort_proto: proto_of(abort_row),
+    };
+    let (st_mixed, txt_mixed) = run_with_callees(&mixed_graph, current, &c_mixed);
+    assert_eq!(st_mixed, DecompilationStatus::Partial, "{txt_mixed}");
+
+    //    (e) ENTRY | RESULT join with proven non-float call + tail call (`zword-self`
+    //        drop_in_place pattern): `if (rdi) free(rdi); if (rbx) return; jmp free(rbx);`
+    let mut join_graph = graph(&[
+        (
+            &[
+                &[0x53],             // push rbx
+                &[0x48, 0x89, 0xf3], // mov rbx, rsi
+                &[0x48, 0x85, 0xff], // test rdi, rdi
+                &[0x74, 0x05],       // jz b2
+            ],
+            &[1, 2],
+        ),
+        (&[&[0xe8, 0x00, 0x10, 0x00, 0x00]], &[2]),
+        (
+            &[
+                &[0x48, 0x85, 0xdb], // test rbx, rbx
+                &[0x75, 0x09],       // jnz b4
+            ],
+            &[3, 4],
+        ),
+        (
+            &[
+                &[0x48, 0x89, 0xdf],             // mov rdi, rbx
+                &[0x5b],                         // pop rbx
+                &[0xe9, 0x00, 0x10, 0x00, 0x00], // jmp free
+            ],
+            &[],
+        ),
+        (&[&[0x5b], RET], &[]),
+    ]);
+    join_graph.format = "elf".to_owned();
+    let call_free_target = join_graph.blocks[1].instructions[0].address + 5 + 0x1000;
+    let tail_free_target = join_graph.blocks[3].instructions[2].address + 5 + 0x1000;
+    struct TwoFreeCallees {
+        a: u64,
+        b: u64,
+        free_proto: Prototype,
+    }
+    impl CalleeSource for TwoFreeCallees {
+        fn name(&self, address: u64) -> Option<String> {
+            (address == self.a || address == self.b).then(|| "free".to_owned())
+        }
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            match *callee {
+                Callee::Address(x) if x == self.a || x == self.b => Some(self.free_proto),
+                _ => None,
+            }
+        }
+        fn non_float_return(&self, address: u64, _convention: CallConvention) -> bool {
+            address == self.a || address == self.b
+        }
+    }
+    let c_two = TwoFreeCallees {
+        a: call_free_target,
+        b: tail_free_target,
+        free_proto: proto_of(free_row),
+    };
+    let (st_j7, txt_j7) = run_with_callees(&join_graph, current, &c_two);
+    assert_eq!(st_j7, DecompilationStatus::Complete, "{txt_j7}");
+    let (st_j6, txt_j6) = run_with_callees(&join_graph, gen6, &c_two);
+    assert_eq!(st_j6, DecompilationStatus::Partial, "{txt_j6}");
+
+    //    (f) Counterexample diamond: one branch calls `free`, the other calls an
+    //        unproven callee, and a third bypasses both to `ret`, so `free` is the
+    //        earliest definition yet the unproven callee also reaches `ret`, so it MUST stay partial!
+    let mut diamond_graph = graph(&[
+        (
+            &[
+                &[0x0f, 0x57, 0xc9],
+                &[0x0f, 0x11, 0x0e],
+                &[0x48, 0x85, 0xff],
+                &[0x74, 0x0c],
+            ],
+            &[1, 2],
+        ),
+        (&[&[0xe8, 0x00, 0x10, 0x00, 0x00], &[0xeb, 0x0a]], &[4]),
+        (&[&[0x48, 0x85, 0xf6], &[0x74, 0x05]], &[3, 4]),
+        (&[&[0xe8, 0x00, 0x20, 0x00, 0x00]], &[4]),
+        (&[RET], &[]),
+    ]);
+    diamond_graph.format = "elf".to_owned();
+    let d_free = diamond_graph.blocks[1].instructions[0].address + 5 + 0x1000;
+    let c_diamond = NonFloatCallees {
+        free_addr: d_free,
+        abort_addr: 0,
+        unread_entry: 0,
+        free_proto: proto_of(free_row),
+        abort_proto: proto_of(abort_row),
+    };
+    let (st_d7, txt_d7) = run_with_callees(&diamond_graph, current, &c_diamond);
+    assert_eq!(st_d7, DecompilationStatus::Partial, "{txt_d7}");
+}

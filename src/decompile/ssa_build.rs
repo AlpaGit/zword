@@ -4489,6 +4489,7 @@ impl<'a> Builder<'a> {
                 omitted_issues: 0,
                 fragment_exits: Vec::new(),
                 function_ends: Vec::new(),
+                float_passthrough_lane: None,
             },
             block_phis: vec![Vec::new(); blocks],
             phi_inputs: std::mem::take(&mut scratch.phi_inputs),
@@ -6478,6 +6479,7 @@ impl<'a> Builder<'a> {
                 &mut self.function,
                 Function {
                     function_ends: Vec::new(),
+                    float_passthrough_lane: None,
                     entry: 0,
                     source_schema_version: 0,
                     status: Status::Complete,

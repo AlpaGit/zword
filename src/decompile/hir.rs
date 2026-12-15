@@ -1061,6 +1061,12 @@ pub struct Function {
     /// without a successor, and the text says what is not known there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub function_ends: Vec<u64>,
+    /// Generation 7: scalar floating-point return lane proven across this
+    /// function so a return that passes the entry register (`xmm0`/`v0`)
+    /// through untouched, or joins it with values of the same lane, renders
+    /// that lane instead of omitting the return value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_passthrough_lane: Option<super::calls::FloatLane>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -1088,6 +1094,7 @@ impl Function {
         self.issues = Vec::new();
         self.fragment_exits = Vec::new();
         self.function_ends = Vec::new();
+        self.float_passthrough_lane = None;
     }
 
     pub fn var_name(&self, var: VarId) -> String {

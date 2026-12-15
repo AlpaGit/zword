@@ -498,6 +498,12 @@ pub(crate) struct Hidden {
     pub origins: u8,
 }
 
+impl Hidden {
+    pub(crate) const fn is_written(&self) -> bool {
+        self.origins & WRITTEN != 0
+    }
+}
+
 /// [`Hidden::origins`]: an instruction of the function wrote the value.
 pub(crate) const WRITTEN: u8 = 1;
 /// [`Hidden::origins`]: the value the function received in the register.
@@ -836,16 +842,41 @@ pub(crate) fn excuse(
 ) {
     let call_boundaries = profile.has_call_boundaries();
     let explicit_call_arguments = profile.has_explicit_call_arguments();
+    let return_precision = profile.has_return_precision();
     let untouched = |entry: &Hidden| entry.origins & WRITTEN == 0 && !entry.read;
-    if !matches!(
+    let supported_conv = matches!(
         convention,
         FloatConvention::SysVAmd64 | FloatConvention::Aapcs64
-    ) || !kept
-        .iter()
-        .any(|entry| untouched(entry) || entry.kind == IssueKind::FloatCallArgumentNotRendered)
+    ) || (return_precision
+        && matches!(
+            convention,
+            FloatConvention::MicrosoftX64
+                | FloatConvention::GoInternalAmd64
+                | FloatConvention::GoInternalArm64
+        ));
+    if !supported_conv
+        || !kept.iter().any(|entry| {
+            untouched(entry)
+                || entry.kind == IssueKind::FloatCallArgumentNotRendered
+                || (return_precision
+                    && convention == FloatConvention::GoInternalAmd64
+                    && entry.kind == IssueKind::FloatReturnNotRendered)
+        })
     {
         return;
     }
+    let sysv_or_aapcs = matches!(
+        convention,
+        FloatConvention::SysVAmd64 | FloatConvention::Aapcs64
+    );
+    let call_conv = match convention {
+        FloatConvention::SysVAmd64 => CallConvention::SysvAmd64,
+        FloatConvention::Aapcs64 => CallConvention::Aapcs64,
+        FloatConvention::MicrosoftX64 => CallConvention::MicrosoftX64,
+        FloatConvention::GoInternalAmd64 => CallConvention::GoInternalAmd64,
+        FloatConvention::GoInternalArm64 => CallConvention::GoInternalArm64,
+        FloatConvention::Aapcs32Vfp => CallConvention::Aapcs32Vfp,
+    };
     // The text names a register thunk as one only at its tail call.
     let thunk = register_thunk(ir)
         && function
@@ -877,7 +908,72 @@ pub(crate) fn excuse(
         })
     };
     let mut unread = None;
+    let mut unread_float = None;
+    let mut go_unread_float: Option<bool> = None;
+    let mut reaching: Option<ReachingReturnCalls> = None;
+    let mut non_float_tail_cached: Option<bool> = None;
+    let mut non_float_by_body: Option<bool> = None;
+    let has_written_float_return = kept.iter().any(|entry| {
+        entry.kind == IssueKind::FloatReturnNotRendered && entry.origins & WRITTEN != 0
+    }) || function.blocks.iter().any(|block| {
+        matches!(&block.term, Terminator::Return { values, .. }
+                if super::emit::float_returned(function, values).is_some())
+    });
     let mut excused = |entry: &Hidden| {
+        let calls_proven_at = |site: u64, reaching: &mut Option<ReachingReturnCalls>| -> bool {
+            let map = reaching.get_or_insert_with(|| reaching_return_calls(ir, convention));
+            map.converged
+                && map.by_return.get(&site).is_some_and(|state| {
+                    state.calls.as_ref().is_some_and(|pcs| {
+                        !pcs.is_empty()
+                            && pcs.iter().all(|&pc| {
+                                call_at(pc).is_some_and(|call| {
+                                    call_is_returning_non_float(function, call, callees, call_conv)
+                                })
+                            })
+                    })
+                })
+        };
+        if !sysv_or_aapcs {
+            // Generation 7 on Go ABIInternal AMD64: if every caller in the image
+            // overwrites all return registers (including `xmm0`) before reading
+            // them with no taken address and no external export, excuse
+            // `FloatReturnNotRendered` (matching `return_uses::forget_unread_result`).
+            if return_precision
+                && convention == FloatConvention::GoInternalAmd64
+                && entry.kind == IssueKind::FloatReturnNotRendered
+            {
+                let go_unread = *go_unread_float.get_or_insert_with(|| {
+                    callees.go_compiled_entry(function.entry)
+                        && callees
+                            .unread_result_go(function.entry)
+                            .is_some_and(|unread| {
+                                !unread.float_handed_on
+                                    && !(call_boundaries
+                                        && super::return_uses::called_outside_with(
+                                            callees,
+                                            function.entry,
+                                            &unread.handed_on,
+                                            true,
+                                        ))
+                                    && unread.jumps.iter().all(|jump| {
+                                        function.insns.iter().any(|insn| insn.address == *jump)
+                                    })
+                            })
+                });
+                if go_unread {
+                    return true;
+                }
+            }
+            // Generation 7 on Microsoft x64 and Go ABIInternal: excuse an
+            // untouched call `RESULT` when every call reaching this return
+            // is a proven returning non-float callee.
+            return return_precision
+                && entry.kind == IssueKind::FloatReturnNotRendered
+                && untouched(entry)
+                && entry.origins == RESULT
+                && calls_proven_at(entry.site, &mut reaching);
+        }
         if entry.kind == IssueKind::FloatCallArgumentNotRendered
             && call_at(entry.site).is_some_and(|call| {
                 // A preserved register can still be an argument. Require a closed
@@ -906,17 +1002,87 @@ pub(crate) fn excuse(
             // A caller that returns while XMM0 may still hold the value
             // (`UnreadResult::float_handed_on`) hands it on to its own
             // caller, so it rules nothing out.
-            IssueKind::FloatReturnNotRendered => *unread.get_or_insert_with(|| {
-                callees.unread_result(function.entry).is_some_and(|unread| {
-                    !unread.float_handed_on
-                        && !(call_boundaries
-                            && super::return_uses::called_outside(
-                                callees,
-                                function.entry,
-                                &unread.handed_on,
-                            ))
-                })
-            }),
+            IssueKind::FloatReturnNotRendered => {
+                let caller_unread = *unread.get_or_insert_with(|| {
+                    callees.unread_result(function.entry).is_some_and(|unread| {
+                        !unread.float_handed_on
+                            && !(call_boundaries
+                                && super::return_uses::called_outside(
+                                    callees,
+                                    function.entry,
+                                    &unread.handed_on,
+                                ))
+                    })
+                });
+                if caller_unread {
+                    return true;
+                }
+                if !return_precision {
+                    return false;
+                }
+                if *unread_float.get_or_insert_with(|| callees.unread_float_result(function.entry))
+                {
+                    return true;
+                }
+                // A returning (non-noreturn) tail call to a proven void/integer
+                // callee clobbers `xmm0`/`v0` on return, proving this function
+                // itself cannot have a floating-point return ABI. Any untouched
+                // scratch left in `xmm0`/`v0` at sibling returns is not a float
+                // return value.
+                if !has_written_float_return && !pass_through && !float_parameter {
+                    let has_non_float_tail = *non_float_tail_cached.get_or_insert_with(|| {
+                        calls.calls.iter().any(|call| {
+                            call.tail
+                                && call_is_returning_non_float(function, call, callees, call_conv)
+                        })
+                    });
+                    if has_non_float_tail {
+                        return true;
+                    }
+                }
+                let need_calls = entry.origins & RESULT != 0;
+                let need_entry = entry.origins & ENTRY != 0 || entry.origins == 0;
+                if need_calls && !calls_proven_at(entry.site, &mut reaching) {
+                    return false;
+                }
+                if !need_entry {
+                    return true;
+                }
+                if !has_written_float_return {
+                    let body_proves_non_float = *non_float_by_body.get_or_insert_with(|| {
+                        if pass_through || float_parameter || has_fp_op(ir) {
+                            return false;
+                        }
+                        let map =
+                            reaching.get_or_insert_with(|| reaching_return_calls(ir, convention));
+                        map.converged
+                            && map.by_return.values().any(|state| {
+                                // A returning path that reaches `ret` after either a
+                                // consumed 128-bit memory copy/zeroing (`!has_fp_op`
+                                // and `!has_written_float_return`) or a returning
+                                // non-float call clobbers `xmm0`/`v0`, proving this
+                                // function cannot have a floating-point return ABI
+                                // (even when an early `if (!p) goto epilogue` shares
+                                // the same `ret`). Every call reaching this return
+                                // must be proven returning non-float.
+                                state.calls.as_ref().is_some_and(|pcs| {
+                                    (state.written_reaches || !pcs.is_empty())
+                                        && pcs.iter().all(|&pc| {
+                                            call_at(pc).is_some_and(|call| {
+                                                call_is_returning_non_float(
+                                                    function, call, callees, call_conv,
+                                                )
+                                            })
+                                        })
+                                })
+                            })
+                    });
+                    if body_proves_non_float {
+                        return true;
+                    }
+                }
+                false
+            }
             _ if entry.origins & ENTRY == 0 => true,
             _ if thunk => true,
             _ if !float_parameter && !pass_through => true,
@@ -999,6 +1165,364 @@ fn integer_prototype(
             .param_kinds(super::abi::DataModel::Lp64)
             .iter()
             .all(|kind| matches!(kind, super::abi::ParamKind::Integer { .. }))
+}
+
+/// Whether `prototype` declares a returning (non-`noreturn`) `void` or
+/// scalar integer/pointer/enum/bool result that never returns in `xmm0`/`v0`.
+pub(crate) fn is_non_float_prototype(prototype: super::calls::Prototype) -> bool {
+    use super::protos::{self, TypeKind};
+    let Some(row) = protos::by_row_id(protos::RowId(prototype.row)) else {
+        return false;
+    };
+    if row.is_unprototyped() || row.noreturn() != protos::NoReturn::Returns {
+        return false;
+    }
+    let ret = row.return_type();
+    if ret.is_void() {
+        return true;
+    }
+    matches!(
+        ret.resolved().kind(),
+        TypeKind::Int(_)
+            | TypeKind::Bool
+            | TypeKind::Pointer { .. }
+            | TypeKind::Enum(_)
+            | TypeKind::Handle
+            | TypeKind::VaList
+            | TypeKind::Function(_)
+    )
+}
+
+/// Whether a recovered call provably targets a returning (non-`noreturn`)
+/// `void` or integer-only callee that cannot return a floating-point value.
+fn call_is_returning_non_float(
+    function: &Function,
+    call: &RecoveredCall,
+    callees: &dyn CalleeSource,
+    convention: CallConvention,
+) -> bool {
+    let callee = if let Some(import) = call.import {
+        let Some(transfer) = function.imports.get(import as usize) else {
+            return false;
+        };
+        Callee::Import {
+            library: &transfer.target.library.text,
+            name: transfer.target.name.as_ref().map(|name| name.text.as_str()),
+            ordinal: transfer.target.ordinal,
+        }
+    } else if let Some(slot) = call.slot {
+        Callee::Slot(slot)
+    } else if let Some(target) = call.target {
+        Callee::Address(target)
+    } else {
+        return false;
+    };
+    if (callees
+        .prototype(&callee)
+        .is_some_and(is_non_float_prototype))
+        || callees.returns_void(&callee)
+    {
+        return true;
+    }
+    let resolved_target = call
+        .target
+        .or_else(|| call.slot.and_then(|slot| callees.slot_local_target(slot)));
+    if let Some(target) = resolved_target {
+        if callees.native_aot_return(target).is_some_and(|ret| {
+            matches!(
+                ret,
+                super::calls::ManagedReturn::Void | super::calls::ManagedReturn::Integer
+            )
+        }) {
+            return true;
+        }
+        if callees.go_return_non_float(target) {
+            return true;
+        }
+        if callees.non_float_return(target, convention) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `ir` contains any scalar or packed floating-point operation, scalar
+/// float register write (32/64-bit slice of `xmm`/`v`), x87 op, or opaque effect
+/// that could compute or move a floating-point value.
+pub(crate) fn has_fp_op(ir: &FunctionIr) -> bool {
+    use crate::ir::Location;
+    ir.blocks.iter().any(|block| {
+        block.instructions.iter().any(|insn| {
+            insn.effects.iter().any(|effect| match effect {
+                Effect::X86Float { .. }
+                | Effect::Aarch64Float { .. }
+                | Effect::Aarch64VectorFloat { .. }
+                | Effect::Aarch64FloatFixed { .. }
+                | Effect::Arm32Float { .. }
+                | Effect::Opaque { .. }
+                | Effect::BoundedOpaque { .. } => true,
+                Effect::Write {
+                    destination: Location::Register { slice },
+                    ..
+                } if slice.root.starts_with("x87")
+                    || (vector_register(&slice.root) && slice.bits < 128) =>
+                {
+                    true
+                }
+                _ => false,
+            })
+        })
+    })
+}
+
+/// Whether any path from `ir.entry` may read the incoming value of the
+/// convention's floating-point return register (`xmm0`/`v0`) before writing it
+/// or calling a callee.
+pub(crate) fn reads_entry_return_register(ir: &FunctionIr, convention: FloatConvention) -> bool {
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let Some(&entry) = index.get(&ir.entry) else {
+        return true;
+    };
+    let mut holds = vec![false; ir.blocks.len()];
+    let mut reached = vec![false; ir.blocks.len()];
+    holds[entry] = true;
+    reached[entry] = true;
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (pos, block) in ir.blocks.iter().enumerate() {
+            if !reached[pos] || !holds[pos] {
+                continue;
+            }
+            let mut live = true;
+            for insn in &block.instructions {
+                let s = zero_step(insn, convention)
+                    .unwrap_or_else(|| step(insn, ir.schema_version, &Sites::NONE, convention).0);
+                match s {
+                    Step::Plain { reads, writes, .. } => {
+                        if reads & 1 != 0 {
+                            return true;
+                        }
+                        if writes & 1 != 0 {
+                            live = false;
+                            break;
+                        }
+                    }
+                    Step::Call { .. } => {
+                        live = false;
+                        break;
+                    }
+                    Step::Unknown => return true,
+                }
+            }
+            if live {
+                for next in &block.successors {
+                    if let Some(&next_idx) = index.get(next)
+                        && (!reached[next_idx] || !holds[next_idx])
+                    {
+                        reached[next_idx] = true;
+                        holds[next_idx] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+    }
+    true
+}
+
+/// Exact reaching state of the convention's floating-point return register
+/// (`xmm0`/`v0`) at one return instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReturnXmmState {
+    /// A local write to `xmm0`/`v0` can reach this return.
+    pub(crate) written_reaches: bool,
+    /// Sorted, deduplicated call instruction addresses whose `xmm0`/`v0` result
+    /// can reach this return without being killed by a later write or call.
+    /// `None` if a `Step::Unknown` intervened or the call set exceeded the cap.
+    pub(crate) calls: Option<Vec<u64>>,
+}
+
+/// Result of [`reaching_return_calls`].
+#[derive(Debug, Default)]
+pub(crate) struct ReachingReturnCalls {
+    pub(crate) converged: bool,
+    pub(crate) by_return: BTreeMap<u64, ReturnXmmState>,
+}
+
+/// Forward dataflow computing, for every reachable return instruction of `ir`,
+/// whether a local write or the exact set of call sites can reach the return in
+/// the floating-point return register.
+pub(crate) fn reaching_return_calls(
+    ir: &FunctionIr,
+    convention: FloatConvention,
+) -> ReachingReturnCalls {
+    const MAX_REACHING_CALLS: usize = 32;
+
+    let mut out = ReachingReturnCalls::default();
+    let index: BTreeMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let Some(&entry) = index.get(&ir.entry) else {
+        return out;
+    };
+    let n = ir.blocks.len();
+    let mut reached = vec![false; n];
+    let mut written_in = vec![false; n];
+    // `Some(pcs)` holds sorted unique call addresses; `None` means unknown/overflowed.
+    let mut calls_in: Vec<Option<Vec<u64>>> = vec![Some(Vec::new()); n];
+    reached[entry] = true;
+
+    let merge_calls = |dst: &mut Option<Vec<u64>>, src: &Option<Vec<u64>>| -> bool {
+        match (dst, src) {
+            (None, _) => false,
+            (slot @ Some(_), None) => {
+                *slot = None;
+                true
+            }
+            (slot @ Some(_), Some(src_vec)) => {
+                let mut changed = false;
+                let mut overflow = false;
+                if let Some(dst_vec) = slot.as_mut() {
+                    for &pc in src_vec {
+                        match dst_vec.binary_search(&pc) {
+                            Ok(_) => {}
+                            Err(pos) => {
+                                if dst_vec.len() >= MAX_REACHING_CALLS {
+                                    overflow = true;
+                                    break;
+                                }
+                                dst_vec.insert(pos, pc);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if overflow {
+                    *slot = None;
+                    return true;
+                }
+                changed
+            }
+        }
+    };
+
+    let mut converged = false;
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (pos, block) in ir.blocks.iter().enumerate() {
+            if !reached[pos] {
+                continue;
+            }
+            let mut w_live = written_in[pos];
+            let mut c_live = calls_in[pos].clone();
+            for insn in &block.instructions {
+                let s = zero_step(insn, convention)
+                    .unwrap_or_else(|| step(insn, ir.schema_version, &Sites::NONE, convention).0);
+                match s {
+                    Step::Plain { writes, .. } => {
+                        if writes & 1 != 0 {
+                            w_live = true;
+                            c_live = Some(Vec::new());
+                        }
+                    }
+                    Step::Call { .. } => {
+                        w_live = false;
+                        c_live = Some(vec![insn.address]);
+                    }
+                    Step::Unknown => {
+                        c_live = None;
+                    }
+                }
+            }
+            for next in &block.successors {
+                let Some(&next_idx) = index.get(next) else {
+                    continue;
+                };
+                if !reached[next_idx] {
+                    reached[next_idx] = true;
+                    written_in[next_idx] = w_live;
+                    calls_in[next_idx] = c_live.clone();
+                    changed = true;
+                } else {
+                    if w_live && !written_in[next_idx] {
+                        written_in[next_idx] = true;
+                        changed = true;
+                    }
+                    if merge_calls(&mut calls_in[next_idx], &c_live) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return out;
+    }
+    out.converged = true;
+    for (pos, block) in ir.blocks.iter().enumerate() {
+        if !reached[pos] {
+            continue;
+        }
+        let Some(last) = block.instructions.last() else {
+            continue;
+        };
+        let is_ret = last.effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Return { .. }
+                    | Effect::RegisterReturn { .. }
+                    | Effect::Arm32Return { .. }
+                    | Effect::MipsReturn { .. }
+            )
+        });
+        if !is_ret {
+            continue;
+        }
+        let mut w_live = written_in[pos];
+        let mut c_live = calls_in[pos].clone();
+        for insn in &block.instructions {
+            let s = zero_step(insn, convention)
+                .unwrap_or_else(|| step(insn, ir.schema_version, &Sites::NONE, convention).0);
+            match s {
+                Step::Plain { writes, .. } => {
+                    if writes & 1 != 0 {
+                        w_live = true;
+                        c_live = Some(Vec::new());
+                    }
+                }
+                Step::Call { .. } => {
+                    w_live = false;
+                    c_live = Some(vec![insn.address]);
+                }
+                Step::Unknown => {
+                    c_live = None;
+                }
+            }
+        }
+        out.by_return.insert(
+            last.address,
+            ReturnXmmState {
+                written_reaches: w_live,
+                calls: c_live,
+            },
+        );
+    }
+    out
 }
 
 /// Whether the function is a register thunk: one block that leaves the

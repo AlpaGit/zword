@@ -158,6 +158,13 @@ pub struct CallerIndex {
     /// True when `functions` was populated from `.gopclntab` instead of
     /// `.eh_frame`, so legacy generations (0 to 4) ignore it.
     functions_from_go: bool,
+    /// Generation 7: `(fn_entry, indirect_call_pc)` sorted by `fn_entry` for
+    /// functions whose static vtable-array indirect call site provably reads
+    /// `rdx` on a straight or dominated path after the call.
+    vtable_rdx_reads: Vec<(u64, u64)>,
+    /// Generation 7: same as `vtable_rdx_reads`, where the read occurs past a
+    /// non-dominated branch (valid only with `every_return_written`).
+    vtable_rdx_past_branch_reads: Vec<(u64, u64)>,
 }
 
 /// The executable bytes of a [`CallerIndex`]: held whole, or, for an image
@@ -905,6 +912,8 @@ pub struct PeLayout {
     pub exception_directory: Option<Range<u64>>,
 }
 
+type BuiltIndex = (CallerIndex, Vec<u64>, Vec<(u64, u64)>);
+
 impl CallerIndex {
     /// The index of an x86-64 PE or ELF image; `None` for any other image,
     /// or when a bound is reached or a read fails (no answer is then
@@ -927,11 +936,25 @@ impl CallerIndex {
         if let Some(reader) = image.code_capture()
             && let Some(built) = Self::build_paged(image, pe.as_ref(), reader)
         {
-            let (index, taken) = built?;
-            return Self::finish_build(image, pe.as_ref(), index, taken);
+            let (index, taken, data_leas) = built?;
+            return Self::finish_build(image, pe.as_ref(), index, taken, data_leas);
         }
-        let (index, taken) = Self::build_held(image, pe.as_ref())?;
-        Self::finish_build(image, pe.as_ref(), index, taken)
+        let (index, taken, data_leas) = Self::build_held(image, pe.as_ref())?;
+        Self::finish_build(image, pe.as_ref(), index, taken, data_leas)
+    }
+
+    /// Readable non-executable segment extents, as far as their bytes are backed.
+    fn whole_data(image: &Image) -> Vec<Range<u64>> {
+        image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| !segment.executable && segment.readable)
+            .filter_map(|segment| {
+                let backed = segment.file_size.min(segment.memory_size);
+                (backed != 0).then(|| segment.address..segment.address.saturating_add(backed))
+            })
+            .collect()
     }
 
     /// The lowest mapped address of `image`.
@@ -970,13 +993,18 @@ impl CallerIndex {
         image: &Image,
         pe: Option<&PeLayout>,
         reader: CaptureReader,
-    ) -> Option<Option<(Self, Vec<u64>)>> {
+    ) -> Option<Option<BuiltIndex>> {
         let whole = Self::whole_code(image);
         if whole.is_empty() {
             return None;
         }
         let in_whole = |address: u64| whole.iter().any(|range| range.contains(&address));
-        let mut scan = CodeScan::new(whole.clone(), Self::lowest_address(image));
+        let data_ranges = if pe.is_none() {
+            Self::whole_data(image)
+        } else {
+            Vec::new()
+        };
+        let mut scan = CodeScan::new(whole.clone(), data_ranges, Self::lowest_address(image));
         let mut segments = Vec::new();
         let mut taken = Vec::new();
         let (mut code_bytes, mut data_bytes) = (0u64, 0u64);
@@ -1044,12 +1072,13 @@ impl CallerIndex {
                 ..CodePages::default()
             }),
         });
-        Some(Some((scan.into_index(code), taken)))
+        let (index, data_leas) = scan.into_index(code);
+        Some(Some((index, taken, data_leas)))
     }
 
     /// [`build`](Self::build) with the executable bytes held whole: the
     /// index and the addresses the data segments may take.
-    fn build_held(image: &Image, pe: Option<&PeLayout>) -> Option<(Self, Vec<u64>)> {
+    fn build_held(image: &Image, pe: Option<&PeLayout>) -> Option<BuiltIndex> {
         // The data segments are scanned as they are read, against the
         // executable segments' extents, and not kept: an image's data is
         // often larger than its code. The extents are those of the segments
@@ -1108,7 +1137,14 @@ impl CallerIndex {
                 }
             }
         }
-        Some((Self::scan_code(code, Self::lowest_address(image)), taken))
+        let data_ranges = if pe.is_none() {
+            Self::whole_data(image)
+        } else {
+            Vec::new()
+        };
+        let (index, data_leas) =
+            Self::scan_code_with_data(code, data_ranges, Self::lowest_address(image));
+        Some((index, taken, data_leas))
     }
 
     /// The rest of [`build`](Self::build), once the code and data are
@@ -1118,12 +1154,14 @@ impl CallerIndex {
         pe: Option<&PeLayout>,
         mut index: Self,
         mut taken: Vec<u64>,
+        data_leas: Vec<(u64, u64)>,
     ) -> Option<Self> {
         index.taken.append(&mut taken);
         drop(taken);
         if let Some(entry) = image.info.entry {
             index.taken.push(entry);
         }
+        let mut elf_relocs: Vec<(u64, u64)> = Vec::new();
         if pe.is_some() {
             let (rows, more) = image.pe_guard_cf_functions(MAX_GUARD_ROWS).ok()?;
             if more {
@@ -1139,7 +1177,8 @@ impl CallerIndex {
             }
             index
                 .taken
-                .extend(relocations.into_iter().map(|(_, addend)| addend));
+                .extend(relocations.iter().map(|&(_, addend)| addend));
+            elf_relocs = relocations;
         }
         index.taken.sort_unstable();
         index.taken.dedup();
@@ -1167,6 +1206,10 @@ impl CallerIndex {
                 index.functions_from_go = true;
             }
             index.set_functions(functions);
+            if !index.functions_from_go && !elf_relocs.is_empty() && !data_leas.is_empty() {
+                let data_ranges = Self::whole_data(image);
+                index.build_vtable_rdx_reads(elf_relocs, data_leas, &data_ranges);
+            }
         }
         Some(index)
     }
@@ -1197,12 +1240,516 @@ impl CallerIndex {
         self.range_of(address)
     }
 
-    fn range_of(&self, address: u64) -> Option<u64> {
+    fn range_bounds(&self, address: u64) -> Option<(u64, u64)> {
         let at = self
             .functions
             .partition_point(|(start, _)| *start <= address);
         let (start, end) = *self.functions.get(at.checked_sub(1)?)?;
-        (address < end).then_some(start)
+        (address < end).then_some((start, end))
+    }
+
+    fn range_of(&self, address: u64) -> Option<u64> {
+        self.range_bounds(address).map(|(start, _)| start)
+    }
+
+    /// Build static vtable-array indirect call-site RDX read proofs from ELF
+    /// relative relocations and aligned data `lea` sites (generation 7).
+    /// Also callable directly from synthetic tests via [`Self::attach_vtable_relocations`].
+    #[cfg(test)]
+    pub fn attach_vtable_relocations(
+        &mut self,
+        relocations: Vec<(u64, u64)>,
+        data_leas: Vec<(u64, u64)>,
+        data_ranges: &[Range<u64>],
+    ) {
+        self.build_vtable_rdx_reads(relocations, data_leas, data_ranges);
+    }
+
+    fn build_vtable_rdx_reads(
+        &mut self,
+        mut relocations: Vec<(u64, u64)>,
+        mut data_leas: Vec<(u64, u64)>,
+        data_ranges: &[Range<u64>],
+    ) {
+        const MAX_VTABLE_ARRAY_LEN: usize = 4096;
+        const MAX_VTABLE_WALK_STEPS: usize = 4096;
+        const MAX_SLOT_OFFSET: u64 = 0x400;
+
+        relocations.sort_unstable();
+        relocations.dedup();
+        data_leas.sort_unstable();
+        data_leas.dedup();
+
+        let in_data = |addr: u64| data_ranges.iter().any(|r| r.contains(&addr));
+        let reloc_at = |slot: u64| -> Option<u64> {
+            relocations
+                .binary_search_by_key(&slot, |&(s, _)| s)
+                .ok()
+                .map(|i| relocations[i].1)
+        };
+        let is_func_start = |addr: u64| -> bool {
+            if !self.functions.is_empty() {
+                self.functions
+                    .binary_search_by_key(&addr, |&(s, _)| s)
+                    .is_ok()
+            } else {
+                self.code.contains(addr)
+            }
+        };
+        let looks_like_vtable = |vt: u64| -> bool {
+            vt.is_multiple_of(8)
+                && in_data(vt)
+                && [0x0u64, 0x8, 0x10, 0x18, 0x20, 0x28, 0x30]
+                    .iter()
+                    .any(|&off| reloc_at(vt.wrapping_add(off)).is_some_and(is_func_start))
+        };
+        let has_lea_at = |target: u64| data_leas.binary_search_by_key(&target, |&(t, _)| t).is_ok();
+
+        let mut factory = InstructionInfoFactory::new();
+        let mut rdx_callees: HashMap<u64, bool> = HashMap::new();
+        let mut vts: Vec<u64> = Vec::new();
+        let mut direct_reads: Vec<(u64, u64)> = Vec::new();
+        let mut branch_reads: Vec<(u64, u64)> = Vec::new();
+
+        let mut group_start = 0usize;
+        while group_start < data_leas.len() {
+            let arr_start = data_leas[group_start].0;
+            let mut group_end = group_start + 1;
+            while group_end < data_leas.len() && data_leas[group_end].0 == arr_start {
+                group_end += 1;
+            }
+            let leas_for_arr = &data_leas[group_start..group_end];
+            group_start = group_end;
+
+            // Detect homogeneous contiguous static vtable array at `arr_start`:
+            // Rust `&[&dyn Trait]` uses (stride=16, field_off=8) or (stride=16,
+            // field_off=0) when `lea` addresses element 0's vtable field; plain
+            // vtable pointer tables use (stride=8, field_off=0).
+            let mut chosen: Option<(u64, u64)> = None;
+            for (stride, field_off) in [(16u64, 8u64), (16u64, 0u64), (8u64, 0u64)] {
+                vts.clear();
+                for i in 0..MAX_VTABLE_ARRAY_LEN as u64 {
+                    if i > 0 && has_lea_at(arr_start.wrapping_add(i * stride)) {
+                        break;
+                    }
+                    let Some(vt) = reloc_at(arr_start.wrapping_add(i * stride + field_off)) else {
+                        break;
+                    };
+                    if !looks_like_vtable(vt) {
+                        break;
+                    }
+                    vts.push(vt);
+                }
+                if vts.len() >= 2 {
+                    chosen = Some((stride, field_off));
+                    break;
+                }
+            }
+            let Some((_, field_off)) = chosen else {
+                continue;
+            };
+
+            // Trace each caller function that loads `arr_start` via RIP-relative `lea`.
+            for &(_, lea_pc) in leas_for_arr {
+                let Some((fn_start, fn_end)) = self.range_bounds(lea_pc) else {
+                    continue;
+                };
+                self.trace_vtable_array_calls(
+                    arr_start,
+                    field_off,
+                    &vts,
+                    lea_pc,
+                    fn_start,
+                    fn_end,
+                    MAX_VTABLE_WALK_STEPS,
+                    MAX_SLOT_OFFSET,
+                    &reloc_at,
+                    &is_func_start,
+                    &mut factory,
+                    &mut rdx_callees,
+                    &mut direct_reads,
+                    &mut branch_reads,
+                );
+            }
+        }
+
+        direct_reads.sort_unstable_by_key(|&(fn_addr, call)| (fn_addr, call));
+        direct_reads.dedup_by_key(|entry| entry.0);
+        direct_reads.shrink_to_fit();
+        branch_reads.sort_unstable_by_key(|&(fn_addr, call)| (fn_addr, call));
+        branch_reads.dedup_by_key(|entry| entry.0);
+        branch_reads.shrink_to_fit();
+        self.vtable_rdx_reads = direct_reads;
+        self.vtable_rdx_past_branch_reads = branch_reads;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trace_vtable_array_calls(
+        &self,
+        arr_start: u64,
+        field_off: u64,
+        vts: &[u64],
+        lea_pc: u64,
+        fn_start: u64,
+        fn_end: u64,
+        max_steps: usize,
+        max_slot_offset: u64,
+        reloc_at: &dyn Fn(u64) -> Option<u64>,
+        is_func_start: &dyn Fn(u64) -> bool,
+        factory: &mut InstructionInfoFactory,
+        rdx_callees: &mut HashMap<u64, bool>,
+        direct_reads: &mut Vec<(u64, u64)>,
+        branch_reads: &mut Vec<(u64, u64)>,
+    ) {
+        #[derive(Clone, Copy, PartialEq, Eq, Default)]
+        enum Tag {
+            #[default]
+            None,
+            Array,
+            Vtable,
+            /// Function pointer loaded from `[vtable_reg + slot_off]`.
+            FnSlot(u16),
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct State {
+            regs: [Tag; 16],
+            // Fixed-size stack spill tracker: (base_is_rbp, disp, tag).
+            slots: [(bool, i32, Tag); 16],
+            slot_len: u8,
+        }
+        impl State {
+            fn empty() -> Self {
+                Self {
+                    regs: [Tag::None; 16],
+                    slots: [(false, 0, Tag::None); 16],
+                    slot_len: 0,
+                }
+            }
+            fn get_slot(&self, is_rbp: bool, disp: i32) -> Tag {
+                for i in 0..usize::from(self.slot_len) {
+                    if self.slots[i].0 == is_rbp && self.slots[i].1 == disp {
+                        return self.slots[i].2;
+                    }
+                }
+                Tag::None
+            }
+            fn set_slot(&mut self, is_rbp: bool, disp: i32, tag: Tag) {
+                for i in 0..usize::from(self.slot_len) {
+                    if self.slots[i].0 == is_rbp && self.slots[i].1 == disp {
+                        self.slots[i].2 = tag;
+                        return;
+                    }
+                }
+                if tag != Tag::None && usize::from(self.slot_len) < self.slots.len() {
+                    let idx = usize::from(self.slot_len);
+                    self.slots[idx] = (is_rbp, disp, tag);
+                    self.slot_len += 1;
+                }
+            }
+            fn clear_rsp_slots(&mut self) {
+                for i in 0..usize::from(self.slot_len) {
+                    if !self.slots[i].0 {
+                        self.slots[i].2 = Tag::None;
+                    }
+                }
+            }
+            fn clear_caller_saved(&mut self) {
+                // SysV AMD64 caller-saved GP registers: RAX(0), RCX(1), RDX(2), RSI(6), RDI(7), R8(8)..R11(11).
+                for idx in [0usize, 1, 2, 6, 7, 8, 9, 10, 11] {
+                    self.regs[idx] = Tag::None;
+                }
+            }
+        }
+        let gpr_index = |reg: Register| -> Option<usize> {
+            match reg.full_register() {
+                Register::RAX => Some(0),
+                Register::RCX => Some(1),
+                Register::RDX => Some(2),
+                Register::RBX => Some(3),
+                Register::RSP => Some(4),
+                Register::RBP => Some(5),
+                Register::RSI => Some(6),
+                Register::RDI => Some(7),
+                Register::R8 => Some(8),
+                Register::R9 => Some(9),
+                Register::R10 => Some(10),
+                Register::R11 => Some(11),
+                Register::R12 => Some(12),
+                Register::R13 => Some(13),
+                Register::R14 => Some(14),
+                Register::R15 => Some(15),
+                _ => None,
+            }
+        };
+
+        // Handle streaming chunk boundary where the 1-byte REX prefix preceded `0x8d`.
+        let lea_pc = if self.decode_at(lea_pc).is_some_and(|i| {
+            i.mnemonic() == Mnemonic::Lea
+                && i.op1_kind() == OpKind::Memory
+                && i.memory_base() == Register::RIP
+                && i.ip_rel_memory_address() == arr_start
+        }) {
+            lea_pc
+        } else if lea_pc > fn_start
+            && self.decode_at(lea_pc - 1).is_some_and(|i| {
+                i.mnemonic() == Mnemonic::Lea
+                    && i.op1_kind() == OpKind::Memory
+                    && i.memory_base() == Register::RIP
+                    && i.ip_rel_memory_address() == arr_start
+            })
+        {
+            lea_pc - 1
+        } else {
+            return;
+        };
+
+        let mut seen: FastHashSet<u64> = FastHashSet::default();
+        let mut work: Vec<(u64, State)> = vec![(lea_pc, State::empty())];
+        let mut steps = 0usize;
+        let mut verified_slots: Vec<(u64, bool)> = Vec::new();
+        while let Some((mut pc, mut state)) = work.pop() {
+            loop {
+                if pc < fn_start || pc >= fn_end || !seen.insert(pc) {
+                    break;
+                }
+                steps += 1;
+                if steps > max_steps {
+                    break;
+                }
+                let Some(ins) = self.decode_at(pc) else {
+                    break;
+                };
+                match ins.mnemonic() {
+                    Mnemonic::Lea
+                        if ins.op_count() == 2
+                            && ins.op0_kind() == OpKind::Register
+                            && ins.op1_kind() == OpKind::Memory =>
+                    {
+                        if let Some(dst) = gpr_index(ins.op0_register()) {
+                            let tag = if ins.memory_base() == Register::RIP {
+                                if ins.ip_rel_memory_address() == arr_start {
+                                    Tag::Array
+                                } else {
+                                    Tag::None
+                                }
+                            } else {
+                                let b = gpr_index(ins.memory_base())
+                                    .map_or(Tag::None, |i| state.regs[i]);
+                                let x = gpr_index(ins.memory_index())
+                                    .map_or(Tag::None, |i| state.regs[i]);
+                                if b == Tag::Array || x == Tag::Array {
+                                    Tag::Array
+                                } else {
+                                    Tag::None
+                                }
+                            };
+                            state.regs[dst] = tag;
+                        }
+                    }
+                    Mnemonic::Add if ins.op_count() == 2 && ins.op0_kind() == OpKind::Register => {
+                        if let Some(dst) = gpr_index(ins.op0_register()) {
+                            if dst == 4 {
+                                state.clear_rsp_slots();
+                            } else {
+                                let src = (ins.op1_kind() == OpKind::Register)
+                                    .then(|| gpr_index(ins.op1_register()))
+                                    .flatten()
+                                    .map_or(Tag::None, |i| state.regs[i]);
+                                state.regs[dst] =
+                                    if state.regs[dst] == Tag::Array || src == Tag::Array {
+                                        Tag::Array
+                                    } else {
+                                        Tag::None
+                                    };
+                            }
+                        }
+                    }
+                    Mnemonic::Mov if ins.op_count() == 2 => {
+                        match (ins.op0_kind(), ins.op1_kind()) {
+                            (OpKind::Register, OpKind::Register) => {
+                                if let Some(dst) = gpr_index(ins.op0_register()) {
+                                    let src = gpr_index(ins.op1_register())
+                                        .map_or(Tag::None, |i| state.regs[i]);
+                                    state.regs[dst] = src;
+                                    if dst == 4 {
+                                        state.clear_rsp_slots();
+                                    }
+                                }
+                            }
+                            (OpKind::Register, OpKind::Memory) => {
+                                if let Some(dst) = gpr_index(ins.op0_register()) {
+                                    let base = ins.memory_base();
+                                    let index = ins.memory_index();
+                                    let disp = ins.memory_displacement64();
+                                    let tag = if matches!(base, Register::RSP | Register::RBP)
+                                        && index == Register::None
+                                        && let Ok(d) = i32::try_from(disp as i64)
+                                    {
+                                        state.get_slot(base == Register::RBP, d)
+                                    } else {
+                                        let b =
+                                            gpr_index(base).map_or(Tag::None, |i| state.regs[i]);
+                                        let x =
+                                            gpr_index(index).map_or(Tag::None, |i| state.regs[i]);
+                                        if (b == Tag::Array || x == Tag::Array) && disp == field_off
+                                        {
+                                            Tag::Vtable
+                                        } else if b == Tag::Vtable
+                                            && index == Register::None
+                                            && disp <= max_slot_offset
+                                            && disp % 8 == 0
+                                        {
+                                            Tag::FnSlot(disp as u16)
+                                        } else {
+                                            Tag::None
+                                        }
+                                    };
+                                    state.regs[dst] = tag;
+                                    if dst == 4 {
+                                        state.clear_rsp_slots();
+                                    }
+                                }
+                            }
+                            (OpKind::Memory, OpKind::Register) => {
+                                let base = ins.memory_base();
+                                if matches!(base, Register::RSP | Register::RBP)
+                                    && ins.memory_index() == Register::None
+                                    && let Ok(d) = i32::try_from(ins.memory_displacement64() as i64)
+                                {
+                                    let src = gpr_index(ins.op1_register())
+                                        .map_or(Tag::None, |i| state.regs[i]);
+                                    state.set_slot(base == Register::RBP, d, src);
+                                }
+                            }
+                            (OpKind::Register, _) => {
+                                if let Some(dst) = gpr_index(ins.op0_register()) {
+                                    state.regs[dst] = Tag::None;
+                                    if dst == 4 {
+                                        state.clear_rsp_slots();
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {
+                        let call_slot = if ins.flow_control() == FlowControl::IndirectCall {
+                            if ins.op0_kind() == OpKind::Memory
+                                && ins.memory_base() != Register::RIP
+                                && ins.memory_index() == Register::None
+                            {
+                                let off = ins.memory_displacement64();
+                                (off <= max_slot_offset
+                                    && off % 8 == 0
+                                    && gpr_index(ins.memory_base())
+                                        .is_some_and(|i| state.regs[i] == Tag::Vtable))
+                                .then_some(off)
+                            } else if ins.op0_kind() == OpKind::Register {
+                                gpr_index(ins.op0_register()).and_then(|i| match state.regs[i] {
+                                    Tag::FnSlot(off) => Some(u64::from(off)),
+                                    _ => None,
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(slot_off) = call_slot {
+                            let all_valid = if let Some(&(_, ok)) =
+                                verified_slots.iter().find(|&&(off, _)| off == slot_off)
+                            {
+                                ok
+                            } else {
+                                let ok = vts.iter().all(|&vt| {
+                                    reloc_at(vt.wrapping_add(slot_off)).is_some_and(is_func_start)
+                                });
+                                verified_slots.push((slot_off, ok));
+                                ok
+                            };
+                            if all_valid {
+                                let mut fwd = Vec::new();
+                                match self.rdx_after_call_precise(
+                                    ins.next_ip(),
+                                    factory,
+                                    rdx_callees,
+                                    &mut fwd,
+                                ) {
+                                    RdxUsePrecise::Read => {
+                                        for &vt in vts {
+                                            if let Some(fn_addr) =
+                                                reloc_at(vt.wrapping_add(slot_off))
+                                            {
+                                                direct_reads.push((fn_addr, ins.ip()));
+                                            }
+                                        }
+                                    }
+                                    RdxUsePrecise::ReadPastBranch => {
+                                        for &vt in vts {
+                                            if let Some(fn_addr) =
+                                                reloc_at(vt.wrapping_add(slot_off))
+                                            {
+                                                branch_reads.push((fn_addr, ins.ip()));
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let is_call = matches!(
+                            ins.flow_control(),
+                            FlowControl::Call | FlowControl::IndirectCall
+                        );
+                        let info = factory.info(&ins);
+                        for used in info.used_registers() {
+                            if matches!(
+                                used.access(),
+                                OpAccess::Write
+                                    | OpAccess::CondWrite
+                                    | OpAccess::ReadWrite
+                                    | OpAccess::ReadCondWrite
+                            ) && let Some(dst) = gpr_index(used.register())
+                            {
+                                state.regs[dst] = Tag::None;
+                                // A call returns with RSP restored; only explicit
+                                // stack-pointer adjustments invalidate RSP spill slots.
+                                if dst == 4 && !is_call {
+                                    state.clear_rsp_slots();
+                                }
+                            }
+                        }
+                    }
+                }
+                match ins.flow_control() {
+                    FlowControl::Next => pc = ins.next_ip(),
+                    FlowControl::Call | FlowControl::IndirectCall => {
+                        state.clear_caller_saved();
+                        pc = ins.next_ip();
+                    }
+                    FlowControl::ConditionalBranch => {
+                        if let Some(target) = near_target(&ins)
+                            && target >= fn_start
+                            && target < fn_end
+                        {
+                            work.push((target, state));
+                        }
+                        pc = ins.next_ip();
+                    }
+                    FlowControl::UnconditionalBranch => {
+                        if let Some(target) = near_target(&ins)
+                            && target >= fn_start
+                            && target < fn_end
+                        {
+                            pc = target;
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
     }
 
     /// The index of the given executable and data bytes (see
@@ -1229,7 +1776,15 @@ impl CallerIndex {
     /// The calls, jumps and addresses taken of the executable bytes `code`
     /// (see [`scan`](Self::scan)); the addresses are not sorted yet.
     fn scan_code(code: Vec<(u64, Vec<u8>)>, lowest: u64) -> Self {
-        let mut scan = CodeScan::new(code_ranges(&code), lowest);
+        Self::scan_code_with_data(code, Vec::new(), lowest).0
+    }
+
+    fn scan_code_with_data(
+        code: Vec<(u64, Vec<u8>)>,
+        data_ranges: Vec<Range<u64>>,
+        lowest: u64,
+    ) -> (Self, Vec<(u64, u64)>) {
+        let mut scan = CodeScan::new(code_ranges(&code), data_ranges, lowest);
         for (start, bytes) in &code {
             scan.piece(bytes, *start, bytes.len());
         }
@@ -1678,12 +2233,26 @@ impl CallerIndex {
     /// asked about. The caller is the function the unwind table says the
     /// call site and each such return lie in; without the table, or with a
     /// return outside that function, the result counts as read.
-    pub fn unread_result_handed_on(&self, entry: u64) -> Option<UnreadResult> {
+    /// Generation 7: as `unread_result_handed_on`, also following callers that
+    /// return while XMM0 or ST0 remain live, up to `MAX_HANDED_ON_DEPTH` levels.
+    /// Returns `Some(UnreadResult)` with `float_handed_on == false` only when
+    /// every path through every caller overwrites RAX, RDX, XMM0, XMM1 and ST0.
+    pub fn unread_float_result(&self, entry: u64) -> Option<UnreadResult> {
         let mut asking = Vec::new();
-        self.unread_handed_on(entry, &mut asking)
+        self.unread_handed_on_with_mask(entry, RAX | XMM0 | ST0, &mut asking)
     }
 
-    fn unread_handed_on(&self, entry: u64, asking: &mut Vec<u64>) -> Option<UnreadResult> {
+    pub fn unread_result_handed_on(&self, entry: u64) -> Option<UnreadResult> {
+        let mut asking = Vec::new();
+        self.unread_handed_on_with_mask(entry, RAX, &mut asking)
+    }
+
+    fn unread_handed_on_with_mask(
+        &self,
+        entry: u64,
+        handing_on_mask: u8,
+        asking: &mut Vec<u64>,
+    ) -> Option<UnreadResult> {
         if asking.len() > MAX_HANDED_ON_DEPTH || asking.contains(&entry) {
             return None;
         }
@@ -1706,7 +2275,15 @@ impl CallerIndex {
             let mut factory = InstructionInfoFactory::new();
             let mut callees = FastHashMap::default();
             let mut returns = Vec::new();
-            let outcome = self.walk_handing_on(next, &mut factory, &mut callees, &mut returns)?;
+            let outcome = self.walk(
+                next,
+                LIVE_ALL,
+                Mode::Caller,
+                0,
+                &mut factory,
+                &mut callees,
+                Some((&mut returns, handing_on_mask)),
+            )?;
             float_handed_on |= outcome.float_handed_on;
             if !returns.is_empty() {
                 let caller = self.function_of(call)?;
@@ -1717,7 +2294,7 @@ impl CallerIndex {
                     return None;
                 }
                 asking.push(entry);
-                let above = self.unread_handed_on(caller, asking);
+                let above = self.unread_handed_on_with_mask(caller, handing_on_mask, asking);
                 asking.pop();
                 let above = above?;
                 float_handed_on |= above.float_handed_on;
@@ -1785,6 +2362,281 @@ impl CallerIndex {
         jumps.sort_unstable();
         jumps.dedup();
         Some(SecondResult::Unread { calls, jumps })
+    }
+
+    /// Generation 7 x86-64 pair-return evidence: scans up to `MAX_CALL_SITES`
+    /// direct callers even when more exist (a single confirmed read suffices),
+    /// recognizes dominated fallthrough reads after conditional branches, emits
+    /// `ReadPastBranch` (for `every_return_written`) and `CallReaches`, follows
+    /// direct `tail_jumps` wrappers up to depth 2, and checks static vtable-array
+    /// indirect call reads (`ReadViaVtable`).
+    pub fn second_result_precise(&self, entry: u64, past_branches: bool) -> Option<SecondResult> {
+        self.second_result_precise_depth(entry, past_branches, 0)
+    }
+
+    fn second_result_precise_depth(
+        &self,
+        entry: u64,
+        past_branches: bool,
+        depth: usize,
+    ) -> Option<SecondResult> {
+        let sites = self.calls.targeting(entry);
+        let mut factory = InstructionInfoFactory::new();
+        let mut callees = HashMap::new();
+        let mut overwritten = !sites.is_empty() && sites.len() <= MAX_CALL_SITES;
+        let mut forwarded = Vec::new();
+        let mut past_branch_call: Option<u64> = None;
+
+        for (_, next) in sites.iter().take(MAX_CALL_SITES) {
+            let call = next - 5;
+            match self.rdx_after_call_precise(next, &mut factory, &mut callees, &mut forwarded) {
+                RdxUsePrecise::Read => return Some(SecondResult::Read { call }),
+                RdxUsePrecise::ReadPastBranch => {
+                    overwritten = false;
+                    past_branch_call.get_or_insert(call);
+                }
+                RdxUsePrecise::Overwritten => {}
+                RdxUsePrecise::Unknown => overwritten = false,
+            }
+        }
+        if let Ok(idx) = self
+            .vtable_rdx_reads
+            .binary_search_by_key(&entry, |&(fn_addr, _)| fn_addr)
+        {
+            return Some(SecondResult::ReadViaVtable {
+                call: self.vtable_rdx_reads[idx].1,
+            });
+        }
+        if past_branches {
+            if let Some(call) = past_branch_call {
+                return Some(SecondResult::ReadPastBranch { call });
+            }
+            if let Ok(idx) = self
+                .vtable_rdx_past_branch_reads
+                .binary_search_by_key(&entry, |&(fn_addr, _)| fn_addr)
+            {
+                return Some(SecondResult::ReadViaVtable {
+                    call: self.vtable_rdx_past_branch_reads[idx].1,
+                });
+            }
+        }
+        // Follow direct `jmp rel32` tail-call wrappers up to depth 2: if a
+        // wrapper tail-jumps to `entry` and its callers read `rdx`, `entry`
+        // returns a pair.
+        if depth < 2 {
+            let tailers = self.tail_jumps.targeting(entry);
+            let mut seen_wrappers: Vec<u64> = Vec::new();
+            for (_, jmp_pc) in tailers.iter().take(MAX_JUMPS) {
+                let Some(wrapper) = self.function_of(jmp_pc) else {
+                    continue;
+                };
+                if wrapper == entry || seen_wrappers.contains(&wrapper) {
+                    continue;
+                }
+                seen_wrappers.push(wrapper);
+                if let Some(
+                    res @ (SecondResult::Read { .. }
+                    | SecondResult::ReadViaVtable { .. }
+                    | SecondResult::ReadPastBranch { .. }),
+                ) = self.second_result_precise_depth(wrapper, past_branches, depth + 1)
+                {
+                    return Some(res);
+                }
+            }
+        }
+        if !forwarded.is_empty() {
+            forwarded.sort_unstable();
+            forwarded.dedup();
+            return Some(SecondResult::Forwarded { callers: forwarded });
+        }
+        if !overwritten || self.taken.binary_search(&entry).is_ok() {
+            return None;
+        }
+        let jumps = self.jumps.targeting(entry);
+        if jumps.len() > MAX_JUMPS {
+            return None;
+        }
+        let mut calls: Vec<u64> = sites.iter().map(|(_, next)| next - 5).collect();
+        calls.sort_unstable();
+        calls.dedup();
+        let mut jumps: Vec<u64> = jumps.iter().map(|(_, jump)| jump).collect();
+        jumps.sort_unstable();
+        jumps.dedup();
+        Some(SecondResult::Unread { calls, jumps })
+    }
+
+    /// Whether every path from `target`'s entry unconditionally reads `rdx`
+    /// before writing it (within at most 32 instructions and 1 branch level).
+    /// Used to prove that a straight-line direct call following a pair-returning
+    /// call genuinely consumes the returned `rdx` as its 3rd SysV argument.
+    fn callee_must_read_rdx(&self, target: u64, factory: &mut InstructionInfoFactory) -> bool {
+        let mut work: smallvec::SmallVec<[(u64, u8); 4]> = smallvec::smallvec![(target, 0u8)];
+        let mut steps = 0usize;
+        while let Some((mut addr, branches)) = work.pop() {
+            loop {
+                steps += 1;
+                if steps > 32 {
+                    return false;
+                }
+                let Some(ins) = self.decode_at(addr) else {
+                    return false;
+                };
+                match rdx_access(factory, &ins) {
+                    RdxAccess::Read if ins.mnemonic() != Mnemonic::Push => break,
+                    RdxAccess::Read | RdxAccess::Write | RdxAccess::Unknown => return false,
+                    RdxAccess::None => {}
+                }
+                match ins.flow_control() {
+                    FlowControl::Next => addr = ins.next_ip(),
+                    FlowControl::ConditionalBranch if branches < 1 => {
+                        let Some(taken) = near_target(&ins) else {
+                            return false;
+                        };
+                        work.push((taken, branches + 1));
+                        addr = ins.next_ip();
+                    }
+                    FlowControl::UnconditionalBranch => {
+                        let Some(taken) = near_target(&ins) else {
+                            return false;
+                        };
+                        addr = taken;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    fn rdx_after_call_precise(
+        &self,
+        next: u64,
+        factory: &mut InstructionInfoFactory,
+        callees: &mut HashMap<u64, bool>,
+        forwarded: &mut Vec<u64>,
+    ) -> RdxUsePrecise {
+        let mut unknown = false;
+        let mut past_branch_read = false;
+        // Track `(address, dominated, straight)` so straight-line direct calls
+        // before any branch can check `callee_must_read_rdx` without affecting
+        // `Overwritten` / `Unread` when the callee ignores `rdx`.
+        let mut seen: FastHashSet<(u64, bool)> = FastHashSet::default();
+        let mut work: Vec<(u64, bool, bool)> = vec![(next, true, true)];
+        let mut steps = 0usize;
+        while let Some((mut address, mut dominated, mut straight)) = work.pop() {
+            loop {
+                if !seen.insert((address, dominated)) {
+                    break;
+                }
+                steps += 1;
+                if steps > MAX_SECOND_STEPS {
+                    return if past_branch_read {
+                        RdxUsePrecise::ReadPastBranch
+                    } else {
+                        RdxUsePrecise::Unknown
+                    };
+                }
+                let Some(instruction) = self.decode_at(address) else {
+                    unknown = true;
+                    break;
+                };
+                match rdx_access(factory, &instruction) {
+                    RdxAccess::Read if instruction.mnemonic() != Mnemonic::Push => {
+                        if dominated {
+                            return RdxUsePrecise::Read;
+                        }
+                        past_branch_read = true;
+                        unknown = true;
+                        break;
+                    }
+                    RdxAccess::Read | RdxAccess::Unknown => {
+                        unknown = true;
+                        break;
+                    }
+                    RdxAccess::Write => break,
+                    RdxAccess::None => {}
+                }
+                match instruction.flow_control() {
+                    FlowControl::Next => {
+                        let fall = instruction.next_ip();
+                        if dominated
+                            && address != next
+                            && (!self.jumps.targeting(fall).is_empty()
+                                || self.taken.binary_search(&fall).is_ok())
+                        {
+                            dominated = false;
+                            straight = false;
+                        }
+                        address = fall;
+                    }
+                    FlowControl::ConditionalBranch => {
+                        match near_target(&instruction) {
+                            Some(target) => work.push((target, false, false)),
+                            None => unknown = true,
+                        }
+                        let fall = instruction.next_ip();
+                        dominated = dominated
+                            && self.jumps.targeting(fall).is_empty()
+                            && self.taken.binary_search(&fall).is_err();
+                        straight = false;
+                        address = fall;
+                    }
+                    FlowControl::UnconditionalBranch => match near_target(&instruction) {
+                        Some(target) => {
+                            dominated = false;
+                            straight = false;
+                            address = target;
+                        }
+                        None => {
+                            unknown = true;
+                            break;
+                        }
+                    },
+                    FlowControl::Exception => break,
+                    FlowControl::Interrupt if instruction.mnemonic() == Mnemonic::Int3 => break,
+                    FlowControl::Call | FlowControl::IndirectCall => {
+                        let direct =
+                            near_target(&instruction).filter(|target| self.code.contains(*target));
+                        if straight
+                            && let Some(target) = direct
+                            && self.callee_must_read_rdx(target, factory)
+                        {
+                            return RdxUsePrecise::Read;
+                        }
+                        let keeps = direct.is_some_and(|target| {
+                            self.callee_keeps_rdx(target, 0, factory, callees)
+                        });
+                        if !keeps {
+                            break;
+                        }
+                        address = instruction.next_ip();
+                    }
+                    FlowControl::Return => {
+                        if let Some(caller) = self.function_of(address)
+                            && self.function_of(next - 5) == Some(caller)
+                            && forwarded.last() != Some(&caller)
+                        {
+                            forwarded.push(caller);
+                        }
+                        unknown = true;
+                        break;
+                    }
+                    FlowControl::IndirectBranch
+                    | FlowControl::Interrupt
+                    | FlowControl::XbeginXabortXend => {
+                        unknown = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if past_branch_read {
+            RdxUsePrecise::ReadPastBranch
+        } else if unknown {
+            RdxUsePrecise::Unknown
+        } else {
+            RdxUsePrecise::Overwritten
+        }
     }
 
     /// What the code after a call that returns to `next` does with RDX,
@@ -2020,26 +2872,6 @@ impl CallerIndex {
         )
     }
 
-    /// As `after_call`, where a return with RAX live is no read: its
-    /// address is added to `returns` (the caller hands the result on).
-    fn walk_handing_on(
-        &self,
-        next: u64,
-        factory: &mut InstructionInfoFactory,
-        callees: &mut FastHashMap<u64, Option<bool>>,
-        returns: &mut Vec<u64>,
-    ) -> Option<Outcome> {
-        self.walk(
-            next,
-            LIVE_ALL,
-            Mode::Caller,
-            0,
-            factory,
-            callees,
-            Some(returns),
-        )
-    }
-
     /// Follow every path from `start` with `live` result registers.
     ///
     /// In `Mode::Caller` a return with RAX live hands the result on: a
@@ -2057,7 +2889,7 @@ impl CallerIndex {
         depth: usize,
         factory: &mut InstructionInfoFactory,
         callees: &mut FastHashMap<u64, Option<bool>>,
-        mut handing_on: Option<&mut Vec<u64>>,
+        mut handing_on: Option<(&mut Vec<u64>, u8)>,
     ) -> Option<Outcome> {
         let mut outcome = Outcome::default();
         let mut seen: FastHashSet<(u64, u8)> = FastHashSet::default();
@@ -2137,17 +2969,24 @@ impl CallerIndex {
                     }
                     FlowControl::Return => {
                         match mode {
-                            Mode::Caller => {
-                                if live & RAX != 0 {
-                                    match handing_on.as_deref_mut() {
-                                        Some(returns) => returns.push(address),
-                                        None => return None,
+                            Mode::Caller => match handing_on.as_mut() {
+                                Some((returns, mask)) => {
+                                    if live & *mask != 0 {
+                                        returns.push(address);
+                                    }
+                                    if (live & (XMM0 | ST0) != 0) && (*mask & (XMM0 | ST0) == 0) {
+                                        outcome.float_handed_on = true;
                                     }
                                 }
-                                if live & (XMM0 | ST0) != 0 {
-                                    outcome.float_handed_on = true;
+                                None => {
+                                    if live & RAX != 0 {
+                                        return None;
+                                    }
+                                    if live & (XMM0 | ST0) != 0 {
+                                        outcome.float_handed_on = true;
+                                    }
                                 }
-                            }
+                            },
                             Mode::Callee => outcome.keeps |= live & RAX != 0,
                         }
                         break;
@@ -2207,6 +3046,9 @@ const SCAN_SPAN: usize = 10;
 struct CodeScan {
     /// The extent of each executable segment.
     ranges: Vec<Range<u64>>,
+    /// Readable non-executable data segment extents (for aligned static vtable
+    /// array `lea` collection; dropped after `finish_build`).
+    data_ranges: Vec<Range<u64>>,
     /// Code at a fixed address below 4 GiB may name an address in a 32-bit
     /// immediate (`mov edi, offset f`, `push offset f`).
     absolute32: bool,
@@ -2214,12 +3056,13 @@ struct CodeScan {
     jumps: Sites,
     tail_jumps: Sites,
     taken: Vec<u64>,
+    data_leas: Vec<(u64, u64)>,
 }
 
 impl CodeScan {
     /// A scan of the code at `ranges`; `lowest` is the lowest mapped
     /// address of the image.
-    fn new(ranges: Vec<Range<u64>>, lowest: u64) -> Self {
+    fn new(ranges: Vec<Range<u64>>, data_ranges: Vec<Range<u64>>, lowest: u64) -> Self {
         let highest = ranges.iter().map(|range| range.end).max().unwrap_or(0);
         let base = ranges.iter().map(|range| range.start).min().unwrap_or(0);
         Self {
@@ -2228,7 +3071,9 @@ impl CodeScan {
             jumps: Sites::for_code(base, highest),
             tail_jumps: Sites::for_code(base, highest),
             taken: Vec::new(),
+            data_leas: Vec::new(),
             ranges,
+            data_ranges,
         }
     }
 
@@ -2238,14 +3083,17 @@ impl CodeScan {
     fn piece(&mut self, bytes: &[u8], start: u64, limit: usize) {
         let Self {
             ranges,
+            data_ranges,
             absolute32,
             calls,
             jumps,
             tail_jumps,
             taken,
+            data_leas,
         } = self;
         let absolute32 = *absolute32;
         let executable = |address: u64| ranges.iter().any(|range| range.contains(&address));
+        let in_data = |address: u64| data_ranges.iter().any(|range| range.contains(&address));
         let at = |offset: usize| start.wrapping_add(offset as u64);
         let rel32 = |offset: usize| -> Option<i64> {
             Some(i64::from(i32::from_le_bytes(
@@ -2298,6 +3146,15 @@ impl CodeScan {
                         let target = at(offset + 6).wrapping_add_signed(displacement);
                         if executable(target) {
                             taken.push(target);
+                        } else if target % 8 == 0 && in_data(target) {
+                            // `lea` with REX prefix starts at `offset - 1` when
+                            // preceded by 0x40..=0x4f (standard 64-bit `lea r64, [rip+disp]`).
+                            let lea_pc = if offset > 0 && matches!(bytes[offset - 1], 0x40..=0x4f) {
+                                at(offset - 1)
+                            } else {
+                                at(offset)
+                            };
+                            data_leas.push((target, lea_pc));
                         }
                     }
                 }
@@ -2342,27 +3199,33 @@ impl CodeScan {
     }
 
     /// The index of what was scanned, reading its bytes from `code`.
-    fn into_index(self, code: Code) -> CallerIndex {
+    fn into_index(self, code: Code) -> (CallerIndex, Vec<(u64, u64)>) {
         let Self {
             mut calls,
             mut jumps,
             mut tail_jumps,
             taken,
+            data_leas,
             ..
         } = self;
         calls.finish();
         jumps.finish();
         tail_jumps.finish();
-        CallerIndex {
-            code,
-            calls,
-            jumps,
-            tail_jumps,
-            taken,
-            arm32: None,
-            functions: Vec::new(),
-            functions_from_go: false,
-        }
+        (
+            CallerIndex {
+                code,
+                calls,
+                jumps,
+                tail_jumps,
+                taken,
+                arm32: None,
+                functions: Vec::new(),
+                functions_from_go: false,
+                vtable_rdx_reads: Vec::new(),
+                vtable_rdx_past_branch_reads: Vec::new(),
+            },
+            data_leas,
+        )
     }
 }
 
@@ -2627,6 +3490,16 @@ enum RdxUse {
     Unknown,
 }
 
+/// Generation 7 extension of [`RdxUse`] distinguishing a dominated read from a
+/// read reached past a non-dominated branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RdxUsePrecise {
+    Read,
+    ReadPastBranch,
+    Overwritten,
+    Unknown,
+}
+
 /// What one instruction does with RDX.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RdxAccess {
@@ -2863,7 +3736,7 @@ pub(crate) fn called_outside(callees: &dyn CalleeSource, entry: u64, handed_on: 
     called_outside_with(callees, entry, handed_on, false)
 }
 
-fn called_outside_with(
+pub(crate) fn called_outside_with(
     callees: &dyn CalleeSource,
     entry: u64,
     handed_on: &[u64],
@@ -2886,6 +3759,7 @@ const RDX_FORWARDING: SecondResultView = SecondResultView {
     past_branches: false,
     extensions: false,
     call_reads: false,
+    x64_precision: false,
 };
 
 /// The ordinary unread-result walk follows RAX. A caller can replace

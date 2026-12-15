@@ -1778,11 +1778,14 @@ fn native_with_scratch(
         .unwrap_or_default();
     // Generation 5: verified ReadyToRun/Go metadata that proves a function
     // never returns a floating-point register eliminates false XMM0 leftovers.
-    if calls_pass
-        && profile.has_return_recovery()
-        && let Some(convention) = calls::function_convention(&ir, side.as_ref())
-    {
-        let no_float_return = (profile.has_managed_abi()
+    let no_float_return_contract = |ir: &FunctionIr, side: Option<&GraphSideInfo>| -> bool {
+        if !(calls_pass && profile.has_return_recovery()) {
+            return false;
+        }
+        let Some(convention) = calls::function_convention(ir, side) else {
+            return false;
+        };
+        (profile.has_managed_abi()
             && convention == crate::ir::CallConvention::SysvAmd64
             && callees.native_aot_return(ir.entry).is_some_and(|ret| {
                 matches!(
@@ -1793,10 +1796,18 @@ fn native_with_scratch(
             || (matches!(
                 convention,
                 crate::ir::CallConvention::GoInternalAmd64 | crate::ir::CallConvention::SysvAmd64
-            ) && callees.go_return(ir.entry) == Some(crate::go_pclntab::GoReturn::Void));
-        if no_float_return {
-            float_hidden.retain(|entry| entry.kind != IssueKind::FloatReturnNotRendered);
-        }
+            ) && callees.go_return(ir.entry) == Some(crate::go_pclntab::GoReturn::Void))
+            || (profile.has_return_precision()
+                && matches!(
+                    convention,
+                    crate::ir::CallConvention::GoInternalAmd64
+                        | crate::ir::CallConvention::GoInternalArm64
+                        | crate::ir::CallConvention::SysvAmd64
+                )
+                && callees.go_return_non_float(ir.entry))
+    };
+    if no_float_return_contract(&ir, side.as_ref()) {
+        float_hidden.retain(|entry| entry.kind != IssueKind::FloatReturnNotRendered);
     }
     // The pair-results layer: the returns at which the builder observes
     // the second integer return register, and what the evidence says of
@@ -1823,6 +1834,7 @@ fn native_with_scratch(
             profile.has_x1_past_branches(),
             profile.has_a64_gaps(),
             profile.has_call_reads(),
+            profile.has_return_precision(),
         )
     };
     let mut pair_plan = pair_plan_of(&ir, side.as_ref());
@@ -1936,7 +1948,7 @@ fn native_with_scratch(
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
                 };
-                let retry_hidden = float_convention
+                let mut retry_hidden = float_convention
                     .map(|convention| {
                         super::xmm_results::hidden(
                             &again,
@@ -1946,6 +1958,9 @@ fn native_with_scratch(
                         )
                     })
                     .unwrap_or_default();
+                if no_float_return_contract(&again, Some(&trimmed_side)) {
+                    retry_hidden.retain(|entry| entry.kind != IssueKind::FloatReturnNotRendered);
+                }
                 let retry_plan = pair_plan_of(&again, Some(&trimmed_side));
                 let mut retry_sites = float_sites_from(&again, &retry_hidden);
                 retry_sites
@@ -2370,6 +2385,18 @@ fn native_with_scratch(
                             build_stats.work,
                         );
                     }
+                }
+                if profile.has_return_precision()
+                    && let Some(convention) = float_convention
+                {
+                    refine_float_returns(
+                        &ir,
+                        &mut function,
+                        side.as_ref(),
+                        callees,
+                        profile,
+                        convention,
+                    );
                 }
                 let float_kept = if profile.renders_float_returns()
                     && let Some(convention) = float_convention
@@ -3233,5 +3260,291 @@ fn typed_text(
         provenance,
         fallback,
         mixed_parameters,
+    }
+}
+
+/// Generation 7: refine floating-point returns before `xmm_results::discharge`.
+///
+/// 1. Where a non-pair return carries both a scalar floating-point value in
+///    `xmm0`/`v0`/`arm_d0` and an integer register whose value is a consumed
+///    leftover (unwrapping `Op::Ext`/`Op::Extract`, or copying the exact
+///    non-zero constant into the floating-point register as in `movq xmm0, rax`),
+///    remove the leftover integer slot so the scalar floating-point value renders.
+/// 2. Where every non-passthrough return of the function agrees on one scalar
+///    floating-point lane (`Float` or `Double`) and no return returns an integer
+///    or pair, record `function.float_passthrough_lane` so returns that pass
+///    `LiveIn(xmm0)`/`LiveIn(v0)` through unchanged (or join it with that lane)
+///    render the proven scalar lane.
+fn refine_float_returns(
+    ir: &FunctionIr,
+    function: &mut hir::Function,
+    side: Option<&GraphSideInfo>,
+    callees: &dyn CalleeSource,
+    profile: &SemanticProfile,
+    float_convention: super::xmm_results::FloatConvention,
+) {
+    use super::calls::FloatLane;
+    use super::hir::{RetLoc, Terminator};
+
+    // Pass 1: drop consumed integer leftovers on returns that hold a scalar
+    // floating-point result (either direct `vector_lane` or a passthrough `Phi`).
+    let mut drop_int_on: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+    for (block_ix, block) in function.blocks.iter().enumerate() {
+        let Terminator::Return { values, .. } = &block.term else {
+            continue;
+        };
+        if values
+            .iter()
+            .any(|(loc, _)| matches!(loc, RetLoc::Second(_)))
+        {
+            continue;
+        }
+        let Some((ivar, ival)) = values.iter().find_map(|&(loc, value)| match loc {
+            RetLoc::Integer(var) if super::summary::returned_value(function, var, value) => {
+                Some((var, value))
+            }
+            _ => None,
+        }) else {
+            continue;
+        };
+        let Some((fvar, fval)) = values.iter().find_map(|&(loc, value)| match loc {
+            RetLoc::Vector(var)
+                if function.var_is(var, "xmm0")
+                    || function.var_is(var, "v0")
+                    || function.var_is(var, "arm_d0") =>
+            {
+                Some((var, value))
+            }
+            _ => None,
+        }) else {
+            continue;
+        };
+        let has_scalar_float = (super::summary::returned_value(function, fvar, fval)
+            && super::emit::vector_lane(function, fvar, fval).is_some())
+            || super::emit::phi_passthrough_lane(function, fvar, fval, 0).is_some();
+        if has_scalar_float && leftover_precise(function, ival, fval) {
+            let _ = ivar;
+            drop_int_on.push(block_ix);
+        }
+    }
+    // Commit Pass 1 only when no remaining return still returns a plain integer
+    // value: a function that still returns an integer on another path (e.g.
+    // after a float-returning call whose xmm0 result is not modeled) must not
+    // be half-converted into a mixed float/int function.
+    if !drop_int_on.is_empty() {
+        let any_other_int_return = function.blocks.iter().enumerate().any(|(ix, block)| {
+            if drop_int_on.contains(&ix) {
+                return false;
+            }
+            let Terminator::Return { values, .. } = &block.term else {
+                return false;
+            };
+            super::emit::float_returned_lane(function, values).is_none()
+                && super::emit::returned_at(function, values).is_some()
+        });
+        if !any_other_int_return {
+            for block_ix in drop_int_on {
+                if let Terminator::Return { values, .. } = &mut function.blocks[block_ix].term {
+                    values.retain(|(loc, _)| !matches!(loc, RetLoc::Integer(_)));
+                }
+            }
+        }
+    }
+
+    // Pass 2: detect a consistent scalar floating-point passthrough lane.
+    // Only applies when the function actually reads the entry floating-point
+    // register before writing it (ruling out void functions that merely use
+    // `xmm0`/`v0` as a scratch register on one path and return early on another),
+    // or when verified ReadyToRun metadata explicitly declares a float return.
+    let call_conv = calls::function_convention(ir, side);
+    let mut managed_lane = None;
+    if profile.has_managed_abi()
+        && call_conv == Some(crate::ir::CallConvention::SysvAmd64)
+        && let Some(ret) = callees.native_aot_return(ir.entry)
+    {
+        managed_lane = match ret {
+            calls::ManagedReturn::Single => Some(FloatLane::Float),
+            calls::ManagedReturn::Double => Some(FloatLane::Double),
+            _ => None,
+        };
+    }
+    let go_conv = matches!(
+        call_conv,
+        Some(
+            crate::ir::CallConvention::GoInternalAmd64 | crate::ir::CallConvention::GoInternalArm64
+        )
+    );
+    if managed_lane.is_none()
+        && (go_conv || !super::xmm_results::reads_entry_return_register(ir, float_convention))
+    {
+        return;
+    }
+
+    let mut scalar_lane: Option<FloatLane> = managed_lane;
+    let mut has_passthrough = false;
+    let mut has_integer_return = false;
+    let mut has_pair = false;
+    for block in &function.blocks {
+        let Terminator::Return { values, .. } = &block.term else {
+            continue;
+        };
+        if values
+            .iter()
+            .any(|(loc, _)| matches!(loc, RetLoc::Second(_)))
+        {
+            has_pair = true;
+            break;
+        }
+        if let Some(lane) = super::emit::float_returned_lane(function, values) {
+            if lane != FloatLane::Register {
+                if scalar_lane.is_some_and(|prev| prev != lane) {
+                    return;
+                }
+                scalar_lane = Some(lane);
+            }
+            continue;
+        }
+        if super::emit::returned_at(function, values).is_some() {
+            has_integer_return = true;
+            break;
+        }
+        for &(loc, value) in values {
+            let RetLoc::Vector(var) = loc else {
+                continue;
+            };
+            if !(function.var_is(var, "xmm0")
+                || function.var_is(var, "v0")
+                || function.var_is(var, "arm_d0"))
+            {
+                continue;
+            }
+            if let Some(lane) = super::emit::phi_passthrough_lane(function, var, value, 0) {
+                if scalar_lane.is_some_and(|prev| prev != lane) {
+                    return;
+                }
+                scalar_lane = Some(lane);
+                has_passthrough = true;
+            } else if matches!(function.value(value).op, hir::Op::LiveIn(same) if same == var) {
+                has_passthrough = true;
+            }
+        }
+    }
+    if !has_pair
+        && !has_integer_return
+        && has_passthrough
+        && let Some(lane) = scalar_lane
+    {
+        function.float_passthrough_lane = Some(lane);
+    }
+}
+
+/// Generation 7 extension of `calls::leftover(..., true)` that unwraps
+/// `Op::Ext`/`Op::Extract` without losing track of whether a join (`Op::Phi`)
+/// was crossed (and without counting the wrapper itself as a real read of its
+/// operand), and recognizes a non-zero constant copied directly into the
+/// floating-point return register (`movabs rax, imm; movq xmm0, rax`).
+fn leftover_precise(
+    function: &hir::Function,
+    value: hir::ValueId,
+    float_value: hir::ValueId,
+) -> bool {
+    // Bounded walk on the stack; avoids heap allocation on ordinary returns.
+    type LeftoverWork = (hir::ValueId, Option<hir::ValueId>, u8, bool);
+    let mut seen: smallvec::SmallVec<[hir::ValueId; 16]> = smallvec::SmallVec::new();
+    let mut work: smallvec::SmallVec<[LeftoverWork; 16]> =
+        smallvec::smallvec![(value, None, 0u8, false)];
+    while let Some((id, skip_reader, depth, in_phi)) = work.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        match &function.value(id).op {
+            hir::Op::Phi { inputs, .. } if depth < 6 && seen.len() < 64 => {
+                work.extend(
+                    inputs
+                        .iter()
+                        .map(|&(_, input)| (input, None, depth + 1, true)),
+                );
+            }
+            hir::Op::Phi { .. } => return false,
+            hir::Op::CallResult { .. } => {}
+            hir::Op::LiveIn(var) if function.var_is(*var, "rsp") => {}
+            hir::Op::LiveIn(_) | hir::Op::Unknown { .. } if in_phi => {}
+            hir::Op::Const(c) => {
+                if !same_nonzero_float_bits(function, c.get(), float_value, 0) {
+                    return false;
+                }
+            }
+            hir::Op::Ext { v, .. } | hir::Op::Extract { v, .. } => {
+                if !read_by_other_instruction(function, id, skip_reader) {
+                    if depth >= 6 || seen.len() >= 64 {
+                        return false;
+                    }
+                    work.push((*v, Some(id), depth + 1, in_phi));
+                }
+            }
+            op if op.is_leaf() => return false,
+            _ => {
+                if !read_by_other_instruction(function, id, skip_reader) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Like `calls::read_by_an_instruction`, ignoring an `Op::Ext`/`Op::Extract`
+/// wrapper `skip_id` that we are currently unwrapping.
+fn read_by_other_instruction(
+    function: &hir::Function,
+    value: hir::ValueId,
+    skip_id: Option<hir::ValueId>,
+) -> bool {
+    function.blocks.iter().any(|block| {
+        let target = |site: &hir::CallSite| {
+            matches!(site.target, hir::Target::Indirect { value: target } if target == value)
+        };
+        block.body.iter().any(|&id| {
+            if Some(id) == skip_id {
+                return false;
+            }
+            match &function.value(id).op {
+                hir::Op::Call(site) => target(site),
+                hir::Op::Phi { .. } => false,
+                op => {
+                    let mut found = false;
+                    op.for_each_operand(|operand| found |= operand == value);
+                    found
+                }
+            }
+        }) || match &block.term {
+            hir::Terminator::Branch { cond, .. } => *cond == value,
+            hir::Terminator::Switch { sel, .. } => *sel == value,
+            hir::Terminator::IndirectJump { target, .. } => *target == value,
+            hir::Terminator::TailCall { site, .. } => target(site),
+            _ => false,
+        }
+    })
+}
+
+/// Whether `float_value` carries the exact same non-zero bit pattern `bits`
+/// (e.g. `movabs rax, 0x3ff0000000000000; movq xmm0, rax`).
+fn same_nonzero_float_bits(
+    function: &hir::Function,
+    bits: u128,
+    float_value: hir::ValueId,
+    depth: u8,
+) -> bool {
+    if bits == 0 || depth >= 4 {
+        return false;
+    }
+    match &function.value(float_value).op {
+        hir::Op::Const(c) => c.get() == bits,
+        hir::Op::Ext { signed: false, v } | hir::Op::Extract { lo: 0, v } => {
+            same_nonzero_float_bits(function, bits, *v, depth + 1)
+        }
+        hir::Op::Insert { lo: 0, v, .. } => same_nonzero_float_bits(function, bits, *v, depth + 1),
+        _ => false,
     }
 }
