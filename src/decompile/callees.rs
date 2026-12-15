@@ -2815,6 +2815,14 @@ impl CalleeSource for CalleeNames {
         self.reads
             .as_ref()
             .and_then(|r| r.uncertain_result(address, self))
+            .or_else(|| {
+                // Without a contract the apparent scalar may be a temporary
+                // left by a map constructor. Keep it visible with a warning.
+                self.go_returns
+                    .as_ref()
+                    .is_some_and(|r| r.map_initializer(address))
+                    .then_some(calls::ResultRisk::Discard)
+            })
     }
 
     fn result_proof(&self, address: u64, proof: calls::ResultProof) -> bool {

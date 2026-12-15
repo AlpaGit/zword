@@ -157,6 +157,23 @@ fn audit71_map_name_alone_does_not_make_a_void_contract() {
         ..Default::default()
     };
     assert!(!names.result_proof(f.address, calls::ResultProof::GoMapInitializer));
+    let graph = crate::analysis::test_x64_graph(&[0xb8, 7, 0, 0, 0, 0xc3], f.address, f.address);
+    let profile = crate::decompile::profile::current();
+    let rec = crate::decomp_store::Recording::for_profile(&names, profile);
+    let out = crate::decompile::pipeline::run_with(
+        &graph,
+        &crate::decompile::pipeline::Context::for_profile(profile),
+        &rec,
+    );
+    assert!(out.decompilation.text().contains("return 7"));
+    assert_eq!(
+        out.decompilation.status,
+        crate::decompile::DecompilationStatus::Partial
+    );
+    assert_eq!(
+        rec.uncertain_result(f.address),
+        Some(calls::ResultRisk::Discard)
+    );
 }
 
 #[test]
