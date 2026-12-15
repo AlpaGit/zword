@@ -2732,7 +2732,7 @@ fn arm32_tail_calls_take_aapcs32_from_schema_61_only() {
 }
 
 #[test]
-fn go_inputs_recover_empty_spilled_and_panic_bounds_under_bit_77_only() {
+fn go_inputs_recover_empty_spilled_and_panic_bounds_under_bit_116_only() {
     use crate::decompile::profile;
 
     // Encodes (Operand::Register("r12"), Operand::Constant(8)) for Go 1.26 panicBounds.
