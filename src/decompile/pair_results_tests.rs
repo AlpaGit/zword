@@ -224,6 +224,7 @@ fn sysv_mkpair() -> FunctionGraph {
 /// The one local caller of h ignores its result. Only h is exported.
 struct Forwarders {
     index: CallerIndex,
+    strict_index: CallerIndex,
     exported: bool,
 }
 
@@ -255,28 +256,50 @@ impl Forwarders {
             code.extend_from_slice(&[0xe8, 0x9b, 0xff, 0xff, 0xff, 0x48, 0x89, 0xd1, 0xc3]);
             functions.push((ENTRY + 0x80, ENTRY + code.len() as u64));
         }
+        let mut strict_index = CallerIndex::scan(vec![(ENTRY, code.clone())], &[], None, 0);
+        strict_index.set_functions(functions.clone());
+        strict_index.use_strict_rules();
         let mut index = CallerIndex::scan(vec![(ENTRY, code)], &[], None, 0);
         index.set_functions(functions);
         assert_eq!(index.unread_result(ENTRY).is_some(), replace_low_half);
         assert!(index.unread_result_handed_on(ENTRY).is_some());
         Self {
             index,
+            strict_index,
             exported: true,
         }
     }
 }
 
 impl CalleeSource for Forwarders {
-    fn unread_result(&self, entry: u64) -> Option<Arc<UnreadResult>> {
-        self.index.unread_result(entry).map(Arc::new)
+    fn unread_result(&self, entry: u64, strict: bool) -> Option<Arc<UnreadResult>> {
+        if strict {
+            &self.strict_index
+        } else {
+            &self.index
+        }
+        .unread_result(entry)
+        .map(Arc::new)
     }
 
-    fn unread_result_handed_on(&self, entry: u64) -> Option<Arc<UnreadResult>> {
-        self.index.unread_result_handed_on(entry).map(Arc::new)
+    fn unread_result_handed_on(&self, entry: u64, strict: bool) -> Option<Arc<UnreadResult>> {
+        if strict {
+            &self.strict_index
+        } else {
+            &self.index
+        }
+        .unread_result_handed_on(entry)
+        .map(Arc::new)
     }
 
     fn second_result(&self, entry: u64, view: SecondResultView) -> Option<Arc<SecondResult>> {
-        visible_second_result(self.index.second_result(entry).map(Arc::new), view)
+        let result = if view.strict {
+            self.strict_index
+                .second_result_precise(entry, view.past_branches)
+        } else {
+            self.index.second_result(entry)
+        };
+        visible_second_result(result.map(Arc::new), view)
     }
 
     fn exported_entry(&self, entry: u64) -> bool {
@@ -315,7 +338,13 @@ fn exported_forwarder_keeps_the_possible_rdx_half() {
 fn exported_forwarder_keeps_rdx_when_g_replaces_rax() {
     let graph = sysv_mkpair();
     let callers = Forwarders::new(&graph, true);
-    assert!(callers.unread_result(ENTRY).unwrap().handed_on.is_empty());
+    assert!(
+        callers
+            .unread_result(ENTRY, false)
+            .unwrap()
+            .handed_on
+            .is_empty()
+    );
     assert!(
         callers
             .second_result(ENTRY, SecondResultView::default())
@@ -397,7 +426,16 @@ fn a_private_forwarder_does_not_make_an_ignored_pair_a_result() {
         callers.exported = false;
         let old = run_with(&graph, profile::before_call_boundaries(), &callers);
         assert!(old.signature().starts_with("void "), "{}", old.text());
-        let run = decompile(&graph, &callers);
+        // The last caller overwrites RAX only. RDX is still live on RET.
+        let gen7 = profile::profile(
+            (profile::current().id & !profile::GENERATION_FIELD) | profile::GENERATION_SEVEN_BITS,
+        )
+        .unwrap();
+        let run = run_with(&graph, gen7, &callers);
+        assert_eq!(
+            decompile(&graph, &callers).status(),
+            DecompilationStatus::Partial
+        );
         assert_eq!(
             run.status(),
             DecompilationStatus::Complete,
@@ -1198,6 +1236,7 @@ fn a_read_past_a_branch_is_hidden_from_profiles_before_bit_67() {
         extensions,
         call_reads: false,
         x64_precision: false,
+        strict: false,
     };
     assert_eq!(visible_second_result(past.clone(), view(false, true)), None);
     assert_eq!(visible_second_result(past.clone(), view(true, false)), past);
@@ -1531,7 +1570,15 @@ fn generation_seven_sysv_pair_proofs_and_vtable_arrays() {
     let past = Callers {
         second: Some(SecondResult::ReadPastBranch { call: 0x20010 }),
     };
-    let ok_past = decompile(&pair_fn, &past);
+    let gen7 = profile::profile(
+        (current.id & !profile::GENERATION_FIELD) | profile::GENERATION_SEVEN_BITS,
+    )
+    .unwrap();
+    let ok_past = run_with(&pair_fn, gen7, &past);
+    assert_eq!(
+        decompile(&pair_fn, &past).status(),
+        DecompilationStatus::Partial
+    );
     assert_eq!(
         ok_past.status(),
         DecompilationStatus::Complete,
@@ -1565,8 +1612,11 @@ fn generation_seven_sysv_pair_proofs_and_vtable_arrays() {
         "{}",
         still_partial.text()
     );
+}
 
-    // 4. CallerIndex::second_result_precise proves:
+#[test]
+fn strict67_vtable_reads_only_the_loaded_field() {
+    // CallerIndex::second_result_precise proves:
     //    (a) dominated fallthrough read after a conditional branch,
     //    (b) straight-line direct call whose callee unconditionally reads RDX,
     //    (c) static vtable-array indirect calls surviving across stack-spilled calls,
@@ -1696,6 +1746,7 @@ fn generation_seven_sysv_pair_proofs_and_vtable_arrays() {
         (vt_fn0_s28, vt_fn0_s28 + 7),
         (vt_fn1_s28, vt_fn1_s28 + 7),
     ]);
+    index.use_strict_rules();
     index.attach_vtable_relocations(
         vec![
             (arr_va + 8, vt0),
@@ -1710,10 +1761,6 @@ fn generation_seven_sysv_pair_proofs_and_vtable_arrays() {
     );
 
     assert_eq!(
-        index.second_result_precise(fn_a, false),
-        Some(SecondResult::Read { call: caller_fall })
-    );
-    assert_eq!(
         index.second_result_precise(fn_b, false),
         Some(SecondResult::Read { call: caller_call })
     );
@@ -1726,15 +1773,48 @@ fn generation_seven_sysv_pair_proofs_and_vtable_arrays() {
         Some(SecondResult::ReadViaVtable { call: call_s20 })
     );
     assert_eq!(
-        index.second_result_precise(vt_fn1_s20, false),
-        Some(SecondResult::ReadViaVtable { call: call_s20 })
-    );
-    assert_eq!(
         index.second_result_precise(vt_fn0_s28, false),
         Some(SecondResult::ReadViaVtable { call: call_s28 })
     );
-    assert_eq!(
-        index.second_result_precise(vt_fn1_s28, false),
-        Some(SecondResult::ReadViaVtable { call: call_s28 })
-    );
+    for pc in [vt_fn1_s20, vt_fn1_s28] {
+        assert_eq!(index.second_result_precise(pc, false), None);
+    }
+    assert_eq!(index.second_result_precise(fn_a, true), None);
+}
+
+#[test]
+fn strict67_direct_read_requires_a_representable_high_half() {
+    for first in [&[0xb8, 1, 0, 0, 0][..], &[0x90][..]] {
+        let f = sysv(&[&[0xe8, 0, 1, 0, 0], &[0x48, 0x89, 0xca], first, X86_RET]);
+        let run = decompile(&f, &read_by_a_caller());
+        assert_eq!(
+            run.pair_issues(),
+            [(IssueKind::SecondResultInRdx, ENTRY + 8 + first.len() as u64)],
+            "{}",
+            run.text()
+        );
+        assert_eq!(run.status(), DecompilationStatus::Partial);
+    }
+}
+
+#[test]
+fn strict67_positive_read_blocks_contradictory_erasure() {
+    struct Conflict;
+    impl CalleeSource for Conflict {
+        fn second_result(&self, _: u64, _: SecondResultView) -> Option<Arc<SecondResult>> {
+            Some(Arc::new(SecondResult::Read { call: 0x2000 }))
+        }
+        fn unread_result(&self, _: u64, _strict: bool) -> Option<Arc<UnreadResult>> {
+            Some(Arc::new(UnreadResult {
+                calls: vec![0x2000],
+                jumps: vec![],
+                handed_on: vec![],
+                float_handed_on: false,
+                vector: None,
+            }))
+        }
+    }
+    let run = decompile(&sysv_mkpair(), &Conflict);
+    assert_eq!(run.status(), DecompilationStatus::Partial, "{}", run.text());
+    assert!(!run.pair_issues().is_empty());
 }

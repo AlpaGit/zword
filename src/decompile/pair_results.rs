@@ -58,7 +58,7 @@
 //! the register is what a result looks like, and also what a temporary the
 //! compiler did not need again looks like.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use yaxpeax_arm::armv8::a64::{Instruction, Opcode, Operand};
@@ -122,6 +122,9 @@ impl PairConvention {
 pub(crate) enum Evidence {
     /// A prototype or a caller says it does.
     Returned,
+    /// A concrete read contradicts a negative summary. Keep an issue even
+    /// when both expressions could be printed.
+    Conflict,
     /// Nothing says either.
     Unknown,
 }
@@ -130,6 +133,7 @@ pub(crate) enum Evidence {
 /// what the evidence says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plan {
+    pub strict: bool,
     pub convention: PairConvention,
     /// The returns the register reaches with a value the function wrote.
     pub written: BTreeSet<u64>,
@@ -160,21 +164,27 @@ pub(crate) fn plan(
     a64_gaps: bool,
     call_reads: bool,
     x64_precision: bool,
+    strict: bool,
 ) -> Option<Plan> {
     let convention = PairConvention::of(convention)?;
+    let strict = strict && convention == PairConvention::SysVAmd64;
     let (written, returns) = written_returns(ir, convention);
     if written.is_empty() {
         return None;
     }
+    let mut unused = None;
     let sysv_precise = x64_precision
         && convention == PairConvention::SysVAmd64
         && every_return_whole_written(ir, convention)
-        && !unused_returns(ir, convention).is_empty();
+        && !unused
+            .get_or_insert_with(|| unused_returns(ir, convention))
+            .is_empty();
     let past_branches = (x1_past_branches
         && convention == PairConvention::Aapcs64
         && every_return_written(ir, convention))
         || sysv_precise;
     let view = SecondResultView {
+        strict,
         // A forwarded value alone is no evidence of a pair. Only the
         // export check asks the index for the forwarding chain.
         call_boundaries: false,
@@ -184,8 +194,9 @@ pub(crate) fn plan(
         x64_precision: sysv_precise,
     };
     let (evidence, from_past_branch) = evidence(ir, convention, callees, call_boundaries, view)?;
-    if evidence == Evidence::Returned {
+    if evidence != Evidence::Unknown {
         return Some(Plan {
+            strict,
             convention,
             written,
             returns,
@@ -196,11 +207,12 @@ pub(crate) fn plan(
     // Without evidence either way, only a value made for the return alone
     // is reported (see [`unused_returns`]); the register is observed at
     // those returns only.
-    let unused = unused_returns(ir, convention);
+    let unused = unused.unwrap_or_else(|| unused_returns(ir, convention));
     if unused.is_empty() {
         return None;
     }
     Some(Plan {
+        strict,
         convention,
         written: unused.clone(),
         returns: unused,
@@ -815,7 +827,7 @@ fn writes_root(effect: &Effect, schema: u32, root: &str) -> bool {
 /// semantic profile bit 69.
 fn evidence(
     ir: &FunctionIr,
-    _convention: PairConvention,
+    convention: PairConvention,
     callees: &dyn CalleeSource,
     call_boundaries: bool,
     view: SecondResultView,
@@ -838,25 +850,72 @@ fn evidence(
             return None;
         }
     }
-    let own: HashSet<u64> = ir
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instructions)
-        .map(|instruction| instruction.address)
-        .collect();
-    let own_jumps = |jumps: &[u64]| jumps.iter().all(|jump| own.contains(jump));
+    let own_jumps = |jumps: &[u64]| {
+        jumps.iter().all(|jump| {
+            ir.blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .any(|i| i.address == *jump)
+        })
+    };
     // The call-boundaries layer: callers outside the image may read what
     // an exported function leaves in either register.
     let outside = || call_boundaries && callees.exported_entry(entry);
-    if callees.unread_result(entry).is_some_and(|unread| {
-        own_jumps(&unread.jumps)
-            && !(call_boundaries
-                && (super::return_uses::called_outside(callees, entry, &unread.handed_on)
-                    || super::return_uses::rdx_forwarded_outside(callees, entry)))
-    }) {
+    let positive = view
+        .strict
+        .then(|| callees.second_result(entry, view))
+        .flatten();
+    if view.strict
+        && matches!(
+            positive.as_deref(),
+            Some(
+                SecondResult::Read { .. }
+                    | SecondResult::ReadViaVtable { .. }
+                    | SecondResult::ReadThroughExtension { .. }
+            )
+        )
+    {
+        let conflict = callees.unread_result(entry, true).is_some()
+            || callees.unread_result_handed_on(entry, true).is_some();
+        return Some((
+            if conflict {
+                Evidence::Conflict
+            } else {
+                Evidence::Returned
+            },
+            false,
+        ));
+    }
+    if callees
+        .unread_result(entry, view.strict)
+        .is_some_and(|unread| {
+            own_jumps(&unread.jumps)
+                && if view.strict {
+                    !outside()
+                        && unread
+                            .handed_on
+                            .iter()
+                            .all(|&pc| !callees.exported_entry(pc))
+                } else {
+                    !(call_boundaries
+                        && (super::return_uses::called_outside(callees, entry, &unread.handed_on)
+                            || super::return_uses::rdx_forwarded_outside(callees, entry)))
+                }
+        })
+    {
         return None;
     }
-    match callees.second_result(entry, view).as_deref() {
+    let answer = if view.strict {
+        positive
+    } else {
+        callees.second_result(entry, view)
+    };
+    match answer.as_deref() {
+        Some(SecondResult::ReadPastBranch { .. })
+            if view.strict && convention == PairConvention::SysVAmd64 =>
+        {
+            Some((Evidence::Unknown, false))
+        }
         Some(SecondResult::Read { .. }) => Some((Evidence::Returned, view.x64_precision)),
         Some(SecondResult::ReadViaVtable { .. }) if view.x64_precision => {
             Some((Evidence::Returned, true))
@@ -947,6 +1006,7 @@ pub(crate) fn reads_second_argument(callees: &dyn CalleeSource, callee: u64) -> 
 /// Which [`SecondResult`] answers a profile reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SecondResultView {
+    pub strict: bool,
     /// The RDX forwarding check for [`SecondResult::Forwarded`] (bit 52).
     pub call_boundaries: bool,
     /// [`SecondResult::ReadPastBranch`] (semantic profile bit 67, where
@@ -1000,7 +1060,7 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
         matches!(&block.term, Terminator::Return { values, .. }
             if values.iter().any(|(loc, _)| matches!(loc, RetLoc::Integer(_))))
     });
-    if !first_anywhere {
+    if !first_anywhere && !(plan.strict && plan.evidence != Evidence::Unknown) {
         for block in &mut function.blocks {
             if let Terminator::Return { values, .. } = &mut block.term {
                 values.retain(|(loc, _)| !matches!(loc, RetLoc::Second(_)));
@@ -1057,7 +1117,7 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
         // the first register must hold a value the function made too: with what
         // it received there, or nothing it returns, there is no result the
         // second could be half of.
-        let strict_evidence = plan.evidence == Evidence::Returned && !plan.from_past_branch;
+        let strict_evidence = plan.evidence != Evidence::Unknown && !plan.from_past_branch;
         let first = strict_evidence
             || values.iter().any(|&(loc, value)| {
                 matches!(loc, RetLoc::Integer(var)
@@ -1084,12 +1144,14 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
     // one the construction found otherwise than [`unused_returns`] did (an
     // unknown on some path) is left as it was.
     let addresses = if plan.evidence == Evidence::Unknown || plan.from_past_branch {
-        named
+        &named
+    } else if plan.strict {
+        &plan.returns
     } else {
-        plan.written.clone()
+        &plan.written
     };
     let kind = plan.convention.issue();
-    for &address in &addresses {
+    for &address in addresses {
         let issue = Issue {
             kind,
             address: Some(address),
@@ -1121,6 +1183,16 @@ pub(crate) fn settle(function: &mut Function, plan: &Plan) {
 /// is no longer partial for a second register it does not name.
 pub(crate) fn unsettle(function: &mut Function, plan: &Plan) {
     let kind = plan.convention.issue();
+    if plan.strict && plan.evidence != Evidence::Unknown {
+        if function.blocks.iter().any(|b| {
+            matches!(&b.term,Terminator::Return{values,..}
+            if super::emit::pair_returned(function,values).is_none())
+        }) {
+            settle(function, plan);
+            function.status = super::hir::Status::Partial;
+        }
+        return;
+    }
     if plan.evidence != Evidence::Unknown
         && !(plan.from_past_branch && function.issues.iter().any(|issue| issue.kind == kind))
     {

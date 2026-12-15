@@ -2552,7 +2552,71 @@ impl Image {
         })
     }
 
-    fn is_elf_relro_or_readonly(&self, slot: u64) -> bool {
+    /// Keep a relative slot only when no other dynamic relocation can
+    /// touch its eight bytes. Unknown relocation formats fail closed.
+    pub(crate) fn unique_relative_slots(&self, slots: &mut [(u64, u64)]) -> Result<bool> {
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
+            return Ok(false);
+        };
+        let mut tables = [None; 6];
+        for row in dynamic.as_chunks::<16>().0 {
+            let i = match u64_at(row, 0, endian)? {
+                0 => break,
+                7 => 0,
+                8 => 1,
+                9 => 2,
+                23 => 3,
+                2 => 4,
+                20 => 5,
+                17 | 18 | 19 | 35 | 36 | 37 | 0x6000000f..=0x60000012 => return Ok(false),
+                _ => continue,
+            };
+            if tables[i].replace(u64_at(row, 8, endian)?).is_some() {
+                return Ok(false);
+            }
+        }
+        let [Some(rela), Some(bytes), Some(24), plt, size, kind] = tables else {
+            return Ok(false);
+        };
+        slots.sort_unstable();
+        for (start, len, main) in [
+            (rela, bytes, true),
+            match (plt, size, kind) {
+                (None, None, None) => (0, 0, false),
+                (Some(start), Some(len), Some(7)) => (start, len, false),
+                _ => return Ok(false),
+            },
+        ] {
+            if len % 24 != 0 || len / 24 > 1_048_576 || start.checked_add(len).is_none() {
+                return Ok(false);
+            }
+            for off in (0..len).step_by(24 * 2048) {
+                let chunk = self.read_elf_metadata(start + off, (len - off).min(24 * 2048))?;
+                for row in chunk.as_chunks::<24>().0 {
+                    let info = u64_at(row, 8, endian)?;
+                    if main && info == 8 {
+                        continue;
+                    }
+                    // Bound the write. COPY, TLS descriptors and unknown
+                    // relocation widths cannot certify this table.
+                    if !matches!(info & 0xffff_ffff,0..=4|6..=8|16..=18|37) {
+                        return Ok(false);
+                    }
+                    let pc = u64_at(row, 0, endian)?;
+                    let i = slots.partition_point(|&(s, _)| s.saturating_add(8) <= pc);
+                    for (s, target) in &mut slots[i..] {
+                        if *s >= pc.saturating_add(8) {
+                            break;
+                        }
+                        *target = 0;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn is_elf_relro_or_readonly(&self, slot: u64) -> bool {
         let Some(slot_end) = slot.checked_add(8) else {
             return false;
         };

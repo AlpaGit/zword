@@ -62,6 +62,8 @@ use super::hir::{Function, RetLoc, Terminator};
 use super::pair_results::{SecondResult, SecondResultView};
 use crate::ir::FunctionIr;
 
+mod strict;
+
 /// Executable bytes one index reads.
 const MAX_CODE_BYTES: u64 = 256 << 20;
 /// Data bytes one index reads.
@@ -137,6 +139,8 @@ impl UnreadResult {
 /// x86-64 image, read once from its bytes (see the module documentation).
 #[derive(Debug, Default)]
 pub struct CallerIndex {
+    strict: bool,
+    stack_growth: [Option<u64>; 2],
     /// The executable segments' bytes, read again where a walk needs them.
     code: Code,
     /// `(target, return address)` of every `call rel32`, sorted.
@@ -918,7 +922,12 @@ impl CallerIndex {
     /// The index of an x86-64 PE or ELF image; `None` for any other image,
     /// or when a bound is reached or a read fails (no answer is then
     /// better than one that missed a caller).
+    #[cfg(test)]
     pub fn build(image: &Image) -> Option<Self> {
+        Self::build_for(image, true)
+    }
+
+    pub fn build_for(image: &Image, strict: bool) -> Option<Self> {
         if image.info.architecture == "arm" && image.info.format == "elf" {
             return Some(Self {
                 arm32: Some(arm32_handlers(image)?),
@@ -937,10 +946,10 @@ impl CallerIndex {
             && let Some(built) = Self::build_paged(image, pe.as_ref(), reader)
         {
             let (index, taken, data_leas) = built?;
-            return Self::finish_build(image, pe.as_ref(), index, taken, data_leas);
+            return Self::finish_build(image, pe.as_ref(), index, taken, data_leas, strict);
         }
         let (index, taken, data_leas) = Self::build_held(image, pe.as_ref())?;
-        Self::finish_build(image, pe.as_ref(), index, taken, data_leas)
+        Self::finish_build(image, pe.as_ref(), index, taken, data_leas, strict)
     }
 
     /// Readable non-executable segment extents, as far as their bytes are backed.
@@ -1155,7 +1164,9 @@ impl CallerIndex {
         mut index: Self,
         mut taken: Vec<u64>,
         data_leas: Vec<(u64, u64)>,
+        strict: bool,
     ) -> Option<Self> {
+        index.strict = strict;
         index.taken.append(&mut taken);
         drop(taken);
         if let Some(entry) = image.info.entry {
@@ -1204,11 +1215,26 @@ impl CallerIndex {
                     .map(|entry| (entry.address, entry.end))
                     .collect();
                 index.functions_from_go = true;
+                let mut growth = go.table.entries.iter().filter(|e| e.is_stack_growth());
+                for slot in &mut index.stack_growth {
+                    *slot = growth.next().map(|e| e.address);
+                }
+                if growth.next().is_some() {
+                    index.stack_growth = [None; 2];
+                }
             }
             index.set_functions(functions);
             if !index.functions_from_go && !elf_relocs.is_empty() && !data_leas.is_empty() {
                 let data_ranges = Self::whole_data(image);
-                index.build_vtable_rdx_reads(elf_relocs, data_leas, &data_ranges);
+                if strict {
+                    if image.unique_relative_slots(&mut elf_relocs).ok()? {
+                        index.exact_vtables(&elf_relocs, &data_leas, &data_ranges, |pc| {
+                            image.is_elf_relro_or_readonly(pc)
+                        });
+                    }
+                } else {
+                    index.build_vtable_rdx_reads(elf_relocs, data_leas, &data_ranges);
+                }
             }
         }
         Some(index)
@@ -1258,11 +1284,16 @@ impl CallerIndex {
     #[cfg(test)]
     pub fn attach_vtable_relocations(
         &mut self,
-        relocations: Vec<(u64, u64)>,
+        mut relocations: Vec<(u64, u64)>,
         data_leas: Vec<(u64, u64)>,
         data_ranges: &[Range<u64>],
     ) {
-        self.build_vtable_rdx_reads(relocations, data_leas, data_ranges);
+        if self.strict {
+            relocations.sort_unstable();
+            self.exact_vtables(&relocations, &data_leas, data_ranges, |_| true);
+        } else {
+            self.build_vtable_rdx_reads(relocations, data_leas, data_ranges);
+        }
     }
 
     fn build_vtable_rdx_reads(
@@ -1813,6 +1844,9 @@ impl CallerIndex {
     /// the call sites and the jumps to the entry when it is, `None` when it
     /// may be read or the evidence does not say.
     pub fn unread_result(&self, entry: u64) -> Option<UnreadResult> {
+        if self.strict && self.arm32.is_none() {
+            return self.strict_unread(entry, strict::Follow::Plain);
+        }
         if let Some(arm32) = &self.arm32 {
             let at = arm32
                 .handlers
@@ -1869,6 +1903,9 @@ impl CallerIndex {
         is_known_void: &dyn Fn(u64) -> bool,
         is_known_nonvoid: &dyn Fn(u64) -> bool,
     ) -> Option<UnreadResult> {
+        if self.strict {
+            return self.strict_unread(entry, strict::Follow::Go(is_known_void, is_known_nonvoid));
+        }
         let mut asking = Vec::new();
         let mut split_cache: FastHashMap<u64, Option<u16>> = FastHashMap::default();
         self.unread_go_handed_on(
@@ -2238,11 +2275,17 @@ impl CallerIndex {
     /// Returns `Some(UnreadResult)` with `float_handed_on == false` only when
     /// every path through every caller overwrites RAX, RDX, XMM0, XMM1 and ST0.
     pub fn unread_float_result(&self, entry: u64) -> Option<UnreadResult> {
+        if self.strict {
+            return self.strict_unread(entry, strict::Follow::Float);
+        }
         let mut asking = Vec::new();
         self.unread_handed_on_with_mask(entry, RAX | XMM0 | ST0, &mut asking)
     }
 
     pub fn unread_result_handed_on(&self, entry: u64) -> Option<UnreadResult> {
+        if self.strict {
+            return self.strict_unread(entry, strict::Follow::Native);
+        }
         let mut asking = Vec::new();
         self.unread_handed_on_with_mask(entry, RAX, &mut asking)
     }
@@ -2371,6 +2414,9 @@ impl CallerIndex {
     /// direct `tail_jumps` wrappers up to depth 2, and checks static vtable-array
     /// indirect call reads (`ReadViaVtable`).
     pub fn second_result_precise(&self, entry: u64, past_branches: bool) -> Option<SecondResult> {
+        if self.strict {
+            return self.strict_second(entry, 0);
+        }
         self.second_result_precise_depth(entry, past_branches, 0)
     }
 
@@ -2782,6 +2828,9 @@ impl CallerIndex {
         factory: &mut InstructionInfoFactory,
         callees: &mut HashMap<u64, bool>,
     ) -> bool {
+        if self.strict {
+            return self.preserves_rdx(start, factory);
+        }
         let mut seen: HashSet<u64> = HashSet::new();
         let mut work = vec![start];
         let mut steps = 0usize;
@@ -3213,6 +3262,8 @@ impl CodeScan {
         tail_jumps.finish();
         (
             CallerIndex {
+                strict: false,
+                stack_growth: [None; 2],
                 code,
                 calls,
                 jumps,
@@ -3646,6 +3697,7 @@ fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u
 /// A function some return of which shows no value already, and whose tail
 /// calls (if any) are its only other exits, is left to the layers before.
 /// So is a function whose own prototype the image documents.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn forget_unread_result(
     ir: &FunctionIr,
     function: &mut Function,
@@ -3653,13 +3705,24 @@ pub(crate) fn forget_unread_result(
     handed_on: bool,
     call_boundaries: bool,
     go_return_recovery: bool,
+    strict: bool,
+    pair_plan: Option<&super::pair_results::Plan>,
 ) -> Option<UnreadResult> {
+    if strict
+        && pair_plan.is_some_and(|plan| plan.evidence != super::pair_results::Evidence::Unknown)
+    {
+        return None;
+    }
     let mut shows = false;
     let mut shows_pair = false;
+    let mut shows_vector = false;
     for block in &function.blocks {
         match &block.term {
             Terminator::Return { values, .. } => {
                 shows |= super::emit::returned(function, values).is_some();
+                shows_vector |= values
+                    .iter()
+                    .any(|(loc, _)| matches!(loc, RetLoc::Vector(_)));
                 shows_pair |= values
                     .iter()
                     .any(|(loc, _)| matches!(loc, RetLoc::Second(_)));
@@ -3686,18 +3749,29 @@ pub(crate) fn forget_unread_result(
         && callees.go_compiled_entry(function.entry)
         && callees.go_return(function.entry).is_none();
     let unread = if use_go_unread {
-        callees.unread_result_go(function.entry)?
+        callees.unread_result_go(function.entry, strict)?
     } else if handed_on {
         callees
-            .unread_result_handed_on(function.entry)
-            .or_else(|| callees.unread_result(function.entry))?
+            .unread_result_handed_on(function.entry, strict)
+            .or_else(|| callees.unread_result(function.entry, strict))?
     } else {
-        callees.unread_result(function.entry)?
+        callees.unread_result(function.entry, strict)?
     };
     // The call-boundaries layer: a function the image exports, or one a
     // caller that exports itself hands the result on to, has callers the
     // image does not show.
-    if call_boundaries
+    if strict
+        && (callees.exported_entry(function.entry)
+            || unread
+                .handed_on
+                .iter()
+                .any(|&pc| callees.exported_entry(pc))
+            || shows_pair)
+    {
+        return None;
+    }
+    if !strict
+        && call_boundaries
         && (called_outside_with(callees, function.entry, &unread.handed_on, use_go_unread)
             || (shows_pair && rdx_forwarded_outside(callees, function.entry)))
     {
@@ -3710,12 +3784,15 @@ pub(crate) fn forget_unread_result(
     }
     // A caller that returns while XMM0 or ST0 still hold what the function
     // left there would hand on a floating-point result the function made.
-    if unread.float_handed_on && writes_float_result(ir) {
+    if unread.float_handed_on && ((strict && shows_vector) || writes_float_result(ir)) {
         return None;
     }
     // A jump to the entry must be the function's own.
-    let own: FastHashSet<u64> = function.insns.iter().map(|insn| insn.address).collect();
-    if !unread.jumps.iter().all(|jump| own.contains(jump)) {
+    if !unread
+        .jumps
+        .iter()
+        .all(|jump| function.insns.iter().any(|i| i.address == *jump))
+    {
         return None;
     }
     for block in &mut function.blocks {
@@ -3755,6 +3832,7 @@ pub(crate) fn called_outside_with(
 }
 
 const RDX_FORWARDING: SecondResultView = SecondResultView {
+    strict: false,
     call_boundaries: true,
     past_branches: false,
     extensions: false,
@@ -3815,11 +3893,11 @@ fn exported_above(
                 return false;
             }
             callees
-                .unread_result_go(caller)
+                .unread_result_go(caller, false)
                 .is_none_or(|answer| above(&answer.handed_on))
         } else {
             callees
-                .unread_result_handed_on(caller)
+                .unread_result_handed_on(caller, false)
                 .is_none_or(|answer| above(&answer.handed_on))
         }
     })

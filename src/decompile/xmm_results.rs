@@ -698,7 +698,10 @@ pub(crate) fn discharge(
                 return None;
             };
             let (loc, value) = super::emit::returned_at(function, values)?;
-            if !matches!(loc, RetLoc::Integer(_)) || !returned_call_result(function, value) {
+            if function.strict_returns
+                || !matches!(loc, RetLoc::Integer(_))
+                || !returned_call_result(function, value)
+            {
                 return None;
             }
             let last = block.first_insn + block.insn_count.checked_sub(1)?;
@@ -934,6 +937,60 @@ pub(crate) fn excuse(
                     })
                 })
         };
+        if profile.strict_returns() && entry.kind == IssueKind::FloatReturnNotRendered {
+            if convention == FloatConvention::GoInternalAmd64 {
+                return *go_unread_float.get_or_insert_with(|| {
+                    callees.go_compiled_entry(function.entry)
+                        && !callees.exported_entry(function.entry)
+                        && callees
+                            .unread_result_go(function.entry, true)
+                            .is_some_and(|u| {
+                                !u.float_handed_on
+                                    && u.jumps.is_empty()
+                                    && u.handed_on.iter().all(|&pc| !callees.exported_entry(pc))
+                            })
+                });
+            }
+            if !untouched(entry) {
+                return false;
+            }
+            if *unread_float
+                .get_or_insert_with(|| callees.unread_float_result(function.entry, true))
+            {
+                return true;
+            }
+            if entry.origins != RESULT {
+                return false;
+            }
+            let map = reaching.get_or_insert_with(|| reaching_return_calls(ir, convention));
+            if !map.converged || !map.by_return.contains_key(&entry.site) {
+                return false;
+            }
+            return *non_float_by_body.get_or_insert_with(|| {
+                if function.blocks.iter().any(|b| {
+                    matches!(
+                        b.term,
+                        Terminator::Unrecovered { .. } | Terminator::IndirectJump { .. }
+                    )
+                }) {
+                    return false;
+                }
+                let proven = |call: &RecoveredCall| {
+                    call.target
+                        .or_else(|| call.slot.and_then(|s| callees.slot_local_target(s)))
+                        .is_some_and(|pc| callees.non_float_return(pc, call_conv, true))
+                };
+                calls.calls.iter().filter(|c| c.tail).all(proven)
+                    && map.by_return.values().all(|state| {
+                        !state.entry_reaches
+                            && !state.written_reaches
+                            && state.calls.as_ref().is_some_and(|pcs| {
+                                !pcs.is_empty()
+                                    && pcs.iter().all(|&pc| call_at(pc).is_some_and(proven))
+                            })
+                    })
+            });
+        }
         if !sysv_or_aapcs {
             // Generation 7 on Go ABIInternal AMD64: if every caller in the image
             // overwrites all return registers (including `xmm0`) before reading
@@ -946,7 +1003,7 @@ pub(crate) fn excuse(
                 let go_unread = *go_unread_float.get_or_insert_with(|| {
                     callees.go_compiled_entry(function.entry)
                         && callees
-                            .unread_result_go(function.entry)
+                            .unread_result_go(function.entry, profile.strict_returns())
                             .is_some_and(|unread| {
                                 !unread.float_handed_on
                                     && !(call_boundaries
@@ -1004,15 +1061,17 @@ pub(crate) fn excuse(
             // caller, so it rules nothing out.
             IssueKind::FloatReturnNotRendered => {
                 let caller_unread = *unread.get_or_insert_with(|| {
-                    callees.unread_result(function.entry).is_some_and(|unread| {
-                        !unread.float_handed_on
-                            && !(call_boundaries
-                                && super::return_uses::called_outside(
-                                    callees,
-                                    function.entry,
-                                    &unread.handed_on,
-                                ))
-                    })
+                    callees
+                        .unread_result(function.entry, profile.strict_returns())
+                        .is_some_and(|unread| {
+                            !unread.float_handed_on
+                                && !(call_boundaries
+                                    && super::return_uses::called_outside(
+                                        callees,
+                                        function.entry,
+                                        &unread.handed_on,
+                                    ))
+                        })
                 });
                 if caller_unread {
                     return true;
@@ -1020,8 +1079,9 @@ pub(crate) fn excuse(
                 if !return_precision {
                     return false;
                 }
-                if *unread_float.get_or_insert_with(|| callees.unread_float_result(function.entry))
-                {
+                if *unread_float.get_or_insert_with(|| {
+                    callees.unread_float_result(function.entry, profile.strict_returns())
+                }) {
                     return true;
                 }
                 // A returning (non-noreturn) tail call to a proven void/integer
@@ -1239,7 +1299,7 @@ fn call_is_returning_non_float(
         if callees.go_return_non_float(target) {
             return true;
         }
-        if callees.non_float_return(target, convention) {
+        if callees.non_float_return(target, convention, false) {
             return true;
         }
     }
@@ -1342,6 +1402,7 @@ pub(crate) fn reads_entry_return_register(ir: &FunctionIr, convention: FloatConv
 /// (`xmm0`/`v0`) at one return instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReturnXmmState {
+    pub(crate) entry_reaches: bool,
     /// A local write to `xmm0`/`v0` can reach this return.
     pub(crate) written_reaches: bool,
     /// Sorted, deduplicated call instruction addresses whose `xmm0`/`v0` result
@@ -1379,6 +1440,10 @@ pub(crate) fn reaching_return_calls(
     let n = ir.blocks.len();
     let mut reached = vec![false; n];
     let mut written_in = vec![false; n];
+    // Keep the entry bit independent of writes, calls and unknown states
+    // at a merge. One bit per block, shared across fixed-point passes.
+    let mut entry_in = vec![false; n];
+    entry_in[entry] = true;
     // `Some(pcs)` holds sorted unique call addresses; `None` means unknown/overflowed.
     let mut calls_in: Vec<Option<Vec<u64>>> = vec![Some(Vec::new()); n];
     reached[entry] = true;
@@ -1425,6 +1490,7 @@ pub(crate) fn reaching_return_calls(
                 continue;
             }
             let mut w_live = written_in[pos];
+            let mut e_live = entry_in[pos];
             let mut c_live = calls_in[pos].clone();
             for insn in &block.instructions {
                 let s = zero_step(insn, convention)
@@ -1432,11 +1498,13 @@ pub(crate) fn reaching_return_calls(
                 match s {
                     Step::Plain { writes, .. } => {
                         if writes & 1 != 0 {
+                            e_live = false;
                             w_live = true;
                             c_live = Some(Vec::new());
                         }
                     }
                     Step::Call { .. } => {
+                        e_live = false;
                         w_live = false;
                         c_live = Some(vec![insn.address]);
                     }
@@ -1449,6 +1517,10 @@ pub(crate) fn reaching_return_calls(
                 let Some(&next_idx) = index.get(next) else {
                     continue;
                 };
+                if e_live && !entry_in[next_idx] {
+                    entry_in[next_idx] = true;
+                    changed = true;
+                }
                 if !reached[next_idx] {
                     reached[next_idx] = true;
                     written_in[next_idx] = w_live;
@@ -1494,6 +1566,7 @@ pub(crate) fn reaching_return_calls(
             continue;
         }
         let mut w_live = written_in[pos];
+        let mut e_live = entry_in[pos];
         let mut c_live = calls_in[pos].clone();
         for insn in &block.instructions {
             let s = zero_step(insn, convention)
@@ -1501,11 +1574,13 @@ pub(crate) fn reaching_return_calls(
             match s {
                 Step::Plain { writes, .. } => {
                     if writes & 1 != 0 {
+                        e_live = false;
                         w_live = true;
                         c_live = Some(Vec::new());
                     }
                 }
                 Step::Call { .. } => {
+                    e_live = false;
                     w_live = false;
                     c_live = Some(vec![insn.address]);
                 }
@@ -1517,6 +1592,7 @@ pub(crate) fn reaching_return_calls(
         out.by_return.insert(
             last.address,
             ReturnXmmState {
+                entry_reaches: e_live,
                 written_reaches: w_live,
                 calls: c_live,
             },

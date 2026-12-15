@@ -1835,6 +1835,7 @@ fn native_with_scratch(
             profile.has_a64_gaps(),
             profile.has_call_reads(),
             profile.has_return_precision(),
+            profile.strict_returns(),
         )
     };
     let mut pair_plan = pair_plan_of(&ir, side.as_ref());
@@ -2777,7 +2778,9 @@ fn typed_text(
             if let Terminator::Return { values, .. } = &mut block.term {
                 let prior = values.len();
                 values.retain(|(loc, _)| match loc {
-                    RetLoc::Integer(_) => integer,
+                    // Strict scalar selection already committed any valid
+                    // removal. A declaration cannot repair disagreeing exits.
+                    RetLoc::Integer(_) => integer || (profile.strict_returns() && !managed_void),
                     RetLoc::Vector(_) => !integer && !managed_void,
                     RetLoc::Second(_) => false,
                     _ => true,
@@ -2801,7 +2804,7 @@ fn typed_text(
                     let prior = values.len();
                     values.retain(|&(loc, val)| {
                         let keep = match loc {
-                            RetLoc::Integer(_) => integer,
+                            RetLoc::Integer(_) => integer || (profile.strict_returns() && vector),
                             RetLoc::Vector(_) => vector,
                             RetLoc::Second(_) => false,
                             _ => true,
@@ -2877,6 +2880,8 @@ fn typed_text(
                     profile.has_source_structure(),
                     profile.has_call_boundaries(),
                     profile.has_return_recovery(),
+                    profile.strict_returns(),
+                    pair_plan,
                 )
             })
             .flatten();
@@ -3286,6 +3291,131 @@ fn refine_float_returns(
     use super::calls::FloatLane;
     use super::hir::{RetLoc, Terminator};
 
+    if profile.strict_returns() {
+        function.strict_returns = true;
+        let Some(abi) = calls::function_convention(ir, side) else {
+            return;
+        };
+        if matches!(
+            abi,
+            crate::ir::CallConvention::GoInternalAmd64 | crate::ir::CallConvention::GoInternalArm64
+        ) || callees.go_compiled_entry(ir.entry)
+        {
+            return;
+        }
+        let mut declared = None;
+        if profile.has_managed_abi() && abi == crate::ir::CallConvention::SysvAmd64 {
+            if let Some(ret) = callees.native_aot_return(ir.entry) {
+                declared = Some(match ret {
+                    calls::ManagedReturn::Single => FloatLane::Float,
+                    calls::ManagedReturn::Double => FloatLane::Double,
+                    _ => return,
+                });
+            }
+            if let Some(sig) = callees.native_aot_signature(ir.entry) {
+                let lane = match sig.result() {
+                    calls::managed::Class::Single => FloatLane::Float,
+                    calls::managed::Class::Double => FloatLane::Double,
+                    _ => return,
+                };
+                if declared.is_some_and(|d| d != lane) {
+                    return;
+                }
+                declared = Some(lane);
+            }
+        }
+        if let Some(proto) = callees.prototype(&calls::Callee::Address(ir.entry)) {
+            use super::protos::{self, FloatKind, TypeKind};
+            let Some(row) = protos::by_row_id(protos::RowId(proto.row)) else {
+                return;
+            };
+            if row.is_unprototyped() || row.noreturn() != protos::NoReturn::Returns {
+                return;
+            }
+            let lane = match row.return_type().resolved().kind() {
+                TypeKind::Float(FloatKind::Float) => FloatLane::Float,
+                TypeKind::Float(FloatKind::Double) => FloatLane::Double,
+                _ => return,
+            };
+            if declared.is_some_and(|d| d != lane) {
+                return;
+            }
+            declared = Some(lane);
+        }
+        let mut width = declared;
+        let mut passthrough = false;
+        let mut integer = false;
+        for block in &function.blocks {
+            let values = match &block.term {
+                Terminator::Return { values, .. } => values,
+                Terminator::TailCall { .. }
+                | Terminator::Unrecovered { .. }
+                | Terminator::IndirectJump { .. } => return,
+                _ => continue,
+            };
+            let mut found = false;
+            for &(loc, v) in values {
+                let var = match loc {
+                    RetLoc::Integer(var) => {
+                        integer |= super::summary::returned_value(function, var, v);
+                        continue;
+                    }
+                    RetLoc::Memory(_) | RetLoc::Preserved(_) => continue,
+                    RetLoc::Vector(var)
+                        if function.var_is(var, "xmm0")
+                            || function.var_is(var, "v0")
+                            || function.var_is(var, "arm_d0") =>
+                    {
+                        var
+                    }
+                    _ => return,
+                };
+                if found {
+                    return;
+                }
+                found = true;
+                let lane = if matches!(function.value(v).op,hir::Op::LiveIn(same) if same==var) {
+                    passthrough = true;
+                    continue;
+                } else if let Some(lane) = super::emit::phi_passthrough_lane(function, var, v, 0) {
+                    passthrough = true;
+                    lane
+                } else if let Some((_, lane)) = super::emit::vector_lane(function, var, v) {
+                    lane
+                } else {
+                    return;
+                };
+                if lane == FloatLane::Register || width.is_some_and(|w| w != lane) {
+                    return;
+                }
+                width = Some(lane);
+            }
+            if !found {
+                return;
+            }
+        }
+        let Some(width) = width else {
+            return;
+        };
+        if declared.is_none()
+            && (integer
+                || (passthrough
+                    && !super::xmm_results::reads_entry_return_register(ir, float_convention)))
+        {
+            return;
+        }
+        // All exits and the declaration agree. No fallible step follows.
+        function.float_passthrough_lane = Some(width);
+        if integer {
+            for block in &mut function.blocks {
+                if let Terminator::Return { values, .. } = &mut block.term {
+                    values.retain(|(loc, _)| !matches!(loc, RetLoc::Integer(_)));
+                }
+            }
+            function.recount();
+        }
+        return;
+    }
     // Pass 1: drop consumed integer leftovers on returns that hold a scalar
     // floating-point result (either direct `vector_lane` or a passthrough `Phi`).
     let mut drop_int_on: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();

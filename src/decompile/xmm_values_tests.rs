@@ -1340,6 +1340,13 @@ fn sysv_amd64_renders_floating_point_call_arguments_and_xmm0_return() {
         &sysv_graph,
         profile::for_graph(profile::current(), &sysv_graph),
     );
+    // The unknown call also defines RAX. The old renderer silently dropped it.
+    assert_eq!(res.status(), DecompilationStatus::Partial);
+    let seven = profile::profile(
+        (profile::current().id & !profile::GENERATION_FIELD) | profile::GENERATION_SEVEN_BITS,
+    )
+    .unwrap();
+    let res = run_with(&sysv_graph, profile::for_graph(seven, &sysv_graph));
     assert_eq!(
         res.status(),
         DecompilationStatus::Complete,
@@ -1582,12 +1589,82 @@ fn a_float_parameter_and_a_stack_parameter_keep_their_positions() {
 }
 
 #[test]
+fn strict67_consumed_integer_can_still_be_a_mixed_return() {
+    let mut f = graph(&[
+        (&[&[0x8b, 7], &[0x85, 0xc0], &[0x74, 5]], &[1, 2]),
+        (&[&[0xf2, 0x0f, 0x10, 6], RET], &[]),
+        (&[&[0xf2, 0x0f, 0x10, 2], RET], &[]),
+    ]);
+    f.format = "elf".to_owned();
+    let out = super::pipeline::run_with(
+        &f,
+        &super::pipeline::Context::for_profile(profile::current()),
+        &NoCallees,
+    );
+    assert_eq!(out.decompilation.status, DecompilationStatus::Partial);
+    // The same instructions have an unambiguous scalar interpretation
+    // when an independent declaration rules out a simultaneous RAX.
+    struct Double;
+    impl super::calls::CalleeSource for Double {
+        fn native_aot_return(&self, _: u64) -> Option<super::calls::ManagedReturn> {
+            Some(super::calls::ManagedReturn::Double)
+        }
+    }
+    let declared = super::pipeline::run_with(
+        &f,
+        &super::pipeline::Context::for_profile(profile::current()),
+        &Double,
+    );
+    assert_eq!(declared.decompilation.status, DecompilationStatus::Complete);
+}
+
+#[test]
+fn strict67_scalar_width_must_agree_at_each_return() {
+    for (prefix, status) in [
+        (0xf2, DecompilationStatus::Complete),
+        (0xf3, DecompilationStatus::Partial),
+    ] {
+        let mut f = graph(&[
+            (&[&[0x85, 0xff], &[0x74, 5]], &[1, 2]),
+            (&[&[0xf2, 0x0f, 0x10, 6], RET], &[]),
+            (&[&[prefix, 0x0f, 0x10, 2], RET], &[]),
+        ]);
+        f.format = "elf".to_owned();
+        let out = super::pipeline::run_with(
+            &f,
+            &super::pipeline::Context::for_profile(profile::current()),
+            &NoCallees,
+        );
+        assert_eq!(out.decompilation.status, status);
+    }
+}
+
+#[test]
+fn strict67_store_does_not_disprove_entry_on_a_sibling_path() {
+    let mut f = graph(&[
+        (&[&[0x48, 0x85, 0xff], &[0x74, 6]], &[1, 2]),
+        (&[&[0x0f, 0x57, 0xc0], &[0x0f, 0x11, 7]], &[2]),
+        (&[RET], &[]),
+    ]);
+    f.format = "elf".to_owned();
+    let out = super::pipeline::run_with(
+        &f,
+        &super::pipeline::Context::for_profile(profile::current()),
+        &NoCallees,
+    );
+    assert_eq!(out.decompilation.status, DecompilationStatus::Partial);
+}
+
+#[test]
 fn generation_seven_float_return_rendering_and_non_float_proofs() {
     use super::calls::{Callee, CalleeSource, Prototype};
     use crate::decompile::pipeline;
     use crate::ir::CallConvention;
 
-    let current = profile::current();
+    let current = profile::profile(
+        (profile::current().id & !profile::GENERATION_FIELD) | profile::GENERATION_SEVEN_BITS,
+    )
+    .unwrap();
     let gen6 =
         profile::profile((current.id & !profile::GENERATION_FIELD) | profile::GENERATION_SIX_BITS)
             .expect("valid gen6 profile");
@@ -1671,10 +1748,15 @@ fn generation_seven_float_return_rendering_and_non_float_proofs() {
                 _ => None,
             }
         }
-        fn unread_float_result(&self, address: u64) -> bool {
+        fn unread_float_result(&self, address: u64, _strict: bool) -> bool {
             address == self.unread_entry
         }
-        fn non_float_return(&self, address: u64, _convention: CallConvention) -> bool {
+        fn non_float_return(
+            &self,
+            address: u64,
+            _convention: CallConvention,
+            _strict: bool,
+        ) -> bool {
             address == self.free_addr
         }
     }
@@ -1697,6 +1779,10 @@ fn generation_seven_float_return_rendering_and_non_float_proofs() {
     };
     let (st7, txt7) = run_with_callees(&tail_graph, current, &c_free);
     assert_eq!(st7, DecompilationStatus::Complete, "{txt7}");
+    assert_eq!(
+        run_with_callees(&tail_graph, profile::current(), &c_free).0,
+        DecompilationStatus::Partial
+    );
     let (st6, txt6) = run_with_callees(&tail_graph, gen6, &c_free);
     assert_eq!(st6, DecompilationStatus::Partial, "{txt6}");
 
@@ -1809,7 +1895,12 @@ fn generation_seven_float_return_rendering_and_non_float_proofs() {
                 _ => None,
             }
         }
-        fn non_float_return(&self, address: u64, _convention: CallConvention) -> bool {
+        fn non_float_return(
+            &self,
+            address: u64,
+            _convention: CallConvention,
+            _strict: bool,
+        ) -> bool {
             address == self.a || address == self.b
         }
     }
@@ -1820,6 +1911,10 @@ fn generation_seven_float_return_rendering_and_non_float_proofs() {
     };
     let (st_j7, txt_j7) = run_with_callees(&join_graph, current, &c_two);
     assert_eq!(st_j7, DecompilationStatus::Complete, "{txt_j7}");
+    assert_eq!(
+        run_with_callees(&join_graph, profile::current(), &c_two).0,
+        DecompilationStatus::Partial
+    );
     let (st_j6, txt_j6) = run_with_callees(&join_graph, gen6, &c_two);
     assert_eq!(st_j6, DecompilationStatus::Partial, "{txt_j6}");
 

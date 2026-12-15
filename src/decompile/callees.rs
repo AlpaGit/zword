@@ -274,6 +274,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_return_precision() {
         hasher.update(b"\0return-precision/v1");
     }
+    if semantic.strict_returns() {
+        hasher.update(b"\0strict-return-provenance/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2708,16 +2711,21 @@ impl CalleeSource for CalleeNames {
             .is_some_and(|r| r.lookup_non_float(address))
     }
 
-    fn unread_float_result(&self, address: u64) -> bool {
+    fn unread_float_result(&self, address: u64, strict: bool) -> bool {
         self.reads
             .as_ref()
-            .is_some_and(|reads| reads.unread_float_result(address, self))
+            .is_some_and(|reads| reads.unread_float_result(address, self, strict))
     }
 
-    fn non_float_return(&self, address: u64, convention: crate::ir::CallConvention) -> bool {
+    fn non_float_return(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+        strict: bool,
+    ) -> bool {
         self.reads
             .as_ref()
-            .is_some_and(|reads| reads.non_float_return(address, convention, self))
+            .is_some_and(|reads| reads.non_float_return(address, convention, self, strict))
     }
 
     fn go_legacy_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
@@ -2885,8 +2893,9 @@ impl CalleeSource for CalleeNames {
     fn unread_result(
         &self,
         address: u64,
+        strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
-        self.reads.as_ref()?.unread_result(address)
+        self.reads.as_ref()?.unread_result(address, strict)
     }
 
     fn second_result(
@@ -2894,10 +2903,10 @@ impl CalleeSource for CalleeNames {
         address: u64,
         view: super::pair_results::SecondResultView,
     ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
-        let answer = if view.x64_precision {
+        let answer = if view.x64_precision || view.strict {
             self.reads
                 .as_ref()?
-                .second_result_precise(address, view.past_branches)
+                .second_result_precise(address, view.past_branches, view.strict)
         } else {
             self.reads.as_ref()?.second_result(address)
         };
@@ -2907,17 +2916,22 @@ impl CalleeSource for CalleeNames {
     fn unread_result_handed_on(
         &self,
         address: u64,
+        strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
-        self.reads.as_ref()?.unread_result_handed_on(address)
+        self.reads
+            .as_ref()?
+            .unread_result_handed_on(address, strict)
     }
 
     fn unread_result_go(
         &self,
         address: u64,
+        strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         let returns = self.go_returns.as_deref();
         self.reads.as_ref()?.unread_result_go(
             address,
+            strict,
             &|pc| returns.is_some_and(|r| r.lookup(pc) == Some(crate::go_pclntab::GoReturn::Void)),
             &|pc| {
                 returns.is_some_and(|r| r.lookup(pc) == Some(crate::go_pclntab::GoReturn::NonVoid))

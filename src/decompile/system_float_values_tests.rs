@@ -450,6 +450,7 @@ impl super::calls::CalleeSource for Evidence {
     fn unread_result(
         &self,
         address: u64,
+        _strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         (address == ENTRY)
             .then(|| self.unread.clone().map(std::sync::Arc::new))

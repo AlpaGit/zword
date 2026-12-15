@@ -562,14 +562,14 @@ pub trait CalleeSource {
     /// Generation 7: every caller in the image overwrites all result registers
     /// including XMM0/ST0, recursively through callers that hand them on, with
     /// no address taken, no external export, and only own jumps to the entry.
-    fn unread_float_result(&self, _address: u64) -> bool {
+    fn unread_float_result(&self, _address: u64, _strict: bool) -> bool {
         false
     }
 
     /// Generation 7: inductive proof that `address` has at least one returning
     /// exit (not `noreturn`) and cannot return a floating-point value under
     /// `convention`.
-    fn non_float_return(&self, _address: u64, _convention: CallConvention) -> bool {
+    fn non_float_return(&self, _address: u64, _convention: CallConvention, _strict: bool) -> bool {
         false
     }
 
@@ -984,6 +984,7 @@ pub trait CalleeSource {
     fn unread_result(
         &self,
         _address: u64,
+        _strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         None
     }
@@ -1016,6 +1017,7 @@ pub trait CalleeSource {
     fn unread_result_handed_on(
         &self,
         _address: u64,
+        _strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         None
     }
@@ -1024,6 +1026,7 @@ pub trait CalleeSource {
     fn unread_result_go(
         &self,
         _address: u64,
+        _strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         None
     }
@@ -2080,6 +2083,30 @@ fn written_lane(function: &Function, value: ValueId, depth: u8) -> Option<FloatL
             lane
         }
         _ => None,
+    }
+}
+
+/// An argument hint can come from just one phi arm. Return arbitration
+/// needs the same scalar width on every arm, including selects.
+pub(super) fn agrees_on_scalar(
+    function: &Function,
+    value: ValueId,
+    lane: FloatLane,
+    depth: u8,
+) -> bool {
+    if lane == FloatLane::Register || depth >= 8 {
+        return false;
+    }
+    let agrees = |v| agrees_on_scalar(function, v, lane, depth + 1);
+    match &function.value(value).op {
+        Op::Phi { inputs, .. } => {
+            !inputs.is_empty()
+                && inputs.len() <= 16
+                && inputs.iter().all(|&(_, v)| v != value && agrees(v))
+        }
+        Op::Select { t, f, .. } => agrees(*t) && agrees(*f),
+        Op::Bin(BinaryOp::And | BinaryOp::Or | BinaryOp::Xor, a, b) => agrees(*a) && agrees(*b),
+        _ => written_lane(function, value, depth) == Some(lane),
     }
 }
 

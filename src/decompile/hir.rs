@@ -1064,9 +1064,13 @@ pub struct Function {
     /// Generation 7: scalar floating-point return lane proven across this
     /// function so a return that passes the entry register (`xmm0`/`v0`)
     /// through untouched, or joins it with values of the same lane, renders
-    /// that lane instead of omitting the return value.
+    /// that lane instead of omitting the return value. Generation 8 uses
+    /// this same proof for direct scalar results across all exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub float_passthrough_lane: Option<super::calls::FloatLane>,
+    /// Generation 8 arbitrates return locations once, before rendering.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_returns: bool,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -1095,6 +1099,7 @@ impl Function {
         self.fragment_exits = Vec::new();
         self.function_ends = Vec::new();
         self.float_passthrough_lane = None;
+        self.strict_returns = false;
     }
 
     pub fn var_name(&self, var: VarId) -> String {

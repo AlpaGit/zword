@@ -313,14 +313,19 @@ impl CalleeSource for ElfPltExports<'_> {
             .is_some_and(|proofs| proofs.go_return_non_float(address))
     }
 
-    fn unread_float_result(&self, address: u64) -> bool {
+    fn unread_float_result(&self, address: u64, strict: bool) -> bool {
         self.proofs
-            .is_some_and(|proofs| proofs.unread_float_result(address))
+            .is_some_and(|proofs| proofs.unread_float_result(address, strict))
     }
 
-    fn non_float_return(&self, address: u64, convention: crate::ir::CallConvention) -> bool {
+    fn non_float_return(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+        strict: bool,
+    ) -> bool {
         self.proofs
-            .is_some_and(|proofs| proofs.non_float_return(address, convention))
+            .is_some_and(|proofs| proofs.non_float_return(address, convention, strict))
     }
 
     fn native_aot_return(&self, address: u64) -> Option<super::calls::ManagedReturn> {
@@ -330,8 +335,9 @@ impl CalleeSource for ElfPltExports<'_> {
     fn unread_result_go(
         &self,
         address: u64,
+        strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
-        self.proofs?.unread_result_go(address)
+        self.proofs?.unread_result_go(address, strict)
     }
 
     fn go_legacy_assembly(&self, address: u64) -> Option<crate::go_pclntab::assembly::Contract> {
@@ -415,8 +421,9 @@ impl CalleeSource for ElfPltExports<'_> {
     fn unread_result(
         &self,
         address: u64,
+        strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
-        self.inner.unread_result(address)
+        self.inner.unread_result(address, strict)
     }
 
     fn second_result(
@@ -426,10 +433,21 @@ impl CalleeSource for ElfPltExports<'_> {
     ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
         // The PLT wrapper historically supplied no second-register
         // answers. Only expose RDX forwarding for the bit 52 export check.
-        if !view.call_boundaries {
+        if !view.call_boundaries && !view.strict {
             return None;
         }
         self.inner.second_result(address, view)
+    }
+
+    fn unread_result_handed_on(
+        &self,
+        address: u64,
+        strict: bool,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        if !strict {
+            return None;
+        }
+        self.inner.unread_result_handed_on(address, true)
     }
 
     fn string_at(&self, address: u64) -> Option<(String, bool)> {

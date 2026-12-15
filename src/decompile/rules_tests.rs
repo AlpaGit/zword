@@ -55,6 +55,7 @@ impl Sketch {
                 fragment_exits: Vec::new(),
                 function_ends: Vec::new(),
                 float_passthrough_lane: None,
+                strict_returns: false,
             },
             block: 0,
             current: 0,

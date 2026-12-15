@@ -262,8 +262,9 @@ impl CalleeSource for Pe32ImportThunks<'_> {
     fn unread_result(
         &self,
         address: u64,
+        strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
-        self.inner.unread_result(address)
+        self.inner.unread_result(address, strict)
     }
 
     fn second_result(
@@ -277,15 +278,17 @@ impl CalleeSource for Pe32ImportThunks<'_> {
     fn unread_result_handed_on(
         &self,
         address: u64,
+        strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
-        self.inner.unread_result_handed_on(address)
+        self.inner.unread_result_handed_on(address, strict)
     }
 
     fn unread_result_go(
         &self,
         address: u64,
+        strict: bool,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
-        self.inner.unread_result_go(address)
+        self.inner.unread_result_go(address, strict)
     }
 
     fn native_aot_return(&self, address: u64) -> Option<super::calls::ManagedReturn> {
@@ -300,12 +303,17 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.go_return_non_float(address)
     }
 
-    fn unread_float_result(&self, address: u64) -> bool {
-        self.inner.unread_float_result(address)
+    fn unread_float_result(&self, address: u64, strict: bool) -> bool {
+        self.inner.unread_float_result(address, strict)
     }
 
-    fn non_float_return(&self, address: u64, convention: crate::ir::CallConvention) -> bool {
-        self.inner.non_float_return(address, convention)
+    fn non_float_return(
+        &self,
+        address: u64,
+        convention: crate::ir::CallConvention,
+        strict: bool,
+    ) -> bool {
+        self.inner.non_float_return(address, convention, strict)
     }
 
     fn string_at(&self, address: u64) -> Option<(String, bool)> {

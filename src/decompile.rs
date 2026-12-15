@@ -3909,6 +3909,7 @@ mod tests {
             fn unread_result(
                 &self,
                 _: u64,
+                _strict: bool,
             ) -> Option<Arc<crate::decompile::return_uses::UnreadResult>> {
                 Some(Arc::new(crate::decompile::return_uses::UnreadResult {
                     calls: vec![0x1000],

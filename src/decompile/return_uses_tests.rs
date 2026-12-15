@@ -35,6 +35,168 @@ fn code(base: u64, after: &[u8], extra: &[(u64, &[u8])]) -> Vec<(u64, Vec<u8>)> 
     vec![(base, bytes)]
 }
 
+fn strict67_index(after: &[u8], extra: &[(u64, &[u8])]) -> CallerIndex {
+    let mut idx = CallerIndex::scan(code(0x1000, after, extra), &[], None, 0);
+    idx.use_strict_rules();
+    idx.set_functions(vec![
+        (0x1000, 0x1080),
+        (0x1080, 0x10c0),
+        (0x10c0, 0x1100),
+        (0x1100, 0x1120),
+        (0x1180, 0x11e0),
+    ]);
+    idx
+}
+
+#[test]
+fn strict67_callee_reads_live_results_before_killing_rax() {
+    let next = [call(5, 0x180).as_slice(), &[0xc3]].concat();
+    for read in [
+        &[0x48, 0x89, 0x17][..],
+        &[0xf2, 0x0f, 0x11, 0x07],
+        &[0xf2, 0x0f, 0x11, 0x0f],
+    ] {
+        let body = [read, &[0x31, 0xd2, 0x31, 0xc0, 0xc3]].concat();
+        let idx = strict67_index(&next, &[(0x180, &body)]);
+        assert!(idx.unread_result(0x1100).is_none(), "{read:x?}");
+        assert!(idx.unread_result_handed_on(0x1100).is_none());
+    }
+}
+
+#[test]
+fn strict67_indirect_call_can_consume_live_results() {
+    assert!(
+        strict67_index(&[0x31, 0xc0, 0xff, 0xd7, 0xc3], &[])
+            .unread_result(0x1100)
+            .is_none()
+    );
+}
+
+#[test]
+fn strict67_caller_saves_both_integer_and_double() {
+    let caller = strict67_index(&[0x48, 0x89, 0x07, 0xf2, 0x0f, 0x11, 0x47, 8, 0xc3], &[]);
+    assert!(caller.unread_float_result(0x1100).is_none());
+    assert!(caller.unread_result_handed_on(0x1100).is_none());
+}
+
+#[test]
+fn strict67_foreign_jump_above_float_forwarder() {
+    let top = [call(0x80, 0).as_slice(), &[0x0f, 0x0b]].concat();
+    let local = strict67_index(&[0xc3], &[(0x80, &top)]);
+    assert!(local.unread_float_result(0x1100).is_some());
+    let mut jump = call(0xc0, 0);
+    jump[0] = 0xe9;
+    let idx = strict67_index(&[0xc3], &[(0x80, &top), (0xc0, &jump)]);
+    assert!(idx.unread_float_result(0x1100).is_none());
+}
+
+#[test]
+fn strict67_real_jump_transmits_a_direct_read() {
+    let mut jump = call(0x80, 0x100);
+    jump[0] = 0xe9;
+    let caller = [call(0xc0, 0x80).as_slice(), &[0x48, 0x89, 0x17, 0xc3]].concat();
+    let idx = strict67_index(&[0x31, 0xd2, 0xc3], &[(0x80, &jump), (0xc0, &caller)]);
+    assert_eq!(
+        idx.second_result_precise(0x1100, true),
+        Some(SecondResult::Read { call: 0x10c0 })
+    );
+}
+
+#[test]
+fn strict67_stack_split_requires_matching_restores() {
+    let next = [call(5, 0x180).as_slice(), &[0xc3]].concat();
+    for (restore, allowed) in [(8, true), (16, false)] {
+        let stub = [
+            0x49, 0x3b, 0x66, 0x10, 0x76, 1, 0xc3, // cmp, jbe slow, ret
+            0x48, 0x89, 0x5c, 0x24, 8, 0xe8, 0x4f, 0, 0, 0, 0x48, 0x8b, 0x5c, 0x24, restore, 0xeb,
+            0xe8,
+        ];
+        let mut idx = strict67_index(&next, &[(0x180, &stub), (0x1e0, &[0xc3])]);
+        idx.functions_from_go = true;
+        idx.stack_growth[0] = Some(0x11e0);
+        assert_eq!(
+            idx.unread_result_go(0x1100, &|pc| pc == 0x1000, &|_| false)
+                .is_some(),
+            allowed
+        );
+    }
+}
+
+#[test]
+fn strict67_embedded_call_or_jump_is_not_a_reader() {
+    for opcode in [0xe9, 0xe8] {
+        let mut fake = call(0x82, 0x100);
+        fake[0] = opcode;
+        let wrapper = [&[0x48, 0xb8][..], &fake, &[0x48, 0x89, 0x17, 0xc3]].concat();
+        let caller = [call(0xc0, 0x80).as_slice(), &[0x48, 0x89, 0x17, 0xc3]].concat();
+        let idx = strict67_index(&[0x31, 0xd2, 0xc3], &[(0x80, &wrapper), (0xc0, &caller)]);
+        assert!(!matches!(
+            idx.second_result_precise(0x1100, true),
+            Some(SecondResult::Read { .. })
+        ));
+    }
+}
+
+#[test]
+fn strict67_shared_conditional_reader_is_not_a_pair_proof() {
+    let idx = strict67_index(
+        &[
+            0x85, 0xc0, 0x74, 3, 0x31, 0xd2, 0xc3, 0x48, 0x89, 0x17, 0xc3,
+        ],
+        &[
+            (0x100, &[0xb8, 1, 0, 0, 0, 0xba, 2, 0, 0, 0, 0xc3]),
+            (0x80, &[0xe9, 0x87, 0xff, 0xff, 0xff]),
+        ],
+    );
+    assert_eq!(idx.second_result_precise(0x1100, true), None);
+}
+
+#[test]
+fn strict67_callee_decode_or_budget_failure_is_not_preservation() {
+    let next = [call(5, 0x180).as_slice(), &[0x48, 0x89, 0x17, 0xc3]].concat();
+    for mut body in [vec![0x66; 16], vec![0x90; MAX_STEPS + 1]] {
+        body.extend([0x31, 0xd2, 0xc3]);
+        let mut bytes = code(0x1000, &next, &[]);
+        bytes[0].1.truncate(0x180);
+        bytes[0].1.extend(body);
+        let mut idx = CallerIndex::scan(bytes, &[], None, 0);
+        idx.use_strict_rules();
+        idx.set_functions(vec![(0x1000, 0x1080), (0x1100, 0x1120), (0x1180, 0x1500)]);
+        assert_eq!(idx.second_result_precise(0x1100, true), None);
+    }
+}
+
+#[test]
+fn strict67_go_secondary_vector_and_aliases() {
+    for read in [
+        &[0xf2, 0x0f, 0x11, 0x0d, 0, 1, 0, 0][..],
+        &[0xf2, 0x44, 0x0f, 0x11, 0x35, 0, 1, 0, 0],
+        &[0xc5, 0xfc, 0x11, 0x0d, 0, 1, 0, 0],
+    ] {
+        let mut idx = strict67_index(&[read, &[0xc3]].concat(), &[]);
+        idx.functions_from_go = true;
+        assert!(
+            idx.unread_result_go(0x1100, &|pc| pc == 0x1000, &|_| false)
+                .is_none(),
+            "{read:x?}"
+        );
+    }
+}
+
+#[test]
+fn strict67_go_fake_split_must_check_normal_path() {
+    let next = [call(5, 0x180).as_slice(), &[0xc3]].concat();
+    let stub = [
+        0x49, 0x3b, 0x66, 0x10, 0x76, 4, 0x48, 0x85, 0xdb, 0xc3, 0xe8, 0x51, 0, 0, 0, 0xeb, 0xef,
+    ];
+    let mut idx = strict67_index(&next, &[(0x180, &stub), (0x1e0, &[0xc3])]);
+    idx.functions_from_go = true;
+    assert!(
+        idx.unread_result_go(0x1100, &|_| false, &|_| false)
+            .is_none()
+    );
+}
+
 /// The unread-result answer for `base + CALLEE` of an ELF image at a
 /// position-independent base.
 fn answer(after: &[u8], extra: &[(u64, &[u8])]) -> Option<UnreadResult> {
@@ -342,7 +504,7 @@ impl CalleeSource for Callers {
         crate::decompile::callees::convert(found.prototype, "elf", "x86_64")
     }
 
-    fn unread_result(&self, _address: u64) -> Option<Arc<UnreadResult>> {
+    fn unread_result(&self, _address: u64, _strict: bool) -> Option<Arc<UnreadResult>> {
         self.unread.clone().map(Arc::new)
     }
 }

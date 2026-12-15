@@ -600,6 +600,9 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
                 || function.var_is(var, "v0")
                 || function.var_is(var, "arm_d0") =>
         {
+            if function.strict_returns && function.float_passthrough_lane.is_none() {
+                return None;
+            }
             if returned_value(function, var, value)
                 && let Some((shown, _)) = vector_lane(function, var, value)
             {
@@ -618,7 +621,7 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
     });
     match (integer, float) {
         (Some((_, value)), Some(float)) => {
-            if super::calls::leftover(function, value, true) {
+            if !function.strict_returns && super::calls::leftover(function, value, true) {
                 Some(float)
             } else {
                 integer
@@ -744,7 +747,7 @@ pub(super) fn float_passthrough_matches(
                     continue;
                 }
                 if let Some((_, here)) = vector_lane(function, var, input)
-                    && (here == lane || here == FloatLane::Register)
+                    && (here == lane || (!function.strict_returns && here == FloatLane::Register))
                 {
                     continue;
                 }
@@ -795,6 +798,9 @@ pub(super) fn phi_passthrough_lane(
             lane
         };
         if here == FloatLane::Register {
+            if function.strict_returns {
+                return None;
+            }
             continue;
         }
         if scalar.is_some_and(|prev| prev != here) {
@@ -816,7 +822,9 @@ pub(super) fn vector_lane(
     if function.var_is(var, "arm_d0") {
         arm32_d0_lane(function, value, 0)
     } else {
-        super::calls::float_lane(function, value)
+        super::calls::float_lane(function, value).filter(|(_, lane)| {
+            !function.strict_returns || super::calls::agrees_on_scalar(function, value, *lane, 0)
+        })
     }
 }
 

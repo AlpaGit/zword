@@ -2128,18 +2128,26 @@ fn generation_six_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
-fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+fn generation_seven_key(key: ProfileKey) -> ProfileKey {
     let mut key = with_elf_x64_refined_discovery(unary_integer_limit_key(key));
     key.semantic_profile = (key.semantic_profile & !semantic_profiles::GENERATION_FIELD)
-        | semantic_profiles::CURRENT_GENERATION_BITS;
-    // Generation 7 adds sound floating-point return rendering, non-float return proofs,
-    // and x86-64 pair-return caller and static vtable-array evidence.
+        | semantic_profiles::GENERATION_SEVEN_BITS;
     crate::decompile::callees::source_digest_for_profile(key.semantic_profile)
         .clone_into(key.callee_sources.get_or_insert_with(String::new));
     key
 }
 
-// Check every field, including discovery marker and callee digest. Match generations 7 to 4
+fn integer_limit_key(key: ProfileKey) -> ProfileKey {
+    let mut key = with_elf_x64_refined_discovery(unary_integer_limit_key(key));
+    key.semantic_profile = (key.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+        | semantic_profiles::CURRENT_GENERATION_BITS;
+    // Generation 8 uses strict return provenance under the same discovery marker.
+    crate::decompile::callees::source_digest_for_profile(key.semantic_profile)
+        .clone_into(key.callee_sources.get_or_insert_with(String::new));
+    key
+}
+
+// Check every field, including discovery marker and callee digest. Match generations 8 to 4
 // under v205 discovery, then generations 3 to 0 and the original unary key under v125.
 fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if *key == latest {
@@ -2149,6 +2157,7 @@ fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
         return false;
     }
     for bits in [
+        semantic_profiles::GENERATION_SEVEN_BITS,
         semantic_profiles::GENERATION_SIX_BITS,
         semantic_profiles::GENERATION_FIVE_BITS,
         semantic_profiles::GENERATION_FOUR_BITS,
@@ -3945,6 +3954,8 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         // Each candidate plan needs its own digest.
         headers.clone().map(integer_limit_key),
         arm_integer_limits(&key.name).then(|| integer_limit_key(newest.clone())),
+        headers.clone().map(generation_seven_key),
+        arm_integer_limits(&key.name).then(|| generation_seven_key(newest.clone())),
         headers.clone().map(generation_six_key),
         arm_integer_limits(&key.name).then(|| generation_six_key(newest.clone())),
         headers.clone().map(generation_five_key),
@@ -14018,6 +14029,7 @@ user-definitions
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
         assert!(keys.starts_with(&[
             now.clone(),
+            generation_seven_key(old.clone()),
             generation_six_key(old.clone()),
             generation_five_key(old.clone()),
             generation_four_key(old.clone()),

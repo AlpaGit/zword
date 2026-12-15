@@ -7948,14 +7948,19 @@ mod callee_log {
                 .is_some_and(|fact| fact.reads == 1)
         }
 
-        fn unread_float_result(&self, address: u64) -> bool {
+        fn unread_float_result(&self, address: u64, _strict: bool) -> bool {
             self.extension
                 .callee_arities
                 .get(&(address, UNREAD_FLOAT_RESULT))
                 .is_some_and(|fact| fact.reads == 1)
         }
 
-        fn non_float_return(&self, address: u64, convention: CallConvention) -> bool {
+        fn non_float_return(
+            &self,
+            address: u64,
+            convention: CallConvention,
+            _strict: bool,
+        ) -> bool {
             let Some(tag) = non_float_return_tag(convention) else {
                 return false;
             };
@@ -8129,7 +8134,7 @@ mod callee_log {
             self.extension.body_signatures.get(&address).map(Arc::clone)
         }
 
-        fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
+        fn unread_result(&self, address: u64, _strict: bool) -> Option<Arc<UnreadResult>> {
             self.extension.unread_results.get(&address).map(Arc::clone)
         }
 
@@ -8184,7 +8189,11 @@ mod callee_log {
             self.extension.vector_saves.get(&entry).copied()
         }
 
-        fn unread_result_handed_on(&self, address: u64) -> Option<Arc<UnreadResult>> {
+        fn unread_result_handed_on(
+            &self,
+            address: u64,
+            _strict: bool,
+        ) -> Option<Arc<UnreadResult>> {
             if self
                 .extension
                 .callee_arities
@@ -8197,7 +8206,7 @@ mod callee_log {
             serde_json::from_str(json).ok().map(Arc::new)
         }
 
-        fn unread_result_go(&self, address: u64) -> Option<Arc<UnreadResult>> {
+        fn unread_result_go(&self, address: u64, _strict: bool) -> Option<Arc<UnreadResult>> {
             if !self
                 .extension
                 .callee_arities
@@ -9041,8 +9050,8 @@ mod callee_log {
             true
         }
 
-        fn unread_float_result(&self, address: u64) -> bool {
-            if !self.inner.unread_float_result(address) {
+        fn unread_float_result(&self, address: u64, strict: bool) -> bool {
+            if !self.inner.unread_float_result(address, strict) {
                 return false;
             }
             self.log.borrow_mut().extension.callee_arities.insert(
@@ -9056,11 +9065,11 @@ mod callee_log {
             true
         }
 
-        fn non_float_return(&self, address: u64, convention: CallConvention) -> bool {
+        fn non_float_return(&self, address: u64, convention: CallConvention, strict: bool) -> bool {
             let Some(tag) = non_float_return_tag(convention) else {
                 return false;
             };
-            if !self.inner.non_float_return(address, convention) {
+            if !self.inner.non_float_return(address, convention, strict) {
                 return false;
             }
             self.log.borrow_mut().extension.callee_arities.insert(
@@ -9420,8 +9429,8 @@ mod callee_log {
         }
 
         /// The callers' evidence, as this run's caller index gave it.
-        fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
-            let answer = self.inner.unread_result(address);
+        fn unread_result(&self, address: u64, strict: bool) -> Option<Arc<UnreadResult>> {
+            let answer = self.inner.unread_result(address, strict);
             if let Some(unread) = &answer {
                 self.log
                     .borrow_mut()
@@ -9570,11 +9579,11 @@ mod callee_log {
         /// Under the same-answers layer only: a result the callers ignore
         /// even where a caller hands it on to callers that ignore it (the
         /// source-structure layer).
-        fn unread_result_handed_on(&self, address: u64) -> Option<Arc<UnreadResult>> {
+        fn unread_result_handed_on(&self, address: u64, strict: bool) -> Option<Arc<UnreadResult>> {
             if !self.same_answers {
                 return None;
             }
-            let answer = self.inner.unread_result_handed_on(address);
+            let answer = self.inner.unread_result_handed_on(address, strict);
             if let Some(unread) = &answer
                 && let Ok(json) = serde_json::to_string(&**unread)
             {
@@ -9587,11 +9596,11 @@ mod callee_log {
             answer
         }
 
-        fn unread_result_go(&self, address: u64) -> Option<Arc<UnreadResult>> {
+        fn unread_result_go(&self, address: u64, strict: bool) -> Option<Arc<UnreadResult>> {
             if !self.same_answers {
                 return None;
             }
-            let answer = self.inner.unread_result_go(address);
+            let answer = self.inner.unread_result_go(address, strict);
             if let Some(unread) = &answer
                 && let Ok(json) = serde_json::to_string(&**unread)
             {
@@ -10315,7 +10324,11 @@ mod callee_log_tests {
                 (address == 0x6000).then(|| "runtime_debuglock".to_owned())
             }
 
-            fn unread_result_handed_on(&self, address: u64) -> Option<Arc<UnreadResult>> {
+            fn unread_result_handed_on(
+                &self,
+                address: u64,
+                _strict: bool,
+            ) -> Option<Arc<UnreadResult>> {
                 (address == 0x7000).then(|| {
                     Arc::new(UnreadResult {
                         calls: vec![0x7100],
@@ -10350,12 +10363,12 @@ mod callee_log_tests {
             Some("runtime_debuglock")
         );
         assert_eq!(recording.data_name(0x6100), None);
-        let handed_on = recording.unread_result_handed_on(0x7000);
+        let handed_on = recording.unread_result_handed_on(0x7000, false);
         assert_eq!(
             handed_on.as_ref().map(|unread| unread.handed_on.clone()),
             Some(vec![0x7200])
         );
-        assert!(recording.unread_result_handed_on(0x7100).is_none());
+        assert!(recording.unread_result_handed_on(0x7100, false).is_none());
         assert!(recording.arm32_vfp_arguments());
         let log = recording.into_log();
         let bytes = log.encode(0x4030)?;
@@ -10377,8 +10390,8 @@ mod callee_log_tests {
             Some("runtime_debuglock")
         );
         assert_eq!(replay.data_name(0x6100), None);
-        assert_eq!(replay.unread_result_handed_on(0x7000), handed_on);
-        assert!(replay.unread_result_handed_on(0x7100).is_none());
+        assert_eq!(replay.unread_result_handed_on(0x7000, false), handed_on);
+        assert!(replay.unread_result_handed_on(0x7100, false).is_none());
         assert!(replay.arm32_vfp_arguments());
         assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x4030).is_err());
         // Each kind alone.
@@ -10387,7 +10400,7 @@ mod callee_log_tests {
                 as fn(&Recording<'_>),
             |r| assert!(r.string_at(0x5100).is_some()),
             |r| assert!(r.data_name(0x6000).is_some()),
-            |r| assert!(r.unread_result_handed_on(0x7000).is_some()),
+            |r| assert!(r.unread_result_handed_on(0x7000, false).is_some()),
             |r| assert!(r.arm32_vfp_arguments()),
         ] {
             let recording = Recording::for_profile(&Tables, now);
@@ -10435,7 +10448,7 @@ mod callee_log_tests {
             assert!(!recording.returns_void(&Callee::Slot(0x8000)));
             assert_eq!(recording.string_at(0x5000), None);
             assert_eq!(recording.data_name(0x6000), None);
-            assert!(recording.unread_result_handed_on(0x7000).is_none());
+            assert!(recording.unread_result_handed_on(0x7000, false).is_none());
             assert!(!recording.arm32_vfp_arguments());
             assert_eq!(
                 recording.into_log().encode(0)?,
@@ -12559,10 +12572,15 @@ mod tests {
             fn go_return_non_float(&self, address: u64) -> bool {
                 address == ENTRY + 0x10
             }
-            fn unread_float_result(&self, address: u64) -> bool {
+            fn unread_float_result(&self, address: u64, _strict: bool) -> bool {
                 address == ENTRY + 0x20
             }
-            fn non_float_return(&self, address: u64, convention: CallConvention) -> bool {
+            fn non_float_return(
+                &self,
+                address: u64,
+                convention: CallConvention,
+                _strict: bool,
+            ) -> bool {
                 matches!(
                     (address, convention),
                     (a, CallConvention::SysvAmd64) if a == ENTRY + 0x30
@@ -12600,6 +12618,7 @@ mod tests {
         }
         let current = profile::current();
         let view_gen7 = SecondResultView {
+            strict: false,
             x64_precision: true,
             ..Default::default()
         };
@@ -12611,12 +12630,12 @@ mod tests {
             }
             assert!(source.go_return_non_float(ENTRY + 0x10));
             assert!(!source.go_return_non_float(ENTRY + 0x11));
-            assert!(source.unread_float_result(ENTRY + 0x20));
-            assert!(source.non_float_return(ENTRY + 0x30, CallConvention::SysvAmd64));
-            assert!(source.non_float_return(ENTRY + 0x40, CallConvention::MicrosoftX64));
-            assert!(source.non_float_return(ENTRY + 0x50, CallConvention::Aapcs64));
-            assert!(source.non_float_return(ENTRY + 0x60, CallConvention::GoInternalAmd64));
-            assert!(source.non_float_return(ENTRY + 0x70, CallConvention::GoInternalArm64));
+            assert!(source.unread_float_result(ENTRY + 0x20, false));
+            assert!(source.non_float_return(ENTRY + 0x30, CallConvention::SysvAmd64, false));
+            assert!(source.non_float_return(ENTRY + 0x40, CallConvention::MicrosoftX64, false));
+            assert!(source.non_float_return(ENTRY + 0x50, CallConvention::Aapcs64, false));
+            assert!(source.non_float_return(ENTRY + 0x60, CallConvention::GoInternalAmd64, false));
+            assert!(source.non_float_return(ENTRY + 0x70, CallConvention::GoInternalArm64, false));
             assert_eq!(
                 source.second_result(ENTRY + 0x80, view_gen7).as_deref(),
                 Some(&SecondResult::ReadViaVtable {
@@ -12628,12 +12647,12 @@ mod tests {
             let replay = CalleeLog::decode_for(&bytes, ENTRY, current)?;
             assert!(replay.go_return_non_float(ENTRY + 0x10));
             assert!(!replay.go_return_non_float(ENTRY + 0x11));
-            assert!(replay.unread_float_result(ENTRY + 0x20));
-            assert!(replay.non_float_return(ENTRY + 0x30, CallConvention::SysvAmd64));
-            assert!(replay.non_float_return(ENTRY + 0x40, CallConvention::MicrosoftX64));
-            assert!(replay.non_float_return(ENTRY + 0x50, CallConvention::Aapcs64));
-            assert!(replay.non_float_return(ENTRY + 0x60, CallConvention::GoInternalAmd64));
-            assert!(replay.non_float_return(ENTRY + 0x70, CallConvention::GoInternalArm64));
+            assert!(replay.unread_float_result(ENTRY + 0x20, false));
+            assert!(replay.non_float_return(ENTRY + 0x30, CallConvention::SysvAmd64, false));
+            assert!(replay.non_float_return(ENTRY + 0x40, CallConvention::MicrosoftX64, false));
+            assert!(replay.non_float_return(ENTRY + 0x50, CallConvention::Aapcs64, false));
+            assert!(replay.non_float_return(ENTRY + 0x60, CallConvention::GoInternalAmd64, false));
+            assert!(replay.non_float_return(ENTRY + 0x70, CallConvention::GoInternalArm64, false));
             assert_eq!(
                 replay.second_result(ENTRY + 0x80, view_gen7).as_deref(),
                 Some(&SecondResult::ReadViaVtable {
@@ -12707,7 +12726,7 @@ mod tests {
                     _ => None,
                 }
             }
-            fn unread_result_go(&self, pc: u64) -> Option<Arc<UnreadResult>> {
+            fn unread_result_go(&self, pc: u64, _strict: bool) -> Option<Arc<UnreadResult>> {
                 (pc == ENTRY + 3).then(|| {
                     Arc::new(UnreadResult {
                         calls: vec![ENTRY + 0x20],
@@ -12738,7 +12757,7 @@ mod tests {
             );
             assert_eq!(source.go_return(ENTRY + 1), Some(GoReturn::Void));
             assert_eq!(source.go_return(ENTRY + 2), Some(GoReturn::NonVoid));
-            assert!(source.unread_result_go(ENTRY + 3).is_some());
+            assert!(source.unread_result_go(ENTRY + 3, false).is_some());
             let bytes = source.into_log().encode_v2(ENTRY)?;
             assert!(
                 CalleeLog::decode_for(&bytes, ENTRY, gen4).is_err(),
@@ -12752,8 +12771,8 @@ mod tests {
             assert_eq!(replay.go_return(ENTRY + 1), Some(GoReturn::Void));
             assert_eq!(replay.go_return(ENTRY + 2), Some(GoReturn::NonVoid));
             assert_eq!(replay.go_return(ENTRY + 3), None);
-            assert!(replay.unread_result_go(ENTRY + 3).is_some());
-            assert!(replay.unread_result_handed_on(ENTRY + 3).is_none());
+            assert!(replay.unread_result_go(ENTRY + 3, false).is_some());
+            assert!(replay.unread_result_handed_on(ENTRY + 3, false).is_none());
         }
         // Resuming a generation 4 plan records managed_input_arity in legacy
         // format so generation 4 artifacts stay byte-identical with 24a4baf.
@@ -15716,7 +15735,7 @@ mod tests {
                 (address == 0x402000).then(|| Arc::new(self.0.clone()))
             }
 
-            fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
+            fn unread_result(&self, address: u64, _strict: bool) -> Option<Arc<UnreadResult>> {
                 (address == 0x401000).then(|| Arc::new(self.1.clone()))
             }
         }
@@ -15727,7 +15746,10 @@ mod tests {
             recording.body_signature(0x402000, current).as_deref(),
             Some(&sig)
         );
-        assert_eq!(recording.unread_result(0x401000).as_deref(), Some(&unread));
+        assert_eq!(
+            recording.unread_result(0x401000, false).as_deref(),
+            Some(&unread)
+        );
         let encoded = recording.into_log().encode(0x401000)?;
         assert_eq!(encoded[0], 8);
         let decoded = callee_log::CalleeLog::decode(&encoded, 0x401000)?;
@@ -15735,20 +15757,26 @@ mod tests {
             decoded.body_signature(0x402000, current).as_deref(),
             Some(&sig)
         );
-        assert_eq!(decoded.unread_result(0x401000).as_deref(), Some(&unread));
+        assert_eq!(
+            decoded.unread_result(0x401000, false).as_deref(),
+            Some(&unread)
+        );
 
         let mut extended = source;
         extended.1.vector = Some(3);
         extended.1.handed_on = vec![0x400ff0, 0x401020];
         let recording = callee_log::Recording::new(&extended);
         assert_eq!(
-            recording.unread_result(0x401000).as_deref(),
+            recording.unread_result(0x401000, false).as_deref(),
             Some(&extended.1)
         );
         let mut bytes = recording.into_log().encode(0x401000)?;
         assert_eq!(bytes[0], 18);
         let replay = callee_log::CalleeLog::decode(&bytes, 0x401000)?;
-        assert_eq!(replay.unread_result(0x401000).as_deref(), Some(&extended.1));
+        assert_eq!(
+            replay.unread_result(0x401000, false).as_deref(),
+            Some(&extended.1)
+        );
         assert!(callee_log::CalleeLog::decode(&bytes[..bytes.len() - 1], 0x401000).is_err());
         bytes[0] = 8;
         assert!(callee_log::CalleeLog::decode(&bytes, 0x401000).is_err());

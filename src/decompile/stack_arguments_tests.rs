@@ -273,7 +273,7 @@ impl CalleeSource for Answers {
         entry == 0 && self.exported
     }
 
-    fn unread_result(&self, address: u64) -> Option<std::sync::Arc<UnreadResult>> {
+    fn unread_result(&self, address: u64, _strict: bool) -> Option<std::sync::Arc<UnreadResult>> {
         (address == 0 && self.unread).then(|| {
             std::sync::Arc::new(UnreadResult {
                 calls: vec![0x4000],

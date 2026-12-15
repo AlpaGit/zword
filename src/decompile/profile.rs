@@ -1192,6 +1192,10 @@ impl SemanticProfile {
         self.has_integer_limits() && self.generation() >= 7
     }
 
+    pub(crate) const fn strict_returns(&self) -> bool {
+        self.has_integer_limits() && self.generation() >= 8
+    }
+
     pub(crate) const fn has_go_headers(&self) -> bool {
         self.id & GO_HEADERS_PROFILE_OFFSET != 0
     }
@@ -1967,7 +1971,7 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
 const GENERATION_MARKER: ProfileId = 1 << 127;
 pub(crate) const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
-const CURRENT_GENERATION: u16 = 7;
+const CURRENT_GENERATION: u16 = 8;
 const fn generation_bits(number: u16) -> ProfileId {
     assert!(number < 4096);
     GENERATION_MARKER | ((number as ProfileId) << 115)
@@ -1980,6 +1984,7 @@ pub(crate) const GENERATION_THREE_BITS: ProfileId = generation_bits(3);
 pub(crate) const GENERATION_FOUR_BITS: ProfileId = generation_bits(4);
 pub(crate) const GENERATION_FIVE_BITS: ProfileId = generation_bits(5);
 pub(crate) const GENERATION_SIX_BITS: ProfileId = generation_bits(6);
+pub(crate) const GENERATION_SEVEN_BITS: ProfileId = generation_bits(7);
 pub(crate) const CURRENT_GENERATION_BITS: ProfileId = generation_bits(CURRENT_GENERATION);
 pub(crate) const EXTENDED_OFFSETS: ProfileId = ProfileId::MAX << 77;
 pub(crate) const CURRENT_OFFSETS: ProfileId =
@@ -7914,6 +7919,17 @@ mod tests {
         // Legacy rows have no twin; an unknown id stays unknown.
         assert_eq!(with_constant_literals(legacy_for_ir(32)), legacy_for_ir(32));
         assert_eq!(profile(CONSTANT_LITERALS_PROFILE_OFFSET | 0x20), None);
+    }
+
+    #[test]
+    fn strict67_binary_generation_and_digest() {
+        let current = current().id;
+        let old = (current & !GENERATION_FIELD) | generation_bits(7);
+        assert_eq!(current, (old & !GENERATION_FIELD) | generation_bits(8));
+        assert_ne!(
+            super::super::callees::source_digest_for_profile(current),
+            super::super::callees::source_digest_for_profile(old)
+        );
     }
 
     #[test]

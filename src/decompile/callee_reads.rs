@@ -3713,6 +3713,8 @@ fn arity_partition(mode: BodyMode) -> SignaturePartition {
     }
 }
 
+type UnreadCache = Mutex<HashMap<(u64, bool), Option<Arc<UnreadResult>>>>;
+
 /// The argument registers the functions of one stored binary read, opened
 /// lazily from the store and remembered for the process.
 pub struct StoredReads {
@@ -3741,8 +3743,9 @@ pub struct StoredReads {
     /// The image's caller index (the return-types layer), built on first
     /// use; `Some(None)` when the image has none.
     callers: Mutex<Option<Option<Arc<CallerIndex>>>>,
+    legacy_callers: Mutex<Option<Option<Arc<CallerIndex>>>>,
     /// Unread-result answers (the return-types layer), by entry.
-    unread: ShardedCache<u64, Option<Arc<UnreadResult>>>,
+    unread: ShardedCache<(u64, bool), Option<Arc<UnreadResult>>>,
     /// Per-body preserved-register summaries (`PassSet::CALLEE_PRESERVED_REGS`),
     /// by `(entry, abi_wire_tag)`.
     preserved_bodies: ShardedCache<(u64, u8), Option<Arc<crate::callee_effects::PreservedBody>>>,
@@ -3759,20 +3762,20 @@ pub struct StoredReads {
     /// Second-result answers (the pair-results layer), by entry.
     second: Mutex<HashMap<u64, Option<Arc<SecondResult>>>>,
     /// Generation 7 x86-64 pair-result answers, by `(entry, past_branches)`.
-    second_precise: ShardedCache<(u64, bool), Option<Arc<SecondResult>>>,
+    second_precise: ShardedCache<(u64, bool, bool), Option<Arc<SecondResult>>>,
     /// Generation 7 caller-side unread-float-result proofs, by entry.
-    unread_float: ShardedCache<u64, bool>,
+    unread_float: ShardedCache<(u64, bool), bool>,
     /// Generation 7 inductive non-float return proofs, by `(entry, conv_key)`.
-    non_float_returns: ShardedCache<(u64, u8), bool>,
+    non_float_returns: ShardedCache<(u64, u8, bool), bool>,
     /// Closed bodies (the valid-C layer, `analyze_closed`), by entry and
     /// convention.
     closed: Mutex<HashMap<(u64, std::mem::Discriminant<CallConvention>), Option<ClosedBody>>>,
     /// The same answers where a caller may hand the result on (the
     /// source-structure layer), by entry.
-    unread_handed_on: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
+    unread_handed_on: UnreadCache,
     /// Go ABIInternal amd64 unread-result answers (generation 5), by entry;
     /// empty on non-Go images so zero bytes are allocated there.
-    unread_go: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
+    unread_go: UnreadCache,
     /// The profiles signatures were asked under, in the order first asked.
     asked: Mutex<Vec<ProfileId>>,
     /// The image's ARM32 direct-call index (the called-starts layer),
@@ -3929,6 +3932,7 @@ impl StoredReads {
             integer_masks: ShardedCache::new(MAX_CACHED),
             signatures: Mutex::new(Partitions::default()),
             callers: Mutex::new(None),
+            legacy_callers: Mutex::new(None),
             unread: ShardedCache::new(MAX_CACHED),
             preserved_bodies: ShardedCache::new(MAX_CACHED),
             preserved_masks: ShardedCache::new(MAX_CACHED),
@@ -4482,13 +4486,16 @@ impl StoredReads {
     /// Whether every caller in the image ignores the result of the function
     /// at `entry` (the return-types layer, see `return_uses`), read once per
     /// process from the image's caller index, itself built once.
-    pub fn unread_result(&self, entry: u64) -> Option<Arc<UnreadResult>> {
-        if let Some(known) = self.unread.get(entry, &entry) {
+    pub fn unread_result(&self, entry: u64, strict: bool) -> Option<Arc<UnreadResult>> {
+        if let Some(known) = self.unread.get(entry, &(entry, strict)) {
             return known;
         }
-        let index = self.caller_index()?;
+        let index = self.caller_index_for(strict)?;
         let found = index.unread_result(entry).map(Arc::new);
-        self.unread.insert(entry, entry, found.clone());
+        if !self.capture_failed() {
+            self.unread
+                .insert(entry, (entry, strict), found.as_ref().map(Arc::clone));
+        }
         found
     }
 
@@ -4507,7 +4514,7 @@ impl StoredReads {
         }
         let image = self.image()?;
         let found = match image.info.architecture.as_str() {
-            "x86_64" => self.caller_index()?.second_result(entry),
+            "x86_64" => self.caller_index_for(false)?.second_result(entry),
             "aarch64" => self
                 .a64_callers()?
                 .second_result(entry)
@@ -4542,15 +4549,16 @@ impl StoredReads {
         &self,
         entry: u64,
         past_branches: bool,
+        strict: bool,
     ) -> Option<Arc<SecondResult>> {
-        let key = (entry, past_branches);
+        let key = (entry, past_branches, strict);
         if let Some(known) = self.second_precise.get(entry, &key) {
             return known;
         }
         let image = self.image()?;
         let found = match image.info.architecture.as_str() {
             "x86_64" => self
-                .caller_index()?
+                .caller_index_for(strict)?
                 .second_result_precise(entry, past_branches)
                 .map(Arc::new),
             _ => self.second_result(entry),
@@ -4566,21 +4574,37 @@ impl StoredReads {
     /// Generation 7: true when every caller in the image overwrites all result
     /// registers including XMM0/ST0, recursively through callers that hand them
     /// on, with no taken address, no external export, and only own jumps.
-    pub fn unread_float_result(&self, entry: u64, callees: &dyn CalleeSource) -> bool {
-        if let Some(known) = self.unread_float.get(entry, &entry) {
+    pub fn unread_float_result(
+        &self,
+        entry: u64,
+        callees: &dyn CalleeSource,
+        strict: bool,
+    ) -> bool {
+        if let Some(known) = self.unread_float.get(entry, &(entry, strict)) {
             return known;
         }
         let found = self
-            .caller_index()
+            .caller_index_for(strict)
             .and_then(|index| index.unread_float_result(entry))
             .is_some_and(|unread| {
-                !unread.float_handed_on
-                    && !super::return_uses::called_outside(callees, entry, &unread.handed_on)
+                if strict {
+                    // The strict walk checks every jump and retains the complete
+                    // chain. Repeating a narrower RAX query would lose exports.
+                    unread.jumps.is_empty()
+                        && !callees.exported_entry(entry)
+                        && unread
+                            .handed_on
+                            .iter()
+                            .all(|&pc| !callees.exported_entry(pc))
+                } else {
+                    !unread.float_handed_on
+                        && !super::return_uses::called_outside(callees, entry, &unread.handed_on)
+                }
             });
         if self.capture_failed() {
             return found;
         }
-        self.unread_float.insert(entry, entry, found);
+        self.unread_float.insert(entry, (entry, strict), found);
         found
     }
 
@@ -4592,17 +4616,25 @@ impl StoredReads {
         entry: u64,
         convention: CallConvention,
         callees: &dyn CalleeSource,
+        strict: bool,
     ) -> bool {
         let target = callees.local_plt_target(entry).unwrap_or(entry);
         let conv_key = convention_key(convention);
-        let key = (target, conv_key);
+        let key = (target, conv_key, strict);
         if let Some(known) = self.non_float_returns.get(target, &key) {
             return known;
         }
         let mut budget = 32usize;
         let mut stack = [0u64; 8];
-        let found =
-            self.non_float_return_rec(target, convention, callees, &mut budget, &mut stack, 0);
+        let found = self.non_float_return_rec(
+            target,
+            convention,
+            callees,
+            &mut budget,
+            &mut stack,
+            0,
+            strict,
+        );
         let tainted = self.capture_failed() || super::cancel::requested();
         if !tainted {
             self.non_float_returns.insert(target, key, found);
@@ -4610,6 +4642,7 @@ impl StoredReads {
         found
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn non_float_return_rec(
         &self,
         entry: u64,
@@ -4618,26 +4651,33 @@ impl StoredReads {
         budget: &mut usize,
         stack: &mut [u64; 8],
         depth: usize,
+        strict: bool,
     ) -> bool {
         let target = callees.local_plt_target(entry).unwrap_or(entry);
         let conv_key = convention_key(convention);
-        if let Some(known) = self.non_float_returns.get(target, &(target, conv_key)) {
+        if !strict
+            && let Some(known) = self
+                .non_float_returns
+                .get(target, &(target, conv_key, false))
+        {
             return known;
         }
-        if callees
+        let declared = callees
             .prototype(&super::calls::Callee::Address(target))
             .is_some_and(super::xmm_results::is_non_float_prototype)
-            || callees.returns_void(&super::calls::Callee::Address(target))
-        {
-            return true;
+            || (!strict && callees.returns_void(&super::calls::Callee::Address(target)))
+            || callees.native_aot_return(target).is_some_and(|ret| {
+                matches!(
+                    ret,
+                    super::calls::ManagedReturn::Void | super::calls::ManagedReturn::Integer
+                )
+            })
+            || callees.go_return_non_float(target);
+        if strict && !declared {
+            // A store alone cannot prove the class of an untyped result.
+            return false;
         }
-        if callees.native_aot_return(target).is_some_and(|ret| {
-            matches!(
-                ret,
-                super::calls::ManagedReturn::Void | super::calls::ManagedReturn::Integer
-            )
-        }) || callees.go_return_non_float(target)
-        {
+        if !strict && declared {
             return true;
         }
         if depth >= stack.len() || *budget == 0 || stack[..depth].contains(&target) {
@@ -4699,7 +4739,13 @@ impl StoredReads {
                             || warning.starts_with("interrupt or exception at ")
                     }
                 }));
-        if !graph_warnings_ok {
+        if !graph_warnings_ok
+            || (strict
+                && graph
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("indirect branch") || w.contains("indirect jump")))
+        {
             return false;
         }
         // Only allocated when an indirect-branch warning exists, to distinguish
@@ -4797,6 +4843,10 @@ impl StoredReads {
                             }
                         }
                         crate::ir::Effect::Branch {
+                            target: crate::ir::ControlTarget::Direct { address },
+                            condition: Some(_),
+                        } if strict && !block_starts.contains(address) => return false,
+                        crate::ir::Effect::Branch {
                             target: crate::ir::ControlTarget::Indirect { value },
                             condition: None,
                         } if block.successors.is_empty() => {
@@ -4816,7 +4866,7 @@ impl StoredReads {
                             target: crate::ir::ControlTarget::Indirect { .. },
                             ..
                         } => {
-                            if unresolved_indirect_branches.contains(&insn.address) {
+                            if strict || unresolved_indirect_branches.contains(&insn.address) {
                                 has_unverified_indirect_branch = true;
                             }
                         }
@@ -4860,10 +4910,11 @@ impl StoredReads {
         }
 
         let slot_is_non_float = |slot: u64, budget: &mut usize, stack: &mut [u64; 8]| -> bool {
-            if callees
-                .prototype(&super::calls::Callee::Slot(slot))
-                .is_some_and(super::xmm_results::is_non_float_prototype)
-                || callees.returns_void(&super::calls::Callee::Slot(slot))
+            if !strict
+                && (callees
+                    .prototype(&super::calls::Callee::Slot(slot))
+                    .is_some_and(super::xmm_results::is_non_float_prototype)
+                    || callees.returns_void(&super::calls::Callee::Slot(slot)))
             {
                 return true;
             }
@@ -4878,6 +4929,7 @@ impl StoredReads {
                     budget,
                     stack,
                     depth + 1,
+                    strict,
                 );
             }
             false
@@ -4897,12 +4949,43 @@ impl StoredReads {
         // clobbers `xmm0`/`v0` on return, proving this callee itself cannot
         // have a floating-point return ABI (when no written float return exists
         // and incoming `xmm0`/`v0` is never read).
-        let has_non_float_tail = tail_slots
-            .iter()
-            .any(|&slot| slot_is_non_float(slot, budget, stack))
-            || tail_direct.iter().any(|&dest| {
-                self.non_float_return_rec(dest, convention, callees, budget, stack, depth + 1)
-            });
+        if strict {
+            if !tail_slots
+                .iter()
+                .all(|&s| slot_is_non_float(s, budget, stack))
+                || !tail_direct.iter().all(|&dest| {
+                    self.non_float_return_rec(
+                        dest,
+                        convention,
+                        callees,
+                        budget,
+                        stack,
+                        depth + 1,
+                        true,
+                    )
+                })
+            {
+                return false;
+            }
+            if !has_return {
+                return !tail_slots.is_empty() || !tail_direct.is_empty();
+            }
+        }
+        let has_non_float_tail = !strict
+            && (tail_slots
+                .iter()
+                .any(|&slot| slot_is_non_float(slot, budget, stack))
+                || tail_direct.iter().any(|&dest| {
+                    self.non_float_return_rec(
+                        dest,
+                        convention,
+                        callees,
+                        budget,
+                        stack,
+                        depth + 1,
+                        false,
+                    )
+                }));
         if has_non_float_tail {
             return true;
         }
@@ -4910,7 +4993,7 @@ impl StoredReads {
         if !has_return {
             return false;
         }
-        if self.unread_float_result(target, callees) {
+        if !strict && self.unread_float_result(target, callees, false) {
             return true;
         }
 
@@ -4923,6 +5006,9 @@ impl StoredReads {
                 return false;
             }
             for state in reaching.by_return.values() {
+                if strict && state.entry_reaches {
+                    return false;
+                }
                 let Some(pcs) = state.calls.as_ref() else {
                     return false;
                 };
@@ -4938,6 +5024,7 @@ impl StoredReads {
                             budget,
                             stack,
                             depth + 1,
+                            strict,
                         )
                     } else if let Some(&(_, slot)) =
                         call_slot_by_pc.iter().find(|&&(call_pc, _)| call_pc == pc)
@@ -4950,6 +5037,9 @@ impl StoredReads {
                         return false;
                     }
                 }
+                if strict && pcs.is_empty() && !state.written_reaches {
+                    return false;
+                }
                 if !pcs.is_empty() || state.written_reaches {
                     has_clobbered_non_float_return = true;
                 }
@@ -4959,16 +5049,16 @@ impl StoredReads {
     }
     /// callers that ignore it does not read it (the source-structure layer,
     /// `CallerIndex::unread_result_handed_on`), read once per process.
-    pub fn unread_result_handed_on(&self, entry: u64) -> Option<Arc<UnreadResult>> {
+    pub fn unread_result_handed_on(&self, entry: u64, strict: bool) -> Option<Arc<UnreadResult>> {
         if let Some(known) = self
             .unread_handed_on
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .get(&entry)
+            .get(&(entry, strict))
         {
             return known.clone();
         }
-        let index = self.caller_index()?;
+        let index = self.caller_index_for(strict)?;
         let found = index.unread_result_handed_on(entry).map(Arc::new);
         if self.capture_failed() {
             // The index read its code from the capture, and a read failed:
@@ -4980,7 +5070,7 @@ impl StoredReads {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if unread.len() < MAX_CACHED {
-            unread.insert(entry, found.clone());
+            unread.insert((entry, strict), found.as_ref().map(Arc::clone));
         }
         found
     }
@@ -4990,6 +5080,7 @@ impl StoredReads {
     pub fn unread_result_go(
         &self,
         entry: u64,
+        strict: bool,
         is_known_void: &dyn Fn(u64) -> bool,
         is_known_nonvoid: &dyn Fn(u64) -> bool,
     ) -> Option<Arc<UnreadResult>> {
@@ -4997,11 +5088,11 @@ impl StoredReads {
             .unread_go
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .get(&entry)
+            .get(&(entry, strict))
         {
             return known.as_ref().map(Arc::clone);
         }
-        let index = self.caller_index()?;
+        let index = self.caller_index_for(strict)?;
         let found = index
             .unread_result_go(entry, is_known_void, is_known_nonvoid)
             .map(Arc::new);
@@ -5013,7 +5104,7 @@ impl StoredReads {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if unread.len() < MAX_CACHED {
-            unread.insert(entry, found.as_ref().map(Arc::clone));
+            unread.insert((entry, strict), found.as_ref().map(Arc::clone));
         }
         found
     }
@@ -5080,15 +5171,22 @@ impl StoredReads {
 
     /// The image's caller index (the return-types layer), built once.
     pub(crate) fn caller_index(&self) -> Option<Arc<CallerIndex>> {
-        let mut callers = self
-            .callers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        self.caller_index_for(true)
+    }
+
+    fn caller_index_for(&self, strict: bool) -> Option<Arc<CallerIndex>> {
+        let mut callers = if strict {
+            &self.callers
+        } else {
+            &self.legacy_callers
+        }
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
         if let Some(known) = &*callers {
             return known.clone();
         }
         let image = self.image()?;
-        let built = CallerIndex::build(image).map(Arc::new);
+        let built = CallerIndex::build_for(image, strict).map(Arc::new);
         if image.capture_failure().is_some() {
             // An index cut short by a failed read of the verified capture
             // is not kept, and the sweep keeps nothing computed after it.
