@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork. See "About this fork" in README.md.
 //! The floats-and-saves layer on compiled code (`tests/fixtures/float_calls`,
 //! built from the sources beside them; see their README).
 //!
@@ -22,7 +23,7 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn decompile(scratch: &fixtures::Scratch, file: &str, function: &str) -> (String, String) {
+fn reply(scratch: &fixtures::Scratch, file: &str, function: &str) -> Value {
     let path = fixture(file);
     let output = Command::new(env!("CARGO_BIN_EXE_zword"))
         .args(["decompile", path.to_str().unwrap(), function, "--store"])
@@ -34,7 +35,11 @@ fn decompile(scratch: &fixtures::Scratch, file: &str, function: &str) -> (String
         "{file} {function}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let answer: Value = serde_json::from_slice(&output.stdout).expect("JSON output");
+    serde_json::from_slice(&output.stdout).expect("JSON output")
+}
+
+fn decompile(scratch: &fixtures::Scratch, file: &str, function: &str) -> (String, String) {
+    let answer = reply(scratch, file, function);
     (
         answer["pseudocode"]
             .as_str()
@@ -91,7 +96,8 @@ fn an_alignment_push_prints_no_store() {
 fn microsoft_x64_xmm_saves_are_hidden() {
     let scratch = fixtures::Scratch::new("float-calls-xmm-saves");
     for (function, saved) in [("keep6", "xmm7, xmm6"), ("keep67", "xmm8, xmm7, xmm6")] {
-        let (text, status) = decompile(&scratch, "saves_win.dll", function);
+        let answer = reply(&scratch, "saves_win.dll", function);
+        let text = answer["pseudocode"].as_str().expect("pseudocode");
         for register in ["xmm6", "xmm7", "xmm8"] {
             assert!(
                 !text.contains(&format!("= {register};")),
@@ -104,6 +110,26 @@ fn microsoft_x64_xmm_saves_are_hidden() {
         );
         // The frame object the callee is given holds the array alone.
         assert!(!text.contains("uint128_t field_"), "{function}: {text}");
-        assert_eq!(status, "complete", "{function}: {text}");
+        // The frame is recovered, but RAX still carries the call result.
+        // With no independent return contract the subsequent floating
+        // computation cannot silently replace it.
+        assert_eq!(answer["status"], "partial", "{function}: {text}");
+        let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+            .arg("read-decompilation-diagnostics")
+            .arg("--store")
+            .arg(scratch.0.join("store"))
+            .arg(answer["binary_id"].as_str().unwrap())
+            .arg(answer["address"].as_str().unwrap())
+            .arg(answer["decompilation"]["artifact_id"].as_str().unwrap())
+            .output()
+            .expect("reading return diagnostics");
+        assert!(output.status.success());
+        let diagnostics: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let issues = diagnostics["unknowns"].as_array().unwrap();
+        assert_eq!(issues.len(), 1, "{function}: {issues:?}");
+        assert_eq!(
+            issues[0]["reason"],
+            "floating-point return value is not rendered"
+        );
     }
 }

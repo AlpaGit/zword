@@ -1,8 +1,9 @@
-//! The return-types layer drops a result every caller ignores; the reply and
+// Changed in the AlpaGit/zword fork. See "About this fork" in README.md.
+//! The return-types layer drops a result every caller ignores. The reply and
 //! the pseudocode must say so (tester report H2).
 //!
 //! The image is one function at the entry that calls a second one and
-//! overwrites RAX on its return path, so the second function's returned
+//! overwrites RAX and RDX on its return path, so the second function's returned
 //! value is one no caller in the image can read.
 
 use std::process::Command;
@@ -19,13 +20,45 @@ fn image() -> Vec<u8> {
     code[1..5].copy_from_slice(&0x1b_i32.to_le_bytes());
     // 0x1005: mov eax, 0.
     code[5..10].copy_from_slice(&[0xb8, 0, 0, 0, 0]);
-    // 0x100a: ret.
-    code[10] = 0xc3;
+    // Discard the second register too. Otherwise the entry could
+    // forward a still-live RDX to a caller outside the image.
+    code[10..15].copy_from_slice(&[0xba, 0, 0, 0, 0]);
+    code[15] = 0xc3;
     // 0x1020: mov eax, 7.
     code[0x20..0x25].copy_from_slice(&[0xb8, 7, 0, 0, 0]);
     // 0x1025: ret.
     code[0x25] = 0xc3;
-    fixtures::elf64_code(&code)
+    // The decoder needs real function boundaries to attribute the call.
+    // Add a GNU unwind header at 0x1040 with one FDE per function.
+    code.resize(0x40, 0xcc);
+    code.extend([1, 0x1b, 3, 0x3b]); // PC-relative CIE, data-relative rows
+    for word in [28_i32, 2, -64, 56, -32, 80, 0] {
+        code.extend(word.to_le_bytes());
+    }
+    // zR CIE at header + 32, using signed PC-relative addresses.
+    code.extend([
+        20, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1, 0, 0,
+    ]);
+    for (offset, start, size) in [(56_i32, -64, 16), (80, -32, 6)] {
+        for word in [20, offset + 4 - 32, start - offset - 8, size, 0, 0] {
+            code.extend(word.to_le_bytes());
+        }
+    }
+    code.extend([0; 4]);
+    let mut elf = fixtures::elf64_code(&code);
+    elf[56] = 2; // e_phnum
+    let header = &mut elf[120..176];
+    header[..4].copy_from_slice(&0x6474_e550_u32.to_le_bytes()); // PT_GNU_EH_FRAME
+    header[4] = 4;
+    for (slot, word) in header[8..]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip([0x140_u64, 0x1040, 0x1040, 28, 28, 4])
+    {
+        *slot = word.to_le_bytes();
+    }
+    elf
 }
 
 /// One decompile call against a fresh store, as JSON (`text` false) or as

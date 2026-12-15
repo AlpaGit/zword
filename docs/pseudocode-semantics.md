@@ -564,6 +564,8 @@ These reporting rules apply to the bounded-dispatch and strict-closure profiles.
 
 Generation eight checks the ABI, available declarations and every returning exit before selecting a scalar result. A single width must hold throughout the joins. A generic register value, a bit copy or an integer used as a condition cannot settle the ABI. If an integer result may also be live, the renderer keeps it and retains the unresolved floating-point issue. It can discard that integer for a scalar declaration only after all the exits agree. It then recounts uses once.
 
+On ARM32 the hard-float ABI identifies the VFP return sites directly. The same check applies to S0 and D0. The builder also observes D1 through D3 for additional results. An unchanged incoming register among those three does not compete with the scalar. A write or an unresolved join still prevents that conclusion.
+
 The analysis keeps the incoming register, local writes, reaching calls and unresolved origins distinct. A non-floating callee summary needs a declared class and evidence for each returning path and terminal target. A store of a vector cannot account for another path that passes through the entry register. A void declaration alone does not demonstrate a physical overwrite. Unknown jumps and failure to converge prevent the summary.
 
 On Go ABIInternal AMD64, the caller walk includes all nine integer results and XMM0 through XMM14, including their vector aliases. It recognises a stack-growth retry only with an identified growth routine and matching saves and restores. The ordinary path must still be checked with the original live registers.

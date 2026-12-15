@@ -2392,8 +2392,15 @@ fn native_with_scratch(
                     }
                 }
                 function.strict_returns = profile.strict_returns();
+                // The ARM32 profile obtains its return sites directly
+                // from the VFP ABI, outside the XMM/V0 recovery pass.
+                let scalar_convention = float_convention.or_else(|| {
+                    (function.strict_returns
+                        && side.as_ref().is_some_and(|s| s.arm32_vfp_arguments))
+                    .then_some(super::xmm_results::FloatConvention::Aapcs32Vfp)
+                });
                 if profile.has_return_precision()
-                    && let Some(convention) = float_convention
+                    && let Some(convention) = scalar_convention
                 {
                     refine_float_returns(
                         &ir,
@@ -3430,6 +3437,18 @@ fn refine_float_returns(
                         continue;
                     }
                     RetLoc::Memory(_) | RetLoc::Preserved(_) => continue,
+                    // AAPCS32 also observes D1-D3 to detect extra VFP
+                    // results. An unchanged input is only an observation.
+                    // A write or a join here still rules out a lone scalar.
+                    RetLoc::Live(var)
+                        if abi == crate::ir::CallConvention::Aapcs32Vfp
+                            && matches!(function.value(v).op, hir::Op::LiveIn(same) if same == var)
+                            && ["arm_d1", "arm_d2", "arm_d3"]
+                                .iter()
+                                .any(|name| function.var_is(var, name)) =>
+                    {
+                        continue;
+                    }
                     RetLoc::Vector(var)
                         if function.var_is(var, "xmm0")
                             || function.var_is(var, "v0")
