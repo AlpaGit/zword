@@ -308,7 +308,7 @@ Cold lookup with or without a snapshot enumerates the same v206 generation range
 
 ### Return origins and function boundaries in generation twelve
 
-The binary counter in bits 115 to 126 now holds twelve. Bit 127 remains the marker. The digest adds `checked-result-origins/v1`. The shape and meaning of each recorded answer fit the existing tags and versions. Resuming an earlier plan uses its own caller index and discovery rules. A query against one generation cannot populate the other generation's cache.
+The binary counter in bits 115 to 126 now holds twelve. Bit 127 remains the marker. The digest adds `checked-result-origins/v1`. The shape and meaning of each recorded answer fit the existing tags and versions. Resuming an earlier plan uses its own caller index and discovery rules. Nested signature queries use the requested plan's generation both during ordinary analysis and when recording answers for replay. This keeps the artifact identifier stable even when two generations print the same text. A query against one generation cannot populate the other generation's cache.
 
 #### Proving a returned value
 
