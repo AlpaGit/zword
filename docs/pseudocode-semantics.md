@@ -330,6 +330,18 @@ A Go map initializer needs the metadata checks above and a decoded call from the
 
 ELF x86-64 discovery v207 records ambiguous NativeAOT starts before compacting the unwind rows. Neither discovery nor attachment can choose a duplicate main function or fragment by input order. The fragment remains an independent candidate. Masked jump tables also require a plain load address. FS, GS and the address-size override disqualify that load. The intervening-write scan still decodes prefixed instructions.
 
+### Return registers and stack outputs in generation thirteen
+
+On x86-64, an otherwise unexplained XMM0 at a return can be an incoming value or a residue of a call. When the register is untouched and unread locally, the caller check can discharge that diagnostic by proving that every use chain ends in an overwrite. This leaves the displayed return statement unchanged. The proof describes the machine code of this image. It cannot establish the return type in the source.
+
+Each instruction has one bit per result register for possible reads before definition and another for values that can pass through. The registers are RAX, RDX, XMM0, XMM1 and the x87 stack. A partial write retains the bit. At a join the possible sets are united, so the complementary set of definite kills is intersected. The analysis retains a state at each reachable return and merges ordinary exits for the caller. A callee can read only the incoming bits still live at its call. A read on a path that loops forever still counts.
+
+Every direct call site is an obligation, including sites reached by local jumps. Following a possible continuation adds no positive evidence of a read. The caller walk stops at a definite overwrite of the register in question. When a value survives to a return, the next callers have the same obligation. An address escape, foreign entry, open transfer, implicit state save, unexpected return or exhausted budget while following the value prevents the proof.
+
+Nested calls start with all registers possibly read and passed through. They also need independent evidence of an ordinary return. The analysis iterates until the summaries stop changing and rejects unresolved cycles. Each query owns its work buffers, with at most 32 bodies per continuation, 8,192 visits across the query and 256 call sites in total. Generation thirteen adds journal versions 60 and 61 for positive exit proofs. Earlier generations reject those answers. ELF x86-64 generations twelve and thirteen share discovery v207 and have distinct callee digests.
+
+For two verified Go amd64 ABI0 assembly layouts, the listing shows the actual stores and identifies the output slots relative to the entry stack pointer. One writes a 32-bit result at offset 0x30. The other writes two 64-bit results at offsets 0x28 and 0x30. The helper metadata and the entire instruction sequence through the near return must match. A `void` header here describes the lack of a register result. The source function still returns a value on the stack. A caller that forwards an unexplained register keeps its own diagnostic.
+
 ### Valid C (profiles with `PassSet::VALID_C`, `src/decompile/calls.rs`, `src/decompile/emit_text_valid_c.rs`, `src/decompile/x87.rs`)
 
 The valid-C layer (profile bit 40, `PassSet::VALID_C`) applies last, over pair results (the semantic key of new sweep plans after the pair-results key, whose plans keep their key and bytes). The layer asks the callee source one new question (`closed_argument_reads`), so its callee-source digest is its own. It makes the text compile as C where the meaning is known, and says what it does not know in comments:
