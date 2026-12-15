@@ -8812,7 +8812,7 @@ mod tests {
         );
         assert_eq!(
             now.id ^ previous.id,
-            (3 << 114) | profile::CALL_POINTERS_PROFILE_OFFSET
+            (7 << 114) | profile::CALL_POINTERS_PROFILE_OFFSET
         );
         assert_eq!(
             source_digest_for_profile(owners.id),

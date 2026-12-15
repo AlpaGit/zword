@@ -1334,14 +1334,16 @@ pub(crate) fn current_profile_for_pinned_graph(
     graph: &FunctionGraph,
 ) -> &'static SemanticProfile {
     let requested = profile::current();
-    // The lightweight Mach-O source does not answer Go input queries.
-    if matches!(graph.architecture.as_str(), "x86_64" | "aarch64")
-        && !profile::graph_has_go_call(graph)
-    {
-        return current_profile_for_graph(root, binary_id, graph);
-    }
-    if profile::has_macho_callee_candidates(graph) {
+    let needs_go = matches!(graph.architecture.as_str(), "x86_64" | "aarch64")
+        && !profile::graph_has_go_call(graph);
+    if needs_go || profile::has_macho_callee_candidates(graph) {
         let callees = super::callees::for_profile(root, binary_id);
+        if let super::callees::ProfileSource::Names(names) = &callees {
+            return profile::for_graph_with_callees(requested, graph, names.as_ref());
+        }
+        if needs_go && let Some(names) = callees.go_names() {
+            return profile::for_graph_with_callees(requested, graph, names.as_ref());
+        }
         profile::for_graph_with_callees(requested, graph, &callees)
     } else {
         profile::for_graph_with_callees(requested, graph, &NoCallees)

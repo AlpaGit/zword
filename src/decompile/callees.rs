@@ -5206,6 +5206,8 @@ pub(crate) struct ProfileParts {
     arc_stubs: OnceLock<bool>,
     /// Whether any slot is the stack check (`any_stack_check_slot`).
     stack_checks: OnceLock<bool>,
+    /// Skip reopening a non-Go image on every pin.
+    go_table: OnceLock<bool>,
     /// The answers the names keep, read only once a part found a fact.
     kept: OnceLock<ProfileCallees>,
 }
@@ -5256,6 +5258,55 @@ pub(crate) fn for_profile<'a>(root: &'a Path, binary_id: &'a str) -> ProfileSour
 }
 
 impl ProfileSource<'_> {
+    fn opened(&self) -> Option<(&Image, CalleeTables<'_>)> {
+        let Self::Parts {
+            root,
+            binary_id,
+            image,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        image
+            .get_or_init(|| {
+                // Opened as `build_stored` opens a binary without a handle.
+                let snapshot = crate::store::open_snapshot(root, binary_id).ok()?;
+                match crate::lookup::open_image(&snapshot, |path| {
+                    crate::native_view::ImageSource::resolve_in_store(root, path)
+                }) {
+                    Ok(crate::lookup::OpenedImage::Image(image)) => Some((snapshot, image)),
+                    _ => None,
+                }
+            })
+            .as_ref()
+            .map(|(snapshot, image)| (&**image, CalleeTables::Stored(root, snapshot)))
+    }
+
+    /// Go answers depend on which names won at each entry. Only build
+    /// those names for images with a table that can supply input evidence.
+    pub(super) fn go_names(&self) -> Option<Arc<CalleeNames>> {
+        let Self::Parts {
+            root,
+            binary_id,
+            parts,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if parts.go_table.get() == Some(&false) {
+            return None;
+        }
+        let (image, _) = self.opened()?;
+        let has_table = parts.go_table.get_or_init(|| {
+            image
+                .go_call_index()
+                .is_some_and(|index| index.table.layout == crate::go_pclntab::Go120)
+        });
+        has_table.then(|| for_binary(root, binary_id, Some(image)))
+    }
+
     /// The kept answers, when the part `found` (which `check` reads) holds
     /// a fact; `None` when it holds none or the image cannot be opened.
     fn kept(
@@ -5263,35 +5314,14 @@ impl ProfileSource<'_> {
         found: impl Fn(&ProfileParts) -> &OnceLock<bool>,
         check: fn(&Image, CalleeTables<'_>) -> bool,
     ) -> Option<&ProfileCallees> {
-        let Self::Parts {
-            root,
-            binary_id,
-            parts,
-            image,
-        } = self
-        else {
+        let Self::Parts { parts, .. } = self else {
             return None;
-        };
-        let opened = || {
-            image
-                .get_or_init(|| {
-                    // Opened as `build_stored` opens a binary without a handle.
-                    let snapshot = crate::store::open_snapshot(root, binary_id).ok()?;
-                    match crate::lookup::open_image(&snapshot, |path| {
-                        crate::native_view::ImageSource::resolve_in_store(root, path)
-                    }) {
-                        Ok(crate::lookup::OpenedImage::Image(image)) => Some((snapshot, image)),
-                        _ => None,
-                    }
-                })
-                .as_ref()
-                .map(|(snapshot, image)| (&**image, CalleeTables::Stored(root, snapshot)))
         };
         let found = found(parts);
         let any = match found.get() {
             Some(&any) => any,
             None => {
-                let (image, tables) = opened()?;
+                let (image, tables) = self.opened()?;
                 let any = check(image, tables);
                 let _ = found.set(any);
                 any
@@ -5301,7 +5331,7 @@ impl ProfileSource<'_> {
             return None;
         }
         if parts.kept.get().is_none() {
-            let (image, tables) = opened()?;
+            let (image, tables) = self.opened()?;
             let _ = parts.kept.set(ProfileCallees::build(image, tables));
         }
         parts.kept.get()
