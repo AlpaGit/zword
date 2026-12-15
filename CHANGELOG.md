@@ -2,6 +2,12 @@
 
 ## Fork changes (AlpaGit/zword)
 
+- **Generation fifteen, iteration 74.** On ELF x86-64, a byte extension or logical shift can prove the extent of a relative jump table. Every row must match immutable bytes and reach a block in the same unwind range. The switch expression must reproduce each destination.
+- A local landing pad that jumps to a split handler can now identify its owner. The listing shows the exceptional edge and protected ranges when verified. A standalone fragment still lacks its enclosing frame and stays partial. Duplicate FDE starts remain visible to the ownership checks.
+- Discovery keeps v207. Generation 15 uses the binary counter under bit 127 and a distinct callee digest. Journal versions 64 and 65 record the new dispatch and landing pad answers. Readers for generations zero through fourteen reject those answers.
+- Across 17 images, 11 indirect jump warnings were resolved. Four functions now meet the completion criteria without changes to their text. Their Rust aggregate return conventions remain unverified, and the number of displayed inputs already differed from source arity in all four cases. Six other functions still have outstanding warnings.
+- The 114 changed listings remain partial. They identify 87 owners, show protected ranges for 26 NativeAOT funclets and explain one unresolved exit. Both strict return checks classify all 118 changed functions as undetermined. The totals are 124,603 complete, 29,680 partial and zero failed. All 154,283 graph identifiers are unchanged.
+
 - **Generation fourteen, iteration 73.** ELF x86-64 now follows exact relocated pointers through full register copies and constant field offsets to indirect calls. Every load needs its own immutable word and unique relocation. A caller that copies EDX supplies evidence about the low bits. Returning a pair still requires both full words on every normal exit.
 - On System V AMD64, the listing can show the low 32 or 64 bits of XMM0 alongside integer inputs when a local callee stores that width before any other access. The call stays partial when source order is unknown. A hidden pointer can still occupy an integer register.
 - The binary counter advances under bit 127 without consuming a unary bit. The callee digest adds `relocated-call-chains-and-scalar-inputs/v1`. Only journals containing one of the three new answers need version 62 or 63. Generations zero through thirteen reject those answers. ELF x86-64 discovery remains v207.
