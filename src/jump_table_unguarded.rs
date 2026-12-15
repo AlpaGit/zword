@@ -340,6 +340,7 @@ fn masked_selector_rows(
     // Keep scanning for evidence of a discarded mask only in the setup window.
     let mut overwritten = false;
     let mut discarded = false;
+    let mut replaced = Register::None;
     for (distance, record) in before.iter().rev().enumerate() {
         let instruction = decode_any(record)?;
         let writes = !overwritten && writes_any(info, &instruction, &[selector]);
@@ -383,7 +384,9 @@ fn masked_selector_rows(
                 .filter(|&mask| mask < MAX_ROWS)
                 .map(|mask| mask + 1);
             if strict && !rows.is_some_and(|n| n >= 2 && n.is_power_of_two()) {
-                return None;
+                // A zero extension defines a fresh index even when its byte
+                // has holes. Leave that table speculative, with no bound.
+                return byte_mask.is_some().then_some(None);
             }
             return Some(rows.map(|count| (count, instruction.ip())));
         }
@@ -400,11 +403,26 @@ fn masked_selector_rows(
                     | OpKind::Immediate32to64
             )
         {
-            // An unrelated arithmetic mask cannot invalidate an earlier
-            // proof. With no proof, reject a discarded index mask or a
-            // mask immediately before the dispatch setup.
-            discarded |= instruction.op0_register().full_register() == selector || distance <= 1;
+            // A partial write leaves high bits in the index. Also refuse
+            // a dead mask immediately overwritten by a register copy or
+            // RIP-relative LEA. Arithmetic on another live value supplies
+            // no evidence either way, even right before the table setup.
+            discarded |= writes || instruction.op0_register().full_register() == replaced;
         }
+        replaced = if (instruction.code() == Code::Lea_r64_m
+            && instruction.memory_base() == Register::RIP)
+            || (matches!(
+                instruction.code(),
+                Code::Mov_r32_rm32 | Code::Mov_rm32_r32 | Code::Mov_r64_rm64 | Code::Mov_rm64_r64
+            ) && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op0_register().full_register()
+                    != instruction.op1_register().full_register())
+        {
+            instruction.op0_register().full_register()
+        } else {
+            Register::None
+        };
         overwritten |= writes;
         if overwritten && (!strict || distance + 1 >= MAX_SETUP) {
             break;
@@ -1794,6 +1812,29 @@ pub(super) mod mask_tests {
             assert_eq!(table.guard_address, 0x40_1000);
             assert!(table.assumptions.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unrelated_live_mask_leaves_the_dispatch_speculative() -> anyhow::Result<()> {
+        // and esi,3 leaves EAX unchanged. Its position before the LEA
+        // does not turn it into a guard or suppress the four destinations.
+        let code = masked_code([0x83, 0xe6, 3]);
+        let image = build_elf(&code, code.len() as u64, &rows_to(&CASES));
+        let (_, table) = analyzed(
+            &image,
+            0x40_1013,
+            AnalysisProfile::Current,
+            "independent-live",
+        )?;
+        let table = table.expect("speculative dispatch");
+        assert_eq!(targets(&table), CASES);
+        assert!(
+            table
+                .assumptions
+                .iter()
+                .any(|s| s.starts_with(super::UNBOUNDED_ROWS))
+        );
         Ok(())
     }
 
