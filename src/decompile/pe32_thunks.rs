@@ -180,6 +180,13 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.unwind_owner(address)
     }
 
+    fn linked_unwind_entry(
+        &self,
+        entry: u64,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.inner.linked_unwind_entry(entry)
+    }
+
     fn exported_entry(&self, entry: u64) -> bool {
         self.inner.exported_entry(entry)
     }

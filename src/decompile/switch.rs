@@ -552,7 +552,10 @@ fn recover_one(
     // a switch only where a guard before it admits no row above the bound,
     // with the clamp evaluated for each admitted value.
     let clamped = evidence.encoding == crate::aarch64_jump_table::CLAMPED_ENCODING;
-    if evidence.default_address.is_none() && !clamped {
+    if evidence.default_address.is_none()
+        && !clamped
+        && evidence.encoding != crate::jump_table::BOUNDED_I32
+    {
         // Only an extent scan names the missing guard. A rejected mask
         // or a clamp under a foreign encoding cannot prove an extent.
         if !evidence.assumptions.iter().any(|a| {

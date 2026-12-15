@@ -451,6 +451,153 @@ fn is_row_load(instruction: &Instruction, destination: Register, base: Register)
         && instruction.memory_displacement64() == 0
 }
 
+/// Recheck an extent scan without changing the saved graph. Only local
+/// definitions on the unbroken path to this load can bound its index.
+pub(crate) fn bounded_dispatch(
+    graph: &FunctionGraph,
+    jump: u64,
+    table: &JumpTableEvidence,
+) -> bool {
+    let [assumption] = table.assumptions.as_slice() else {
+        return false;
+    };
+    if !assumption.starts_with(UNBOUNDED_ROWS)
+        || table.encoding != "x86_64_rip_relative_i32"
+        || table.default_address.is_some()
+        || table.index_remap.is_some()
+        || table.target_base.is_some()
+        || !(2..=MAX_ROWS).contains(&table.entries.len())
+    {
+        return false;
+    }
+    let after = graph.blocks.partition_point(|b| b.start <= jump);
+    let Some(block) = graph.blocks[..after].last() else {
+        return false;
+    };
+    if local_rows(block, jump, table) != Some(table.entries.len()) {
+        return false;
+    }
+    // A block start cannot certify a target inside another decode. Check
+    // the whole partition once, even with many short overlapping blocks.
+    if !graph.blocks.windows(2).all(|pair| {
+        pair[0].instructions.last().is_some_and(|r| {
+            r.address
+                .checked_add(u64::from(r.size))
+                .is_some_and(|end| end <= pair[1].start)
+        })
+    }) {
+        return false;
+    }
+    table.entries.iter().enumerate().all(|(i, row)| {
+        let offset = i as u64 * 4;
+        let pc = row.target_address;
+        row.index as usize == i
+            && table.table_address.checked_add(offset) == Some(row.entry_address)
+            && table.table_file_offset.checked_add(offset) == Some(row.file_offset)
+            && row.bytes.len() == 8
+            && graph
+                .blocks
+                .binary_search_by_key(&pc, |b| b.start)
+                .ok()
+                .is_some_and(|j| {
+                    graph.blocks[j]
+                        .instructions
+                        .first()
+                        .is_some_and(|r| r.address == pc)
+                })
+    })
+}
+
+fn local_rows(block: &Block, jump: u64, table: &JumpTableEvidence) -> Option<usize> {
+    let (last, before) = block.instructions.split_last()?;
+    let branch = super::decode_jump(last)?;
+    if last.address != jump
+        || branch.code() != Code::Jmp_rm64
+        || branch.op0_kind() != OpKind::Register
+    {
+        return None;
+    }
+    let dest = branch.op0_register();
+    let mut add = false;
+    let mut base = Register::None;
+    let mut selector = Register::None;
+    let mut lea = false;
+    let mut shift = 0;
+    let mut previous = jump;
+    let mut info = InstructionInfoFactory::new();
+    for r in before.iter().rev().take(24) {
+        let i = super::decode(r)?;
+        if i.next_ip() != previous || i.flow_control() != iced_x86::FlowControl::Next {
+            return None;
+        }
+        previous = i.ip();
+        if !add {
+            if is_add(&i, dest) {
+                base = i.op1_register();
+                add = true;
+            } else if writes_any(&mut info, &i, &[dest]) {
+                return None;
+            }
+            continue;
+        }
+        if selector == Register::None {
+            if is_row_load(&i, dest, base) && i.ip() == table.guard_address {
+                selector = i.memory_index();
+                if selector == base || !selector.is_gpr64() {
+                    return None;
+                }
+            } else if writes_any(&mut info, &i, &[base, dest]) {
+                return None;
+            }
+            continue;
+        }
+        if !lea && writes_any(&mut info, &i, &[base]) {
+            if i.code() != Code::Lea_r64_m
+                || i.memory_base() != Register::RIP
+                || i.op0_register() != base
+            {
+                return None;
+            }
+            let (bytes, n) = super::record_bytes(r)?;
+            let displacement = i64::from(i32::from_le_bytes(
+                bytes.get(n.checked_sub(4)?..n)?.try_into().ok()?,
+            ));
+            if i.next_ip().checked_add_signed(displacement)? != table.table_address {
+                return None;
+            }
+            lea = true;
+        }
+        if !writes_any(&mut info, &i, &[selector]) {
+            continue;
+        }
+        if i.op0_kind() != OpKind::Register || i.op0_register().full_register() != selector {
+            return None;
+        }
+        match i.code() {
+            Code::Movzx_r32_rm8 | Code::Movzx_r64_rm8 if lea && shift < 8 => {
+                return Some(256 >> shift);
+            }
+            Code::Shr_rm32_imm8 | Code::Shr_rm64_imm8 if lea && shift == 0 => {
+                let bits = if i.op0_register().is_gpr64() { 64 } else { 32 };
+                shift = i.immediate8();
+                if shift == 0 || shift >= bits {
+                    return None;
+                }
+                if bits - shift <= 9 {
+                    return Some(1usize << (bits - shift));
+                }
+            }
+            Code::Mov_r32_rm32 | Code::Mov_rm32_r32 | Code::Mov_r64_rm64 | Code::Mov_rm64_r64
+                if i.op1_kind() == OpKind::Register =>
+            {
+                selector = i.op1_register().full_register()
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn writes_any(
     info: &mut InstructionInfoFactory,
     instruction: &Instruction,

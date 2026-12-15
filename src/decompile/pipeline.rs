@@ -299,6 +299,22 @@ impl GraphSideInfo {
             if profile.has_callee_saved_table_bases() {
                 super::table_bases::discharge(graph, &mut side.jump_tables, callees, profile);
             }
+            if profile.has_checked_edges()
+                && !side.jump_tables.is_empty()
+                && graph.format == "elf"
+                && graph.architecture == "x86_64"
+            {
+                for (jump, table) in &mut side.jump_tables {
+                    if crate::jump_table::bounded_dispatch(graph, *jump, table)
+                        && callees.checked_dispatch(graph.entry, *jump, table)
+                    {
+                        table.assumptions.clear();
+                        // Reuse the copy already owned by the semantic pass.
+                        table.encoding.clear();
+                        table.encoding.push_str(crate::jump_table::BOUNDED_I32);
+                    }
+                }
+            }
             if profile.renders_pe_catch_continuations() && pe_catch::has_continuations(graph) {
                 // The continuations are rendered after the body
                 // (`with_exception_continuations`), each with the warnings

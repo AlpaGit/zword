@@ -1220,6 +1220,10 @@ impl SemanticProfile {
         self.has_integer_limits() && self.generation() >= 14
     }
 
+    pub(crate) const fn has_checked_edges(&self) -> bool {
+        self.has_integer_limits() && self.generation() >= 15
+    }
+
     pub(crate) const fn has_go_headers(&self) -> bool {
         self.id & GO_HEADERS_PROFILE_OFFSET != 0
     }
@@ -1995,7 +1999,7 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
 const GENERATION_MARKER: ProfileId = 1 << 127;
 pub(crate) const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
-const CURRENT_GENERATION: u16 = 14;
+const CURRENT_GENERATION: u16 = 15;
 const fn generation_bits(number: u16) -> ProfileId {
     assert!(number < 4096);
     GENERATION_MARKER | ((number as ProfileId) << 115)
@@ -8045,8 +8049,23 @@ mod tests {
     }
 
     #[test]
-    fn chain73_digest_preserves_every_older_source() {
+    fn graph74_generations_have_distinct_sources() {
         let id = current().id;
+        let low = id & !GENERATION_FIELD;
+        assert_eq!(id, low | (1 << 127) | (15 << 115));
+        for n in 0..=14 {
+            let old = low | generation_bits(n);
+            assert_eq!(profile(old).unwrap().id, old);
+            assert_ne!(
+                crate::decompile::callees::source_digest_for_profile(old),
+                crate::decompile::callees::source_digest_for_profile(id)
+            );
+        }
+    }
+
+    #[test]
+    fn chain73_digest_preserves_every_older_source() {
+        let id = (current().id & !GENERATION_FIELD) | generation_bits(14);
         let low = id & !GENERATION_FIELD;
         assert_eq!(id, low | (1 << 127) | (14 << 115));
         for n in 0..=13 {

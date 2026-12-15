@@ -2177,7 +2177,7 @@ fn owner_key(key: ProfileKey, generation: u128) -> ProfileKey {
 }
 
 // Check every field, including discovery marker and callee digest. Match
-// generations 14 to 12 under v207, 11 to 9 under v206, generations 8 to 4
+// generations 15 to 12 under v207, 11 to 9 under v206, generations 8 to 4
 // under v205 discovery, then generations 3 to 0 and the original unary key under v125.
 fn matches_snapshot_key(key: &ProfileKey, mut latest: ProfileKey) -> bool {
     if *key == latest {
@@ -14019,7 +14019,7 @@ user-definitions
             Ok((pin, serde_json::to_vec(&text.lines)?, ir.data_base64))
         };
         let mut saved = Vec::new();
-        for (generation, key) in (8_u128..=14)
+        for (generation, key) in (8_u128..=15)
             .rev()
             .zip(detached_semantic_keys(profile(name)))
         {
@@ -14041,7 +14041,7 @@ user-definitions
             assert!(saved.iter().all(|(other, _)| *other != id));
             saved.push((id, pages));
         }
-        assert_eq!(saved.len(), 7);
+        assert_eq!(saved.len(), 8);
         let parked = root.join("parked-snapshot");
         fs::rename(&snapshot, &parked)?;
         for (id, pages) in saved.into_iter().rev() {
@@ -14060,7 +14060,7 @@ user-definitions
             let current = cpu.newest_key(name);
             let low = current.semantic_profile & !semantic_profiles::GENERATION_FIELD;
             let mut digests = std::collections::BTreeSet::new();
-            for generation in 8u128..=14 {
+            for generation in 8u128..=15 {
                 let mut expected = current.clone();
                 expected.semantic_profile = low | (1 << 127) | (generation << 115);
                 let digest =
@@ -14230,6 +14230,7 @@ user-definitions
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
         assert!(keys.starts_with(&[
             now.clone(),
+            owner_key(old.clone(), (1 << 127) | (14 << 115)),
             owner_key(old.clone(), (1 << 127) | (13 << 115)),
             owner_key(old.clone(), (1 << 127) | (12 << 115)),
             owner_key(old.clone(), (1 << 127) | (11 << 115)),

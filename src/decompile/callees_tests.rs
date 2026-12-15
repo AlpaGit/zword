@@ -1,6 +1,170 @@
 // Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 use super::*;
 
+fn graph74_run(bytes: Vec<u8>, pc: u64) -> [(crate::decompile::Decompilation, Vec<u8>); 2] {
+    use crate::decomp_store::{CalleeLog, Recording};
+    use crate::decompile::{callee_reads::StoredReads, pipeline, profile, unwind_parts};
+    let image = Image::open_snapshot_bytes(Path::new("graph.elf"), bytes.into()).unwrap();
+    let graph = crate::analysis::analyze_function(&image, pc, unwind_parts::PAD_LIMITS).unwrap();
+    let mut names = CalleeNames::build(&image, None);
+    names.reads = Some(StoredReads::with_image(image));
+    let old = (profile::current().id & !profile::GENERATION_FIELD) | (1 << 127) | (14 << 115);
+    [profile::profile(old).unwrap(), profile::current()].map(|p| {
+        let rec = Recording::for_profile(&names, p);
+        let context = pipeline::Context::for_profile(p);
+        let output = pipeline::run_with(&graph, &context, &rec);
+        let log = rec.into_log();
+        let wire = log.encode_v2(pc).unwrap();
+        let log = CalleeLog::decode_for(&wire, pc, p).unwrap();
+        if wire[0] == 64 {
+            for n in 0..=14u128 {
+                let id = (p.id & !profile::GENERATION_FIELD) | (1 << 127) | (n << 115);
+                assert!(CalleeLog::decode_for(&wire, pc, profile::profile(id).unwrap()).is_err());
+            }
+            let mut older = wire.clone();
+            older[0] = 62;
+            assert!(CalleeLog::decode_for(&older, pc, p).is_err());
+        }
+        let replay = pipeline::run_with(&graph, &context, &log);
+        assert_eq!(output.decompilation.text(), replay.decompilation.text());
+        (output.decompilation, wire)
+    })
+}
+
+fn graph74_table() -> Vec<u8> {
+    let mut b = chain73_image(&[], 4, 0x4023b8);
+    // Extend guarded to the next FDE. Disable its unrelated LSDA pad.
+    let fde = 0x2000 + i32::from_le_bytes(b[0x2010..0x2014].try_into().unwrap()) as usize;
+    b[fde + 12..fde + 16].copy_from_slice(&32u32.to_le_bytes());
+    b[0x2428] = 32; // Match the symbol extent to the FDE.
+    b[0x2306] = 0;
+    // shr edi,30; lea rcx,[rip+table]; movsxd rax,[rcx+rdi*4]; add rax,rcx; jmp rax
+    b[0x1000..0x1014].copy_from_slice(&[
+        0xc1, 0xef, 30, 0x48, 0x8d, 0x0d, 0x96, 0x13, 0, 0, 0x90, 0x48, 0x63, 0x04, 0xb9, 0x48, 1,
+        0xc8, 0xff, 0xe0,
+    ]);
+    for i in 0..4 {
+        let at = 0x1014 + i * 3;
+        b[at..at + 3].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+        let offset = i32::try_from(at).unwrap() - 0x23a0;
+        b[0x23a0 + i * 4..0x23a4 + i * 4].copy_from_slice(&offset.to_le_bytes());
+    }
+    // Keep the dynamic relocations outside the four rows.
+    b[0x2348..0x2350].copy_from_slice(&0x402380u64.to_le_bytes());
+    b[0x2358..0x2360].copy_from_slice(&24u64.to_le_bytes());
+    b
+}
+
+#[test]
+fn graph74_shift_exhausts_only_the_four_immutable_rows() {
+    use crate::decompile::DecompilationStatus::{Complete, Partial};
+    let [(old, _), (new, wire)] = graph74_run(graph74_table(), 0x401000);
+    assert_eq!(old.status, Partial);
+    assert!(
+        old.unknowns
+            .iter()
+            .any(|u| u.reason.starts_with("indirect jump")),
+        "{:?} {}",
+        old.unknowns,
+        old.text()
+    );
+    assert_eq!(new.status, Complete, "{:?}", new.unknowns);
+    assert_eq!(wire[0], 64);
+}
+
+#[test]
+fn graph74_short_prefixed_scaled_relocated_or_writable_dispatch_stays_open() {
+    for (offset, byte) in [
+        (0x1002, 29),
+        (0x100a, 0x64),
+        (0x100a, 0x65),
+        (0x100a, 0x67),
+        (0x100e, 0x79),
+        (0x23ac, 0x5f), // one byte before the function
+        (0x23ac, 0x75),
+        (0x2380, 0x9f),
+        (0x2380, 0xaf),
+        (0x7c, 6),
+    ] {
+        let mut b = graph74_table();
+        b[offset] = byte;
+        let [_, (new, _)] = graph74_run(b, 0x401000);
+        assert_eq!(
+            new.status,
+            crate::decompile::DecompilationStatus::Partial,
+            "{offset:x} {byte:x}"
+        );
+    }
+}
+
+fn graph74_part() -> Vec<u8> {
+    let mut b = crate::decompile::unwind_parts::tests::elf_with_parts();
+    // The local handler copies the exception and jumps to a separate cold FDE.
+    b[0x100b..0x1010].copy_from_slice(&[0xe9, 0x20, 0, 0, 0]);
+    b[0x1030] = 0xc3;
+    b
+}
+
+#[test]
+fn graph74_lsda_and_jump_identify_a_cold_handler_but_leave_the_frame_partial() {
+    let [(old, _), (new, wire)] = graph74_run(graph74_part(), 0x401030);
+    assert!(old.text().contains("not identified"));
+    assert!(
+        new.text()
+            .contains("code split from the function at 0x401000"),
+        "{}",
+        new.text()
+    );
+    assert!(new.text().contains("0x401008") && new.text().contains("0x40100b"));
+    assert_eq!(new.status, crate::decompile::DecompilationStatus::Partial);
+    assert_eq!(wire[0], 64);
+}
+
+#[test]
+fn graph74_incoming_exception_edge_names_the_protected_range() {
+    let b = crate::decompile::unwind_parts::tests::elf_with_parts();
+    let [_, (new, _)] = graph74_run(b, 0x401050);
+    assert!(new.text().contains("0x401049..0x40104e"), "{}", new.text());
+    assert_eq!(new.status, crate::decompile::DecompilationStatus::Partial);
+}
+
+#[test]
+fn graph74_pad_must_reach_the_exact_entry_and_agree_with_the_exits() {
+    for (offset, bytes) in [
+        (0x1008, &[0x64][..]),
+        (0x100c, &[0x21]),
+        (0x1030, &[0xeb, 0xf9]), // the exit reaches a different FDE
+    ] {
+        let mut b = graph74_part();
+        b[offset..offset + bytes.len()].copy_from_slice(bytes);
+        let [_, (new, _)] = graph74_run(b, 0x401030);
+        assert_eq!(new.status, crate::decompile::DecompilationStatus::Partial);
+        assert!(new.text().contains("not identified"), "{}", new.text());
+    }
+}
+
+#[test]
+fn graph74_duplicate_owner_or_part_defeats_both_fde_orders() {
+    for (row, other) in [(0x200c, 0x2014), (0x201c, 0x2014)] {
+        for reverse in [false, true] {
+            let mut b = graph74_part();
+            let rel = |at| i32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+            let field = 0x2000 + rel(other + 4) + 8;
+            let delta = 0x2000 + rel(row) - field;
+            let field = usize::try_from(field).unwrap();
+            b[field..field + 4].copy_from_slice(&delta.to_le_bytes());
+            b.copy_within(row..row + 4, other);
+            let first = row.min(other);
+            if reverse {
+                b[first..first + 16].rotate_left(8);
+            }
+            let [_, (new, _)] = graph74_run(b, 0x401030);
+            assert_eq!(new.status, crate::decompile::DecompilationStatus::Partial);
+            assert!(new.text().contains("ambiguous"), "{}", new.text());
+        }
+    }
+}
+
 // Two immutable words. The first names the second and the second names
 // the subject. Changing the selected displacement must change the proof.
 fn chain73_image(caller: &[u8], flags: u8, first: u64) -> Vec<u8> {

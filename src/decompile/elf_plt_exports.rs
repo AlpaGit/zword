@@ -185,6 +185,22 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner.unwind_owner(address)
     }
 
+    fn linked_unwind_entry(
+        &self,
+        entry: u64,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.inner.linked_unwind_entry(entry)
+    }
+
+    fn checked_dispatch(
+        &self,
+        entry: u64,
+        jump: u64,
+        table: &crate::jump_table::JumpTableEvidence,
+    ) -> bool {
+        self.inner.checked_dispatch(entry, jump, table)
+    }
+
     fn exported_entry(&self, entry: u64) -> bool {
         self.inner.exported_entry(entry)
     }

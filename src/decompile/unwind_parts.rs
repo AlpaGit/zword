@@ -287,8 +287,25 @@ pub struct PadOwner {
     /// The row's FDE and the exception table it names.
     pub record: u64,
     pub lsda: u64,
-    /// The landing pad, outside the row.
+    /// The landing pad. A local pad needs a checked jump to the cold entry.
     pub pad: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_jump: Option<u64>,
+}
+
+impl UnwindEntry {
+    pub(crate) fn has_pad_link(&self) -> bool {
+        matches!(
+            self.part,
+            Some(PartEvidence::ElfMidFrame {
+                pad_owner: Some(PadOwner {
+                    via_jump: Some(_),
+                    ..
+                }),
+                ..
+            })
+        )
+    }
 }
 
 /// Landing pads outside their rows one image may record.
@@ -343,8 +360,13 @@ pub(crate) enum UnwindIndex {
 pub(crate) struct ElfRows {
     /// (function start, FDE), sorted.
     rows: Vec<(u64, u64)>,
-    /// Only duplicate managed starts need storage after compacting the rows.
+    /// Keep duplicate starts before compacting, even outside managed code.
     ambiguous: Vec<u64>,
+    ranges_verified: bool,
+    /// Populated only for an image with split ELF frames.
+    handler_links: std::sync::OnceLock<Result<BTreeMap<u64, Option<PadOwner>>, &'static str>>,
+    /// Only the first scan needs serialization. Cancelled reads can retry.
+    handler_scan: std::sync::Mutex<()>,
     /// For each row, what its FDE says, read once when the rows are read:
     /// the length of the range it covers and [`ROW_READ`], [`ROW_PART`],
     /// [`ROW_LSDA`]. A question about a row neither flag marks reads
@@ -387,6 +409,8 @@ impl ElfRows {
         let mut facts = Vec::with_capacity(rows.len());
         let mut owner_tables = Vec::new();
         let mut part_headers = Vec::new();
+        let mut ranges_verified = true;
+        let mut previous_end = 0;
         for &(start, fde) in &rows {
             if facts.len().is_multiple_of(256) && super::cancel::requested() {
                 return None;
@@ -396,14 +420,18 @@ impl ElfRows {
                     read(image, at, limit)
                 })
             else {
+                ranges_verified = false;
                 facts.push((0, 0));
                 continue;
             };
             let Ok(length) = u32::try_from(description.end - description.begin) else {
+                ranges_verified = false;
                 facts.push((0, 0));
                 continue;
             };
             let mut flags = ROW_READ;
+            ranges_verified &= previous_end <= start && start == description.begin;
+            previous_end = description.end;
             if description.mid_frame.is_some() {
                 flags |= ROW_PART;
             }
@@ -435,6 +463,9 @@ impl ElfRows {
         Some(Self {
             rows,
             ambiguous: Vec::new(),
+            ranges_verified,
+            handler_links: Default::default(),
+            handler_scan: Default::default(),
             facts,
             owner_tables,
             part_headers,
@@ -616,6 +647,7 @@ impl ElfRows {
                     record: fde,
                     lsda,
                     pad,
+                    via_jump: None,
                 });
             }
         }
@@ -724,6 +756,10 @@ fn file_offset(image: &Image, address: u64) -> Option<u64> {
         .map(|mapped| mapped.file_offset)
 }
 
+#[path = "unwind_links.rs"]
+mod links;
+use links::protected_sites;
+
 impl UnwindIndex {
     /// The rows of an x86-64 ELF or PE32+ image; `None` for any other
     /// image and for one without rows.
@@ -740,15 +776,9 @@ impl UnwindIndex {
                 // Keep the first row for historical readers. Only store duplicate
                 // PCs, once per image, instead of keeping a second index.
                 let mut ambiguous = Vec::new();
-                let managed = image
-                    .elf_dotnet_eh_layout()
-                    .map(|layout| layout.managed_code);
                 rows.dedup_by(|a, b| {
                     let same = a.0 == b.0;
-                    if same
-                        && managed.is_some_and(|(lo, hi)| (lo..hi).contains(&a.0))
-                        && ambiguous.last() != Some(&a.0)
-                    {
+                    if same && ambiguous.last() != Some(&a.0) {
                         ambiguous.push(a.0);
                     }
                     same
@@ -848,7 +878,13 @@ fn elf_entry(
     ambiguous: &[u64],
 ) -> Option<UnwindEntry> {
     let (index, start, fde) = elf.row_at(entry)?;
-    if dotnet_eh && start == entry && ambiguous.binary_search(&start).is_ok() {
+    if dotnet_eh
+        && start == entry
+        && ambiguous.binary_search(&start).is_ok()
+        && elf
+            .dotnet
+            .is_some_and(|layout| (layout.managed_code.0..layout.managed_code.1).contains(&start))
+    {
         // No extent or record is authoritative. Report only the common PC.
         return Some(UnwindEntry {
             start,
@@ -1662,16 +1698,24 @@ pub(super) fn report(
     }
     let mut report = Report::default();
     let queries = super::callees::ResultQueries::new(callees, profile);
-    if let Some(entry) = queries
-        .source(profile.has_native_aot_eh())
-        .unwind_entry_for(
+    let source = queries.source(profile.has_native_aot_eh());
+    let answer = if profile.has_checked_edges() && graph.format == "elf" {
+        source.linked_unwind_entry(graph.entry)
+    } else {
+        source.unwind_entry_for(
             graph.entry,
             profile.has_x64_call_evidence(),
             profile.has_native_aot_eh(),
         )
-        .filter(|entry| entry.start == graph.entry)
-    {
-        from_unwind_entry(&mut report, &entry, graph, callees);
+    };
+    if let Some(entry) = answer.filter(|entry| entry.start == graph.entry) {
+        from_unwind_entry(
+            &mut report,
+            &entry,
+            graph,
+            callees,
+            profile.has_checked_edges(),
+        );
     }
     if let Some((at, depth)) = x87_result(graph) {
         report.lines.push(format!(
@@ -1686,12 +1730,25 @@ pub(super) fn report(
     (!report.lines.is_empty() || report.pads.is_some()).then_some(report)
 }
 
+fn show_edge(report: &mut Report, edge: &LandingPad) {
+    // The header outlives the lookup of the owner's table.
+    let sites = listed_with_more(edge.sites.iter(), u64::from(edge.more_sites), |(a, b)| {
+        format!("0x{a:x}..0x{b:x}")
+    });
+    report.lines.push(format!(
+        "// observed: {} landing pad 0x{:x} protects {sites} in the owner",
+        edge.kind(),
+        edge.address
+    ));
+}
+
 /// What the unwind tables say of the function's start, into `report`.
 fn from_unwind_entry(
     report: &mut Report,
     entry: &UnwindEntry,
     graph: &FunctionGraph,
     callees: &dyn CalleeSource,
+    checked: bool,
 ) {
     match &entry.part {
         Some(PartEvidence::ElfMidFrame {
@@ -1702,11 +1759,10 @@ fn from_unwind_entry(
             elf_part(
                 report,
                 entry,
-                rule,
-                *pad_owner,
-                pad_owner_unread.as_deref(),
+                (rule, *pad_owner, pad_owner_unread.as_deref()),
                 graph,
                 callees,
+                checked,
             );
         }
         Some(PartEvidence::PeChainUnresolved { unwind_data }) => {
@@ -1798,6 +1854,29 @@ fn from_unwind_entry(
                 "// observed: the FDE at 0x{fde:x}{fde_place} covers 0x{:x}..0x{:x} and its .dotnet_eh_table entry at 0x{lsda:x}{lsda_place} names the main method 0x{main_start:x}{owner_span}",
                 entry.start, entry.end
             ));
+            if checked
+                && let Some(main) = callees.linked_unwind_entry(*main_start)
+                && main.start == *main_start
+                && Some(main.end) == *main_end
+                && main.part.is_none()
+                && let Some(table) = &main.exceptions
+                && table.dotnet
+                && table.unread.is_none()
+                && table.stopped_at.is_none()
+                && let Some(edge) = table.pads.iter().find(|p| p.address == entry.start)
+                && matches!(
+                    (*filter, edge.abi),
+                    (true, PadAbi::DotnetFilter)
+                        | (false, PadAbi::DotnetCatch | PadAbi::DotnetFinally)
+                )
+                && !edge.sites.is_empty()
+                && edge
+                    .sites
+                    .iter()
+                    .all(|&(a, b)| main.start <= a && a < b && b <= main.end)
+            {
+                show_edge(report, edge);
+            }
             report.lines.push(
                 "// inferred: it runs in that function's frame (rbp is the enclosing method's frame pointer): what it reads before writing is that function's state, not arguments".to_owned(),
             );
@@ -1827,11 +1906,10 @@ fn owner_name(address: u64, callees: &dyn CalleeSource) -> String {
 fn elf_part(
     report: &mut Report,
     entry: &UnwindEntry,
-    rule: &str,
-    pad_owner: Option<PadOwner>,
-    pad_owner_unread: Option<&str>,
+    (rule, pad_owner, pad_owner_unread): (&str, Option<PadOwner>, Option<&str>),
     graph: &FunctionGraph,
     callees: &dyn CalleeSource,
+    checked: bool,
 ) {
     let own = entry.start..entry.end;
     // The jumps by which the part leaves its row: the graph follows them
@@ -1856,9 +1934,12 @@ fn elf_part(
         }
     }
     let mut owners: BTreeMap<u64, (OwnerRow, u64, u64)> = BTreeMap::new();
+    let mut unresolved = false;
     for (&target, &from) in &exits {
         if let Some(row) = callees.unwind_owner(target) {
             owners.entry(row.start).or_insert((row, from, target));
+        } else if checked {
+            unresolved = true;
         }
     }
     let fde = entry.record.unwrap_or_default();
@@ -1872,9 +1953,20 @@ fn elf_part(
     // The function the part belongs to: the one row its jumps reach, or
     // the one row whose exception table names a landing pad inside it;
     // both when both say the same.
-    let by_jump = match owners.values().collect::<Vec<_>>().as_slice() {
-        [only] => Some(**only),
-        _ => None,
+    let by_jump = owners
+        .first_key_value()
+        .filter(|_| owners.len() == 1)
+        .map(|(_, v)| *v);
+    let incoming = pad_owner
+        .filter(|_| checked)
+        .and_then(|pad| callees.linked_unwind_entry(pad.start));
+    let edge = pad_owner.and_then(|pad| protected_sites(incoming.as_deref()?, pad, entry));
+    let pad_owner_unread = if checked && pad_owner.is_some() && edge.is_none() {
+        Some("the protected ranges or landing pad could not be verified")
+    } else if unresolved {
+        Some("a jump leaves the fragment without a unique owner")
+    } else {
+        pad_owner_unread
     };
     let owner = match (by_jump, pad_owner) {
         _ if exit_limit || pad_owner_unread.is_some() => None,
@@ -1942,11 +2034,21 @@ fn elf_part(
             row.start, row.end, row.record
         ));
     }
-    if let Some(pad) = pad_owner {
+    if let Some(pad) = pad_owner
+        && let Some(jump) = pad.via_jump
+    {
+        report.lines.push(format!(
+            "// observed: the exception table at 0x{:x} names landing pad 0x{:x} in the owner. Its jump at 0x{jump:x} enters this part at 0x{:x}",
+            pad.lsda,pad.pad,entry.start
+        ));
+    } else if let Some(pad) = pad_owner {
         report.lines.push(format!(
             "// observed: the exception table at 0x{:x} of the unwind row 0x{:x}..0x{:x} (FDE at 0x{:x}) names 0x{:x}, inside this part, as a landing pad",
             pad.lsda, pad.start, pad.end, pad.record, pad.pad
         ));
+    }
+    if let Some(edge) = edge {
+        show_edge(report, edge);
     }
     report.lines.push(format!(
         "// inferred: it belongs to the function at 0x{owner:x} and runs in its frame: what it reads before writing is that function's state, not arguments{}",

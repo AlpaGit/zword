@@ -4861,6 +4861,7 @@ mod callee_log {
     const READ_RDX_VIA_CHAIN: u8 = 80;
     const READ_LOW_XMM0_F32: u8 = 81;
     const READ_LOW_XMM0_F64: u8 = 82;
+    const CHECKED_DISPATCH: u8 = 83;
 
     use crate::decompile::calls::ResultProof;
 
@@ -4886,6 +4887,8 @@ mod callee_log {
     const DARWIN_STACK_CHECK_EXIT_PROOF_VERSION: u8 = 61;
     const OPERAND_PROOF_VERSION: u8 = 62;
     const DARWIN_STACK_CHECK_OPERAND_PROOF_VERSION: u8 = 63;
+    const EDGE_VERSION: u8 = 64;
+    const DARWIN_STACK_CHECK_EDGE_VERSION: u8 = 65;
     const SEARCH_INCOMPLETE_JSON: &str = "\"search_incomplete\"";
 
     fn non_float_return_tag(convention: CallConvention) -> Option<u8> {
@@ -5068,6 +5071,8 @@ mod callee_log {
                     | DARWIN_STACK_CHECK_EXIT_PROOF_VERSION
                     | OPERAND_PROOF_VERSION
                     | DARWIN_STACK_CHECK_OPERAND_PROOF_VERSION
+                    | EDGE_VERSION
+                    | DARWIN_STACK_CHECK_EDGE_VERSION
             )
         })
     }
@@ -5813,6 +5818,14 @@ mod callee_log {
     const VOID_SLOT: u8 = 2;
 
     impl Extension {
+        fn has_pad_link(&self) -> bool {
+            self.unwind_entries.values().any(|json| {
+                (json.contains("via_jump") || json.contains("\\u"))
+                    && serde_json::from_str::<UnwindEntry>(json)
+                        .is_ok_and(|entry| entry.has_pad_link())
+            })
+        }
+
         fn highest_input_tag(&self) -> Option<u8> {
             self.callee_arities
                 .keys()
@@ -6322,7 +6335,7 @@ mod callee_log {
                     let max_tag = if strict_returns {
                         // The canonical check binds the highest tag to
                         // its version even in a mixed journal.
-                        READ_LOW_XMM0_F64
+                        CHECKED_DISPATCH
                     } else if allow_return_precision {
                         GO_ARM64_NON_FLOAT_RETURN
                     } else if allow_wide_call_arity {
@@ -6357,6 +6370,7 @@ mod callee_log {
                             | READ_RDX_VIA_CHAIN
                             | READ_LOW_XMM0_F32
                             | READ_LOW_XMM0_F64
+                            | CHECKED_DISPATCH
                             | UNREAD_FLOAT_RESULT
                             | SYSV_NON_FLOAT_RETURN
                             | WIN64_NON_FLOAT_RETURN
@@ -7136,6 +7150,7 @@ mod callee_log {
                     | GO_AMD64_NON_FLOAT_RETURN
                     | GO_ARM64_NON_FLOAT_RETURN => profile.has_return_precision(),
                     UNCERTAIN_RESULT => profile.strict_returns(),
+                    CHECKED_DISPATCH => profile.has_checked_edges(),
                     UNREAD_XMM0_BY_EXITS => profile.has_exit_summaries(),
                     READ_RDX_VIA_CHAIN | READ_LOW_XMM0_F32 | READ_LOW_XMM0_F64 => {
                         profile.has_operand_chains()
@@ -7154,12 +7169,13 @@ mod callee_log {
             &self,
             profile: &crate::decompile::profile::SemanticProfile,
         ) -> bool {
-            profile.has_native_aot_eh()
-                || !self
-                    .extension
-                    .unwind_entries
-                    .values()
-                    .any(|json| crate::decompile::unwind_parts::is_dotnet_eh_json(json))
+            (profile.has_checked_edges() || !self.extension.has_pad_link())
+                && (profile.has_native_aot_eh()
+                    || !self
+                        .extension
+                        .unwind_entries
+                        .values()
+                        .any(|json| crate::decompile::unwind_parts::is_dotnet_eh_json(json)))
         }
 
         /// Whether a declared start (code 3) appears only in a log of a
@@ -7337,7 +7353,10 @@ mod callee_log {
             let incomplete = self.extension.incomplete_search();
             let proof = input_tag.is_some_and(|tag| tag >= UNREAD_XMM0);
             let operands = input_tag.is_some_and(|tag| tag >= READ_RDX_VIA_CHAIN);
+            let edges = input_tag == Some(CHECKED_DISPATCH) || self.extension.has_pad_link();
             let version = match (late, self.darwin_stack_checks.is_empty()) {
+                (true, true) if edges => EDGE_VERSION,
+                (true, false) if edges => DARWIN_STACK_CHECK_EDGE_VERSION,
                 (true, true) if operands => OPERAND_PROOF_VERSION,
                 (true, false) if operands => DARWIN_STACK_CHECK_OPERAND_PROOF_VERSION,
                 (true, true) if input_tag == Some(UNREAD_XMM0_BY_EXITS) => EXIT_PROOF_VERSION,
@@ -7475,7 +7494,7 @@ mod callee_log {
             Ok(out)
         }
 
-        pub(super) fn decode_for(
+        pub(crate) fn decode_for(
             bytes: &[u8],
             entry: u64,
             profile: &crate::decompile::profile::SemanticProfile,
@@ -7543,7 +7562,9 @@ mod callee_log {
                 version,
                 OPERAND_PROOF_VERSION | DARWIN_STACK_CHECK_OPERAND_PROOF_VERSION
             );
-            let proof = operands
+            let edges = matches!(version, EDGE_VERSION | DARWIN_STACK_CHECK_EDGE_VERSION);
+            let proof = edges
+                || operands
                 || exits
                 || matches!(
                     version,
@@ -7661,6 +7682,7 @@ mod callee_log {
                 | RESULT_PROOF_VERSION
                 | EXIT_PROOF_VERSION
                 | OPERAND_PROOF_VERSION
+                | EDGE_VERSION
                 | GO_SPILLS_VERSION => BTreeMap::new(),
                 DARWIN_STACK_CHECK_VERSION
                 | DARWIN_STACK_CHECK_ARITY_VERSION
@@ -7691,6 +7713,7 @@ mod callee_log {
                 | DARWIN_STACK_CHECK_RESULT_PROOF_VERSION
                 | DARWIN_STACK_CHECK_EXIT_PROOF_VERSION
                 | DARWIN_STACK_CHECK_OPERAND_PROOF_VERSION
+                | DARWIN_STACK_CHECK_EDGE_VERSION
                 | DARWIN_STACK_CHECK_GO_SPILLS_VERSION => {
                     let slots = read_keyed(&mut input, entry, |_| Ok(()))?;
                     ensure!(!slots.is_empty(), "empty Darwin stack-check answers");
@@ -7819,7 +7842,8 @@ mod callee_log {
             let input_tag = extension.highest_input_tag();
             let has_vtable_second = extension.has_vtable_second_result();
             let needs_incomplete = extension.incomplete_search();
-            let needs_proof = input_tag.is_some_and(|tag| tag >= UNREAD_XMM0);
+            let needs_edges = input_tag == Some(CHECKED_DISPATCH) || extension.has_pad_link();
+            let needs_proof = needs_edges || input_tag.is_some_and(|tag| tag >= UNREAD_XMM0);
             let needs_strict = needs_proof
                 || needs_incomplete
                 || input_tag == Some(UNCERTAIN_RESULT)
@@ -7828,8 +7852,10 @@ mod callee_log {
                 || has_vtable_second
                 || input_tag.is_some_and(|tag| tag >= GO_RETURN_NON_FLOAT);
             ensure!(
-                operands == input_tag.is_some_and(|tag| tag >= READ_RDX_VIA_CHAIN)
-                    && exits == (input_tag == Some(UNREAD_XMM0_BY_EXITS))
+                edges == needs_edges
+                    && operands
+                        == (!edges && input_tag.is_some_and(|tag| tag >= READ_RDX_VIA_CHAIN))
+                    && exits == (!edges && input_tag == Some(UNREAD_XMM0_BY_EXITS))
                     && proof == needs_proof
                     && incomplete == (needs_incomplete && !needs_proof)
                     && strict_returns == needs_strict
@@ -8119,6 +8145,17 @@ mod callee_log {
             self.extension
                 .callee_arities
                 .contains_key(&(address, proof_tag(proof)))
+        }
+
+        fn checked_dispatch(
+            &self,
+            _: u64,
+            jump: u64,
+            _: &crate::jump_table::JumpTableEvidence,
+        ) -> bool {
+            self.extension
+                .callee_arities
+                .contains_key(&(jump, CHECKED_DISPATCH))
         }
 
         fn unread_float_result(&self, address: u64, _strict: bool) -> bool {
@@ -9260,6 +9297,27 @@ mod callee_log {
             true
         }
 
+        fn checked_dispatch(
+            &self,
+            entry: u64,
+            jump: u64,
+            table: &crate::jump_table::JumpTableEvidence,
+        ) -> bool {
+            if !self.inner.checked_dispatch(entry, jump, table) {
+                return false;
+            }
+            // The pinned graph fixes the rows of this instruction.
+            self.log.borrow_mut().extension.callee_arities.insert(
+                (jump, CHECKED_DISPATCH),
+                CalleeArity {
+                    reads: 1,
+                    exact: false,
+                    exact_extended: false,
+                },
+            );
+            true
+        }
+
         fn unread_float_result(&self, address: u64, strict: bool) -> bool {
             if !self.proofs(strict).unread_float_result(address, strict) {
                 return false;
@@ -9709,6 +9767,18 @@ mod callee_log {
                     .insert(address, json);
             }
             answer
+        }
+
+        fn linked_unwind_entry(&self, entry: u64) -> Option<Arc<UnwindEntry>> {
+            let answer = self.inner.linked_unwind_entry(entry)?;
+            // Replay owns this row beyond the live image's lifetime.
+            let json = serde_json::to_string(&*answer).ok()?;
+            self.log
+                .borrow_mut()
+                .extension
+                .unwind_entries
+                .insert(entry, json);
+            Some(answer)
         }
 
         fn exported_entry(&self, entry: u64) -> bool {

@@ -487,7 +487,7 @@ fn an_unread_owner_table_rules_out_even_a_unique_jump_owner() {
             .entry_for(&image, CHECK_RANGE_COLD, false, false)
             .unwrap();
         let mut report = Report::default();
-        from_unwind_entry(&mut report, &entry, &graph, &answers);
+        from_unwind_entry(&mut report, &entry, &graph, &answers, false);
         let header = Header::read(report.lines.iter().map(String::as_str));
         assert_eq!(header.part_of, Some(None), "{report:?}");
         assert!(
@@ -1617,7 +1617,7 @@ fn a_part_with_more_exits_than_checked_has_no_identified_owner() {
             .collect();
         let entry = answers.unwind_entry(CHECK_RANGE_COLD).unwrap();
         let mut report = Report::default();
-        from_unwind_entry(&mut report, &entry, &graph, &answers);
+        from_unwind_entry(&mut report, &entry, &graph, &answers, false);
         let header = Header::read(report.lines.iter().map(String::as_str));
         assert_eq!(header.part_of, Some((extra == GUARDED).then_some(GUARDED)));
         if extra == HELPER {
@@ -1651,7 +1651,7 @@ fn a_cut_short_pad_owner_index_is_no_evidence_for_one_owner() {
     let graph = crate::analysis::analyze_function(&image, SPLIT_COLD, PAD_LIMITS).unwrap();
     let entry = answers.unwind_entry(SPLIT_COLD).unwrap();
     let mut report = Report::default();
-    from_unwind_entry(&mut report, &entry, &graph, &answers);
+    from_unwind_entry(&mut report, &entry, &graph, &answers, false);
     let header = Header::read(report.lines.iter().map(String::as_str));
     assert_eq!(header.part_of, Some(None), "{report:?}");
     assert!(
@@ -2147,12 +2147,25 @@ fn dotnet_eh_table_catch_finally_filter_and_funclet_parts() {
     );
 
     // 3. Standalone catch and filter funclets are unwind parts of with_eh (partial, low confidence).
-    for funclet in [addrs.catch_funclet, addrs.filter_funclet] {
+    for funclet in [
+        addrs.catch_funclet,
+        addrs.filter_funclet,
+        addrs.finally_funclet,
+        addrs.filter_handler,
+    ] {
         let g = crate::analysis::analyze_function(&image, funclet, PAD_LIMITS).unwrap();
         let out = pipeline::run_owned_with(g, &ctx, &answers);
         let text = out.decompilation.text();
         assert_eq!(out.decompilation.status, DecompilationStatus::Partial);
         assert!(text.contains(PART_NOTE), "{text}");
+        assert!(
+            text.contains(&format!(
+                "landing pad 0x{funclet:x} protects 0x{:x}..0x{:x}",
+                addrs.with_eh + 4,
+                addrs.with_eh + 9
+            )),
+            "{text}"
+        );
         assert!(
             text.contains(&format!("0x{:x}", addrs.with_eh)),
             "funclet must name owner 0x{:x}:\n{text}",

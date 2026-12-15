@@ -295,6 +295,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.has_operand_chains() {
         hasher.update(b"\0relocated-call-chains-and-scalar-inputs/v1");
     }
+    if semantic.has_checked_edges() {
+        hasher.update(b"\0bounded-dispatch-and-exception-edges/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 
@@ -2521,6 +2524,27 @@ impl CalleeSource for CalleeNames {
 
     fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
         self.reads.as_ref()?.unwind_owner(address)
+    }
+
+    fn linked_unwind_entry(&self, entry: u64) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
+        let (image, index) = self.reads.as_ref()?.unwind_index()?;
+        let row = index.linked_entry(image, entry)?;
+        // The journal and caller share the same immutable answer.
+        image.capture_failure().is_none().then(|| Arc::new(row))
+    }
+
+    fn checked_dispatch(
+        &self,
+        entry: u64,
+        jump: u64,
+        table: &crate::jump_table::JumpTableEvidence,
+    ) -> bool {
+        let Some((image, index)) = self.reads.as_ref().and_then(|r| r.unwind_index()) else {
+            return false;
+        };
+        index.contains_dispatch(image, entry, jump, table)
+            && image.immutable_dispatch(table)
+            && image.capture_failure().is_none()
     }
 
     fn exported_entry(&self, entry: u64) -> bool {

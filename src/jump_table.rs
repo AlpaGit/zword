@@ -399,6 +399,10 @@ mod remap;
 mod shifted;
 #[path = "jump_table_unguarded.rs"]
 mod unguarded;
+pub(crate) use unguarded::bounded_dispatch;
+
+/// Private semantic copy only. The graph retains its original extent scan.
+pub(crate) const BOUNDED_I32: &str = "x86_64_bounded_i32";
 pub use reentry::ReentryGuardEvidence;
 
 /// The registers (bit `n` for the `n`th general-purpose register, `rax`

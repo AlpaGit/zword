@@ -695,6 +695,24 @@ pub trait CalleeSource {
         self.unwind_entry(entry)
     }
 
+    /// The unwind row with checked links from other exception handlers.
+    fn linked_unwind_entry(
+        &self,
+        entry: u64,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.unwind_entry_for(entry, true, true)
+    }
+
+    /// The pinned dispatch reads immutable rows and stays inside its unique FDE.
+    fn checked_dispatch(
+        &self,
+        _entry: u64,
+        _jump: u64,
+        _table: &crate::jump_table::JumpTableEvidence,
+    ) -> bool {
+        false
+    }
+
     /// The ELF unwind row that covers `address`, when it is not itself a
     /// part of another function (`unwind_parts`): the function a part's
     /// jump out of it continues in. Only the unwind-parts layer asks.

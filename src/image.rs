@@ -268,6 +268,8 @@ struct ImageTables {
     /// ELF64 RELRO / read-only slots bound by `R_X86_64_RELATIVE` or
     /// `R_AARCH64_RELATIVE` to a local executable address.
     elf_relro_code_slots: OnceLock<BTreeMap<u64, u64>>,
+    /// Conservative envelope of bounded ELF loader writes, on first dispatch proof.
+    dispatch_writes: OnceLock<Option<Range<u64>>>,
     /// Defined `.dynsym` code addresses that a dynamic loader may interpose
     /// (for example `STB_GLOBAL`/`STB_WEAK` `STV_DEFAULT` exports in an
     /// `ET_DYN` shared library without `DT_SYMBOLIC`).
@@ -2619,8 +2621,80 @@ impl Image {
     /// Keep a relative slot only when no other dynamic relocation can
     /// touch its eight bytes. Unknown relocation formats fail closed.
     pub(crate) fn unique_relative_slots(&self, slots: &mut [(u64, u64)]) -> Result<bool> {
+        slots.sort_unstable();
+        self.visit_relocations(false, |pc, relative| {
+            if !relative {
+                let i = slots.partition_point(|&(s, _)| s.saturating_add(8) <= pc);
+                for (s, target) in &mut slots[i..] {
+                    if *s >= pc.saturating_add(8) {
+                        break;
+                    }
+                    *target = 0;
+                }
+            }
+            true
+        })
+    }
+
+    /// A static read checks the unique read-only mapping and the loader's
+    /// declarations. Also exclude explicit relocation writes, even in a file
+    /// whose dynamic flags falsely deny text relocations.
+    pub(crate) fn immutable_dispatch(&self, table: &crate::jump_table::JumpTableEvidence) -> bool {
+        let address = table.table_address;
+        let Some(len) = table.entries.len().checked_mul(4) else {
+            return false;
+        };
+        let Some(end) = address.checked_add(len as u64) else {
+            return false;
+        };
+        let Ok((offset, bytes)) = self.read_static_elf_data(address, len) else {
+            return false;
+        };
+        if offset != table.table_file_offset
+            || !bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(&table.entries)
+                .all(|(word, row)| {
+                    address.checked_add_signed(i64::from(i32::from_le_bytes(*word)))
+                        == Some(row.target_address)
+                        && u32::from_str_radix(&row.bytes, 16).ok()
+                            == Some(u32::from_be_bytes(*word))
+                })
+        {
+            return false;
+        }
+        let writes = self.function_evidence.dispatch_writes.get_or_init(|| {
+            // One range avoids retaining or sorting every relocation. Tables
+            // between disjoint groups of writes stay unproved.
+            let mut range = Range {
+                start: u64::MAX,
+                end: 0,
+            };
+            self.visit_relocations(true, |pc, _| {
+                let Some(end) = pc.checked_add(8) else {
+                    return false;
+                };
+                range.start = range.start.min(pc);
+                range.end = range.end.max(end);
+                true
+            })
+            .ok()?
+            .then_some(range)
+        });
+        writes
+            .as_ref()
+            .is_some_and(|r| end <= r.start || address >= r.end)
+    }
+
+    fn visit_relocations(
+        &self,
+        static_ok: bool,
+        mut visit: impl FnMut(u64, bool) -> bool,
+    ) -> Result<bool> {
         let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
-            return Ok(false);
+            return Ok(static_ok);
         };
         let mut tables = [None; 6];
         for row in dynamic.as_chunks::<16>().0 {
@@ -2642,7 +2716,6 @@ impl Image {
         let [Some(rela), Some(bytes), Some(24), plt, size, kind] = tables else {
             return Ok(false);
         };
-        slots.sort_unstable();
         for (start, len, main) in [
             (rela, bytes, true),
             match (plt, size, kind) {
@@ -2658,21 +2731,14 @@ impl Image {
                 let chunk = self.read_elf_metadata(start + off, (len - off).min(24 * 2048))?;
                 for row in chunk.as_chunks::<24>().0 {
                     let info = u64_at(row, 8, endian)?;
-                    if main && info == 8 {
-                        continue;
-                    }
                     // Bound the write. COPY, TLS descriptors and unknown
                     // relocation widths cannot certify this table.
                     if !matches!(info & 0xffff_ffff,0..=4|6..=8|16..=18|37) {
                         return Ok(false);
                     }
                     let pc = u64_at(row, 0, endian)?;
-                    let i = slots.partition_point(|&(s, _)| s.saturating_add(8) <= pc);
-                    for (s, target) in &mut slots[i..] {
-                        if *s >= pc.saturating_add(8) {
-                            break;
-                        }
-                        *target = 0;
+                    if !visit(pc, main && info == 8) {
+                        return Ok(false);
                     }
                 }
             }
