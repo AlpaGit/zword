@@ -9268,7 +9268,7 @@ mod tests {
             before_arm_shared_void_exit()
         );
         assert_eq!(
-            without_x64_call_evidence(without_rendering(current())),
+            without_x64_call_evidence(without_rendering(without_go_inputs(current()))),
             before_x64_call_evidence()
         );
         assert_eq!(

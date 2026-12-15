@@ -9567,11 +9567,18 @@ user-definitions
             if key.semantic_profile & (1 << 116) != 0 {
                 let mut former = key.clone();
                 former.semantic_profile &= !(1 << 116);
-                former.callee_sources = Some(
-                    crate::decompile::callees::source_digest_for_profile(former.semantic_profile)
-                        .to_owned(),
-                );
-                assert!(keys.contains(&former));
+                former.callee_sources = if key.semantic_profile & locals == typed {
+                    // The published AArch64 key kept the expression digest
+                    // through the ARM operand and slot layers.
+                    super::with_expressions(super::newest_key(super::profile(&key.name)))
+                        .callee_sources
+                } else {
+                    let digest = crate::decompile::callees::source_digest_for_profile(
+                        former.semantic_profile,
+                    );
+                    Some(digest.to_owned())
+                };
+                assert!(keys.contains(&former), "{former:?}");
                 assert_ne!(key.callee_sources, former.callee_sources);
                 assert_eq!(*key, super::with_go_inputs(former));
             } else if key.semantic_profile & locals == typed {
