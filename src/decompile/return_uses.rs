@@ -4856,6 +4856,7 @@ fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u
 /// A second bank or an unknown exit makes even the display ambiguous.
 pub(super) fn omit_uncertain_scalar(function: &mut Function) -> bool {
     let mut scalar = false;
+    let mut forwarded = false;
     for block in &function.blocks {
         match &block.term {
             Terminator::Return { values, .. } => {
@@ -4874,8 +4875,9 @@ pub(super) fn omit_uncertain_scalar(function: &mut Function) -> bool {
                     None => {}
                 }
             }
-            // A tail call can share the return type of ordinary exits.
-            // A pure forwarding thunk has no scalar observation to drop.
+            // The emitter obtains a tail call's return type from the
+            // summary, even when the function has no local RET.
+            Terminator::TailCall { .. } => forwarded = true,
             Terminator::Unrecovered { .. } => return false,
             Terminator::IndirectJump { targets, .. } if targets.is_empty() => return false,
             _ => {}
@@ -4889,7 +4891,7 @@ pub(super) fn omit_uncertain_scalar(function: &mut Function) -> bool {
         }
         function.recount();
     }
-    scalar
+    scalar || forwarded
 }
 
 /// The layer's change to a built function, before it is summarised:

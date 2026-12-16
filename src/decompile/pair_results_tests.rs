@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::*;
 use crate::analysis::{AnalysisStatus, Block, FunctionGraph};
 use crate::decompile::DecompilationStatus;
-use crate::decompile::calls::{CalleeSource, NoCallees};
+use crate::decompile::calls::{CalleeSource, NoCallees, ResultProof, ResultRisk};
 use crate::decompile::hir::{Function, IssueKind};
 use crate::decompile::pipeline::{GraphSideInfo, Output, SsaDocument, native};
 use crate::decompile::profile::{self, SemanticProfile};
@@ -1866,27 +1866,56 @@ fn strict67_unresolved_callee_only_affects_the_value_it_supplies() {
     assert!(computed.text().contains("return 3;"), "{}", computed.text());
 }
 
+struct ObservedCaller(ResultRisk);
+
+impl CalleeSource for ObservedCaller {
+    fn uncertain_result(&self, address: u64) -> Option<ResultRisk> {
+        (address == ENTRY).then_some(self.0)
+    }
+    fn result_proof(&self, address: u64, proof: ResultProof) -> bool {
+        address == ENTRY && proof == ResultProof::LocalScalarDiscard
+    }
+}
+
+#[test]
+fn source17_mixed_tail_exits_keep_both_calls_as_statements() {
+    let mut graph = sysv_blocks(&[
+        (&[&[0x85, 0xff], &[0x74, 5]], &[1, 2]),
+        (&[&[0xe9, 0, 0x20, 0, 0]], &[]),
+        (&[&[0xe9, 0, 0x30, 0, 0]], &[]),
+    ]);
+    for (site, offset) in [(ENTRY + 4, 0x2005), (ENTRY + 9, 0x3005)] {
+        // The graph owns each tail target annotation until lifting.
+        graph.warnings.push(format!(
+            "{}jump at 0x{site:x} to 0x{:x}",
+            crate::analysis::TAIL_JUMP_WARNING_PREFIX,
+            site + offset
+        ));
+    }
+    let run = decompile(&graph, &ObservedCaller(ResultRisk::Discard));
+    assert_eq!(run.status(), DecompilationStatus::Partial);
+    let text = run.text();
+    assert!(run.signature().starts_with("void "), "{text}");
+    assert_eq!(text.matches("tail call").count(), 2, "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.trim_start().starts_with("sub_"))
+            .count(),
+        2,
+        "{text}"
+    );
+}
+
 #[test]
 fn source17_discarded_scalar_does_not_turn_a_call_into_a_value() {
-    use crate::decompile::calls::ResultRisk;
-    struct Caller(ResultRisk);
-    impl CalleeSource for Caller {
-        fn uncertain_result(&self, address: u64) -> Option<ResultRisk> {
-            (address == ENTRY).then_some(self.0)
-        }
-        fn result_proof(&self, address: u64, proof: crate::decompile::calls::ResultProof) -> bool {
-            address == ENTRY && proof == crate::decompile::calls::ResultProof::LocalScalarDiscard
-        }
-    }
-
     let graph = sysv(&[&[0xe8, 0x00, 0x20, 0x00, 0x00], X86_RET]);
-    let discarded = decompile(&graph, &Caller(ResultRisk::Discard));
+    let discarded = decompile(&graph, &ObservedCaller(ResultRisk::Discard));
     assert_eq!(discarded.status(), DecompilationStatus::Partial);
     let text = discarded.text();
     assert!(discarded.signature().starts_with("void "), "{text}");
     assert!(text.contains("    sub_1248d("), "{text}");
     assert!(text.contains("unconfirmed"), "{text}");
-    let other = decompile(&graph, &Caller(ResultRisk::SecondRegister));
+    let other = decompile(&graph, &ObservedCaller(ResultRisk::SecondRegister));
     assert!(
         other.text().contains("return sub_1248d("),
         "{}",
@@ -1896,7 +1925,6 @@ fn source17_discarded_scalar_does_not_turn_a_call_into_a_value() {
 
 #[test]
 fn strict67_discard_also_warns_on_a_forwarded_tail_result() {
-    use crate::decompile::calls::ResultRisk;
     struct Discard;
     impl CalleeSource for Discard {
         fn uncertain_result(&self, _: u64) -> Option<ResultRisk> {
@@ -1921,7 +1949,6 @@ fn strict67_discard_also_warns_on_a_forwarded_tail_result() {
 
 #[test]
 fn strict67_possible_secondary_use_also_warns_on_a_bare_return() {
-    use crate::decompile::calls::ResultRisk;
     struct Unresolved;
     impl CalleeSource for Unresolved {
         fn uncertain_result(&self, _: u64) -> Option<ResultRisk> {
