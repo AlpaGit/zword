@@ -2444,6 +2444,7 @@ struct Builder<'a> {
     clean_loops: bool,
     /// The source-structure layer (`build_shaped`).
     source: bool,
+    refine_source: bool,
     /// The source-returns layer found an unoptimized frame
     /// (`source_returns`): returns stand where the binary has them.
     source_returns: bool,
@@ -4852,14 +4853,35 @@ impl Builder<'_> {
             });
             self.reserve(exit);
             let inline = self.dominated_child(header, inside);
-            if pure {
-                let mut body = Vec::new();
-                if let Flow::Inline(next) =
+            // The body may fall through to a fresh evaluation of the
+            // header only in a natural loop with a single back edge.
+            let refresh = self.refine_source
+                && self.source
+                && inline
+                && exit == outside
+                && outside_copies.is_empty()
+                && matches!(info.latches.as_slice(), [latch] if graph.dom.dominates(header, *latch))
+                && short_refresh(&head);
+            let mut body = inside_copies;
+            if (pure || refresh)
+                && let Flow::Inline(next) =
                     self.transfer(header, inside, Some(header), inline, &mut body)?
-                {
-                    self.nested(next, Some(header), &mut body)?;
+            {
+                self.nested(next, Some(header), &mut body)?;
+            }
+            if pure || (refresh && refresh_on_fallthrough(&body)) {
+                if refresh {
+                    // S; while (test) { T; S; } runs S once before every
+                    // test, even on zero trips. A break skips the next S.
+                    // Both sites own the statements (including any call
+                    // results), but only the first one owns the label.
+                    body.extend(head.iter().filter(|n| matches!(n, Node::Stmt(_))).cloned());
+                    if self.clean_loops {
+                        out.push(Node::Label(header));
+                    }
+                    out.append(&mut head);
                 }
-                if self.clean_loops {
+                if self.clean_loops && !refresh {
                     head.insert(0, Node::Label(header));
                 }
                 out.push(Node::While {
@@ -4872,11 +4894,10 @@ impl Builder<'_> {
                     body,
                 });
             } else {
-                let mut body = head;
                 let mut leave = outside_copies;
                 self.leave_loop(header, outside, exit, &mut leave)?;
                 self.stats.ifs += 1;
-                body.push(Node::If {
+                head.push(Node::If {
                     block: header,
                     cond: Cond {
                         value: *cond,
@@ -4885,16 +4906,18 @@ impl Builder<'_> {
                     then_: leave,
                     else_: Vec::new(),
                 });
-                body.extend(inside_copies);
-                if let Flow::Inline(next) =
-                    self.transfer(header, inside, Some(header), inline, &mut body)?
+                head.extend(body);
+                // A rejected refresh has already laid out its body.
+                if !refresh
+                    && let Flow::Inline(next) =
+                        self.transfer(header, inside, Some(header), inline, &mut head)?
                 {
-                    self.nested(next, Some(header), &mut body)?;
+                    self.nested(next, Some(header), &mut head)?;
                 }
                 if self.clean_loops {
                     out.push(Node::Label(header));
                 }
-                out.push(Node::Loop { header, body });
+                out.push(Node::Loop { header, body: head });
             }
             self.loops.pop();
             self.release(exit);
@@ -5075,6 +5098,35 @@ fn last_block_in(nodes: &[Node]) -> Option<BlockId> {
         }
     }
     None
+}
+
+/// Bound the copy to three statements including memory joins. A call
+/// can end a block, with a second label before the branch.
+pub(super) fn short_refresh(head: &[Node]) -> bool {
+    head.len() <= 5
+        && head.iter().filter(|n| matches!(n, Node::Stmt(_))).count() <= 3
+        && printable(head)
+        && head.iter().all(|node| match node {
+            Node::Label(_) => true,
+            Node::Stmt(Stmt::Assign { .. } | Stmt::MemJoin { .. }) => true,
+            Node::Stmt(Stmt::Effect { binds, .. }) => binds.len() <= 2,
+            _ => false,
+        })
+}
+
+/// A continue would skip the refresh. Keep explicit jumps, landings
+/// and switches in their original loop too. Nested loops own their
+/// continues.
+pub(super) fn refresh_on_fallthrough(body: &[Node]) -> bool {
+    body.iter().all(|node| match node {
+        Node::If { then_, else_, .. } => {
+            refresh_on_fallthrough(then_) && refresh_on_fallthrough(else_)
+        }
+        Node::Continue { .. } | Node::Goto { .. } | Node::Landing { .. } | Node::Switch { .. } => {
+            false
+        }
+        _ => true,
+    })
 }
 
 /// Most statements a copied tail may print, its control lines included.
@@ -5587,6 +5639,7 @@ pub fn build_with_layout_options(
         false,
         false,
         false,
+        false,
         None,
         false,
     )
@@ -5634,6 +5687,7 @@ pub fn build_shaped(
     merged_exits: bool,
     use_types: bool,
     source: bool,
+    refine_source: bool,
     source_returns: bool,
     read_once: bool,
     lane_loads: bool,
@@ -5656,6 +5710,7 @@ pub fn build_shaped(
             merged_exits,
             false,
             false,
+            refine_source,
             false,
             read_once,
             lane_loads,
@@ -5678,6 +5733,7 @@ pub fn build_shaped(
             merged_exits,
             use_types,
             structured && source,
+            refine_source,
             true,
             read_once,
             lane_loads,
@@ -5705,6 +5761,7 @@ pub fn build_shaped(
             merged_exits,
             use_types,
             true,
+            refine_source,
             false,
             read_once,
             lane_loads,
@@ -5732,6 +5789,7 @@ pub fn build_shaped(
             merged_exits,
             use_types,
             false,
+            refine_source,
             false,
             read_once,
             lane_loads,
@@ -5760,6 +5818,7 @@ pub fn build_shaped(
         merged_exits,
         false,
         false,
+        refine_source,
         false,
         read_once,
         lane_loads,
@@ -5783,6 +5842,7 @@ pub fn build_shaped(
         merged_exits,
         false,
         false,
+        refine_source,
         false,
         read_once,
         lane_loads,
@@ -5806,6 +5866,7 @@ pub fn build_shaped(
         merged_exits,
         false,
         false,
+        refine_source,
         false,
         read_once,
         lane_loads,
@@ -5829,6 +5890,7 @@ fn build_inner(
     merged_exits: bool,
     use_types: bool,
     source: bool,
+    refine_source: bool,
     source_returns: bool,
     read_once: bool,
     lane_loads: bool,
@@ -6029,6 +6091,7 @@ fn build_inner(
             },
             clean_loops,
             source,
+            refine_source,
             source_returns,
             lane_loads,
             fall: fall.clone(),
@@ -6071,6 +6134,7 @@ fn build_inner(
             &mut label_used,
             &kept,
             merged_exits,
+            refine_source,
         );
         stats.gotos = (stats.gotos + merged).saturating_sub(folded);
         stats.merged_tails += merged;
@@ -6084,11 +6148,37 @@ fn build_inner(
     // What the merges left copied that ends both ways out of an `if`,
     // guard clauses included.
     if structured && use_types && !source_returns {
-        super::structure_merge::hoist_tails(&mut nodes, &label_used);
+        super::structure_merge::hoist_tails(&mut nodes, &label_used, refine_source);
+        if source && refine_source {
+            super::structure_merge::share_result(
+                &mut nodes,
+                function,
+                &builder.plan.var_of,
+                &label_used,
+                0,
+            );
+        }
     }
     // Rotated loops as the `while` a source wrote.
     if source {
-        super::structure_loops::unrotate(function, &builder.plan.var_of, &mut nodes, &label_used);
+        super::structure_loops::unrotate(
+            function,
+            &builder.plan.var_of,
+            &mut nodes,
+            &label_used,
+            refine_source,
+        );
+        if refine_source
+            && !source_returns
+            && super::switch::comparison_chain(
+                function,
+                &builder.plan.var_of,
+                &mut nodes,
+                &label_used,
+            )
+        {
+            stats.switches += 1;
+        }
     }
     stats.variables = builder.plan.vars.len() as u32;
     stats.join_variables = builder.plan.vars.iter().filter(|var| var.web).count() as u32;

@@ -3497,6 +3497,7 @@ fn typed_text(
             profile.has_slot_types(),
             profile.has_byte_access(),
             profile.has_named_objects(),
+            profile.has_source_refinements(),
         );
         typing.forgot_void_results(forgotten.clone());
         typing.unread_by_callers(unread.clone());

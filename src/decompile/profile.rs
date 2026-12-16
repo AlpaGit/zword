@@ -1245,6 +1245,12 @@ impl SemanticProfile {
         }
     }
 
+    /// Shared exits, loop conditions and local declarations affect replay
+    /// even when the inferred signature itself is unchanged.
+    pub(crate) const fn has_source_refinements(&self) -> bool {
+        self.generation() >= 17
+    }
+
     pub(crate) const fn has_refined_integer_limits(&self) -> bool {
         self.has_integer_limits() && self.generation() >= 1
     }
@@ -2308,7 +2314,7 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
 const GENERATIONS: ProfileId = ((1 << 20) - 1) << 95;
 const GENERATION_MARKER: ProfileId = 1 << 127;
 pub(crate) const GENERATION_FIELD: ProfileId = ProfileId::MAX << 115;
-const CURRENT_GENERATION: u16 = 16;
+const CURRENT_GENERATION: u16 = 17;
 const fn generation_bits(number: u16) -> ProfileId {
     assert!(number < 4096);
     GENERATION_MARKER | ((number as ProfileId) << 115)
@@ -2327,6 +2333,11 @@ pub(crate) const GENERATION_EIGHT_BITS: ProfileId = generation_bits(8);
 pub(crate) const GENERATION_NINE_BITS: ProfileId = generation_bits(9);
 pub(crate) const UNIQUE_DISCOVERY_SINCE: ProfileId = generation_bits(12);
 pub(crate) const CURRENT_GENERATION_BITS: ProfileId = generation_bits(CURRENT_GENERATION);
+
+#[cfg(test)]
+pub(crate) fn generation_sixteen() -> &'static SemanticProfile {
+    profile((current().id & !GENERATION_FIELD) | generation_bits(16)).unwrap()
+}
 
 /// Previous generations using v206 or v207 discovery, newest first.
 pub(crate) fn owner_generations() -> impl Iterator<Item = ProfileId> {
@@ -8979,15 +8990,30 @@ mod tests {
     }
 
     #[test]
+    fn generation_17_keeps_old_source_and_type_rules_readable() {
+        let bare = without_rendering(current());
+        let previous = profile((bare.id & !GENERATION_FIELD) | generation_bits(16)).unwrap();
+        assert!(bare.has_source_refinements());
+        for old in [previous, upstream_023()] {
+            assert!(!old.has_source_refinements());
+            assert_ne!(
+                super::super::callees::source_digest_for_profile(bare.id),
+                super::super::callees::source_digest_for_profile(old.id)
+            );
+        }
+    }
+
+    #[test]
     fn generation_16_preserves_previous_ids_and_separates_renderers() {
         let bare = without_rendering(current());
         let previous = profile((bare.id & !GENERATION_FIELD) | generation_bits(15)).unwrap();
-        assert_eq!(bare.generation(), 16);
+        let sixteen = profile((bare.id & !GENERATION_FIELD) | generation_bits(16)).unwrap();
+        assert_eq!(sixteen.generation(), 16);
         assert_eq!(previous.generation(), 15);
         assert_eq!(upstream_023().generation(), 0);
         assert!(current().has_call_pointers() && !previous.has_call_pointers());
         assert_ne!(
-            super::super::callees::source_digest_for_profile(bare.id),
+            super::super::callees::source_digest_for_profile(sixteen.id),
             super::super::callees::source_digest_for_profile(previous.id)
         );
         assert_eq!(profile(current().id), Some(current()));

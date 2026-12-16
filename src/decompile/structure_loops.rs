@@ -44,6 +44,7 @@ enum Relation {
 struct Tests<'a> {
     function: &'a Function,
     var_of: &'a [u32],
+    refine_source: bool,
 }
 
 impl Tests<'_> {
@@ -265,8 +266,13 @@ pub(crate) fn unrotate(
     var_of: &[u32],
     nodes: &mut Vec<Node>,
     label_used: &[bool],
+    refine_source: bool,
 ) -> u32 {
-    let tests = Tests { function, var_of };
+    let tests = Tests {
+        function,
+        var_of,
+        refine_source,
+    };
     let mut count = 0;
     visit(&tests, nodes, label_used, 0, &mut count);
     count
@@ -308,11 +314,76 @@ fn visit(
     }
     let mut index = 0;
     while index < nodes.len() {
-        if wrapped(tests, nodes, index, label_used) || guarded(tests, nodes, index, label_used) {
+        if tests.refine_source && let Node::Loop { header, body } = &mut nodes[index]
+            // Layout may have folded a continue into a conditional tail.
+            // Allow one entry (implicit at block zero) and one back edge.
+            && tests.function.blocks[*header as usize].preds.len()
+                == if *header == 0 { 1 } else { 2 }
+            && let Some((at, cond)) = split_header(body, label_used)
+        {
+            // The first evaluation owns the labels. Only the statements
+            // are needed again at the end of a complete iteration.
+            let header = *header;
+            // The new loop owns the body, while its initial prefix stays outside.
+            let mut repeated = body.split_off(at + 1);
+            body.pop();
+            repeated.extend(
+                body.iter()
+                    .filter(|node| matches!(node, Node::Stmt(_)))
+                    .cloned(),
+            );
+            let first = std::mem::take(body);
+            nodes[index] = Node::While {
+                header,
+                prelude: Vec::new(),
+                cond,
+                body: repeated,
+            };
+            let len = first.len();
+            nodes.splice(index..index, first);
+            index += len;
+            *count += 1;
+        }
+        if (tests.refine_source && initialized(tests, nodes, index, label_used))
+            || wrapped(tests, nodes, index, label_used)
+            || guarded(tests, nodes, index, label_used)
+        {
             *count += 1;
         }
         index += 1;
     }
+}
+
+/// Calls can end a block before the header test. After layout, the
+/// straight-line prefix up to the first conditional break is the header
+/// evaluation. A side entry or a continue would bypass its next execution.
+fn split_header(body: &[Node], label_used: &[bool]) -> Option<(usize, Cond)> {
+    let at = body
+        .iter()
+        .take_while(|node| matches!(node, Node::Label(_) | Node::Stmt(_)))
+        .count();
+    let Node::If {
+        cond, then_, else_, ..
+    } = body.get(at)?
+    else {
+        return None;
+    };
+    let prefix = &body[..at];
+    if !matches!(then_.as_slice(), [Node::Break { .. }])
+        || !none_shown(else_, label_used)
+        || !super::emit::short_refresh(prefix)
+        || names_used_label(body, label_used)
+        || !super::emit::refresh_on_fallthrough(&body[at + 1..])
+    {
+        return None;
+    }
+    Some((
+        at,
+        Cond {
+            value: cond.value,
+            negate: !cond.negate,
+        },
+    ))
 }
 
 /// The loop of an arm that holds nothing else: its index.
@@ -328,6 +399,116 @@ fn only_loop(arm: &[Node], label_used: &[bool]) -> Option<usize> {
         found = Some(index);
     }
     found
+}
+
+/// GCC can put the constant initialization on the edge into the loop.
+/// Substitute it only for the first comparison. Later tests are unchanged,
+/// even if the arithmetic in the body wraps.
+fn initialized(tests: &Tests<'_>, nodes: &mut Vec<Node>, at: usize, label_used: &[bool]) -> bool {
+    let Node::If {
+        cond, then_, else_, ..
+    } = &nodes[at]
+    else {
+        return false;
+    };
+    if !none_shown(else_, label_used) {
+        return false;
+    }
+    let mut visible = then_.iter().filter(|n| !silent(n, label_used));
+    let (
+        Some(Node::Stmt(Stmt::Copy { var, source })),
+        Some(Node::DoWhile {
+            latch,
+            body,
+            cond: test,
+        }),
+        None,
+    ) = (visible.next(), visible.next(), visible.next())
+    else {
+        return false;
+    };
+    let f = tests.function;
+    let compare = |c: Cond| match f.value(c.value).op {
+        Op::Cmp {
+            pred: Pred::Eq,
+            a,
+            b,
+        } if c.negate && tests.var(c.value) == NONE => Some((a, b)),
+        Op::Cmp {
+            pred: Pred::Ne,
+            a,
+            b,
+        } if !c.negate && tests.var(c.value) == NONE => Some((a, b)),
+        _ => None,
+    };
+    let (Some((a, b)), Some((x, y))) = (compare(*cond), compare(*test)) else {
+        return false;
+    };
+    let (next, limit) = if tests.var(x) == *var { (x, y) } else { (y, x) };
+    // A materialized bound, an incoming register or an incoming
+    // register masked by an immediate is independent of the copy.
+    let stable = tests.var(limit) != NONE
+        || match f.value(limit).op {
+            Op::LiveIn(_) => true,
+            Op::Bin(crate::ir::BinaryOp::And, left, right) => {
+                matches!(f.value(left).op, Op::LiveIn(_))
+                    && matches!(f.value(right).op, Op::Const(_))
+            }
+            _ => false,
+        };
+    if !stable
+        || tests.var(next) != *var
+        || tests.var(limit) == *var
+        || !matches!(f.value(*source).op, Op::Const(_))
+        || tests.var(*source) != NONE
+        || f.value(*source).bits != f.value(next).bits
+        || !((a == limit && tests.same_value(b, *source, 0))
+            || (b == limit && tests.same_value(a, *source, 0)))
+        || names_used_label(body, label_used)
+    {
+        return false;
+    }
+    // A zero-trip path must not observe the new initialization. Only the
+    // loop phi and its back-edge definition may own this variable.
+    let Some(&phi) = f.blocks[*latch as usize]
+        .phis
+        .iter()
+        .find(|&&id| tests.var(id) == *var)
+    else {
+        return false;
+    };
+    let Op::Phi { inputs, .. } = &f.value(phi).op else {
+        return false;
+    };
+    if inputs.len() != 2
+        || !inputs.contains(&(*latch, next))
+        || !inputs
+            .iter()
+            .any(|&(from, v)| from != *latch && v == *source)
+        || tests.var_of.iter().filter(|&&slot| slot == *var).count() != 2
+        || !f.blocks[*latch as usize].body.contains(&next)
+        || next == phi
+    {
+        return false;
+    }
+    let (header, cond) = (*latch, *test);
+    let Node::If { then_, .. } = &mut nodes[at] else {
+        return false;
+    };
+    let mut arm = std::mem::take(then_);
+    for node in &mut arm {
+        if let Node::DoWhile { body, .. } = node {
+            *node = Node::While {
+                header,
+                prelude: Vec::new(),
+                cond,
+                body: std::mem::take(body),
+            };
+            break;
+        }
+    }
+    nodes.splice(at..=at, arm);
+    true
 }
 
 /// The silent nodes of a list, in order.
@@ -716,7 +897,11 @@ pub(crate) fn entry_tests(
     if !has_do_while(nodes, 0) {
         return 0;
     }
-    let tests = Tests { function, var_of };
+    let tests = Tests {
+        function,
+        var_of,
+        refine_source: false,
+    };
     // Only the variables a loop's test reads, and those the values
     // assigned to them read, are followed.
     let mut relevant = vec![

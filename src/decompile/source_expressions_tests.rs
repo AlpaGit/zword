@@ -307,6 +307,272 @@ fn passed(name: &str, ir: &FunctionIr, output: &Output) -> usize {
     }
 }
 
+// The call runs at each test. Both back edges must evaluate it again.
+fn polling_loop(slot: Option<crate::ir::EffectiveAddress>) -> FunctionIr {
+    use crate::decompile::ssa_build::tests::call;
+    use crate::ir::CallConvention;
+
+    let first = if slot.is_some() { 3 } else { 4 };
+    let mut head = vec![call(CallConvention::SysvAmd64, None)];
+    if let Some(slot) = slot {
+        head.push(store(slot, read("rax")));
+    }
+    head.extend([compare(read("rax"), constant(0)), branch(0x20, Some("e"))]);
+    function(vec![
+        block(
+            0,
+            &[first],
+            vec![write("rbx", constant(3)), branch(first, None)],
+        ),
+        block(first, &[0x20, 7], head),
+        block(
+            7,
+            &[first, 10],
+            vec![
+                write("rbx", add(read("rbx"), constant(u64::MAX))),
+                compare(read("rbx"), constant(2)),
+                branch(first, Some("e")),
+            ],
+        ),
+        block(
+            10,
+            &[0x20, 12],
+            vec![compare(read("rbx"), constant(0)), branch(0x20, Some("e"))],
+        ),
+        block(
+            12,
+            &[first],
+            vec![store(absolute(0x8000), read("rbx")), branch(first, None)],
+        ),
+        block(
+            0x20,
+            &[],
+            vec![
+                write("rax", read("rbx")),
+                Effect::Return { stack_pop_bytes: 0 },
+            ],
+        ),
+    ])
+}
+
+#[test]
+fn polling_call_runs_once_per_loop_test() {
+    for slot in [None, Some(based("rsp", -24))] {
+        let code = checked("poll", &polling_loop(slot), profile::current());
+        assert!(
+            code.lines()
+                .any(|line| line.contains("while (") && line.contains("sub_9000(")),
+            "{code}"
+        );
+        assert_eq!(code.matches("sub_9000(").count(), 1, "{code}");
+    }
+}
+
+#[test]
+fn polling_preserves_the_store_through_a_pointer() {
+    let code = checked(
+        "poll store",
+        &polling_loop(Some(based("r12", 0))),
+        profile::current(),
+    );
+    assert!(
+        code.contains("while (true)") && code.contains("if ("),
+        "{code}"
+    );
+    assert_eq!(code.matches("sub_9000(").count(), 1, "{code}");
+}
+
+fn adjusted_result(shared: bool) -> FunctionIr {
+    selected_result(
+        write("rax", load(based("rdi", 0))),
+        write("rax", add(read("rax"), read("rsi"))),
+        shared,
+    )
+}
+
+fn selected_result(initial: Effect, update: Effect, shared: bool) -> FunctionIr {
+    let finish = Effect::Return { stack_pop_bytes: 0 };
+    let mut arms = vec![block(
+        0,
+        &[0x20, 3],
+        vec![
+            initial,
+            compare(read("rax"), constant(0)),
+            branch(0x20, Some("e")),
+        ],
+    )];
+    arms.push(if shared {
+        block(3, &[0x20], vec![update, branch(0x20, None)])
+    } else {
+        block(3, &[], vec![update, Effect::Return { stack_pop_bytes: 0 }])
+    });
+    arms.push(block(0x20, &[], vec![finish]));
+    function(arms)
+}
+
+#[test]
+fn one_conditional_update_has_a_single_shared_return() {
+    let code = checked(
+        "adjusted result",
+        &adjusted_result(true),
+        profile::current(),
+    );
+    assert_eq!(code.matches("return ").count(), 1, "{code}");
+    assert!(code.contains("if (") && code.contains(" + "), "{code}");
+}
+
+#[test]
+fn separate_exits_keep_their_own_result() {
+    let code = checked(
+        "separate results",
+        &adjusted_result(false),
+        profile::current(),
+    );
+    assert_eq!(code.matches("return ").count(), 2, "{code}");
+}
+
+#[test]
+fn a_status_and_a_loaded_value_keep_separate_returns() {
+    use crate::decompile::ssa_build::tests::call;
+    use crate::ir::CallConvention;
+
+    let ir = selected_result(
+        call(CallConvention::SysvAmd64, None),
+        write("rax", load(based("rbx", 0))),
+        true,
+    );
+    let code = checked("status or data", &ir, profile::current());
+    assert_eq!(code.matches("return ").count(), 2, "{code}");
+    assert_eq!(code.matches("sub_9000(").count(), 1, "{code}");
+}
+
+fn shifted_word(op: BinaryOp, bits: u16) -> FunctionIr {
+    use crate::ir::Value;
+    let src = Value::Binary {
+        op,
+        // The instruction owns both IR operands.
+        left: Box::new(read_bits("rdi", u8::try_from(bits).unwrap())),
+        right: Box::new(read_bits("rsi", 8)),
+        bits,
+    };
+    function(vec![block(
+        0,
+        &[],
+        vec![
+            Effect::Write {
+                destination: memory(absolute(0x7000), bits),
+                value: src,
+                zero_extend_upper: false,
+            },
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )])
+}
+
+#[test]
+fn signed_variable_shifts_mask_the_x86_count() {
+    for (bits, mask) in [(32, " & 0x1f"), (64, " & 0x3f")] {
+        let ir = shifted_word(BinaryOp::X86ShiftArithmeticRight, bits);
+        let code = checked("variable sar", &ir, profile::current());
+        assert!(
+            code.contains(mask)
+                && code.contains(" >> (")
+                && code.contains(&format!("(uint{bits}_t)((int{bits}_t)")),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn narrow_or_unmasked_counts_keep_their_own_shift_semantics() {
+    for (op, bits, name) in [
+        (
+            BinaryOp::X86ShiftArithmeticRight,
+            16,
+            "__x86_shift_arithmetic_right16(",
+        ),
+        (
+            BinaryOp::ShiftArithmeticRight,
+            32,
+            "__shift_arithmetic_right32(",
+        ),
+    ] {
+        let code = checked("other shift", &shifted_word(op, bits), profile::current());
+        assert!(code.contains(name), "{code}");
+    }
+}
+
+#[test]
+fn each_named_frame_slot_has_its_own_declaration() {
+    // Use stores so that these frame words are locals, not incoming data.
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            store(based("rsp", -16), read("rdi")),
+            store(based("rsp", -24), read("rsi")),
+            write("rax", load(absolute(0x7000))),
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )]);
+    for previous in [profile::generation_sixteen(), profile::upstream_023()] {
+        let grouped = checked("previous frame slots", &ir, previous);
+        assert!(
+            grouped.contains("uint64_t local_10, local_18;"),
+            "{grouped}"
+        );
+    }
+    let code = checked("frame slots", &ir, profile::current());
+    assert!(
+        code.contains("uint64_t local_10;") && code.contains("uint64_t local_18;"),
+        "{code}"
+    );
+    assert!(code.contains("extern uint64_t g_7000;"), "{code}");
+}
+
+#[test]
+fn a_frame_pointer_declaration_keeps_its_dereferences() {
+    use crate::decompile::pipeline::{self, Context};
+    use crate::decompile::tail_paths_tests::graph_of;
+    // Keep a byte cursor in a frame slot, write through it and advance it.
+    let graph = graph_of(
+        "elf",
+        "x86_64",
+        &[(
+            0x1000,
+            &[
+                ("55", "next", &[]),
+                ("4889e5", "next", &[]),
+                ("4883ec20", "next", &[]),
+                ("48897df8", "next", &[]),
+                ("488b45f8", "next", &[]),
+                ("c60001", "next", &[]),
+                ("488345f801", "next", &[]),
+                ("488b45f8", "next", &[]),
+                ("0fb600", "next", &[]),
+                ("c9", "next", &[]),
+                ("c3", "return", &[]),
+            ],
+        )],
+    );
+    for previous in [profile::generation_sixteen(), profile::upstream_023()] {
+        let code = pipeline::run(&graph, &Context::for_profile(previous))
+            .decompilation
+            .text();
+        assert!(
+            code.contains("uint8_t *var_8;") && code.contains("*var_8 = 1;"),
+            "{code}"
+        );
+    }
+    let code = pipeline::run(&graph, &Context::current())
+        .decompilation
+        .text();
+    assert!(
+        code.contains("uint8_t* var_8;") && code.contains("*var_8 = 1;"),
+        "{code}"
+    );
+}
+
 #[test]
 fn the_text_of_every_fixture_and_random_program_runs_as_its_ir_does() {
     let mut fixtures: Vec<(String, FunctionIr)> = legacy_fixtures();
@@ -335,4 +601,50 @@ fn the_text_of_every_fixture_and_random_program_runs_as_its_ir_does() {
     }
     eprintln!("text runs compared {compared}, conditional expressions {choices}");
     assert!(compared >= 1_500, "only {compared} runs were compared");
+}
+
+#[test]
+fn bc2_a_second_call_guard_runs_only_after_the_first_test() {
+    use crate::decompile::ssa_build::tests::call;
+    use crate::ir::CallConvention;
+    let ir = |writes: bool| {
+        let next = if writes { 9 } else { 8 };
+        let mut test = vec![call(CallConvention::SysvAmd64, None)];
+        if writes {
+            test.push(store(based("r12", 0), read("rax")));
+        }
+        test.extend([compare(read("rax"), constant(0)), branch(0x20, Some("e"))]);
+        function(vec![
+            block(0, &[3], vec![write("rbx", read("rdi")), branch(3, None)]),
+            block(
+                3,
+                &[0x20, 5],
+                vec![compare(read("rbx"), constant(0)), branch(0x20, Some("e"))],
+            ),
+            block(5, &[0x20, next], test),
+            block(
+                next,
+                &[3],
+                vec![write("rbx", load(based("rbx", 8))), branch(3, None)],
+            ),
+            block(
+                0x20,
+                &[],
+                vec![
+                    write("rax", read("rbx")),
+                    Effect::Return { stack_pop_bytes: 0 },
+                ],
+            ),
+        ])
+    };
+    let other = checked("indirect write", &ir(true), profile::current());
+    assert!(
+        other.contains("if (") && other.matches("sub_9000(").count() == 1,
+        "{other}"
+    );
+    let code = checked("call guard", &ir(false), profile::current());
+    assert!(
+        code.contains("while (") && code.contains(" && ") && code.matches("sub_9000(").count() == 1,
+        "{code}"
+    );
 }

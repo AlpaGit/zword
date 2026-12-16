@@ -98,6 +98,8 @@ pub struct FrameInputs<'a> {
     /// 32 bytes above the return address (entry offsets 8 to 0x28) for the
     /// callee's own use: the home space.
     pub home_space: bool,
+    /// A frame-pointer based SysV x86-64 body with width evidence.
+    pub scalar_homes: bool,
     /// Whether the entry value of a register prints as a plain integer of
     /// its width: no library type or name of a parameter replaces it.
     pub plain_entry: &'a dyn Fn(VarId) -> bool,
@@ -1565,7 +1567,7 @@ impl Pass<'_> {
             }
         }
         if use_types && let Some(frame) = frame {
-            self.forward_spills(frame, &narrowed, inferred);
+            self.forward_spills(frame, sp, &narrowed, inferred);
             if let Some(library_slot) = frame.library_slot {
                 for index in 0..inferred.named.len() {
                     let named = inferred.named[index];
@@ -1715,7 +1717,13 @@ impl Pass<'_> {
     /// prints nothing: `llistxattr(path, rdx, rcx)` for a spill of rdx.
     /// Only an entry value that prints as a plain integer of the slot's
     /// width is used, so the readers see the type they saw.
-    fn forward_spills(&self, frame: &FrameInputs<'_>, narrowed: &[Place], inferred: &mut Inferred) {
+    fn forward_spills(
+        &self,
+        frame: &FrameInputs<'_>,
+        sp: Option<VarId>,
+        narrowed: &[Place],
+        inferred: &mut Inferred,
+    ) {
         /// The accesses of one frame place: its one store (and the value
         /// stored) and its loads, or refused at a second store or another
         /// width.
@@ -1727,6 +1735,41 @@ impl Pass<'_> {
             refused: bool,
         }
         let function = self.function;
+        // Preserve the actual ARM frame layout when it mixes widths or
+        // a write outside the known frame may alias a spilled argument.
+        // Plain word calculations and calls still use their input registers.
+        let locals = || {
+            inferred
+                .named
+                .iter()
+                .filter(|n| matches!(n.place, Place::Frame(_)))
+        };
+        let keep_arm_homes = self.refine_source
+            && frame.arm32_stack
+            && frame.library_slot.is_some()
+            && sp.is_some_and(|id| function.var_is(id, "arm_r13"))
+            && locals().nth(1).is_some()
+            && (locals().any(|n| n.bits < 32)
+                || sp.is_some_and(|sp| {
+                    function.values.iter().any(|value| {
+                        matches!(value.op, Op::Store { addr, .. }
+                        if calls::entry_stack_offset(function, addr, sp).is_none())
+                    })
+                }));
+        // In a straight return of the spilled word, the named home
+        // is the only evidence of the original frame layout. Strip the
+        // ABI extension before comparing the value with its reload.
+        let returned_word = if frame.scalar_homes
+            && let [block] = function.blocks.as_slice()
+            && let super::super::hir::Terminator::Return { values, .. } = &block.term
+        {
+            super::super::emit::returned(function, values).map(|id| match function.value(id).op {
+                Op::Ext { v, .. } | Op::Insert { v, lo: 0, .. } => v,
+                _ => id,
+            })
+        } else {
+            None
+        };
         let mut accesses: Vec<Option<Accesses>> = inferred
             .named
             .iter()
@@ -1789,12 +1832,53 @@ impl Pass<'_> {
             let Some(place) = place else {
                 continue;
             };
-            let Some((store, entry)) = place
-                .store
-                .filter(|_| !place.refused && !place.loads.is_empty())
-            else {
+            let Some((store, entry)) = place.store.filter(|_| !place.refused) else {
                 continue;
             };
+            // The low dword of a SysV argument can be printed as the
+            // argument itself if the header already gives it exactly
+            // that unsigned width. A wider or signed parameter would
+            // change promotions in expressions reading the slot.
+            if frame.scalar_homes
+                && inferred.named[index].bits == 32
+                && !matches!(place.loads.as_slice(), [load] if Some(*load) == returned_word)
+                && let Op::Extract { lo: 0, v } = function.value(entry).op
+                && let Op::LiveIn(register) = function.value(v).op
+                && function.value(v).bits == 64
+                && inferred.param(register) == Some(Decl::Uint(32))
+                && frame.infer_spill.is_some_and(|infer| infer(register))
+                && self.printed.of(v) == [User::Value(entry)]
+                && self.printed.of(entry) == [User::Value(store)]
+                && function
+                    .blocks
+                    .first()
+                    .is_some_and(|block| block.body.contains(&store))
+            {
+                for load in place.loads {
+                    inferred.forwarded.insert(load, v);
+                }
+                inferred.forwarded_stores.push(store);
+                continue;
+            }
+            // A private, never-read parameter home has no observable
+            // use. Restrict this to the entry block and argument registers
+            // already present in the header. Hidden saves are not arguments.
+            if place.loads.is_empty() {
+                if frame.scalar_homes
+                    && !place.advancing
+                    && let Op::LiveIn(register) = function.value(entry).op
+                    && function.value(entry).class == Class::Int
+                    && frame.infer_spill.is_some_and(|infer| infer(register))
+                    && self.printed.of(entry) == [User::Value(store)]
+                    && function
+                        .blocks
+                        .first()
+                        .is_some_and(|block| block.body.contains(&store))
+                {
+                    inferred.forwarded_stores.push(store);
+                }
+                continue;
+            }
             let Op::LiveIn(register) = function.value(entry).op else {
                 continue;
             };
@@ -1849,16 +1933,28 @@ impl Pass<'_> {
             }
             // Forwarding proved every reload reads this entry value. Carry
             // its use as an address back to the parameter as well.
-            if named.bits == 64
+            let arm_word = self.refine_source && named.bits == 32 && frame.arm32_stack;
+            if (named.bits == 64 || arm_word)
                 && let Some(infer) = frame.infer_spill
                 && self.printed.of(entry) == [User::Value(store)]
                 && infer(register)
                 && let Some(decl) = self.spill_pointee(&loads)
+                // A reloaded word could itself be another pointer.
+                // Only infer a subword element on this 32-bit path.
+                && (!arm_word || matches!(decl, Decl::Pointer(8 | 16)))
                 && !function.values.iter().enumerate().any(|(id, value)| {
                     id as ValueId != entry && matches!(value.op, Op::LiveIn(r) if r == register)
                 })
             {
                 inferred.params.insert(register, decl);
+                inferred.word32 |= arm_word;
+            }
+            if arm_word
+                && keep_arm_homes
+                && !inferred.params.contains_key(&register)
+                && (frame.plain_entry)(register)
+            {
+                continue;
             }
             for load in loads {
                 inferred.forwarded.insert(load, entry);
@@ -1937,7 +2033,7 @@ impl Pass<'_> {
 
     /// A direct load or store through a reloaded argument gives a
     /// candidate element width. A null check is compatible but never
-    /// sufficient. Joins and integer consumers invalidate the proof.
+    /// sufficient. A select of two reloads can also supply the address.
     #[cold]
     #[inline(never)]
     fn spill_pointee(&self, loads: &[ValueId]) -> Option<Decl> {
@@ -1960,7 +2056,26 @@ impl Pass<'_> {
                 {
                     continue;
                 }
-                if let Op::Bin(BinaryOp::Add, a, b) = self.function.value(reader).op
+                // A conditional move is a join as well. If the selected
+                // address is always dereferenced at one width, either
+                // input can be that address. Never include the predicate.
+                if self.refine_source
+                    && let Op::Select { c, t, f } = self.function.value(reader).op
+                    && c != load
+                    && (t == load || f == load)
+                    && self.tree.var(reader).is_none()
+                {
+                    let other = if t == load { f } else { t };
+                    if !matches!(self.function.value(other).op, Op::Load { .. })
+                        || self.function.value(other).bits != self.function.value(load).bits
+                    {
+                        return None;
+                    }
+                    let [User::Value(access)] = self.printed.of(reader) else {
+                        return None;
+                    };
+                    widths |= self.spill_access(*access, reader)?;
+                } else if let Op::Bin(BinaryOp::Add, a, b) = self.function.value(reader).op
                     && (a == load) != (b == load)
                 {
                     let offset = if a == load { b } else { a };

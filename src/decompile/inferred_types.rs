@@ -182,6 +182,7 @@ impl StackStruct {
 
 /// Layer switches and callbacks for [`infer`].
 pub struct InferOptions<'a> {
+    pub refine_source: bool,
     pub library_pointer: Option<&'a dyn Fn(ValueId) -> bool>,
     pub pointers: bool,
     pub frame: Option<FrameInputs<'a>>,
@@ -476,6 +477,7 @@ enum User {
 type Readers = super::by_value::ByValue<User>;
 
 struct Pass<'a> {
+    refine_source: bool,
     function: &'a Function,
     tree: &'a Tree,
     /// The entry-spill-types layer: whether the library-types pass prints
@@ -536,6 +538,7 @@ pub fn infer(
     options: InferOptions<'_>,
 ) -> Inferred {
     let InferOptions {
+        refine_source,
         library_pointer,
         pointers,
         frame,
@@ -554,6 +557,7 @@ pub fn infer(
         arguments,
     } = options;
     let mut pass = Pass {
+        refine_source,
         library_pointer,
         function,
         tree,
@@ -633,8 +637,15 @@ pub fn infer(
         }
     }
     let mut inferred = Inferred::default();
-    // The spill-widths rule reads frame addresses from the entry stack
-    // pointer.
+    // The frame and width rules use the same ARM stack base.
+    let arm_sp = frame
+        .as_ref()
+        .filter(|f| refine_source && f.arm32_stack)
+        .and_then(|_| {
+            (0..function.vars.len())
+                .filter_map(|i| VarId::try_from(i).ok())
+                .find(|&var| function.var_is(var, "arm_r13"))
+        });
     let entry_sp = spill_widths
         .then(|| {
             (0..function.vars.len())
@@ -655,7 +666,11 @@ pub fn infer(
             continue;
         }
         if let Some(width) = pass.narrow(bits, values, None) {
-            inferred.params.insert(*var, Decl::Uint(width));
+            // A truncation purely for local storage doesn't determine the
+            // source type. Keep the AAPCS word at the call boundary.
+            if bits != 32 || !arm_sp.is_some_and(|sp| pass.arm_stack_truncation(values, sp)) {
+                inferred.params.insert(*var, Decl::Uint(width));
+            }
         } else if bits == 64
             && let Some(types) = prototype_widths
             && pass.prototype_low32(calls, types, values)
@@ -799,14 +814,24 @@ pub fn infer(
     }
     if pointers {
         let arm32 = frame.as_ref().is_some_and(|frame| frame.arm32_stack);
-        let sp = (0..function.vars.len())
-            .filter_map(|index| VarId::try_from(index).ok())
-            .find(|&var| {
-                ["rsp", "sp", "esp"]
-                    .iter()
-                    .any(|name| function.var_is(var, name))
-                    || (arm32 && function.var_is(var, "arm_r13"))
-            });
+        let sp = arm_sp.or_else(|| {
+            (0..function.vars.len())
+                .filter_map(|index| VarId::try_from(index).ok())
+                .find(|&var| {
+                    ["rsp", "sp", "esp"]
+                        .iter()
+                        .any(|name| function.var_is(var, name))
+                        || (arm32 && function.var_is(var, "arm_r13"))
+                })
+        });
+        let arm_param = |register| !typed_param(register);
+        let mut frame = frame;
+        if refine_source
+            && let Some(frame) = &mut frame
+            && frame.arm32_stack
+        {
+            frame.infer_spill = Some(&arm_param);
+        }
         pass.named_memory(
             calls,
             sp,
@@ -862,6 +887,10 @@ pub fn infer(
     }
     if casts && pointers {
         pass.pointer_slots(&mut inferred);
+        if let Some(entry) = structs.filter(|_| refine_source && uses && arrays && !inferred.word32)
+        {
+            pass.global_records(entry, &mut inferred);
+        }
     }
     inferred
 }

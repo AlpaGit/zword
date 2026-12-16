@@ -317,7 +317,7 @@ fn merged_exits_merges_five_line_epilogue_and_folds_chain_without_gotos() {
     let merged = merge_tails_with_options(&mut nodes, &mut used, &[false; 8], &[false; 8], true);
     assert_eq!(merged, 3);
     assert!(used[5]);
-    let folded = fold_forward_jumps_with_options(&mut nodes, &mut used, &[false; 8], true);
+    let folded = fold_forward_jumps_with_options(&mut nodes, &mut used, &[false; 8], true, true);
     assert_eq!(folded, 3);
     assert!(!used[5]);
 }
@@ -345,7 +345,7 @@ fn merged_exits_guards_intervening_named_label_when_folding_nested_exits() {
     assert_eq!(merged, 6);
     assert!(used[5]);
     assert!(used[6]);
-    let folded = fold_forward_jumps_with_options(&mut nodes, &mut used, &[false; 8], true);
+    let folded = fold_forward_jumps_with_options(&mut nodes, &mut used, &[false; 8], true, true);
     assert_eq!(folded, 5);
     // Label 5's jumps all folded away; label 6 remains at top level (not pulled inside an if).
     assert!(!used[5]);
@@ -380,7 +380,7 @@ fn a_diamond_whose_arms_end_alike_rejoins_without_a_jump() {
     let mut else_ = vec![effect(2)];
     else_.extend(short_tail());
     let mut nodes = vec![if_else(0, 10, false, then_, else_)];
-    assert_eq!(hoist_tails(&mut nodes, &[false; 8]), 1);
+    assert_eq!(hoist_tails(&mut nodes, &[false; 8], true), 1);
     let mut expected = vec![if_else(0, 10, false, vec![effect(1)], vec![effect(2)])];
     expected.extend(short_tail());
     assert_eq!(nodes, expected);
@@ -399,7 +399,7 @@ fn guards_whose_arms_end_with_the_rest_become_an_else_if_chain() {
         effect(2),
     ];
     nodes.extend(short_tail());
-    assert_eq!(hoist_tails(&mut nodes, &[false; 8]), 2);
+    assert_eq!(hoist_tails(&mut nodes, &[false; 8], true), 2);
     let mut expected = vec![
         effect(0),
         if_else(
@@ -423,7 +423,7 @@ fn tails_stay_where_moving_them_would_change_what_runs() {
     let mut nodes = vec![branch(0, 10, arm), effect(2)];
     nodes.extend(open);
     let before = nodes.clone();
-    assert_eq!(hoist_tails(&mut nodes, &[false; 8]), 0);
+    assert_eq!(hoist_tails(&mut nodes, &[false; 8], true), 0);
     assert_eq!(nodes, before);
     // The copy that would go holds a label a jump names.
     let mut named = vec![effect(1), Node::Label(6)];
@@ -433,7 +433,7 @@ fn tails_stay_where_moving_them_would_change_what_runs() {
     let mut used = [false; 8];
     used[6] = true;
     let before = nodes.clone();
-    assert_eq!(hoist_tails(&mut nodes, &used), 0);
+    assert_eq!(hoist_tails(&mut nodes, &used, true), 0);
     assert_eq!(nodes, before);
     // A lone exit reads as well as the guard clause it is.
     let mut nodes = vec![
@@ -442,7 +442,7 @@ fn tails_stay_where_moving_them_would_change_what_runs() {
         Node::Exit { block: 7 },
     ];
     let before = nodes.clone();
-    assert_eq!(hoist_tails(&mut nodes, &[false; 8]), 0);
+    assert_eq!(hoist_tails(&mut nodes, &[false; 8], true), 0);
     assert_eq!(nodes, before);
     // Different code at the end of each arm.
     let mut nodes = vec![if_else(
@@ -453,6 +453,94 @@ fn tails_stay_where_moving_them_would_change_what_runs() {
         vec![effect(2), Node::Exit { block: 8 }],
     )];
     let before = nodes.clone();
-    assert_eq!(hoist_tails(&mut nodes, &[false; 8]), 0);
+    assert_eq!(hoist_tails(&mut nodes, &[false; 8], true), 0);
+    assert_eq!(nodes, before);
+}
+
+#[test]
+fn nested_else_jump_preserves_the_sibling_fallthrough() {
+    // When the inner test succeeds, skip both effects and reach the join.
+    let mut nodes = vec![
+        if_else(
+            0,
+            10,
+            false,
+            vec![effect(1)],
+            vec![
+                effect(2),
+                branch(
+                    1,
+                    11,
+                    vec![Node::Goto {
+                        block: 1,
+                        target: 5,
+                    }],
+                ),
+                effect(3),
+                Node::Exit { block: 2 },
+            ],
+        ),
+        effect(4),
+        Node::Label(5),
+        Node::Exit { block: 5 },
+    ];
+    let mut used = [false; 8];
+    used[5] = true;
+    assert_eq!(fold_forward_jumps(&mut nodes, &mut used, &[false; 8]), 1);
+    assert_eq!(
+        nodes[0],
+        if_else(
+            0,
+            10,
+            false,
+            vec![effect(1), effect(4)],
+            vec![
+                effect(2),
+                if_else(
+                    1,
+                    11,
+                    true,
+                    vec![effect(3), Node::Exit { block: 2 }],
+                    Vec::new()
+                ),
+            ]
+        )
+    );
+}
+
+#[test]
+fn nested_else_keeps_an_external_entry_before_the_jump() {
+    let mut nodes = vec![
+        if_else(
+            0,
+            10,
+            false,
+            vec![effect(1)],
+            vec![
+                branch(
+                    1,
+                    11,
+                    vec![
+                        Node::Label(4),
+                        Node::Goto {
+                            block: 1,
+                            target: 5,
+                        },
+                    ],
+                ),
+                effect(3),
+                Node::Exit { block: 2 },
+            ],
+        ),
+        effect(4),
+        Node::Label(5),
+        Node::Exit { block: 5 },
+    ];
+    let mut used = [false; 8];
+    used[4] = true;
+    used[5] = true;
+    let before = nodes.clone();
+    let kept = used;
+    assert_eq!(fold_forward_jumps(&mut nodes, &mut used, &kept), 0);
     assert_eq!(nodes, before);
 }

@@ -1005,6 +1005,7 @@ impl Typing {
 }
 
 struct Pass<'a> {
+    refine_source: bool,
     function: &'a Function,
     callees: &'a dyn CalleeSource,
     model: DataModel,
@@ -1231,6 +1232,7 @@ pub fn infer_all(
         slots,
         byte_access,
         named_objects,
+        false,
     )
 }
 
@@ -1253,6 +1255,7 @@ pub(crate) fn infer_all_with_return_recovery(
     slots: bool,
     byte_access: bool,
     named_objects: bool,
+    refine_source: bool,
 ) -> Typing {
     let Some(abi) = AbiId::default_for(format, architecture) else {
         return Typing::default();
@@ -1293,6 +1296,7 @@ pub(crate) fn infer_all_with_return_recovery(
         use_types: use_types && arrays && propagated && named && declarations && readable,
         spills: spills && use_types && arrays && propagated && named && declarations && readable,
         return_recovery,
+        refine_source,
         slots: false,
         byte_access: false,
         slot_sp: None,
@@ -1374,6 +1378,7 @@ pub fn void_call_results(
         use_types: false,
         spills: false,
         return_recovery,
+        refine_source: false,
         slots: false,
         byte_access: false,
         slot_sp: None,
@@ -1939,6 +1944,132 @@ impl<'a> Pass<'a> {
         facts
     }
 
+    /// A spilled in/out parameter holds the address of a pointer if
+    /// every reload is dereferenced at the machine width and all values
+    /// read and written there already have the same concrete pointer type.
+    fn pointer_round_trip<'t>(
+        &self,
+        entry: ValueId,
+        loads: &[ValueId],
+        typed: &'t IdMap<ValueId, (Rc<LibType>, ProtoSource)>,
+    ) -> Option<&'t Rc<LibType>> {
+        let [store] = self.users().of(entry) else {
+            return None;
+        };
+        if !matches!(self.value(*store).op, Op::Store { v, .. } if v == entry) {
+            return None;
+        }
+        let mut read = false;
+        let mut written = false;
+        let mut element = None;
+        for &address in loads {
+            for &user in self.users().of(address) {
+                let value = match self.value(user).op {
+                    Op::Load { addr, .. } if addr == address => {
+                        read = true;
+                        user
+                    }
+                    Op::Store { addr, v, .. } if addr == address && v != address => {
+                        written = true;
+                        v
+                    }
+                    _ => return None,
+                };
+                let (ty, _) = typed.get(&value)?;
+                if self.value(value).bits != self.value(entry).bits
+                    || ty.bytes != self.model.pointer_bytes()
+                    || !matches!(ty.pointee(), Some(Pointee::Type(_)))
+                    || !ty.spelling.ends_with('*')
+                    || element.is_some_and(|known| known != ty)
+                {
+                    return None;
+                }
+                element = Some(ty);
+            }
+        }
+        element.filter(|_| read && written)
+    }
+
+    /// A table of pointers: a parameter used only as the base of a
+    /// pointer-sized stride, whose whole element is passed to a declared
+    /// pointer parameter. A field at a fixed offset gives no such proof.
+    fn indexed_arguments(
+        &self,
+        seeds: &BTreeMap<ValueId, Vec<Fact>>,
+        weak: &mut BTreeMap<ValueId, Vec<Fact>>,
+    ) {
+        let bytes = self.model.pointer_bytes();
+        let bits = u16::from(bytes) * 8;
+        for (&load, facts) in seeds {
+            let Op::Load { addr, .. } = self.value(load).op else {
+                continue;
+            };
+            let Op::Bin(BinaryOp::Add, a, b) = self.value(addr).op else {
+                continue;
+            };
+            let Some(first) = facts.first() else { continue };
+            let ty = &first.ty;
+            if self.value(load).bits != bits
+                || ty.bytes != bytes
+                || !matches!(ty.pointee(), Some(Pointee::Type(_)))
+                || !ty.spelling.ends_with('*')
+                || facts.iter().any(|f| f.ty != *ty)
+                || self
+                    .users()
+                    .of(load)
+                    .iter()
+                    .any(|&user| !matches!(self.value(user).op, Op::Call(_)))
+            {
+                continue;
+            }
+            for (base, step) in [(a, b), (b, a)] {
+                let Op::LiveIn(reg) = self.value(base).op else {
+                    continue;
+                };
+                if !self
+                    .slot_registers
+                    .iter()
+                    .any(|name| self.function.var_is(reg, name))
+                    || self.users().of(base) != [addr]
+                    || self.users().of(addr) != [load]
+                {
+                    continue;
+                }
+                let Op::Bin(op, index, stride) = self.value(step).op else {
+                    continue;
+                };
+                let Op::Const(c) = self.value(stride).op else {
+                    continue;
+                };
+                let stride_matches = match op {
+                    BinaryOp::Multiply => c.get() == u128::from(bytes),
+                    BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft => {
+                        c.get() == u128::from(bytes.trailing_zeros())
+                    }
+                    _ => false,
+                };
+                if !stride_matches || matches!(self.value(index).op, Op::Const(_)) {
+                    continue;
+                }
+                // The solver owns the outer type and evidence after
+                // this pass. Share the existing element and source.
+                let outer = LibType::pointer(
+                    &format!("{}*", ty.spelling),
+                    bytes,
+                    Pointee::Type(Rc::clone(ty)),
+                    &ty.canon,
+                    &ty.c_type,
+                );
+                weak.entry(base).or_default().push(Fact {
+                    ty: Rc::new(outer),
+                    source: ProtoSource::Use,
+                    via: Rc::clone(&first.via),
+                    role: "indexed pointer argument".into(),
+                });
+            }
+        }
+    }
+
     /// The entry-spill-types layer: a `char *` for each argument a `%s`
     /// conversion of a printf-style call's constant format string consumes
     /// (`calls::printf_string_arguments`), as facts that type only what no
@@ -1975,7 +2106,10 @@ impl<'a> Pass<'a> {
             else {
                 continue;
             };
-            let Op::Const(constant) = self.value(format).op else {
+            let Some(message) = self.format_message(format) else {
+                continue;
+            };
+            let Op::Const(constant) = self.value(message).op else {
                 continue;
             };
             let Some(text) = u64::try_from(constant.get())
@@ -2019,6 +2153,29 @@ impl<'a> Pass<'a> {
                 );
             }
         }
+    }
+
+    /// gettext returns a translation of the message, or that message
+    /// itself. A printf translation must preserve the types of its
+    /// arguments. Keep this as weak evidence like a literal format.
+    /// Plural forms have two source strings and need a separate proof.
+    fn format_message(&self, value: ValueId) -> Option<ValueId> {
+        let Op::CallResult { call, .. } = self.value(value).op else {
+            return Some(value);
+        };
+        let recovered = self.table.of_value(call)?;
+        if !self.refine_source || !self.slots || recovered.result != Some(value) {
+            return None;
+        }
+        let (CallSig::Proto(row), mapping, _) = self.signature(recovered)? else {
+            return None;
+        };
+        let index = match row.symbol() {
+            "gettext" => 0,
+            "dgettext" | "dcgettext" => 1,
+            _ => return None,
+        };
+        self.argument(recovered, mapping, index)
     }
 
     /// The format string at `address`. The slot-types layer also reads one
@@ -2562,6 +2719,9 @@ impl<'a> Pass<'a> {
         // only the groups no prototype or declaration types, so a type
         // documented for a value is never contradicted by an inferred one.
         let mut weak = self.body_facts(&calls);
+        if self.refine_source && self.slots {
+            self.indexed_arguments(&seeds, &mut weak);
+        }
         if self.spills {
             self.format_facts(&calls, &mut weak);
         }
@@ -2783,7 +2943,28 @@ impl<'a> Pass<'a> {
                         .map(move |&id| (id, (group.ty.clone(), source)))
                 })
                 .collect();
-            let (next, next_slots) = self.derive(&typed, &slots, calls);
+            let (mut next, next_slots) = self.derive(&typed, &slots, calls);
+            if self.refine_source && extension.is_some() && self.byte_access {
+                for (entry, loads) in spills {
+                    if let Some(ty) = self.pointer_round_trip(*entry, loads, &typed) {
+                        // The solver owns the outer fact across rounds.
+                        // Share its element instead of copying the type tree.
+                        let outer = LibType::pointer(
+                            &format!("{}*", ty.spelling),
+                            ty.bytes,
+                            Pointee::Type(Rc::clone(ty)),
+                            &ty.canon,
+                            &ty.c_type,
+                        );
+                        next.entry(*entry).or_default().push(Fact {
+                            ty: Rc::new(outer),
+                            source: ProtoSource::Use,
+                            via: "".into(),
+                            role: "matching pointer loads and stores".into(),
+                        });
+                    }
+                }
+            }
             if (next == derived && next_slots == derived_slots) || rounds >= MAX_ROUNDS {
                 break;
             }
@@ -3133,6 +3314,19 @@ impl<'a> Pass<'a> {
             return Some(Err(facts));
         };
         let mut width = bits.unwrap_or(u16::from(self.model.pointer_bytes()) * 8);
+        // With only declared tail calls there is no return register
+        // value here to supply a width. Honour the common ABI result
+        // instead of widening it to the size of an address.
+        if self.refine_source
+            && bits.is_none()
+            && self.slots
+            && self.named
+            && ty.bytes == 4
+            && matches!(ty.class, TyClass::Signed | TyClass::Unsigned)
+            && facts.iter().all(|fact| !fact.source.is_weak())
+        {
+            width = 32;
+        }
         if let Some(narrow) = narrow {
             // Every value returned is a result of that width or a constant
             // that type holds: the function's result is of that type.

@@ -293,3 +293,218 @@ fn crossed_arms_that_store_different_values_stay_separate() {
     assert!(!now.contains("||") && !now.contains("&&"), "{now}");
     assert!(now.contains(" = 2;") && now.contains(" = 3;"), "{now}");
 }
+
+/// The second guard skips a store. The fallthrough can keep the
+/// current result, set a new one, or return it at a separate instruction.
+fn optional_store(fallback: Option<u64>, separate: bool) -> FunctionIr {
+    let mut effects = vec![store(absolute(0x8000), read("rsi"))];
+    if let Some(value) = fallback {
+        effects.push(write("rax", constant(value)));
+    }
+    effects.push(if separate { ret() } else { branch(12, None) });
+    function(vec![
+        block(
+            0,
+            &[12, 3],
+            vec![
+                write("rax", constant(9)),
+                compare(read("rdi"), constant(0)),
+                branch(12, Some("e")),
+            ],
+        ),
+        block(
+            3,
+            &[12, 6],
+            vec![
+                write("rax", constant(3)),
+                compare(read("rsi"), constant(0)),
+                branch(12, Some("e")),
+            ],
+        ),
+        block(6, if separate { &[] } else { &[12] }, effects),
+        block(12, &[], vec![ret()]),
+    ])
+}
+
+#[test]
+fn optional_store_shares_the_identical_result_copy() {
+    let now = checked(
+        "same result",
+        &optional_store(None, false),
+        profile::current(),
+    );
+    assert_eq!(now.matches("return ").count(), 2, "{now}");
+    assert_eq!(now.matches("g_8000 =").count(), 1, "{now}");
+}
+
+#[test]
+fn optional_store_keeps_a_distinct_result_copy() {
+    let now = checked(
+        "distinct results",
+        &optional_store(Some(5), false),
+        profile::current(),
+    );
+    assert!(
+        now.contains("return 3;") && now.contains("return 5;"),
+        "{now}"
+    );
+}
+
+fn guarded_update(other_result: bool) -> FunctionIr {
+    let target = if other_result { 10 } else { 12 };
+    let mut blocks = vec![
+        block(
+            0,
+            &[12, 3],
+            vec![
+                write("rax", constant(9)),
+                compare(read("rdi"), constant(0)),
+                branch(12, Some("e")),
+            ],
+        ),
+        block(
+            3,
+            &[12, 6],
+            vec![
+                write("rax", load(based("rsi", 8))),
+                compare(read("rax"), constant(0)),
+                branch(12, Some("ne")),
+            ],
+        ),
+        block(
+            6,
+            &[target],
+            vec![write("rax", load(based("rdx", 8))), branch(target, None)],
+        ),
+    ];
+    if other_result {
+        blocks.push(block(
+            10,
+            &[],
+            vec![store(absolute(0x8000), read("rax")), ret()],
+        ));
+    }
+    blocks.push(block(12, &[], vec![ret()]));
+    function(blocks)
+}
+
+#[test]
+fn guarded_update_returns_the_join_once() {
+    let now = checked("update", &guarded_update(false), profile::current());
+    assert_eq!(now.matches("return ").count(), 2, "{now}");
+}
+
+#[test]
+fn guarded_update_keeps_the_other_exit_and_its_store() {
+    let now = checked("two exits", &guarded_update(true), profile::current());
+    assert_eq!(now.matches("return ").count(), 3, "{now}");
+    assert_eq!(now.matches("g_8000 =").count(), 1, "{now}");
+}
+
+fn led_guard(with_store: bool) -> FunctionIr {
+    let mut second = vec![
+        write("rcx", load(based("rsi", 8))),
+        write("rdx", add(read("rcx"), read("rdi"))),
+    ];
+    if with_store {
+        second.push(store(based("rsi", 8), constant(0)));
+    }
+    second.extend([compare(read("rdx"), constant(4)), branch(12, Some("a"))]);
+    let next = if with_store { 7 } else { 6 };
+    function(vec![
+        block(
+            0,
+            &[12, 2],
+            vec![compare(read("rdi"), constant(0)), branch(12, Some("e"))],
+        ),
+        block(2, &[12, next], second),
+        block(
+            next,
+            &[],
+            vec![
+                store(absolute(0x8000), read("rcx")),
+                store(absolute(0x8008), read("rdx")),
+                write("rax", constant(1)),
+                ret(),
+            ],
+        ),
+        block(12, &[], vec![write("rax", constant(0)), ret()]),
+    ])
+}
+
+#[test]
+fn led_guard_reads_the_second_operand_only_on_demand() {
+    let now = checked("guarded load", &led_guard(false), profile::current());
+    assert!(now.contains(" || ") || now.contains(" && "), "{now}");
+    assert_eq!(now.matches("return 0;").count(), 1, "{now}");
+}
+
+#[test]
+fn led_guard_keeps_a_store_after_the_aliased_load() {
+    let now = checked("guarded alias", &led_guard(true), profile::current());
+    assert_eq!(now.matches("return 0;").count(), 2, "{now}");
+}
+
+fn comparison_chain(changed: bool) -> FunctionIr {
+    let mut second = vec![compare(read("rdi"), constant(7)), branch(14, Some("e"))];
+    if changed {
+        second.insert(0, write("rdi", load(based("rdi", 8))));
+    }
+    let next = if changed { 5 } else { 4 };
+    function(vec![
+        block(
+            0,
+            &[12, 2],
+            vec![compare(read("rdi"), constant(1)), branch(12, Some("e"))],
+        ),
+        block(2, &[14, next], second),
+        block(
+            next,
+            &[16, next + 2],
+            vec![compare(read("rdi"), constant(11)), branch(16, Some("e"))],
+        ),
+        block(next + 2, &[], vec![write("rax", constant(3)), ret()]),
+        block(12, &[], vec![write("rax", constant(5)), ret()]),
+        block(14, &[], vec![write("rax", constant(8)), ret()]),
+        block(16, &[], vec![write("rax", constant(13)), ret()]),
+    ])
+}
+
+#[test]
+fn comparison_chain_dispatches_on_a_single_input() {
+    let now = checked("selector", &comparison_chain(false), profile::current());
+    assert_eq!(now.matches("switch (").count(), 1, "{now}");
+    assert_eq!(now.matches("case ").count(), 3, "{now}");
+    assert!(now.contains("default:"), "{now}");
+}
+
+#[test]
+fn comparison_chain_keeps_a_conditional_reload() {
+    let now = checked(
+        "selector changes",
+        &comparison_chain(true),
+        profile::current(),
+    );
+    assert_eq!(now.matches("if (").count(), 3, "{now}");
+}
+
+#[test]
+fn copied_result_matches_a_separate_constant_return() {
+    let now = checked(
+        "same constant",
+        &optional_store(Some(3), true),
+        profile::current(),
+    );
+    assert_eq!(now.matches("return ").count(), 2, "{now}");
+    assert_eq!(now.matches("g_8000 =").count(), 1, "{now}");
+}
+
+#[test]
+fn copied_result_keeps_high_bits_of_a_wide_return() {
+    let now = checked(
+        "distinct high bits",
+        &optional_store(Some((1 << 32) + 3), true),
+        profile::current(),
+    );
+    assert_eq!(now.matches("return ").count(), 3, "{now}");
+}

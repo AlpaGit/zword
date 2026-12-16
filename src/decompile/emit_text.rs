@@ -630,6 +630,12 @@ fn inverted(pred: Pred) -> Pred {
     }
 }
 
+/// The first test of a loop, or a guard after its existing test.
+enum LoopTest {
+    Head,
+    Conjunct,
+}
+
 struct Printer<'a> {
     ir: &'a FunctionIr,
     function: &'a Function,
@@ -804,6 +810,7 @@ struct Printer<'a> {
     /// joined by `&&` may first run the one statement that sets the
     /// variable only it reads (`read_once_lead`).
     source_conditions: bool,
+    refine_source: bool,
     /// The call-boundaries layer (`stack_arguments::incoming_params`): the
     /// stack pointer and the incoming stack parameters the header declares
     /// that the body loads, which a load from their first byte reads by
@@ -1043,6 +1050,23 @@ fn place_entity(place: super::inferred_types::Place) -> Option<EntityRef> {
     match place {
         super::inferred_types::Place::Frame(_) => None,
         super::inferred_types::Place::Global(address) => Some(EntityRef::Address { address }),
+    }
+}
+
+/// Named frame locals stand on their own line. Keep all trailing
+/// pointer levels with the type and separate the local's name from it.
+/// Historical profiles retain their original C declarator spacing.
+fn local_type(out: &mut String, ty: &str, separate: bool) {
+    if separate {
+        let base = ty.trim_end_matches('*');
+        out.push_str(base.trim_end());
+        out.push_str(&ty[base.len()..]);
+        out.push(' ');
+    } else {
+        out.push_str(ty);
+        if !ty.ends_with('*') {
+            out.push(' ');
+        }
     }
 }
 
@@ -2641,6 +2665,33 @@ impl Printer<'_> {
             }
             self.signed_operand(line, a, bits);
             let _ = write!(line.text, " >> {count})");
+            if parens {
+                line.text.push(')');
+            }
+            return;
+        }
+        // As for the constant arithmetic shift above, sign the low
+        // word first and convert the result back to its unsigned bits.
+        if self.refine_source
+            && self.valid_c
+            && op == BinaryOp::X86ShiftArithmeticRight
+            && count.is_none()
+            && matches!(bits, 32 | 64)
+            && self.bits(a) == bits
+            && is_standard(self.bits(b))
+        {
+            let parens = UNARY < min;
+            if parens {
+                line.text.push('(');
+            }
+            self.cast(line, id, &type_name(bits));
+            line.text.push('(');
+            self.cast(line, id, &ShortText::formatted(format_args!("int{bits}_t")));
+            self.operand(line, a, UNARY);
+            line.text.push_str(" >> (");
+            self.cast(line, id, &type_name(bits));
+            self.operand(line, b, UNARY);
+            let _ = write!(line.text, " & {:#x}))", bits - 1);
             if parens {
                 line.text.push(')');
             }
@@ -4392,9 +4443,17 @@ impl Printer<'_> {
     /// test leaving the loop (`s; if (c) break; rest`, with `s` statements
     /// that print in the test), which the `while` joins to its own test:
     /// what prints nothing before it, the statements, the test (negated)
-    /// and where the rest starts.
-    fn loop_test(&mut self, body: &[Node]) -> Option<(Vec<Stmt>, Vec<Lead>, BlockId, Cond, usize)> {
-        if !self.source_shape {
+    /// and where the rest starts. With no existing test a loop can put
+    /// its own short sequence of computations in the condition.
+    fn loop_test(
+        &mut self,
+        body: &[Node],
+        role: LoopTest,
+    ) -> Option<(Vec<Stmt>, Vec<Lead>, BlockId, Cond, usize)> {
+        let standalone = matches!(role, LoopTest::Head);
+        let enabled =
+            (self.refine_source && self.source_conditions) || (!standalone && self.source_shape);
+        if !enabled {
             return None;
         }
         let at = body
@@ -4420,22 +4479,61 @@ impl Printer<'_> {
             return None;
         }
         let mut hidden = Vec::new();
-        let mut statements = Vec::new();
+        // Keep short prefixes on the stack and borrow the original statements.
+        let mut statements = smallvec::SmallVec::<[&Stmt; MAX_COMMA_STATEMENTS]>::new();
         for node in &body[..at] {
             match node {
                 Node::Label(label) if !self.label_shown(*label) => {}
-                Node::Stmt(statement) if self.silent(statement) => hidden.push(statement.clone()),
-                Node::Stmt(statement) => statements.push(statement),
+                Node::Stmt(statement) if self.silent(statement) => {
+                    // Only a prefix can move ahead of the visible statements.
+                    if standalone && !statements.is_empty() {
+                        return None;
+                    }
+                    if self.record {
+                        // Replay owns this prefix beyond the traversal.
+                        hidden.push(statement.clone());
+                    }
+                }
+                Node::Stmt(statement) => {
+                    if standalone
+                        && let Stmt::Effect { value, .. } = statement
+                        && let Op::Store { addr, v, .. } = self.function.value(*value).op
+                    {
+                        // Leave indirect, overlapping or global stores at their
+                        // own statement. Only a named local can be the target.
+                        let (_, named) = self.decls.named_access(addr, self.bits(v))?;
+                        if !self.inferred()
+                            || !matches!(named.place, super::inferred_types::Place::Frame(_))
+                        {
+                            return None;
+                        }
+                    }
+                    statements.push(statement);
+                }
                 _ => return None,
             }
         }
-        let statements: Vec<Stmt> = statements.into_iter().cloned().collect();
-        // Only calls folded into the test join it (`folded_only`).
-        if !self.folded_only(&statements.iter().collect::<Vec<_>>()) {
+        // A single call computing the guard may be evaluated after
+        // the outer condition. Keep stores and unrelated computations
+        // in the body. An optimized loop needs an actual call here.
+        if !standalone {
+            let call = matches!(statements.as_slice(), [Stmt::Effect { value, .. }]
+                if matches!(self.function.value(*value).op, Op::Call(_)));
+            if (!self.source_shape && !call)
+                || !(self.folded_only(&statements)
+                    || (self.refine_source && call && self.read_once_lead(&statements, *cond)))
+            {
+                return None;
+            }
+        }
+        let leads = self.leads_of(&statements)?;
+        if standalone
+            && self.source_shape
+            && leads.iter().any(|lead| matches!(lead, Lead::Comma(_)))
+            && !self.commas_print(&leads)
+        {
             return None;
         }
-        let refs: Vec<&Stmt> = statements.iter().collect();
-        let leads = self.leads_of(&refs)?;
         Some((
             hidden,
             leads,
@@ -5598,7 +5696,26 @@ impl Printer<'_> {
                     // code-pointer slot is the function designator.
                     let code =
                         named_type.is_some_and(|ty| ty == super::inferred_types::CODE_POINTER_TYPE);
-                    if self.pointer_member(*addr, bits) {
+                    if self.refine_source
+                        && self.inferred()
+                        && let Some((base, index, member)) = self.decls.struct_field(*addr, bits)
+                        && let Some(width) = member.typed_pointee
+                        && self
+                            .decls
+                            .fields
+                            .get(v)
+                            .is_some_and(|&(_, record, _)| record == index)
+                        && self.struct_pointer(base) == Some(index as u16)
+                    {
+                        self.token(
+                            &mut line,
+                            "&",
+                            TokenKind::Operator,
+                            value.origin,
+                            Basis::Assumed,
+                        );
+                        self.dereference(&mut line, id, width, *v);
+                    } else if self.pointer_member(*addr, bits) {
                         self.give_pointer_member(&mut line, *v);
                     } else if !(code && self.code_designator(&mut line, *v)) {
                         self.give(&mut line, *v, dest, TERNARY, false);
@@ -8122,6 +8239,38 @@ impl Printer<'_> {
         self.orphan(after);
     }
 
+    /// A local initialized just before a branch and updated on one arm
+    /// before the common return. Require an explicit assignment: a call's
+    /// status and the data loaded on success can reuse a return register
+    /// without being updates to the same source variable.
+    fn conditional_result<'n>(
+        &self,
+        before: &[Node],
+        yes: &'n [Node],
+        no: &'n [Node],
+    ) -> Option<(&'n [Node], &'n [Node], BlockId)> {
+        if !self.refine_source || !self.source_conditions || self.source_shape {
+            return None;
+        }
+        let ([a @ .., Node::Exit { block: left }], [b @ .., Node::Exit { block: right }]) =
+            (yes, no)
+        else {
+            return None;
+        };
+        if left != right {
+            return None;
+        }
+        let (_, first) = self.one_line_jump(yes)?;
+        let (_, second) = self.one_line_jump(no)?;
+        let (Returned::Operand(var, _) | Returned::Operation(var, _)) = first.xor(second)?;
+        let Node::Stmt(Stmt::Assign { var: initial, .. } | Stmt::Copy { var: initial, .. }) =
+            self.shown_iter(before).next_back()?
+        else {
+            return None;
+        };
+        (*initial == var).then_some((a, b, *left))
+    }
+
     fn nodes(&mut self, nodes: &[Node], indent: usize) {
         let mut index = 0;
         // A folded call's result, with the node that must read it.
@@ -8212,6 +8361,37 @@ impl Printer<'_> {
                 Node::Landing { block, target } => {
                     let name = self.landing_name(*block, *target);
                     self.label(indent, &name);
+                }
+                Node::If {
+                    block,
+                    cond,
+                    then_,
+                    else_,
+                } if let Some((yes, no, exit)) = self.conditional_result(
+                    &nodes[..index - 1],
+                    then_,
+                    if else_.is_empty() {
+                        &nodes[index..]
+                    } else {
+                        else_
+                    },
+                ) =>
+                {
+                    // Print the update in its own arm and the shared return
+                    // once, keeping the condition's original evaluation.
+                    if self.none_shown(yes) {
+                        let flipped = Cond {
+                            negate: !cond.negate,
+                            ..*cond
+                        };
+                        self.if_(indent, *block, flipped, no, yes);
+                    } else {
+                        self.if_(indent, *block, *cond, yes, no);
+                    }
+                    self.exit(indent, exit, &[]);
+                    if else_.is_empty() {
+                        index = nodes.len();
+                    }
                 }
                 Node::If {
                     block,
@@ -8405,7 +8585,7 @@ impl Printer<'_> {
                     // Under the source-returns layer a body that starts by
                     // leaving the loop on a test joins its test:
                     // `while (a && (s, !c))`.
-                    match self.loop_test(body) {
+                    match self.loop_test(body, LoopTest::Conjunct) {
                         Some((hidden, led, test, inner, rest)) => {
                             let outer = (*header, *cond);
                             self.conditions_led(
@@ -8447,8 +8627,26 @@ impl Printer<'_> {
                     self.push(line);
                 }
                 Node::Loop { body, .. } => {
-                    self.plain(indent, "while (true) {");
-                    self.block(body, indent + 1);
+                    if let Some((hidden, led, test, cond, rest)) =
+                        self.loop_test(body, LoopTest::Head)
+                    {
+                        let mut line = self.line(indent);
+                        self.token(
+                            &mut line,
+                            "while",
+                            TokenKind::Keyword,
+                            self.end_origin(test),
+                            Basis::Derived,
+                        );
+                        line.text.push_str(" (");
+                        self.condition_leaf(&mut line, &[(test, cond)], &[hidden], &[led], 0);
+                        line.text.push_str(") {");
+                        self.push(line);
+                        self.block(&body[rest..], indent + 1);
+                    } else {
+                        self.plain(indent, "while (true) {");
+                        self.block(body, indent + 1);
+                    }
                     self.plain(indent, "}");
                 }
                 Node::Switch {
@@ -9364,11 +9562,38 @@ impl Printer<'_> {
         }
     }
 
+    fn typed_slot(&mut self, ty: &str, index: usize) -> Line {
+        let mut line = self.line(1);
+        local_type(&mut line.text, ty, true);
+        let name = self.decls.named_name(index);
+        let place = self.decls.named[index].place;
+        let entity = if self.use_types {
+            place_entity(place)
+        } else {
+            None
+        };
+        self.token_with(
+            &mut line,
+            &name,
+            TokenKind::Local,
+            EMPTY_ORIGIN,
+            Basis::Assumed,
+            entity,
+            None,
+        );
+        self.symbol_comment(&mut line, &name, entity);
+        line.text.push(';');
+        if self.var_storage {
+            append_named_places_storage(&mut line, &[(name, place)]);
+        }
+        line
+    }
+
     /// The declarations after the header: the variables that are assigned
     /// on several paths or named outside the block of their assignment,
     /// unless the function's own block declared them where it first
     /// assigns them. Inserted after the header, with nothing recorded.
-    fn declarations(&mut self) {
+    fn declarations(&mut self, separate: bool) {
         // A variable with a library type (`library_types`) is declared on a
         // line of its own after the others: `T *a, b` would not make `b`
         // a pointer.
@@ -9450,10 +9675,7 @@ impl Printer<'_> {
 
                     let dest = if let Some(ty) = pointer {
                         let mut line = self.line(1);
-                        line.text.push_str(ty);
-                        if !ty.ends_with('*') {
-                            line.text.push(' ');
-                        }
+                        local_type(&mut line.text, ty, separate);
                         let at = lines.len();
                         lines.push(line);
                         &mut lines[at]
@@ -9469,7 +9691,7 @@ impl Printer<'_> {
                         group.text.push_str(&type_name(bits));
                         group.text.push(' ');
                         let at = lines.len();
-                        pending = Some(at);
+                        pending = (!separate || global).then_some(at);
                         lines.push(group);
                         &mut lines[at]
                     };
@@ -9494,7 +9716,7 @@ impl Printer<'_> {
                         None,
                     );
                     self.symbol_comment(dest, &name, entity);
-                    if pointer.is_some() {
+                    if pointer.is_some() || (separate && !global) {
                         dest.text.push(';');
                         if self.var_storage {
                             append_named_places_storage(dest, &[(name, named.place)]);
@@ -9615,6 +9837,11 @@ impl Printer<'_> {
                 {
                     continue;
                 }
+                if separate && !global {
+                    // Emit each typed slot directly, without allocating a group of one.
+                    lines.push(self.typed_slot(ty, index));
+                    continue;
+                }
                 let entry = (self.decls.named_name(index), named.place);
                 match groups
                     .iter_mut()
@@ -9629,7 +9856,7 @@ impl Printer<'_> {
                 if global {
                     line.text.push_str("extern ");
                 }
-                line.text.push_str(ty);
+                local_type(&mut line.text, ty, false);
                 let kind = if global {
                     TokenKind::Global
                 } else {
@@ -9645,8 +9872,6 @@ impl Printer<'_> {
                     };
                     if index > 0 {
                         line.text.push_str(", ");
-                    } else if !ty.ends_with('*') {
-                        line.text.push(' ');
                     }
                     let (origin, basis) = (EMPTY_ORIGIN, Basis::Assumed);
                     self.token_with(&mut line, name, kind, origin, basis, *entity, None);
@@ -9703,20 +9928,21 @@ impl Printer<'_> {
                 .map(|(var, _)| (self.names[var], var as VarIx))
                 .collect();
             vars.sort_unstable();
-            let group = if ty.is_some() { 1 } else { vars.len().max(1) };
+            let group = if separate || ty.is_some() {
+                1
+            } else {
+                vars.len().max(1)
+            };
             for vars in vars.chunks(group) {
                 let mut line = self.line(1);
                 match &ty {
-                    Some(ty) => line.text.push_str(ty),
-                    None => line.text.push_str(&self.type_of(bits, class)),
+                    Some(ty) => local_type(&mut line.text, ty, separate),
+                    None => local_type(&mut line.text, &self.type_of(bits, class), separate),
                 }
                 for (index, (name, _)) in vars.iter().enumerate() {
-                    let separator = match (index, line.text.ends_with('*')) {
-                        (0, true) => "",
-                        (0, false) => " ",
-                        _ => ", ",
-                    };
-                    line.text.push_str(separator);
+                    if index != 0 {
+                        line.text.push_str(", ");
+                    }
                     self.token_with(
                         &mut line,
                         &ShortText::formatted(format_args!("v{name}")),
@@ -10378,6 +10604,7 @@ fn emit_with(
         profile.has_merged_exits(),
         profile.has_use_types(),
         profile.has_source_structure(),
+        profile.has_source_refinements(),
         source_returns,
         profile.has_loads_read_once(),
         profile.has_lane_loads(),
@@ -10592,6 +10819,7 @@ fn emit_with(
                     })
             },
             super::inferred_types::InferOptions {
+                refine_source: profile.has_source_refinements(),
                 library_pointer: profile.has_entry_spill_types().then_some(&library_pointer),
                 // A pointer of big-endian code would read in the target's byte
                 // order, which the text's loads do not.
@@ -10614,6 +10842,11 @@ fn emit_with(
                     typed_slot: &typed_slot,
                     slot_type: &slot_type,
                     home_space: summary.convention == Some(crate::ir::CallConvention::MicrosoftX64),
+                    scalar_homes: profile.has_source_refinements()
+                        && profile.has_spill_widths()
+                        && profile.has_slot_types()
+                        && summary.convention == Some(crate::ir::CallConvention::SysvAmd64)
+                        && source_returns,
                     plain_entry: &plain_entry,
                     infer_spill: profile.has_spill_pointers().then_some(&infer_param),
                     infer_cursor: profile.infers_frame_cursors().then_some(&infer_param),
@@ -10920,6 +11153,7 @@ fn emit_with(
             explicit_operands: profile.has_explicit_operands(),
             source_expressions: profile.has_source_expressions(),
             source_conditions: profile.has_source_conditions(),
+            refine_source: profile.has_source_refinements(),
             stack_sp: stack_params.0,
             stack_params: &stack_params.1,
             source_shape: tree.source_returns,
@@ -10947,7 +11181,12 @@ fn emit_with(
                 printer.plain(0, "}");
             }
         }
-        printer.declarations();
+        // Profiles with named objects or incoming stack slots give each local
+        // its own declaration. Earlier slot and cursor profiles stay grouped.
+        printer.declarations(
+            profile.has_source_refinements()
+                && (profile.has_named_objects() || profile.has_argument_slots()),
+        );
         printer
     };
     // A variable is declared where it is first assigned. When a statement

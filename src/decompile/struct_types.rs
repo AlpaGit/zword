@@ -742,10 +742,175 @@ impl Pass<'_> {
         Ok(Some(size))
     }
 
-    /// The groups of `nodes` printed as pointers to structures (and their
-    /// field-address variables printed as typed pointers); their structures,
-    /// field addresses and declarations go to `inferred`. The owners typed
-    /// are returned so the pointer rule skips them.
+    /// A constant byte displacement from a non-constant expression.
+    fn base_at_offset(&self, address: ValueId) -> Option<(ValueId, i64)> {
+        let Op::Bin(crate::ir::BinaryOp::Add, a, b) = self.function.value(address).op else {
+            return None;
+        };
+        match (self.constant(a), self.constant(b)) {
+            (Some(n), None) => Some((b, n)),
+            (None, Some(n)) => Some((a, n)),
+            _ => None,
+        }
+    }
+
+    /// One store of an exact member address into a different word is
+    /// evidence of a pointer field. Its target must also be observed
+    /// independently as an integer, so cycles and padding stay untyped.
+    fn member_addresses(
+        &self,
+        slot: usize,
+        number: usize,
+        fields: &mut [StructField],
+        accesses: &[Access],
+        inferred: &mut Inferred,
+    ) {
+        for field in fields.iter_mut().filter(|field| field.bits == 64) {
+            let mut uses = accesses.iter().filter(|a| a.offset as u64 == field.offset);
+            let (Some(only), None) = (uses.next(), uses.next()) else {
+                continue;
+            };
+            let Op::Store { v, .. } = self.function.value(only.access).op else {
+                continue;
+            };
+            let Some((base, offset)) = self.base_at_offset(v) else {
+                continue;
+            };
+            let value = self.function.value(base);
+            let Op::Load { addr, .. } = value.op else {
+                continue;
+            };
+            if value.bits != 64
+                || value.class != Class::Int
+                || self.tree.var(base).is_some()
+                || self.tree.var(v).is_some()
+                || inferred.named_at.get(&addr) != Some(&slot)
+                || inferred.pointer_loads.contains_key(&base)
+                || inferred.fields.contains_key(&v)
+                || offset == only.offset
+            {
+                continue;
+            }
+            let Some(target) = accesses.iter().find(|target| {
+                target.offset == offset
+                    && match self.function.value(target.access).op {
+                        Op::Load { .. } => true,
+                        Op::Store { v, .. } => self.constant(v).is_some(),
+                        _ => false,
+                    }
+            }) else {
+                continue;
+            };
+            // layout validated this offset. The stored expression now
+            // has the same field provenance as a direct dereference.
+            field.typed_pointee = Some(target.bits);
+            inferred
+                .fields
+                .insert(v, (base, number, target.offset as u64));
+        }
+    }
+
+    /// Repeated loads of the same global can point at a record even when
+    /// no temporary owns the base. Keep the loads separate and retain the
+    /// normal byte arithmetic for uses other than proven field accesses.
+    pub(super) fn global_records(&self, entry: u64, inferred: &mut Inferred) {
+        use super::Place;
+        if !inferred
+            .named
+            .iter()
+            .any(|slot| slot.bits == 64 && matches!(slot.place, Place::Global(_)))
+        {
+            return;
+        }
+        // Group accesses once by slot. Ordered keys give the resulting
+        // declarations stable numbers even when loads live in different blocks.
+        let mut records: BTreeMap<usize, Evidence> = BTreeMap::new();
+        for block in &self.function.blocks {
+            for &id in &block.body {
+                let address = match self.function.value(id).op {
+                    Op::Load { addr, .. } | Op::Store { addr, .. } => addr,
+                    _ => continue,
+                };
+                let (base, offset) = self.base_at_offset(address).unwrap_or((address, 0));
+                let value = self.function.value(base);
+                let Op::Load { addr, .. } = value.op else {
+                    continue;
+                };
+                let Some((slot, named)) = inferred.named_access(addr, 64) else {
+                    continue;
+                };
+                if !matches!(named.place, Place::Global(_))
+                    || named.split
+                    || named.taken
+                    || inferred.named_types.contains_key(&slot)
+                    || inferred.named_decls.contains_key(&slot)
+                {
+                    continue;
+                }
+                let record = records.entry(slot).or_default();
+                if let Some(bits) = self.field_width(id, address)
+                    && value.bits == 64
+                    && value.class == Class::Int
+                    && self.function.value(addr).bits == 64
+                    && self.tree.var(base).is_none()
+                    && self.tree.var(address).is_none()
+                    && !inferred.pointer_loads.contains_key(&base)
+                    && !inferred.pointer_loads.contains_key(&id)
+                    && !inferred.fields.contains_key(&address)
+                    && (0..MAX_OFFSET).contains(&offset)
+                {
+                    record.accesses.push(Access {
+                        offset,
+                        bits,
+                        address,
+                        base,
+                        access: id,
+                    });
+                } else {
+                    record.refuse("a field with its own type or an incompatible base");
+                }
+            }
+        }
+        for (slot, record) in records {
+            let number = inferred.structs.len();
+            if number >= MAX_STRUCTS {
+                break;
+            }
+            if record.refused.is_some() || record.accesses.len() < 2 {
+                continue;
+            }
+            let Ok((mut fields, 0)) = self.layout(&record.accesses, &[], &[], false) else {
+                continue;
+            };
+            let Ok(index) = u16::try_from(number) else {
+                break;
+            };
+            if fields.len() < 2 {
+                continue;
+            }
+            self.member_addresses(slot, number, &mut fields, &record.accesses, inferred);
+            // Both the tag and the pointer spelling outlive the pass.
+            inferred.structs.push(StructDef {
+                name: format!("s_{entry:x}_{}", number + 1),
+                fields,
+                accesses: record.accesses.len(),
+                size: None,
+            });
+            let decl = Decl::Struct(index);
+            inferred.named_decls.insert(slot, decl);
+            inferred.named_types.insert(slot, inferred.spelling(decl));
+            for access in record.accesses {
+                // All candidate offsets are in 0..MAX_OFFSET.
+                inferred
+                    .fields
+                    .insert(access.address, (access.base, number, access.offset as u64));
+            }
+        }
+    }
+
+    /// The groups of `nodes` printed as pointers to structures; their
+    /// structures, field addresses and declarations go to `inferred`. The
+    /// owners typed are returned so the pointer rule skips them.
     pub(super) fn structs(
         &self,
         nodes: &[(Owner, Vec<ValueId>)],
@@ -1006,6 +1171,7 @@ impl Pass<'_> {
                         .get(&(index, field.offset as i64))
                         .and_then(|&target| number[target])
                         .and_then(|target| u16::try_from(target).ok()),
+                    typed_pointee: None,
                     ..*field
                 })
                 .collect();

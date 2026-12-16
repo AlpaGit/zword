@@ -843,6 +843,125 @@ pub fn recover_with(
     switches
 }
 
+/// Recover a terminal chain of equality guards. Each matched arm and
+/// the default end the function, so no fallthrough or loop exit changes
+/// meaning. Reject intervening statements, even a reload of the selector.
+pub(super) fn comparison_chain(
+    function: &Function,
+    vars: &[u32],
+    nodes: &mut Vec<super::emit::Node>,
+    label_used: &[bool],
+) -> bool {
+    use super::dom::NONE;
+    use super::emit::{Node, SwitchCase};
+
+    let unnamed =
+        |n: &Node| matches!(n, Node::Label(b) if label_used.get(*b as usize) == Some(&false));
+    let terminal = |arm: &[Node]| {
+        matches!(arm.split_last(), Some((Node::Exit { block }, prefix))
+            if matches!(function.blocks[*block as usize].term, Terminator::Return { .. } | Terminator::TailCall { .. })
+            && prefix.iter().all(|n| unnamed(n) || matches!(n, Node::Stmt(_))))
+    };
+    let Some(last) = nodes.iter().rposition(|n| matches!(n, Node::If { .. })) else {
+        return false;
+    };
+    if !terminal(&nodes[last + 1..]) {
+        return false;
+    }
+
+    // A small fixed buffer bounds duplicate checks without allocating
+    // case lists for unrelated sequences of guards.
+    let mut arms = [(0, 0); 32];
+    let (mut count, mut first, mut head, mut sel) = (0, last, NONE, NONE);
+    for (index, node) in nodes[..=last].iter().enumerate().rev() {
+        if unnamed(node) {
+            continue;
+        }
+        let Node::If {
+            block,
+            cond,
+            then_,
+            else_,
+        } = node
+        else {
+            break;
+        };
+        let Op::Cmp { pred, a, b } = function.value(cond.value).op else {
+            break;
+        };
+        if !matches!((pred, cond.negate), (Pred::Eq, false) | (Pred::Ne, true))
+            || vars[cond.value as usize] != NONE
+            || !else_.is_empty()
+            || !terminal(then_)
+        {
+            break;
+        }
+        let (input, literal, key) = match (&function.value(a).op, &function.value(b).op) {
+            (_, Op::Const(c)) => (a, b, c.get()),
+            (Op::Const(c), _) => (b, a, c.get()),
+            _ => break,
+        };
+        let v = function.value(input);
+        // Only a stable, already materialized integer or a live input.
+        // Keep case labels nonnegative under either signedness.
+        if (sel != NONE && sel != input)
+            || v.class != super::hir::Class::Int
+            || !(1..=64).contains(&v.bits)
+            || v.bits != function.value(literal).bits
+            || key > mask(v.bits - 1)
+            || (vars[input as usize] == NONE && !matches!(v.op, Op::LiveIn(_)))
+        {
+            break;
+        }
+        let Terminator::Branch {
+            cond: test,
+            then_: yes,
+            else_: no,
+        } = function.blocks[*block as usize].term
+        else {
+            break;
+        };
+        let Ok(value) = u64::try_from(key) else {
+            return false;
+        };
+        if test != cond.value
+            || count == arms.len()
+            || arms[..count].iter().any(|&(k, _)| k == value)
+        {
+            return false;
+        }
+        arms[count] = (value, if cond.negate { no } else { yes });
+        count += 1;
+        first = index;
+        head = *block;
+        sel = input;
+    }
+    if count < 3 {
+        return false;
+    }
+
+    // Each switch arm owns its moved statements and label list.
+    let default = nodes.split_off(last + 1);
+    let mut cases = Vec::with_capacity(count);
+    for node in nodes.drain(first..) {
+        if let Node::If { then_, .. } = node {
+            let (value, target) = arms[count - 1 - cases.len()];
+            cases.push(SwitchCase {
+                values: vec![value],
+                target,
+                body: then_,
+            });
+        }
+    }
+    nodes.push(Node::Switch {
+        block: head,
+        sel,
+        cases,
+        default: Some(default),
+    });
+    true
+}
+
 #[cfg(test)]
 #[path = "switch_tests.rs"]
 pub(crate) mod tests;

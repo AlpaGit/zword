@@ -305,6 +305,9 @@ fn layered_source_digest(profile: super::profile::ProfileId) -> &'static str {
     if semantic.generation() >= 16 {
         hasher.update(b"\0library-slots-and-branch-owners/v1");
     }
+    if semantic.has_source_refinements() {
+        hasher.update(b"\0shared-exits-and-local-types/v1");
+    }
     Box::leak(format!("sha256:{:x}", hasher.finalize()).into_boxed_str())
 }
 

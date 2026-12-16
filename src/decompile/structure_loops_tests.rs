@@ -274,3 +274,217 @@ fn a_joined_return_value_is_returned_where_it_is_set() {
     assert_eq!(before.matches("return").count(), 1, "{before}");
     assert_eq!(now.matches("return").count(), 2, "{now}");
 }
+
+fn counted_with_header_store(two_latches: bool) -> FunctionIr {
+    // The header stores once even on a zero trip count, and once more
+    // after each iteration. A continue must run that store as well.
+    let mut blocks = vec![
+        block(0, &[4], vec![masked("rcx", 7), branch(4, None)]),
+        block(
+            4,
+            &[0x20, 7],
+            vec![
+                store(absolute(0x9000), read("rcx")),
+                compare(read("rcx"), constant(0)),
+                branch(0x20, Some("e")),
+            ],
+        ),
+    ];
+    if two_latches {
+        blocks.push(block(
+            7,
+            &[4, 10],
+            vec![
+                decrement("rcx"),
+                compare(read("rcx"), read("rdx")),
+                branch(4, Some("e")),
+            ],
+        ));
+        blocks.push(block(
+            10,
+            &[4],
+            vec![store(absolute(0x9008), read("rcx")), branch(4, None)],
+        ));
+    } else {
+        blocks.push(block(7, &[4], vec![decrement("rcx"), branch(4, None)]));
+    }
+    blocks.push(block(0x20, &[], vec![ret()]));
+    function(blocks)
+}
+
+#[test]
+fn the_loop_test_follows_the_header_store_even_on_zero_trips() {
+    let (_, now) = checked_under(
+        "header store",
+        &counted_with_header_store(false),
+        profile::current(),
+    );
+    assert!(
+        now.contains("while (") && !now.contains("while (true)"),
+        "{now}"
+    );
+    assert_eq!(now.matches("g_9000 =").count(), 2, "{now}");
+}
+
+#[test]
+fn a_continue_runs_the_header_store_before_retesting() {
+    let (_, now) = checked_under(
+        "continue to header store",
+        &counted_with_header_store(true),
+        profile::current(),
+    );
+    assert!(now.contains("while (true)"), "{now}");
+    assert_eq!(now.matches("g_9000 =").count(), 1, "{now}");
+}
+
+#[test]
+fn a_second_break_skips_the_next_call_in_the_loop_header() {
+    // At most eight calls. Reaching either exit stops before the next call.
+    let ir = function(vec![
+        block(
+            0,
+            &[4],
+            vec![write("rbx", read("rcx")), masked("rbx", 7), branch(4, None)],
+        ),
+        block(
+            4,
+            &[0x20, 7],
+            vec![
+                call(CallConvention::MicrosoftX64, None),
+                compare(read("rax"), constant(0)),
+                branch(0x20, Some("e")),
+            ],
+        ),
+        block(
+            7,
+            &[0x20, 9],
+            vec![compare(read("rbx"), constant(0)), branch(0x20, Some("e"))],
+        ),
+        block(9, &[4], vec![decrement("rbx"), branch(4, None)]),
+        block(0x20, &[], vec![ret()]),
+    ]);
+    let (_, now) = checked_under("stop on either guard", &ir, profile::current());
+    assert_eq!(now.matches("sub_9000(").count(), 2, "{now}");
+    assert_eq!(now.matches("break;").count(), 1, "{now}");
+}
+
+fn split_header(guard_store: bool) -> FunctionIr {
+    let mut test = vec![store(absolute(0x9008), read("rax"))];
+    if guard_store {
+        test.push(store(absolute(0x9010), read("rbx")));
+    }
+    test.extend([compare(read("rbx"), constant(0)), branch(0x20, Some("e"))]);
+    let next = if guard_store { 9 } else { 8 };
+    function(vec![
+        block(
+            0,
+            &[4],
+            vec![write("rbx", read("rcx")), masked("rbx", 7), branch(4, None)],
+        ),
+        block(4, &[5], vec![call(CallConvention::MicrosoftX64, Some(5))]),
+        block(5, &[0x20, next], test),
+        block(
+            next,
+            &[0x20, next + 2],
+            vec![compare(read("rax"), constant(0)), branch(0x20, Some("e"))],
+        ),
+        block(next + 2, &[4], vec![decrement("rbx"), branch(4, None)]),
+        block(0x20, &[], long_tail()),
+    ])
+}
+
+#[test]
+fn split_loop_header_repeats_the_call_and_store_only_on_fallthrough() {
+    let (_, now) = checked_under("split header", &split_header(false), profile::current());
+    assert_eq!(now.matches("sub_9000(").count(), 2, "{now}");
+    assert_eq!(now.matches("g_9008 =").count(), 2, "{now}");
+    assert_eq!(now.matches("break;").count(), 1, "{now}");
+}
+
+#[test]
+fn split_loop_header_bounds_the_copied_work() {
+    let (_, now) = checked_under("long header", &split_header(true), profile::current());
+    assert_eq!(now.matches("sub_9000(").count(), 1, "{now}");
+    assert_eq!(now.matches("g_9010 =").count(), 1, "{now}");
+}
+
+fn counted_entry(signed: bool) -> FunctionIr {
+    let mut setup = vec![masked("rdx", 7)];
+    if signed {
+        setup.push(write("rdx", add(read("rdx"), constant(u64::MAX - 2))));
+    }
+    setup.extend([
+        compare(read("rdx"), constant(0)),
+        branch(10, Some(if signed { "le" } else { "e" })),
+    ]);
+    let next = if signed { 4 } else { 3 };
+    function(vec![
+        block(0, &[10, next], setup),
+        block(next, &[6], vec![write("rcx", constant(0)), branch(6, None)]),
+        block(
+            6,
+            &[6, 10],
+            vec![
+                store(absolute(0x9000), read("rcx")),
+                write("rcx", add(read("rcx"), constant(1))),
+                compare(read("rcx"), read("rdx")),
+                branch(6, Some("ne")),
+            ],
+        ),
+        block(10, &[], long_tail()),
+    ])
+}
+
+#[test]
+fn counted_entry_substitutes_the_initial_counter_in_the_test() {
+    let (_, now) = checked_under("counted entry", &counted_entry(false), profile::current());
+    assert_eq!(now.matches("if (").count(), 0, "{now}");
+    assert_eq!(now.matches("while (").count(), 1, "{now}");
+}
+
+#[test]
+fn counted_entry_does_not_identify_a_signed_guard_with_inequality() {
+    let (_, now) = checked_under("signed guard", &counted_entry(true), profile::current());
+    assert_eq!(now.matches("if (").count(), 1, "{now}");
+}
+
+fn selected_store(distinct: bool) -> FunctionIr {
+    let mut finish = vec![store(absolute(0x9020), read("rax"))];
+    if distinct {
+        finish.push(write("rax", constant(1)));
+    }
+    finish.push(ret());
+    function(vec![
+        block(
+            0,
+            &[12, 3],
+            vec![
+                write("rax", add(read("rcx"), constant(3))),
+                compare(read("rdx"), constant(0)),
+                branch(12, Some("e")),
+            ],
+        ),
+        block(
+            3,
+            &[12, 5],
+            vec![compare(read("r8"), constant(0)), branch(12, Some("e"))],
+        ),
+        block(5, &[], finish),
+        block(12, &[], vec![store(absolute(0x9028), read("rax")), ret()]),
+    ])
+}
+
+#[test]
+fn selected_store_returns_the_same_dominating_operand_once() {
+    let (_, now) = checked_under("same operand", &selected_store(false), profile::current());
+    assert_eq!(now.matches("return ").count(), 1, "{now}");
+    assert_eq!(now.matches("g_9028 =").count(), 1, "{now}");
+    assert!(now.contains(" || ") || now.contains(" && "), "{now}");
+}
+
+#[test]
+fn selected_store_keeps_distinct_results() {
+    let (_, now) = checked_under("other result", &selected_store(true), profile::current());
+    assert_eq!(now.matches("return ").count(), 2, "{now}");
+    assert!(now.contains("return 1;"), "{now}");
+}

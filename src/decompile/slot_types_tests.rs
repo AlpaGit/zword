@@ -21,7 +21,7 @@ use crate::ir::lift_function_for_profile;
 const ENTRY: u64 = 0x1000;
 /// The stub addresses of the libc functions the cases call; any other
 /// target is a function of the image nothing names.
-const STUBS: [(u64, &str); 10] = [
+const STUBS: [(u64, &str); 12] = [
     (0x9000, "strlen"),
     (0x9010, "strchr"),
     (0x9020, "getpwent"),
@@ -32,6 +32,8 @@ const STUBS: [(u64, &str); 10] = [
     (0x9070, "getgrnam"),
     (0x9080, "strtol"),
     (0x9090, "__printf_chk"),
+    (0x90a0, "gettext"),
+    (0x90b0, "dcgettext"),
 ];
 
 /// The image's imports, for this architecture.
@@ -550,6 +552,79 @@ fn a_format_shared_with_a_longer_string_types_its_argument() {
 }
 
 #[test]
+fn type_b_an_indexed_pointer_load_needs_a_matching_stride_and_prototype() {
+    let count = |load, callee| {
+        let out = run(&frame(&[B(load), Call(callee)]), profile::current());
+        assert_eq!(out.decompilation.status, DecompilationStatus::Complete);
+        out.decompilation.text()
+    };
+    // mov rdi, [rdi + rsi*8]; strlen
+    let strings = count("488b3cf7", "strlen");
+    assert!(strings.contains("const char **rdi"), "{strings}");
+    let overlapping = count("488b3cb7", "strlen"); // scale four
+    assert!(!overlapping.contains("char **rdi"), "{overlapping}");
+    let unknown = count("488b3cf7", "free"); // void * does not name an element type
+    assert!(!unknown.contains("char **rdi"), "{unknown}");
+}
+
+#[test]
+fn type_b_spill_through_a_pointer_choice() {
+    // cmovne rax, rsi selects one of two arguments before the load.
+    let choice = |load| {
+        let out = run(
+            &frame(&[
+                SPILL_RDI,
+                B("488975e0"),
+                LOAD_28,
+                B("85d2"),
+                B("480f4545e0"),
+                load,
+            ]),
+            profile::current(),
+        );
+        assert_eq!(out.decompilation.status, DecompilationStatus::Complete);
+        out.decompilation.text()
+    };
+    let value = choice(B("8b00")); // mov eax, [rax]
+    assert!(value.contains("uint32_t *rdi, uint32_t *rsi"), "{value}");
+    let count = choice(B("83e003")); // and eax, 3
+    assert!(count.contains("uint64_t rdi, uint64_t rsi"), "{count}");
+}
+
+#[test]
+fn type_b_translated_printf_checks_the_message_and_conversion() {
+    // Keep the argument across the translation call. The domain in
+    // dcgettext isn't the message, even when it contains a conversion.
+    let translated = |name, message| {
+        let out = run(
+            &frame(&[
+                SPILL_RDI,
+                B("bf00200000"), // domain (or gettext message): %s
+                B(message),      // mov esi, msgid
+                B("ba05000000"), // category
+                Call(name),
+                RSI,
+                B("488b55d8"), // mov rdx, [rbp-0x28]
+                B("bf01000000"),
+                ZERO,
+                Call("__printf_chk"),
+            ]),
+            profile::current(),
+        );
+        assert_eq!(out.decompilation.status, DecompilationStatus::Complete);
+        out.decompilation.text()
+    };
+    for text in [
+        translated("gettext", "be10200000"),
+        translated("dcgettext", "be00200000"),
+    ] {
+        assert!(text.contains("(char *rdi)"), "{text}");
+    }
+    let numeric = translated("dcgettext", "be10200000"); // %lu
+    assert!(numeric.contains("(uint64_t rdi)"), "{numeric}");
+}
+
+#[test]
 fn a_choice_between_two_pointers_joins_them() {
     // strlen(s ? s : name)
     let chosen = case(&[
@@ -829,16 +904,22 @@ fn a_32_bit_x86_and_an_aarch64_slot_take_their_types() {
     }
 }
 
+fn thumb_graph(bytes: &[&[u8]]) -> FunctionGraph {
+    let mut graph = graph("elf", "arm", 0x8000, &[(bytes, &[])]);
+    graph.arm_mode = Some(ArmMode::Thumb);
+    let (last, body) = graph.blocks[0].instructions.split_last_mut().unwrap();
+    last.flow = "return".into();
+    for instruction in body {
+        instruction.successors =
+            smallvec::smallvec![instruction.address + u64::from(instruction.size)];
+    }
+    graph
+}
+
 #[test]
 fn a_32_bit_arm_slot_and_parameter_take_the_byte_type() {
     let run = |dispatcher: &'static SemanticProfile, bytes: &[&[u8]]| {
-        let mut graph = graph("elf", "arm", 0x8000, &[(bytes, &[])]);
-        graph.arm_mode = Some(ArmMode::Thumb);
-        let (last, body) = graph.blocks[0].instructions.split_last_mut().unwrap();
-        last.flow = "return".into();
-        for instruction in body {
-            instruction.successors = vec![instruction.address + u64::from(instruction.size)].into();
-        }
+        let graph = thumb_graph(bytes);
         let selected = profile::for_graph(dispatcher, &graph);
         let ir = lift_function_for_profile(&graph, selected);
         let side = GraphSideInfo::for_semantics(&graph, selected, &NoCallees);
@@ -865,4 +946,274 @@ fn a_32_bit_arm_slot_and_parameter_take_the_byte_type() {
     assert!(after.contains("uint8_t *arm_r0"), "{after}");
     // An integer read is converted at the pointer's own width.
     assert!(!after.contains("(uint64_t)arm_r0"), "{after}");
+}
+
+fn thumb(body: &[&[u8]]) -> String {
+    let output = run(&thumb_graph(body), profile::current());
+    assert_eq!(output.decompilation.status, DecompilationStatus::Complete);
+    output.decompilation.text()
+}
+
+#[test]
+fn type_b_arm_halfword_dereference_survives_a_private_spill() {
+    let ret = &[0x70, 0x47][..];
+    // sub sp, #8; str r0, [sp]; ldr r1, [sp]; ldrh r0, [r1]; add sp, #8
+    let narrow = thumb(&[
+        &[0x82, 0xb0],
+        &[0, 0x90],
+        &[0, 0x99],
+        &[8, 0x88],
+        &[2, 0xb0],
+        ret,
+    ]);
+    assert!(narrow.contains("uint16_t *arm_r0"), "{narrow}");
+    assert!(
+        narrow
+            .lines()
+            .any(|line| line.contains("return ") && line.contains("*arm_r0")),
+        "{narrow}"
+    );
+    // Overwrite a halfword of the spill before reloading the word.
+    let mixed = thumb(&[
+        &[0x82, 0xb0],
+        &[0, 0x90],
+        &[0x6a, 0x46],
+        &[0x51, 0x80],
+        &[0, 0x99],
+        &[8, 0x88],
+        &[2, 0xb0],
+        ret,
+    ]);
+    assert!(mixed.contains("uint32_t arm_r0"), "{mixed}");
+    // Two levels of indirection. A full-word reload followed by a
+    // halfword load does not imply a pointer to halfwords at entry.
+    let nested = thumb(&[
+        &[0x82, 0xb0],
+        &[0, 0x90],
+        &[0, 0x99],
+        &[9, 0x68],
+        &[8, 0x88],
+        &[2, 0xb0],
+        ret,
+    ]);
+    assert!(nested.contains("uint32_t arm_r0"), "{nested}");
+}
+
+// A narrow stack store alone says how many bits survive in memory.
+// An explicit low-byte use outside the spill still narrows the header.
+#[test]
+fn type_b_arm_parameter_and_its_truncated_slot_are_distinct() {
+    let ret = &[0x70, 0x47][..];
+    // sub sp, #8; mov r2, sp; strb r0, [r2]; ldrb r0, [r2]; add sp, #8
+    let text = thumb(&[
+        &[0x82, 0xb0],
+        &[0x6a, 0x46],
+        &[0x10, 0x70],
+        &[0x10, 0x78],
+        &[2, 0xb0],
+        ret,
+    ]);
+    assert!(text.contains("uint32_t arm_r0"), "{text}");
+    assert!(text.contains("uint8_t local_8"), "{text}");
+    // strb r0, [r1]; movs r0, #0
+    let low = thumb(&[&[0x08, 0x70], &[0, 0x20], ret]);
+    assert!(low.contains("uint8_t arm_r0"), "{low}");
+    // Two bytes share a word: strb r0, [r2]; strb r1, [r2, #1].
+    let packed = thumb(&[
+        &[0x82, 0xb0],
+        &[0x6a, 0x46],
+        &[0x10, 0x70],
+        &[0x51, 0x70],
+        &[0x10, 0x78],
+        &[2, 0xb0],
+        ret,
+    ]);
+    assert!(packed.contains("uint8_t arm_r0"), "{packed}");
+}
+
+#[test]
+fn bc2_round_trip_through_a_pointer_parameter() {
+    // Read a cursor, advance it, write a byte and publish the new cursor.
+    let text = |store| {
+        let graph = frame(&[
+            SPILL_RDI,
+            LOAD_28,
+            B("488b00"),
+            STORE_8,
+            INC_8,
+            LOAD_8,
+            PUT,
+            B("488b4dd8"),
+            store,
+            ZERO,
+        ]);
+        run(&graph, profile::current()).decompilation.text()
+    };
+    let mixed = text(B("8901")); // Only the low word is stored.
+    assert!(!mixed.contains("**rdi"), "{mixed}");
+    let other = text(B("48894108")); // A different field.
+    assert!(!other.contains("**rdi"), "{other}");
+    let same = text(B("488901"));
+    assert!(same.contains("uint8_t **rdi"), "{same}");
+    assert!(same.contains("uint8_t* var_8;"), "{same}");
+}
+
+#[test]
+fn bc2_arm_scalar_home_in_a_local_frame() {
+    let ret = &[0x70, 0x47][..];
+    // An isolated spill can still disappear.
+    let isolated = thumb(&[&[0x84, 0xb0], &[0, 0x90], &[0, 0x98], &[4, 0xb0], ret]);
+    assert!(isolated.contains("return arm_r0;"), "{isolated}");
+    // Store a full word at sp and a separate byte at sp + 8. Reload both.
+    let text = thumb(&[
+        &[0x84, 0xb0],
+        &[0, 0x90],
+        &[0x6a, 0x46],
+        &[1, 0x23],
+        &[0x13, 0x72],
+        &[0, 0x99],
+        &[0x10, 0x7a],
+        &[0x40, 0x18],
+        &[4, 0xb0],
+        ret,
+    ]);
+    assert!(text.contains("uint8_t local_8;"), "{text}");
+    assert!(
+        text.contains("uint32_t local_10;") && text.contains("local_10 = arm_r0;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn bc2_only_widened_halfword_reads_keep_the_arm_word() {
+    // Two zero-extended halfword reads, followed by word addition.
+    let text = |second: &[u8]| {
+        thumb(&[
+            &[0x82, 0xb0],
+            &[0x6a, 0x46],
+            &[0x10, 0x80],
+            &[0x11, 0x88],
+            second,
+            &[0x40, 0x18],
+            &[2, 0xb0],
+            &[0x70, 0x47],
+        ])
+    };
+    let bytes = text(&[0x10, 0x78]); // ldrb r0, [r2]
+    assert!(bytes.contains("uint16_t arm_r0"), "{bytes}");
+    let words = text(&[0x10, 0x88]); // ldrh r0, [r2]
+    assert!(words.contains("uint32_t arm_r0"), "{words}");
+    assert!(words.contains("uint16_t local_8;"), "{words}");
+}
+
+fn bc2_frame(body: &[I]) -> String {
+    let output = run(&frame(body), profile::current());
+    assert_eq!(output.decompilation.status, DecompilationStatus::Complete);
+    output.decompilation.text()
+}
+
+#[test]
+fn bc2_private_dword_copies_forward_at_the_parameter_width() {
+    // A replacement in the same slot must still reach the return.
+    let updated = bc2_frame(&[B("897df4"), B("8975f4"), B("8b45f4")]);
+    assert!(
+        updated.contains("var_c = rsi;") && updated.contains("return var_c;"),
+        "{updated}"
+    );
+    let identity = bc2_frame(&[B("897df4"), B("8b45f4")]);
+    assert!(
+        identity.contains("var_c = rdi;") && identity.contains("return var_c;"),
+        "{identity}"
+    );
+    let kept = bc2_frame(&[B("897df4"), B("8b45f4"), B("83c001")]);
+    assert!(
+        kept.contains("uint32_t rdi") && kept.contains("rdi + 1"),
+        "{kept}"
+    );
+}
+
+#[test]
+fn bc2_unused_parameter_homes_and_escaped_homes_are_distinct() {
+    // The address passed to an unknown function keeps the copy visible.
+    let escaped = bc2_frame(&[SPILL_RDI, B("488d7dd8"), Sub(0x5000), ZERO]);
+    assert!(
+        escaped.contains(" = rdi;") && escaped.contains("sub_5000("),
+        "{escaped}"
+    );
+    let text = bc2_frame(&[B("897df4"), B("488975e8"), ZERO]);
+    assert!(
+        text.contains("uint32_t rdi, uint64_t rsi") && text.contains("return 0;"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("var_c") && !text.contains("var_18"),
+        "{text}"
+    );
+}
+
+#[test]
+fn bc2_only_declared_tail_calls_supply_a_dword_result() {
+    let tail = |bytes, target| {
+        let edges = [target];
+        let mut graph = graph_of("elf", "x86_64", &[(ENTRY, &[(bytes, "branch", &edges)])]);
+        super::tail_paths_tests::name_tail_jumps(&mut graph, &[(ENTRY, target)]);
+        run(&graph, profile::current()).decompilation.text()
+    };
+    let unknown = tail("e9fb3f0000", 0x5000);
+    assert!(unknown.contains("uint64_t sub_1000("), "{unknown}");
+    let narrow = tail("e93b800000", 0x9040); // fclose
+    assert!(narrow.contains("return fclose("), "{narrow}");
+    assert!(
+        narrow.contains("int sub_1000(") || narrow.contains("int32_t sub_1000("),
+        "{narrow}"
+    );
+}
+
+#[test]
+fn bc2_an_indirect_global_record_requires_consistent_offsets() {
+    let record = |store| {
+        bc2_frame(&[
+            // Three independent reloads of a single global pointer.
+            B("488b042500804400"),
+            B("c70003000000"),
+            B("488b042500804400"),
+            store,
+            B("488b042500804400"),
+            B("488b4010"),
+        ])
+    };
+    let mixed = record(B("c7401007000000")); // mixed widths at 16
+    assert!(!mixed.contains("->field_10"), "{mixed}");
+    let uniform = record(B("48c7401007000000"));
+    assert!(
+        uniform.contains("->field_0") && uniform.matches("->field_10").count() == 2,
+        "{uniform}"
+    );
+}
+
+#[test]
+fn bc2_only_the_start_of_another_field_supplies_a_pointer() {
+    let record = |step| {
+        bc2_frame(&[
+            B("488b042500804400"),
+            B("c7401003000000"),
+            // Store the address of a member in a different, pointer-sized field.
+            B("488b142500804400"),
+            step,
+            B("488b042500804400"),
+            B("48895008"),
+            ZERO,
+        ])
+    };
+    let interior = record(B("4883c211"));
+    assert!(
+        interior.contains("uint64_t field_8;") && interior.contains(" + 0x11"),
+        "{interior}"
+    );
+    let member = record(B("4883c210"));
+    assert!(
+        member.contains("uint32_t *field_8;")
+            && member.contains("->field_8 = &g_448000->field_10;"),
+        "{member}"
+    );
 }

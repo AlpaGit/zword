@@ -169,7 +169,7 @@ pub(crate) fn fold_forward_jumps(
     label_used: &mut [bool],
     kept: &[bool],
 ) -> u32 {
-    fold_forward_jumps_with_options(nodes, label_used, kept, false)
+    fold_forward_jumps_with_options(nodes, label_used, kept, false, true)
 }
 
 /// As `fold_forward_jumps`; with `guard_named_labels` (`PassSet::MERGED_EXITS`),
@@ -181,11 +181,19 @@ pub(crate) fn fold_forward_jumps_with_options(
     label_used: &mut [bool],
     kept: &[bool],
     guard_named_labels: bool,
+    refine_source: bool,
 ) -> u32 {
     let mut folded = 0;
     for _ in 0..MAX_FOLD_ROUNDS {
         let before = folded;
-        fold_list(nodes, label_used, 0, &mut folded, guard_named_labels);
+        fold_list(
+            nodes,
+            label_used,
+            0,
+            &mut folded,
+            guard_named_labels,
+            refine_source,
+        );
         drop_jumps_to_next(nodes, None, label_used, 0, &mut folded);
         let mut shared = 0;
         fold_shared_jumps(nodes, 0, &mut shared);
@@ -224,13 +232,21 @@ fn fold_list(
     depth: usize,
     folded: &mut u32,
     guard_named_labels: bool,
+    refine_source: bool,
 ) {
     if depth > MAX_FOLD_DEPTH {
         return;
     }
     for node in list.iter_mut() {
         for_each_list(node, |_, inner| {
-            fold_list(inner, label_used, depth + 1, folded, guard_named_labels)
+            fold_list(
+                inner,
+                label_used,
+                depth + 1,
+                folded,
+                guard_named_labels,
+                refine_source,
+            )
         });
     }
     let mut label_at = list.len();
@@ -262,16 +278,30 @@ fn fold_list(
             // `if (a) { P; if (c) goto L; Q; } else { E; } R; L:` with `Q`
             // never falling through is `if (a) { P; if (!c) { Q; } } else
             // { E; R; } L:`: falling out of the first arm reaches `L`.
-            if !in_then && let Some((inner, in_then)) = nested_jump(then_, label) {
+            // The nested jump can also be in the else arm. Keep the
+            // outer test and move R onto the sibling's fallthrough.
+            let nested = || {
+                nested_jump(then_, label)
+                    .map(|pair| (true, pair))
+                    .or_else(|| {
+                        if refine_source {
+                            nested_jump(else_, label).map(|pair| (false, pair))
+                        } else {
+                            None
+                        }
+                    })
+            };
+            if !in_then
+                && (!refine_source || !jumps(else_))
+                && let Some((left, (inner, in_then))) = nested()
+            {
+                // The sibling now owns the intervening nodes. Move them
+                // out before borrowing either arm of the outer test.
                 let rest: Vec<Node> = list.drain(at + 1..label_at).collect();
-                let Node::If {
-                    then_: ref mut arm,
-                    ref mut else_,
-                    ..
-                } = list[at]
-                else {
+                let Node::If { then_, else_, .. } = &mut list[at] else {
                     unreachable!("an `if` stands here");
                 };
+                let (arm, sibling) = if left { (then_, else_) } else { (else_, then_) };
                 let after: Vec<Node> = arm.drain(inner + 1..).collect();
                 let Node::If {
                     block,
@@ -293,7 +323,7 @@ fn fold_list(
                     then_: tail,
                     else_: Vec::new(),
                 });
-                else_.extend(rest);
+                sibling.extend(rest);
                 *folded += 1;
                 label_at = at + 1;
                 continue;
@@ -427,11 +457,11 @@ fn nested_jump(arm: &[Node], label: BlockId) -> Option<(usize, bool)> {
     // The arm dropped holds nothing but the jump and memory joins (no label
     // another jump names, no hidden save that runs).
     let only_jump = |nodes: &[Node]| {
-        let jump: Vec<&Node> = nodes
+        let mut visible = nodes
             .iter()
-            .filter(|node| !matches!(node, Node::Stmt(Stmt::MemJoin { .. })))
-            .collect();
-        matches!(jump[..], [Node::Goto { target, .. }] if *target == label)
+            .filter(|n| !matches!(n, Node::Stmt(Stmt::MemJoin { .. })));
+        matches!(visible.next(), Some(Node::Goto { target, .. }) if *target == label)
+            && visible.next().is_none()
     };
     arm.iter().enumerate().find_map(|(at, node)| {
         let Node::If { then_, else_, .. } = node else {
@@ -444,9 +474,19 @@ fn nested_jump(arm: &[Node], label: BlockId) -> Option<(usize, bool)> {
         } else {
             return None;
         };
-        let mut tail: Vec<Node> = other.clone();
-        tail.extend(arm[at + 1..].iter().cloned());
-        (shown(&tail) && never_falls_through(&tail)).then_some((at, in_then))
+        // Only the last non-silent node determines fallthrough.
+        let suffix = &arm[at + 1..];
+        let tail = if suffix.iter().all(|n| {
+            matches!(
+                n,
+                Node::Stmt(Stmt::MemJoin { .. } | Stmt::HiddenSave { .. })
+            )
+        }) {
+            other.as_slice()
+        } else {
+            suffix
+        };
+        never_falls_through(tail).then_some((at, in_then))
     })
 }
 
@@ -538,10 +578,172 @@ const MIN_HOISTED_REST_COST: u32 = 2;
 /// order. No jump is added. The copy that goes holds no label a jump
 /// names, and the statements moved into the `else` arm hold none either.
 /// Lists are rewritten innermost first. Returns the copies removed.
-pub(crate) fn hoist_tails(nodes: &mut Vec<Node>, label_used: &[bool]) -> u32 {
+pub(crate) fn hoist_tails(nodes: &mut Vec<Node>, label_used: &[bool], refine_source: bool) -> u32 {
     let mut hoisted = 0;
-    hoist_list(nodes, label_used, 0, &mut hoisted);
+    hoist_list(nodes, label_used, 0, &mut hoisted, refine_source);
     hoisted
+}
+
+/// A compiler may duplicate a scalar return after different effects.
+/// Keep the writes on their original paths and reuse the last return
+/// only if it reads the same SSA operand or the same constant.
+pub(super) fn share_result(
+    list: &mut Vec<Node>,
+    function: &super::hir::Function,
+    vars: &[u32],
+    label_used: &[bool],
+    depth: usize,
+) {
+    use super::hir::{Op, RetLoc, Terminator};
+    if depth > MAX_FOLD_DEPTH {
+        return;
+    }
+    for node in list.iter_mut() {
+        for_each_list(node, |_, arm| {
+            share_result(arm, function, vars, label_used, depth + 1)
+        });
+    }
+    join_guards(list, function, label_used);
+    let result = |node: &Node| {
+        let Node::Exit { block } = node else {
+            return None;
+        };
+        let Terminator::Return {
+            target: None,
+            values,
+            stack_pop_bytes,
+        } = &function.blocks[*block as usize].term
+        else {
+            return None;
+        };
+        if values.iter().any(|(loc, _)| {
+            !matches!(
+                loc,
+                RetLoc::Integer(_) | RetLoc::Memory(_) | RetLoc::Preserved(_)
+            )
+        }) {
+            return None;
+        }
+        let (loc, id) = super::emit::returned_at(function, values)?;
+        Some((loc, id, *stack_pop_bytes))
+    };
+    let Some((exit, before)) = list.split_last() else {
+        return;
+    };
+    let Some((loc, value, pop)) = result(exit) else {
+        return;
+    };
+    let Some(last) = before
+        .iter()
+        .rposition(|n| !quiet(n) && !matches!(n, Node::Stmt(_)))
+    else {
+        return;
+    };
+    let Node::If { then_, else_, .. } = &list[last] else {
+        return;
+    };
+    let Some((other, branch)) = then_.split_last() else {
+        return;
+    };
+    let Some((location, id, bytes)) = result(other) else {
+        return;
+    };
+    let effects = |nodes: &[Node]| {
+        nodes
+            .iter()
+            .all(|n| quiet(n) || matches!(n, Node::Stmt(Stmt::Effect { .. })))
+            && shown(nodes)
+    };
+    if !else_.is_empty()
+        || other == exit
+        || loc != location
+        || pop != bytes
+        || !effects(&before[last + 1..])
+        || names_labels(&list[last..], label_used)
+    {
+        return;
+    }
+
+    let mut first = last;
+    let keep = if id == value && effects(branch) {
+        // Consecutive guards can lead to the same write. Nest them
+        // inside one another so a successful guard skips later tests.
+        if let Some(at) = before[..last].iter().rposition(|n| !quiet(n))
+            && let Node::If {
+                then_: prior,
+                else_: rest,
+                ..
+            } = &list[at]
+            && rest.is_empty()
+            && same_code(prior, then_)
+            && prior.last() == Some(other)
+            && !names_labels(&list[at..last], label_used)
+        {
+            first = at;
+        }
+        true
+    } else {
+        let mut visible = branch.iter().filter(|n| !quiet(n));
+        let (Some(Node::Stmt(Stmt::Copy { var, source })), None) = (visible.next(), visible.next())
+        else {
+            return;
+        };
+        let (Op::Const(input), Op::Const(output)) =
+            (&function.value(*source).op, &function.value(value).op)
+        else {
+            return;
+        };
+        if function.value(id).bits != function.value(value).bits
+            || copied_constant(function, vars, id, *var, input.get()) != Some(output.get())
+        {
+            return;
+        }
+        false
+    };
+    for index in [Some(last), (first != last).then_some(first)]
+        .into_iter()
+        .flatten()
+    {
+        // The else arm owns the intervening statements. Move them once.
+        let rest = list.drain(index + 1..list.len() - 1).collect();
+        if let Node::If {
+            then_, else_, cond, ..
+        } = &mut list[index]
+        {
+            if keep {
+                then_.pop();
+                *else_ = rest;
+            } else {
+                cond.negate = !cond.negate;
+                *then_ = rest;
+            }
+        }
+    }
+}
+
+/// Evaluate just the low-bit truncation and zero extension of the
+/// copied variable. Stop at any other operation or materialized name.
+fn copied_constant(
+    f: &super::hir::Function,
+    vars: &[u32],
+    mut id: u32,
+    var: u32,
+    value: u128,
+) -> Option<u128> {
+    use super::hir::Op;
+    let mut bits = f.value(id).bits;
+    for _ in 0..=2 {
+        let slot = vars[id as usize];
+        if slot != super::dom::NONE {
+            return (slot == var).then_some(value & super::eval::mask(bits));
+        }
+        id = match f.value(id).op {
+            Op::Ext { signed: false, v } | Op::Extract { lo: 0, v } => v,
+            _ => return None,
+        };
+        bits = bits.min(f.value(id).bits);
+    }
+    None
 }
 
 /// Fold a final guard and the fallthrough into one bare return. Both
@@ -601,13 +803,19 @@ pub(crate) fn hoist_shared_void_exit(
     *then_ = rest;
 }
 
-fn hoist_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, hoisted: &mut u32) {
+fn hoist_list(
+    list: &mut Vec<Node>,
+    label_used: &[bool],
+    depth: usize,
+    hoisted: &mut u32,
+    refine_source: bool,
+) {
     if depth > MAX_FOLD_DEPTH {
         return;
     }
     for node in list.iter_mut() {
         for_each_list(node, |_, inner| {
-            hoist_list(inner, label_used, depth + 1, hoisted)
+            hoist_list(inner, label_used, depth + 1, hoisted, refine_source)
         });
     }
     for _ in 0..MAX_HOIST_ROUNDS {
@@ -615,13 +823,77 @@ fn hoist_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, hoisted: 
         let mut at = list.len();
         while at > 0 {
             at -= 1;
-            if hoist_at(list, at, label_used) {
+            if hoist_at(list, at, label_used, refine_source) {
                 *hoisted += 1;
                 changed = true;
             }
         }
         if !changed {
             break;
+        }
+    }
+}
+
+/// Two guards with the same exit can share a short-circuit test.
+/// Put the second test and its input calculations in the first
+/// guard's else arm. The printer can sequence them there with a comma.
+/// No load is speculated, and no store or call moves into a condition.
+fn join_guards(list: &mut Vec<Node>, function: &super::hir::Function, label_used: &[bool]) {
+    // Each successful fold shifts the suffix of this list.
+    if list.len() > MAX_SITES {
+        return;
+    }
+    let mut at = 0;
+    while at < list.len() {
+        let start = at;
+        at += 1;
+        let Node::If { then_, else_, .. } = &list[start] else {
+            continue;
+        };
+        // An unresolved jump is also an Exit. Preserve the individual
+        // paths until the destination is known to be a return.
+        let Some(Node::Exit { block }) = then_.last() else {
+            continue;
+        };
+        if !else_.is_empty()
+            || !matches!(
+                function.blocks[*block as usize].term,
+                super::hir::Terminator::Return { .. }
+            )
+            || names_labels(then_, label_used)
+        {
+            continue;
+        }
+        let mut next = at;
+        let mut assignments = 0;
+        while let Some(node) = list.get(next) {
+            match node {
+                Node::Stmt(Stmt::Assign { .. }) => assignments += 1,
+                n if quiet(n) => {}
+                _ => break,
+            }
+            next += 1;
+        }
+        let Some(Node::If {
+            then_: other,
+            else_: rest,
+            ..
+        }) = list.get(next)
+        else {
+            continue;
+        };
+        if !(1..=3).contains(&assignments)
+            || !rest.is_empty()
+            || names_labels(&list[at..=next], label_used)
+            || !same_code(then_, other)
+        {
+            continue;
+        }
+        // Move the existing nodes in order. The empty arm owns the
+        // new sequence, so no expression or binding needs a copy.
+        let nested = list.drain(at..=next).collect();
+        if let Node::If { else_, .. } = &mut list[start] {
+            *else_ = nested;
         }
     }
 }
@@ -666,7 +938,7 @@ fn common_tail(a: &[Node], b: &[Node]) -> Option<(usize, usize)> {
 }
 
 /// `hoist_tails` at the `if` that stands at `at`, when it is one.
-fn hoist_at(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> bool {
+fn hoist_at(list: &mut Vec<Node>, at: usize, label_used: &[bool], refine_source: bool) -> bool {
     let Node::If { then_, else_, .. } = &list[at] else {
         return false;
     };
@@ -707,7 +979,33 @@ fn hoist_at(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> bool {
         .iter()
         .filter(|node| matches!(node, Node::Stmt(Stmt::Copy { .. })))
         .count() as u32;
-    if cost(tail).saturating_sub(copies) < MIN_HOISTED_REST_COST
+    // Keep an optional straight-line update before one shared exit.
+    // The guard can skip the update, but cannot supply another value
+    // of its own. Any copies in the tail have the same SSA operands.
+    // Without an edge copy, share only a direct update of the local
+    // assigned just before the guard. Keep a call's result and an
+    // alternative loaded return separate.
+    let updates_local = || {
+        let previous = list[..at].iter().rfind(|n| !quiet(n));
+        let update = rest[..j].iter().rfind(|n| !quiet(n));
+        matches!((previous, update), (
+            Some(Node::Stmt(Stmt::Assign { var: a, .. })),
+            Some(Node::Stmt(Stmt::Assign { var: b, .. })),
+        ) if a == b)
+    };
+    let optional = refine_source
+        && matches!(tail.last(), Some(Node::Exit { .. }))
+        && then_[..i].iter().all(quiet)
+        && else_.iter().all(quiet)
+        && (copies != 0 || updates_local())
+        && rest[..j].iter().all(|n| match n {
+            Node::Stmt(Stmt::Assign { .. }) => true,
+            // Prefer a guard for an effectful path unless the explicit
+            // result copy is identical on the two incoming edges.
+            Node::Stmt(Stmt::Effect { .. }) => copies != 0,
+            _ => quiet(n),
+        });
+    if (!optional && cost(tail).saturating_sub(copies) < MIN_HOISTED_REST_COST)
         || !never_falls_through(tail)
         || names_labels(&then_[i..], label_used)
         || names_labels(&rest[..j], label_used)

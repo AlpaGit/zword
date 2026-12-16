@@ -68,6 +68,91 @@ impl Pass<'_> {
         (widest > 0 && widest < bits).then_some(widest)
     }
 
+    /// AAPCS32 passes subword integers in a full word. A single cut
+    /// into a frame slot can also be the storage of a promoted enum.
+    /// Keep the cut at the store. A direct use of the low bits still
+    /// supplies evidence for the narrower declaration.
+    pub(super) fn arm_stack_truncation(&self, values: &[ValueId], sp: VarId) -> bool {
+        let &[entry] = values else { return false };
+        let [User::Value(cut)] = self.printed.of(entry) else {
+            return false;
+        };
+        let [User::Value(store)] = self.printed.of(*cut) else {
+            return false;
+        };
+        let Op::Store { addr, v, .. } = self.function.value(*store).op else {
+            return false;
+        };
+        let function = self.function;
+        let Some(offset) = entry_stack_offset(function, addr, sp) else {
+            return false;
+        };
+        let word = offset & !3;
+        let width = function.value(*cut).bits;
+        if v != *cut || offset >= 0 || offset - word + i64::from(width / 8) > 4 {
+            return false;
+        }
+        // Repeated reads at subword width can still be word uses.
+        // Require immediate widening on every path in that case.
+        let mut reloaded = false;
+        let mut all_widened = true;
+        // A mask or a shift count can use just a few bits. Require
+        // at least one widened value used as word data.
+        let mut repeated = false;
+        let mut word_use = false;
+        for (index, value) in function.values.iter().enumerate() {
+            let (address, bits) = match value.op {
+                Op::Load { addr, .. } => (addr, value.bits),
+                Op::Store { addr, v, .. } if index != *store as usize => {
+                    (addr, function.value(v).bits)
+                }
+                _ => continue,
+            };
+            let Some(other) = entry_stack_offset(function, address, sp) else {
+                continue;
+            };
+            if other >= word + 4 || other.saturating_add(i64::from(bits.div_ceil(8))) <= word {
+                continue;
+            }
+            if other != offset || !matches!(value.op, Op::Load { .. }) || bits != width {
+                return false;
+            }
+            let Ok(load) = ValueId::try_from(index) else {
+                return false;
+            };
+            let readers = self.printed.of(load);
+            all_widened &= !readers.is_empty()
+                && readers.iter().all(|user| {
+                    let User::Value(id) = *user else { return false };
+                    let use_ = function.value(id);
+                    word_use |= self.printed.of(id).iter().any(|reader| match *reader {
+                        User::Argument | User::Whole(_) => true,
+                        User::Value(next) => match function.value(next).op {
+                            Op::Bin(
+                                BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply,
+                                ..,
+                            ) => true,
+                            Op::Bin(
+                                BinaryOp::ShiftLeft
+                                | BinaryOp::ShiftRight
+                                | BinaryOp::ShiftArithmeticRight,
+                                data,
+                                _,
+                            ) => data == id,
+                            _ => false,
+                        },
+                    });
+                    use_.bits == 32 && matches!(use_.op, Op::Ext { .. })
+                });
+            if reloaded && !all_widened {
+                return false;
+            }
+            repeated |= reloaded;
+            reloaded = true;
+        }
+        reloaded && (!repeated || word_use)
+    }
+
     /// A whole argument register passed to a known 32-bit integer
     /// parameter contributes only its low 32 bits. Keep the unsigned carrier
     /// for those bits, regardless of how the callee interprets them.

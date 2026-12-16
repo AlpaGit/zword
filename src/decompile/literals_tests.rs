@@ -657,7 +657,7 @@ fn a_frame_slot_given_only_a_string_and_passed_on_is_a_string() {
         before.contains("local_10 = (uint64_t)\"yes\" /* 0x3001 */;"),
         "{before}"
     );
-    assert!(after.contains("const char *local_10;"), "{after}");
+    assert!(after.contains("const char* local_10;"), "{after}");
     assert!(
         after.contains("local_10 = \"yes\" /* 0x3001 */;"),
         "{after}"

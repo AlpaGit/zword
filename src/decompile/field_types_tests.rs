@@ -484,7 +484,7 @@ fn a_derived_pointer_is_not_poisoned_by_a_cast_heavy_base() {
         (ENTRY + 0x3b, b8, &[]),
     ]);
     assert!(before.contains("*(uint64_t*)v"), "{before}");
-    assert!(after.contains("uint64_t *v"), "{after}");
+    assert!(after.contains("uint64_t* v2;"), "{after}");
     assert!(after.contains("(uint64_t *)v1"), "{after}");
     assert!(after.contains("*v2"), "{after}");
     assert!(!after.contains("*(uint64_t*)"), "{after}");
