@@ -1874,6 +1874,9 @@ fn source17_discarded_scalar_does_not_turn_a_call_into_a_value() {
         fn uncertain_result(&self, address: u64) -> Option<ResultRisk> {
             (address == ENTRY).then_some(self.0)
         }
+        fn result_proof(&self, address: u64, proof: crate::decompile::calls::ResultProof) -> bool {
+            address == ENTRY && proof == crate::decompile::calls::ResultProof::LocalScalarDiscard
+        }
     }
 
     let graph = sysv(&[&[0xe8, 0x00, 0x20, 0x00, 0x00], X86_RET]);

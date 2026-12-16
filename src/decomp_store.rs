@@ -4893,6 +4893,7 @@ mod callee_log {
     const CHECKED_DISPATCH: u8 = 83;
     // 41 is already GO_AMD64_INPUTS. Extended tags follow the zero escape.
     const M68K_GCC: u8 = 84;
+    const LOCAL_SCALAR_DISCARD: u8 = 85;
     // First pair that admits the 0.2.3 evidence sections. A version
     // remains canonical even when earlier proof tags occur alongside them.
     const RENDERING_VERSION: u8 = 66;
@@ -4910,6 +4911,7 @@ mod callee_log {
             ResultProof::ReadRdxViaChain => READ_RDX_VIA_CHAIN,
             ResultProof::ReadLowXmm0F32 => READ_LOW_XMM0_F32,
             ResultProof::ReadLowXmm0F64 => READ_LOW_XMM0_F64,
+            ResultProof::LocalScalarDiscard => LOCAL_SCALAR_DISCARD,
         }
     }
     const STRICT_RETURN_VERSION: u8 = 54;
@@ -5865,7 +5867,10 @@ mod callee_log {
         fn has_rendering(&self) -> bool {
             !self.call_pointers.is_empty()
                 || !self.call_widths.is_empty()
-                || self.callee_arities.keys().any(|&(_, tag)| tag == M68K_GCC)
+                || self
+                    .callee_arities
+                    .keys()
+                    .any(|&(_, tag)| matches!(tag, M68K_GCC | LOCAL_SCALAR_DISCARD))
                 || self
                     .unread_results
                     .values()
@@ -6410,7 +6415,7 @@ mod callee_log {
                     let max_tag = if strict_returns {
                         // The canonical check binds the highest tag to
                         // its version even in a mixed journal.
-                        M68K_GCC
+                        LOCAL_SCALAR_DISCARD
                     } else if allow_return_precision {
                         GO_ARM64_NON_FLOAT_RETURN
                     } else if allow_wide_call_arity {
@@ -6445,6 +6450,7 @@ mod callee_log {
                             | READ_RDX_VIA_CHAIN
                             | READ_LOW_XMM0_F32
                             | READ_LOW_XMM0_F64
+                            | LOCAL_SCALAR_DISCARD
                             | CHECKED_DISPATCH
                             | UNREAD_FLOAT_RESULT
                             | SYSV_NON_FLOAT_RETURN
@@ -7314,6 +7320,7 @@ mod callee_log {
                     | GO_ARM64_NON_FLOAT_RETURN => profile.has_return_precision(),
                     UNCERTAIN_RESULT => profile.strict_returns(),
                     M68K_GCC => profile.has_code_addresses(),
+                    LOCAL_SCALAR_DISCARD => profile.has_source_refinements(),
                     CHECKED_DISPATCH => profile.has_checked_edges(),
                     UNREAD_XMM0_BY_EXITS => profile.has_exit_summaries(),
                     READ_RDX_VIA_CHAIN | READ_LOW_XMM0_F32 | READ_LOW_XMM0_F64 => {
@@ -13713,6 +13720,31 @@ mod tests {
                 assert!(CalleeLog::decode_for(&wire, ENTRY, current).is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn source17_scalar_observation_is_separate_from_a_void_contract() -> Result<()> {
+        use crate::decompile::{
+            calls::{CalleeSource, ResultProof},
+            profile,
+        };
+        struct Local;
+        impl CalleeSource for Local {
+            fn result_proof(&self, _: u64, query: ResultProof) -> bool {
+                query == ResultProof::LocalScalarDiscard
+            }
+        }
+        let current = profile::current();
+        let rec = Recording::for_profile(&Local, current);
+        let query = ResultProof::LocalScalarDiscard;
+        assert!(rec.result_proof(ENTRY, query));
+        let wire = rec.into_log().encode_v2(ENTRY)?;
+        let replay = CalleeLog::decode_for(&wire, ENTRY, current)?;
+        assert!(replay.result_proof(ENTRY, query));
+        assert!(replay.unread_result(ENTRY, true).is_none());
+        let prior = (current.id & !profile::GENERATION_FIELD) | (1 << 127) | (16 << 115);
+        assert!(CalleeLog::decode_for(&wire, ENTRY, profile::profile(prior).unwrap()).is_err());
         Ok(())
     }
 

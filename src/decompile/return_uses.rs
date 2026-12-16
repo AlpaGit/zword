@@ -4859,15 +4859,24 @@ pub(super) fn omit_uncertain_scalar(function: &mut Function) -> bool {
     for block in &function.blocks {
         match &block.term {
             Terminator::Return { values, .. } => {
-                if values
-                    .iter()
-                    .any(|(loc, _)| matches!(loc, RetLoc::Second(_) | RetLoc::Vector(_)))
-                {
+                // An untouched vector register can still be present in
+                // the IR. Only an observed lane can compete with RAX.
+                if values.iter().any(|(loc, _)| {
+                    matches!(loc, RetLoc::Second(_))
+                        || (matches!(loc, RetLoc::Vector(_))
+                            && function.float_passthrough_lane.is_some())
+                }) {
                     return false;
                 }
-                scalar |= super::emit::returned(function, values).is_some();
+                match super::emit::returned_at(function, values) {
+                    Some((RetLoc::Integer(_), _)) => scalar = true,
+                    Some(_) => return false,
+                    None => {}
+                }
             }
-            Terminator::TailCall { .. } | Terminator::Unrecovered { .. } => return false,
+            // A tail call can share the return type of ordinary exits.
+            // A pure forwarding thunk has no scalar observation to drop.
+            Terminator::Unrecovered { .. } => return false,
             Terminator::IndirectJump { targets, .. } if targets.is_empty() => return false,
             _ => {}
         }

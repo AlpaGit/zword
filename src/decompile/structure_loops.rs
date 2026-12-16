@@ -45,6 +45,7 @@ struct Tests<'a> {
     function: &'a Function,
     var_of: &'a [u32],
     refine_source: bool,
+    source_returns: bool,
 }
 
 impl Tests<'_> {
@@ -267,11 +268,13 @@ pub(crate) fn unrotate(
     nodes: &mut Vec<Node>,
     label_used: &[bool],
     refine_source: bool,
+    source_returns: bool,
 ) -> u32 {
     let tests = Tests {
         function,
         var_of,
         refine_source,
+        source_returns,
     };
     let mut count = 0;
     visit(&tests, nodes, label_used, 0, &mut count);
@@ -319,7 +322,7 @@ fn visit(
             // Allow one entry (implicit at block zero) and one back edge.
             && tests.function.blocks[*header as usize].preds.len()
                 == if *header == 0 { 1 } else { 2 }
-            && let Some((at, cond)) = split_header(body, label_used)
+            && let Some((at, cond)) = split_header(tests, body, label_used)
         {
             // The first evaluation owns the labels. Only the statements
             // are needed again at the end of a complete iteration.
@@ -357,7 +360,7 @@ fn visit(
 /// Calls can end a block before the header test. After layout, the
 /// straight-line prefix up to the first conditional break is the header
 /// evaluation. A side entry or a continue would bypass its next execution.
-fn split_header(body: &[Node], label_used: &[bool]) -> Option<(usize, Cond)> {
+fn split_header(tests: &Tests<'_>, body: &[Node], label_used: &[bool]) -> Option<(usize, Cond)> {
     let at = body
         .iter()
         .take_while(|node| matches!(node, Node::Label(_) | Node::Stmt(_)))
@@ -371,7 +374,7 @@ fn split_header(body: &[Node], label_used: &[bool]) -> Option<(usize, Cond)> {
     let prefix = &body[..at];
     if !matches!(then_.as_slice(), [Node::Break { .. }])
         || !none_shown(else_, label_used)
-        || !super::emit::short_refresh(prefix)
+        || !super::emit::short_refresh(tests.function, prefix, tests.source_returns)
         || names_used_label(body, label_used)
         || !super::emit::refresh_on_fallthrough(&body[at + 1..])
     {
@@ -901,6 +904,7 @@ pub(crate) fn entry_tests(
         function,
         var_of,
         refine_source: false,
+        source_returns: false,
     };
     // Only the variables a loop's test reads, and those the values
     // assigned to them read, are followed.

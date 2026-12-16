@@ -4858,13 +4858,12 @@ impl Builder<'_> {
             // An unoptimized frame can express an assignment directly
             // in the test. Preserve that single evaluation site.
             let refresh = self.refine_source
-                && !self.source_returns
                 && self.source
                 && inline
                 && exit == outside
                 && outside_copies.is_empty()
                 && matches!(info.latches.as_slice(), [latch] if graph.dom.dominates(header, *latch))
-                && short_refresh(&head);
+                && short_refresh(self.function, &head, self.source_returns);
             let mut body = inside_copies;
             if (pure || refresh)
                 && let Flow::Inline(next) =
@@ -5105,14 +5104,19 @@ fn last_block_in(nodes: &[Node]) -> Option<BlockId> {
 
 /// Bound the copy to three statements including memory joins. A call
 /// can end a block, with a second label before the branch.
-pub(super) fn short_refresh(head: &[Node]) -> bool {
+pub(super) fn short_refresh(function: &Function, head: &[Node], source_returns: bool) -> bool {
     head.len() <= 5
         && head.iter().filter(|n| matches!(n, Node::Stmt(_))).count() <= 3
         && printable(head)
         && head.iter().all(|node| match node {
             Node::Label(_) => true,
             Node::Stmt(Stmt::Assign { .. } | Stmt::MemJoin { .. }) => true,
-            Node::Stmt(Stmt::Effect { binds, .. }) => binds.len() <= 2,
+            // An unoptimized frame can keep a single call in its test.
+            // Pure assignments still benefit from a lifted header.
+            Node::Stmt(Stmt::Effect { value, binds, .. }) => {
+                binds.len() <= 2
+                    && !(source_returns && matches!(function.value(*value).op, Op::Call(_)))
+            }
             _ => false,
         })
 }
@@ -6169,7 +6173,8 @@ fn build_inner(
             &builder.plan.var_of,
             &mut nodes,
             &label_used,
-            refine_source && !source_returns,
+            refine_source,
+            source_returns,
         );
         if refine_source
             && !source_returns

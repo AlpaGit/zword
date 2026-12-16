@@ -3279,7 +3279,8 @@ fn typed_text(
             && !callees.go_compiled_entry(function.entry)
             && !callees.exported_entry(function.entry)
             && pair_plan.is_none_or(|plan| plan.evidence == super::pair_results::Evidence::Unknown)
-            && *risk == Some(calls::ResultRisk::Discard)
+            && *risk != Some(calls::ResultRisk::SecondRegister)
+            && callees.result_proof(function.entry, calls::ResultProof::LocalScalarDiscard)
         {
             table.omitted_scalar = super::return_uses::omit_uncertain_scalar(function);
         }
@@ -3425,7 +3426,7 @@ fn typed_text(
         // registers. Only the independent trace record groups them.
         table.go_input_groups = Some(groups);
     }
-    if managed_void || go_no_register_result || unread.is_some() {
+    if managed_void || go_no_register_result || unread.is_some() || table.omitted_scalar {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
     }

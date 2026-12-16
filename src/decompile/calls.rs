@@ -430,6 +430,9 @@ pub enum ResultProof {
     ReadRdxViaChain,
     ReadLowXmm0F32,
     ReadLowXmm0F64,
+    /// The local caller walk sees a discarded scalar. This says nothing
+    /// about a void contract or about other return registers.
+    LocalScalarDiscard,
 }
 
 /// The seam through which facts from outside the function reach call

@@ -702,6 +702,18 @@ impl CallerIndex {
             ResultProof::ReadLowXmm0F32 | ResultProof::ReadLowXmm0F64 => {
                 return self.checked && self.scalar_store(entry) == Some(proof);
             }
+            ResultProof::LocalScalarDiscard => {
+                // Use the ordinary scalar walk on the existing index. No
+                // second image scan. The path stack grows only on forwarding.
+                return self.checked
+                    && !callees.exported_entry(entry)
+                    && self
+                        .unread_handed_on_with_mask(entry, RAX, &mut Vec::new(), false)
+                        .is_some_and(|seen| {
+                            seen.jumps.is_empty()
+                                && !seen.handed_on.iter().any(|&pc| callees.exported_entry(pc))
+                        });
+            }
             ResultProof::GoMapInitializer => return false,
         };
         // Reuse iced's operand scratch for every site of this root.
