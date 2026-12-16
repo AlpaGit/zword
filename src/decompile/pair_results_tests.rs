@@ -1,3 +1,4 @@
+// Changed in the AlpaGit/zword fork; see "About this fork" in README.md.
 //! A 16-byte result returned in a register pair (the pair-results layer).
 //!
 //! Each case is a function given by its instruction bytes, the code clang 18
@@ -1863,6 +1864,31 @@ fn strict67_unresolved_callee_only_affects_the_value_it_supplies() {
         computed.function().issues
     );
     assert!(computed.text().contains("return 3;"), "{}", computed.text());
+}
+
+#[test]
+fn source17_discarded_scalar_does_not_turn_a_call_into_a_value() {
+    use crate::decompile::calls::ResultRisk;
+    struct Caller(ResultRisk);
+    impl CalleeSource for Caller {
+        fn uncertain_result(&self, address: u64) -> Option<ResultRisk> {
+            (address == ENTRY).then_some(self.0)
+        }
+    }
+
+    let graph = sysv(&[&[0xe8, 0x00, 0x20, 0x00, 0x00], X86_RET]);
+    let discarded = decompile(&graph, &Caller(ResultRisk::Discard));
+    assert_eq!(discarded.status(), DecompilationStatus::Partial);
+    let text = discarded.text();
+    assert!(discarded.signature().starts_with("void "), "{text}");
+    assert!(text.contains("    sub_1248d("), "{text}");
+    assert!(text.contains("unconfirmed"), "{text}");
+    let other = decompile(&graph, &Caller(ResultRisk::SecondRegister));
+    assert!(
+        other.text().contains("return sub_1248d("),
+        "{}",
+        other.text()
+    );
 }
 
 #[test]

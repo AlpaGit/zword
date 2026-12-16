@@ -2763,6 +2763,9 @@ pub(crate) enum StackAccess {
 #[derive(Debug, Clone, Default)]
 pub struct CallTable {
     pub calls: Vec<RecoveredCall>,
+    /// A partial listing can omit an uncertain scalar. This presentation
+    /// choice never participates in the callee's return contract.
+    pub(crate) omitted_scalar: bool,
     /// Graph architecture evidence shared by the printer and its recorded
     /// reprint. Several architectures lift division to the same effect.
     pub(super) aarch64: bool,

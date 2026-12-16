@@ -3221,6 +3221,12 @@ fn typed_text(
         }
         function.status = hir::Status::Partial;
     }
+    // Defer this walk until a scalar or secondary result is at stake.
+    let risk = std::cell::LazyCell::new(|| {
+        super::callees::ResultQueries::new(callees, profile)
+            .source(true)
+            .uncertain_result(function.entry)
+    });
     if profile.strict_returns()
         && unread.is_none()
         && !has_return_contract
@@ -3230,11 +3236,6 @@ fn typed_text(
         && (forwarded_uncertain || {
             // A possible RDX read also contradicts a bare return. A weak
             // discard alone only casts doubt on a displayed scalar.
-            let risk = std::cell::LazyCell::new(|| {
-                super::callees::ResultQueries::new(callees, profile)
-                    .source(true)
-                    .uncertain_result(function.entry)
-            });
             // A live register on return can just be a temporary. If
             // interprocedural analysis could not see these operations,
             // its silence cannot establish the result's location or width.
@@ -3269,6 +3270,19 @@ fn typed_text(
             }
         }
         function.status = hir::Status::Partial;
+        // A tentative display choice must not become a void contract for
+        // readers of this function's signature. Keep the issue and the
+        // partial status even when every visible caller discards RAX.
+        if purpose == Purpose::Output
+            && profile.has_source_refinements()
+            && convention == Some(crate::ir::CallConvention::SysvAmd64)
+            && !callees.go_compiled_entry(function.entry)
+            && !callees.exported_entry(function.entry)
+            && pair_plan.is_none_or(|plan| plan.evidence == super::pair_results::Evidence::Unknown)
+            && *risk == Some(calls::ResultRisk::Discard)
+        {
+            table.omitted_scalar = super::return_uses::omit_uncertain_scalar(function);
+        }
     }
     use crate::go_pclntab::GoFrame;
     use crate::ir::CallConvention::{GoInternalAmd64, SysvAmd64};

@@ -4851,6 +4851,38 @@ fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u
     Some(after)
 }
 
+/// For partial native listings only. Suppress the scalar observation at
+/// ordinary exits, leaving the instructions that produced it in the body.
+/// A second bank or an unknown exit makes even the display ambiguous.
+pub(super) fn omit_uncertain_scalar(function: &mut Function) -> bool {
+    let mut scalar = false;
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::Return { values, .. } => {
+                if values
+                    .iter()
+                    .any(|(loc, _)| matches!(loc, RetLoc::Second(_) | RetLoc::Vector(_)))
+                {
+                    return false;
+                }
+                scalar |= super::emit::returned(function, values).is_some();
+            }
+            Terminator::TailCall { .. } | Terminator::Unrecovered { .. } => return false,
+            Terminator::IndirectJump { targets, .. } if targets.is_empty() => return false,
+            _ => {}
+        }
+    }
+    if scalar {
+        for block in &mut function.blocks {
+            if let Terminator::Return { values, .. } = &mut block.term {
+                values.retain(|(loc, _)| !matches!(loc, RetLoc::Integer(_)));
+            }
+        }
+        function.recount();
+    }
+    scalar
+}
+
 /// The layer's change to a built function, before it is summarised:
 /// when every caller in the image ignores the function's result
 /// (`CalleeSource::unread_result`), its returns show no value. Returns the

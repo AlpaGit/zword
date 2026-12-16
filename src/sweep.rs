@@ -14818,7 +14818,7 @@ user-definitions
             Ok((pin, serde_json::to_vec(&text.lines)?, ir.data_base64))
         };
         let mut saved = Vec::new();
-        for (generation, key) in (8_u128..=16)
+        for (generation, key) in (8_u128..=17)
             .rev()
             .zip(prior_expression_keys(profile(name)))
         {
@@ -14840,7 +14840,7 @@ user-definitions
             assert!(saved.iter().all(|(other, _)| *other != id));
             saved.push((id, pages));
         }
-        assert_eq!(saved.len(), 9);
+        assert_eq!(saved.len(), 10);
         let parked = root.join("parked-snapshot");
         fs::rename(&snapshot, &parked)?;
         for (id, pages) in saved.into_iter().rev() {
@@ -15029,6 +15029,7 @@ user-definitions
         let keys = prior_expression_keys(profile(name)).collect::<Vec<_>>();
         assert!(keys.starts_with(&[
             now.clone(),
+            owner_key(old.clone(), (1 << 127) | (16 << 115)),
             owner_key(old.clone(), (1 << 127) | (15 << 115)),
             owner_key(old.clone(), (1 << 127) | (14 << 115)),
             owner_key(old.clone(), (1 << 127) | (13 << 115)),

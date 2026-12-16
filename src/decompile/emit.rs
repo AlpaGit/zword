@@ -4855,7 +4855,10 @@ impl Builder<'_> {
             let inline = self.dominated_child(header, inside);
             // The body may fall through to a fresh evaluation of the
             // header only in a natural loop with a single back edge.
+            // An unoptimized frame can express an assignment directly
+            // in the test. Preserve that single evaluation site.
             let refresh = self.refine_source
+                && !self.source_returns
                 && self.source
                 && inline
                 && exit == outside
@@ -6166,7 +6169,7 @@ fn build_inner(
             &builder.plan.var_of,
             &mut nodes,
             &label_used,
-            refine_source,
+            refine_source && !source_returns,
         );
         if refine_source
             && !source_returns

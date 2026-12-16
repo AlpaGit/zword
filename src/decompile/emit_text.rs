@@ -9169,6 +9169,12 @@ impl Printer<'_> {
         // shown, with the evidence, as `docs/pseudocode-semantics.md`
         // promises. It joins the `// assumes:` line, which the function
         // would otherwise not have, rather than taking a line of its own.
+        if self.calls.omitted_scalar {
+            // The joined assumptions line owns its phrases.
+            parts.push(
+                "unconfirmed scalar result omitted because callers appear to discard it".to_owned(),
+            );
+        }
         if let Some(unread) = self.dropped_return {
             let sites = unread.calls.len();
             parts.push(match unread.vector {

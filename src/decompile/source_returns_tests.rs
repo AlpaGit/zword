@@ -508,6 +508,49 @@ fn two_test_loop() -> FunctionIr {
 }
 
 #[test]
+fn source17_keeps_an_assigned_call_in_the_loop_test() {
+    let mut entry = prologue();
+    entry.push(jump(0x20));
+    let ir = function(vec![
+        code(0, &[0x20], entry),
+        code(
+            0x10,
+            &[0x20],
+            vec![
+                ("488b55f0", vec![write("rdx", load(based("rbp", -0x10)))]),
+                ("488915", vec![store(absolute(0x2000), read("rdx"))]),
+            ],
+        ),
+        code(
+            0x20,
+            &[0x10, 0x2a],
+            vec![
+                call_f(),
+                ("488945f0", vec![store(based("rbp", -0x10), read("rax"))]),
+                (
+                    "48837df0",
+                    vec![compare(load(based("rbp", -0x10)), constant(0))],
+                ),
+                ("75", vec![branch(0x10, Some("ne"))]),
+            ],
+        ),
+        code(0x2a, &[], epilogue()),
+    ]);
+    let printed = text(&run_profile(
+        &ir,
+        Some(side("elf", "x86_64")),
+        profile::current(),
+    ));
+    assert!(
+        printed
+            .lines()
+            .any(|line| line.contains("while (") && line.contains("= sub_9000(")),
+        "{printed}"
+    );
+    assert_eq!(printed.matches("sub_9000(").count(), 1, "{printed}");
+}
+
+#[test]
 fn a_loop_test_of_two_tests_prints_in_the_while() {
     let ir = two_test_loop();
     assert!(unoptimized_frame(
