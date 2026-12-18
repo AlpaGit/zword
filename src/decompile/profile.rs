@@ -2343,6 +2343,11 @@ pub(crate) fn generation_sixteen() -> &'static SemanticProfile {
 pub(crate) fn owner_generations() -> impl Iterator<Item = ProfileId> {
     (9..CURRENT_GENERATION).rev().map(generation_bits)
 }
+
+/// Fork generations that use the combined rendering family, newest first.
+pub(crate) fn rendering_generations() -> impl Iterator<Item = ProfileId> {
+    (16..=CURRENT_GENERATION).rev().map(generation_bits)
+}
 pub(crate) const EXTENDED_OFFSETS: ProfileId = ProfileId::MAX << 77;
 pub(crate) const CURRENT_OFFSETS: ProfileId =
     (EXTENDED_OFFSETS & !GENERATION_FIELD) | CURRENT_GENERATION_BITS;

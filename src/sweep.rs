@@ -4291,13 +4291,31 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
         .chain(older)
 }
 
+fn rendering_keys_for_base(base: ProfileKey) -> impl Iterator<Item = ProfileKey> + use<> {
+    let has_generation = base.semantic_profile & semantic_profiles::GENERATION_FIELD != 0;
+    let low = base.semantic_profile & !semantic_profiles::GENERATION_FIELD;
+    let mut gens = has_generation.then(semantic_profiles::rendering_generations);
+    let mut slot = Some(base);
+    std::iter::from_fn(move || {
+        if let Some(iter) = gens.as_mut() {
+            let bits = iter.next()?;
+            // Each combined-rendering generation owns its ProfileKey and digest.
+            let mut candidate = slot.as_ref()?.clone();
+            candidate.semantic_profile = low | bits;
+            Some(current_rendering(candidate))
+        } else {
+            slot.take().map(current_rendering)
+        }
+    })
+}
+
 fn rendering_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<> {
     let (i386, x64) = intel_plans(&key.name);
     x64.then(|| SnapshotCpu::X64.newest_key(&key.name))
         .into_iter()
         .chain(i386.then(|| SnapshotCpu::I386.newest_key(&key.name)))
         .chain(std::iter::once(SnapshotCpu::Other.newest_key(&key.name)))
-        .map(current_rendering)
+        .flat_map(rendering_keys_for_base)
 }
 
 fn prior_expression_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
@@ -14846,6 +14864,54 @@ user-definitions
         for (id, pages) in saved.into_iter().rev() {
             assert_eq!(read(&id)?, pages);
         }
+        fs::rename(parked, snapshot)?;
+        Ok(())
+    }
+
+    #[test]
+    fn source17_generation_sixteen_rendering_plan_stays_resumable_and_readable_cold() -> Result<()>
+    {
+        use crate::decomp_store::read_decompilation_page;
+        let fixture = Fixture::build_with_bytes(&crate::strings::fixtures::elf64_code(&[0xc3]));
+        let root = &fixture.root;
+        let binary = &fixture.binary_id;
+        let snapshot = open_snapshot(root, binary)?;
+        let name = ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE;
+        let mut gen16 = SnapshotCpu::X64.newest_key(name);
+        gen16.semantic_profile = (gen16.semantic_profile & !semantic_profiles::GENERATION_FIELD)
+            | (1 << 127)
+            | (16 << 115);
+        let gen16 = current_rendering(gen16);
+        let gen17 = current_rendering(SnapshotCpu::X64.newest_key(name));
+        assert_ne!(gen16, gen17);
+        assert!(detached_semantic_keys(profile(name)).any(|candidate| candidate == gen16));
+        assert!(detached_semantic_keys(profile(name)).any(|candidate| candidate == gen17));
+
+        let plan = prepare_sweep_profile(
+            root,
+            binary,
+            DiscoveryLimits::default(),
+            gen16,
+            Some(&snapshot),
+            || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+        )?;
+        let id = plan.sweep_id;
+        assert!(SweepRunner::open(root, binary, &id)?.writable);
+        assert_eq!(run_sweep_slice(root, binary, &id, 8)?.pending, 0);
+        let pin = read_sweep_page(root, binary, &id, 0, 8)?
+            .entries
+            .into_iter()
+            .find(|row| row.candidate.address == 0x1000)
+            .and_then(|row| row.result?.decompilation_artifact_id)
+            .context("missing pinned decompilation")?;
+        let text = read_decompilation_page(root, binary, 0x1000, &pin, 0, 64)?;
+        let parked = root.join("parked-snapshot-gen16");
+        fs::rename(&snapshot, &parked)?;
+        assert!(SweepRunner::open(root, binary, &id)?.writable);
+        assert_eq!(
+            serde_json::to_vec(&read_decompilation_page(root, binary, 0x1000, &pin, 0, 64)?.lines)?,
+            serde_json::to_vec(&text.lines)?
+        );
         fs::rename(parked, snapshot)?;
         Ok(())
     }
