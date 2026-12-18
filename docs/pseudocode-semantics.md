@@ -360,6 +360,14 @@ The listing marks the physical inputs and the observed width. It retains the int
 
 The binary generation counter under bit 127 advances to 14. ELF x86-64 discovery remains v207. The callee digest adds `relocated-call-chains-and-scalar-inputs/v1`. A positive RDX chain answer uses tag 80. The two XMM0 widths use tags 81 and 82. These answers require journal version 62, or 63 with Darwin stack checks. Generations zero through thirteen reject them. Journals without these answers keep their earlier encoding. Readers with or without a snapshot check the digest and discovery marker of the owning generation.
 
+### Shared exits, local types and partial omissions in generation seventeen
+
+Generation 17 advances the binary generation counter in bits 115 through 126 under bit 127 without consuming a unary profile bit and adds `shared-exits-and-local-types/v1` to the callee source digest. Earlier generations keep their profiles, layouts and digests. Generation 17 retains generation 16 in the combined rendering plan enumeration so stores written by generation 16 remain resumable and readable cold, both with and without an input snapshot.
+
+Control-flow structuring hoists and merges proven shared terminal exits, folds loop conditions into clearer `for` and `while` headers, keeps assigned calls in frame loop tests, and avoids duplicating pure loop headers that change observed control flow. Expression and type passes refine signed integer, pointer, stack-array and struct-field inference, and emit one local declaration per line (`T* name;` for inferred pointers).
+
+On partial x86-64 listings, when recorded native callers discard the scalar return register, the emitter omits the unconfirmed scalar result, renders discarded tail calls as statements even without a local return instruction, and discloses `unconfirmed scalar result omitted because callers appear to discard it` in the `// assumes:` line. Callee journals 66 and 67 encode this evidence under tag 85 (`LOCAL_SCALAR_DISCARD`), which generations zero through sixteen reject. Completion proofs are unchanged: a tentative omission never promotes a partial function to `complete`.
+
 ### Combined profiles in generation sixteen
 
 A stored identifier uses bits 0 through 6 for its base row. Bits 7 through 11 select the rendering family. A zero there preserves the earlier fork layout. Family 1 requests the current renderer. Families 2 through 8 select the passes appropriate for the graph's architecture and format. Family 16 identifies an independent subset of the 0.2.3 passes. Only that family interprets the high bits as upstream rendering flags. In the fork layout, bit 127 marks the generation counter in bits 115 through 126.
